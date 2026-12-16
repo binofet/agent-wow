@@ -2256,7 +2256,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3057,7 +3057,8 @@ local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_ac
         mapId=plan.mapId,anchor={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z},patrolPassed=plan.patrolPassed}
     if bstep.kind=="boss_script" then sub.script=bstep.script;sub.targetGuid=bstep.targetGuid;sub.stage="script_walk"
     else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait";sub.returnHome=bstep.returnHome;sub.unseenMs=plan.bossUnseenMs
-        sub.meet,sub.meetYards,sub.goGetMs=bstep.meet,bstep.meetYards,bstep.goGetMs end
+        sub.meet,sub.meetYards,sub.goGetMs=bstep.meet,bstep.meetYards,bstep.goGetMs
+        sub.meetAvoid,sub.meetAvoidYards,sub.meetFloor=bstep.avoid,bstep.avoidYards,bstep.floorYards end
     plan_note(plan,{event="boss_step_started",kind=sub.kind,id=sub.id,targetGuid=bstep.targetGuid,entry=bstep.entry,
         script=sub.script,stopYards=sub.stopYards,reason=why})
     plan.current=nil;plan.stage="gather"
@@ -3129,9 +3130,15 @@ local function ladder_rung(plan,obs,rung,now)
             if meet then break end
         end
         if not meet then return end
+        local avoid={}
+        for g,o in pairs(obs.targets or {}) do
+            local op=g~=best and not book[g] and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
+            if op and #avoid<24 then avoid[#avoid+1]={x=op.x,y=op.y,z=op.z} end
+        end
         plan.skipped[best]=nil;plan.frontierSkipped[best]=nil
         return "push",{kind="boss_pull",entry=npc_entry(npc),targetGuid=best,key="intercept:"..best,stopYards=T.boss_stop_yards,
-            returnHome=true,meet=meet,meetYards=T.intercept_meet_yards or 27,goGetMs=T.ladder_go_get_ms or 45000}
+            returnHome=true,meet=meet,meetYards=T.intercept_meet_yards or 27,goGetMs=T.ladder_go_get_ms or 45000,
+            avoid=avoid,avoidYards=danger,floorYards=T.advance_floor_yards}
     end
     local cmd={task="regain_floor",id=plan.id.."-n"..(plan.serial+1)}
     if rung=="step" then cmd.walkable={radius=T.never_stop_step_yards or 8}
@@ -3461,15 +3468,38 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local inRange=p and q and (p.x-q.x)^2+(p.y-q.y)^2<=(plan.meetYards or 27)^2
                 -- Already within reach of the body: engage now, no walk.
                 if inRange then plan.meetIssued=true end
+                -- A walk that ended with the patrol still out of reach re-aims,
+                -- up to intercept_walks walks.
+                if plan.meetIssued and not plan.child and not inRange and (plan.meetWalks or 0)<(T.intercept_walks or 4) then plan.meetIssued=nil end
                 if not plan.meetIssued then
                     if not can_act then return wait("starting_intercept") end
-                    plan.meetIssued=true
+                    plan.meetIssued=true;plan.meetWalks=(plan.meetWalks or 0)+1
+                    -- Aim where the patrol will be when the tank gets there:
+                    -- its server path ahead, the first point the body reaches
+                    -- no later than the patrol, clear of other packs and on
+                    -- the anchor's floor. Else the nearest observed path point.
+                    local function ok(m)
+                        if math.abs(m.z-plan.anchor.z)>(plan.meetFloor or 6) then return false end
+                        for _,a in ipairs(plan.meetAvoid or {}) do
+                            if (a.x-m.x)^2+(a.y-m.y)^2<(plan.meetAvoidYards or 23)^2 and math.abs(a.z-m.z)<=10 then return false end
+                        end
+                        return true
+                    end
+                    local speed=number(self and self.groundRunSpeed) and self.groundRunSpeed>0 and self.groundRunSpeed or 7
+                    local aim
+                    if p then
+                        for lead=0,20 do
+                            local m=predict_position(npc,lead*1000)
+                            if m and ok(m) and flat(p,m)/speed<=lead then aim=m;break end
+                        end
+                    end
+                    aim=aim or plan.meet
                     plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="boss_walk"
-                    M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=plan.meet.x,y=plan.meet.y,z=plan.meet.z,arrivalDistance=2}})
+                    M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=aim.x,y=aim.y,z=aim.z,arrivalDistance=2}})
                     if not state.next or state.next.id~=plan.child then
                         plan_note(plan,{event="intercept_walk_not_admitted",error=state.inputError});plan.child=nil;plan_end(plan,"intercept_walk_not_admitted");return
                     end
-                    plan_note(plan,{event="intercept_walk",targetGuid=boss,to=plan.meet})
+                    plan_note(plan,{event="intercept_walk",targetGuid=boss,to={x=aim.x,y=aim.y,z=aim.z},walk=plan.meetWalks})
                     return wait("walking_to_intercept")
                 end
                 if not inRange then return wait("waiting_for_patrol_at_intercept") end

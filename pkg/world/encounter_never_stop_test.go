@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"strings"
 	"testing"
 
@@ -177,5 +178,48 @@ func TestNeverStopInterceptEngagesAPatrolAlreadyInReach(t *testing.T) {
 	}
 	if !strings.Contains(seen, "boss_engaged") || strings.Contains(seen, "intercept_walk") {
 		t.Fatalf("want the patrol in reach engaged at once, with no walk: %s", seen[max(0, len(seen)-2500):])
+	}
+}
+
+// Khadgar, DMW 16 Dec 10:36-10:39: the intercept walked to the patrol path's
+// point nearest the anchor and timed out there three times, because a 240 yd
+// loop did not bring the patrol back within 45 s. It aims ahead instead:
+// where the patrol's server path puts it when the tank can get there.
+func TestNeverStopInterceptAimsAheadOfThePatrol(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	src = strings.Replace(src, "patrol_evade_yards=20,", "patrol_evade_yards=false,", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	c := addPatrol(o, 30, 70)
+	walkPatrol(t, p, o, c, 30, patrolLoop()...)
+	// Walking north away from the anchor at 3 yd/s: a 60 yd leg of 20 s.
+	c.X, c.Y = 30, 60
+	c.PositionRevision++
+	c.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 20000, AgeMs: 0, DestinationKnown: true,
+		DestinationX: 30, DestinationY: 120, DestinationZ: 10, LinearPathKnown: true,
+		LinearPath: []*worldv1.CreatureTrajectoryPoint{{X: 30, Y: 60, Z: 10}, {X: 30, Y: 120, Z: 10}}}
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 10, "maxAdvances": 0})
+	var walk map[string]any
+	for i := 0; i < 12 && walk == nil; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "go_to" {
+			walk = task
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	dest, _ := walk["destination"].(map[string]any)
+	// From (10,10) at 7 yd/s the tank meets it about 14 s on, near (30,102).
+	if y, _ := dest["y"].(float64); y < 95 || y > 110 {
+		t.Fatalf("want the walk aimed ahead of the patrol on its path (y about 102): %v", walk)
 	}
 }
