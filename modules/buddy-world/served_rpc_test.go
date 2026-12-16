@@ -10,9 +10,9 @@ import (
 // Every manifest rpc must reach this module's own code, never the generated
 // Unimplemented stub (the gap that shipped buddy-quests.query_giver_statuses).
 func TestEveryManifestRPCIsServed(t *testing.T) {
-	service := &Service{}
+	service := func() any { return &Service{} }
 	servedcheck.Check(t, "module.yaml",
-		servedcheck.Served{Desc: &servedapi.BuddyWorld_ServiceDesc, Impl: service},
-		servedcheck.Served{Desc: &servedapi.OwnKeyring_ServiceDesc, Impl: service},
+		servedcheck.Served{Desc: &servedapi.BuddyWorld_ServiceDesc, New: service},
+		servedcheck.Served{Desc: &servedapi.OwnKeyring_ServiceDesc, New: service},
 	)
 }

@@ -54,7 +54,7 @@ func manifest(t *testing.T, rpc ...string) string {
 
 func TestImplementedMethodsPassHoweverTheyFail(t *testing.T) {
 	r := &recorder{TB: t}
-	Check(r, manifest(t, "real: /test.v1.Probe/Real", "panics: /test.v1.Probe/Panics", "blocks: /test.v1.Probe/Blocks"), Served{desc(), struct{}{}})
+	Check(r, manifest(t, "real: /test.v1.Probe/Real", "panics: /test.v1.Probe/Panics", "blocks: /test.v1.Probe/Blocks"), Served{desc(), func() any { return struct{}{} }})
 	if len(r.errors) != 0 {
 		t.Fatal(r.errors)
 	}
@@ -62,7 +62,7 @@ func TestImplementedMethodsPassHoweverTheyFail(t *testing.T) {
 
 func TestStubMissingMethodAndMissingServiceFail(t *testing.T) {
 	r := &recorder{TB: t}
-	Check(r, manifest(t, "stub: /test.v1.Probe/Stub", "gone: /test.v1.Probe/Gone", "other: /test.v1.Other/Real"), Served{desc(), struct{}{}})
+	Check(r, manifest(t, "stub: /test.v1.Probe/Stub", "gone: /test.v1.Probe/Gone", "other: /test.v1.Other/Real"), Served{desc(), func() any { return struct{}{} }})
 	if len(r.errors) != 3 {
 		t.Fatalf("want 3 failures, got %q", r.errors)
 	}

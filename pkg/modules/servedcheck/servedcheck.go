@@ -19,11 +19,12 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Served pairs one generated service descriptor with the value the module's
-// main registers for it.
+// Served pairs one generated service descriptor with a constructor for the
+// value the module's main registers for it. Every probe gets its own fresh
+// value, so concurrent probes never share state (and never race under -race).
 type Served struct {
 	Desc *grpc.ServiceDesc
-	Impl any
+	New  func() any
 }
 
 // callBound is how long one probe may run. The generated stub answers at once,
@@ -31,9 +32,12 @@ type Served struct {
 const callBound = 2 * time.Second
 
 // Check reads the manifest at path and calls every rpc it lists once, through
-// the generated handler, with an empty request on a zero-value Impl. A real
-// method may fail any way it likes (precondition, nil state, even a panic);
-// only Unimplemented, a missing method or a missing service fails the test.
+// the generated handler, with an empty request on a fresh value from New. A
+// real method may fail any way it likes (precondition, nil state, even a
+// panic or a block); only Unimplemented, a missing method or a missing
+// service fails the test. A method that deliberately answers Unimplemented
+// also fails: the manifest must not advertise what the module refuses to
+// serve.
 func Check(t testing.TB, manifest string, served ...Served) {
 	t.Helper()
 	data, err := os.ReadFile(manifest)
@@ -62,14 +66,14 @@ func Check(t testing.TB, manifest string, served ...Served) {
 	pending := 0
 	for _, alias := range aliases {
 		path := m.RPC[alias]
-		handler, impl, err := lookup(path, served)
+		handler, newImpl, err := lookup(path, served)
 		if err != nil {
 			t.Errorf("manifest rpc %s: %v", alias, err)
 			continue
 		}
 		pending++
 		go func() {
-			results <- result{alias, path, probe(handler, impl)}
+			results <- result{alias, path, probe(handler, newImpl())}
 		}()
 	}
 	deadline := time.After(callBound)
@@ -87,7 +91,7 @@ func Check(t testing.TB, manifest string, served ...Served) {
 	}
 }
 
-func lookup(path string, served []Served) (grpc.MethodHandler, any, error) {
+func lookup(path string, served []Served) (grpc.MethodHandler, func() any, error) {
 	service, method, ok := strings.Cut(strings.TrimPrefix(path, "/"), "/")
 	if !ok || !strings.HasPrefix(path, "/") || method == "" {
 		return nil, nil, fmt.Errorf("malformed method path %q", path)
@@ -98,7 +102,7 @@ func lookup(path string, served []Served) (grpc.MethodHandler, any, error) {
 		}
 		for _, m := range s.Desc.Methods {
 			if m.MethodName == method {
-				return m.Handler, s.Impl, nil
+				return m.Handler, s.New, nil
 			}
 		}
 		return nil, nil, fmt.Errorf("%s is not in the generated %s service", path, service)
