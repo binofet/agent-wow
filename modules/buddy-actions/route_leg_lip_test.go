@@ -3,11 +3,7 @@ package buddyactions
 import (
 	"context"
 	"math"
-	"strings"
 	"testing"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // Lua's route_leg check (behaviors/instance-entry.lua) on every pair of
@@ -118,14 +114,16 @@ func TestRouteLegEndsAtAnUnwalkableStepAndReportsIt(t *testing.T) {
 	}
 	checkLuaWalkable(t, got)
 
-	// From the lip's base there is nothing walkable to offer: an explicit
-	// refusal naming the step, never a vertical segment.
+	// From the lip's base there is nothing walkable to offer: the start
+	// alone, with the step as structured geometry, never a vertical segment.
 	s.planLegPath = func(ctx context.Context, _ string, _ uint32, _, _ position) ([]position, error) {
 		hopFallback(ctx)
 		return []position{from, {x: from.x + .1, y: from.y, z: from.z + 1.5}, {x: from.x + 2, y: from.y, z: from.z + 1.5}}, nil
 	}
-	if _, err := s.PlanRouteLeg(context.Background(), req); status.Code(err) != codes.FailedPrecondition ||
-		!strings.Contains(err.Error(), "rise 1.50 yd over 0.10 yd run") {
-		t.Fatal("leg starting at the step was not refused with its geometry", err)
+	out, err = s.PlanRouteLeg(context.Background(), req)
+	if err != nil || out.PointCount != 1 || len(out.PlannedPoints) != 1 || out.PlannedPoints[0].X != from.x || out.PathLength != 0 ||
+		out.GoalReached || out.GuidanceStatus != "partial_corridor" || out.UnwalkedEdge == nil ||
+		math.Abs(float64(out.UnwalkedEdge.Rise)-1.5) > 1e-3 || math.Abs(float64(out.UnwalkedEdge.Run)-.1) > 1e-3 {
+		t.Fatal("leg starting at the step did not report it as a start-only leg", out, err)
 	}
 }

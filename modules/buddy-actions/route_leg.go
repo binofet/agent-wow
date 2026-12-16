@@ -116,16 +116,19 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 		// its walkable part, as segments Lua's route_leg check accepts.
 		path, edge, cut = walkableRoutePrefix(path)
 	}
-	if edge != nil && (len(path) < 2 || distance(path[len(path)-1], from) <= 1) {
-		return nil, status.Errorf(codes.FailedPrecondition, "route leg starts at a step a walking body cannot take: rise %.2f yd over %.2f yd run from (%.1f,%.1f,%.2f) to (%.1f,%.1f,%.2f)",
-			edge.rise, edge.run, edge.from.x, edge.from.y, edge.from.z, edge.to.x, edge.to.y, edge.to.z)
-	}
 	if edge != nil || cut {
 		guidance = "partial_corridor"
 	}
-	length, valid := validRouteLeg(path, from, goal, relaxed)
-	if !valid {
-		return nil, status.Error(codes.FailedPrecondition, "route planner returned invalid physical leg")
+	var length float64
+	if edge != nil && (len(path) < 2 || distance(path[len(path)-1], from) <= 1) {
+		// The step is where the body stands: no walk to offer. Return the
+		// start alone with the step, so Lua can read its geometry.
+		path, length = []position{from}, 0
+	} else {
+		var valid bool
+		if length, valid = validRouteLeg(path, from, goal, relaxed); !valid {
+			return nil, status.Error(codes.FailedPrecondition, "route planner returned invalid physical leg")
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

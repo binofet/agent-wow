@@ -2976,7 +2976,8 @@ type RouteLeg struct {
 	// base, guidance_status is partial_corridor and goal_reached is false. Every
 	// returned segment is walkable: at most 2 yd, and any rise over 1 yd is a
 	// slope of at most 50 degrees. Geometry only: whether and how to cross the
-	// step stays the caller's decision.
+	// step stays the caller's decision. When the step is where the body
+	// stands, the leg is the start alone: point_count 1, path_length 0.
 	UnwalkedEdge  *RouteLegEdge `protobuf:"bytes,13,opt,name=unwalked_edge,json=unwalkedEdge,proto3" json:"unwalked_edge,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
