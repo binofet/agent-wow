@@ -281,3 +281,36 @@ func TestRegainFloorAcceptsALandedStepWithoutANewPositionRevision(t *testing.T) 
 		t.Fatalf("want on_floor after one step: %+v", out)
 	}
 }
+
+// DMW 15 Dec 20:30: the server left the tank's own movement flags at
+// forward+falling with the body standing on the floor. Every plan ended
+// anchor_not_witnessed (witness rejects a moving body) and regain_floor waited
+// for a stopped body. A clear_area order now takes one real step to clear the
+// stale flags, from floor too, then replays the order.
+func TestClearAreaUnsticksAFrozenMovingBody(t *testing.T) {
+	p, o := regainFloorPolicy(t)
+	self := o.Players["4"]
+	self.MovementKnown, self.Moving, self.PositionAgeMs = true, true, 9000
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "frozen", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+	everywhere := func(float64, float64) []any { return []any{float64(self.Z)} }
+	var d behavior.Decision
+	for tick := 0; tick < 4; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "ground_layers" {
+			settleSurvey(t, p, d, everywhere)
+			break
+		}
+	}
+	var a map[string]any
+	for tick := 0; tick < 6 && (a == nil || a["capability"] != "move_body"); tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		a, _ = d.Output["action"].(map[string]any)
+		if a != nil && a["capability"] == "movement_owner" {
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	if a == nil || a["capability"] != "move_body" {
+		t.Fatalf("want one step to clear the stale moving flags: task=%+v action=%+v", d.Output["task"], d.Output["action"])
+	}
+}
