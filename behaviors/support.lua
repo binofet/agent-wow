@@ -115,20 +115,21 @@ local function patient_point(obs,option,movement)
   local body=(obs.players or {})[option.patientGuid] or (obs.targets or {})[option.castTargetGuid]
   return body and movement.current_pose(body)
 end
--- Hazards whose clearance reaches into the corpse's spell-range disc, nearest
--- to the corpse first: the units the tank would have to clear or pull.
+-- Hazards whose clearance reaches into the corpse's spell-range disc: the
+-- units the tank would have to clear or pull. Ones the party can attack come
+-- first (the tank can pull those), then nearest to the corpse.
 local function band_blockers(obs,hazards,corpse,range,clearance,movement)
   local rows={}
   for _,id in ipairs(hazards) do
     local p=movement.current_pose((obs.targets or {})[id])
     if p and corpse then
       local d=math.sqrt((p.x-corpse.x)^2+(p.y-corpse.y)^2+(p.z-corpse.z)^2)
-      if d<range+clearance then rows[#rows+1]={id=id,d=d} end
+      if d<range+clearance then rows[#rows+1]={id=id,d=d,a=obs.targets[id].attackable==true and 0 or 1} end
     end
   end
   for i=2,#rows do
     local v,j=rows[i],i-1
-    while j>0 and (rows[j].d>v.d or rows[j].d==v.d and rows[j].id>v.id) do rows[j+1]=rows[j];j=j-1 end
+    while j>0 and (rows[j].a>v.a or rows[j].a==v.a and (rows[j].d>v.d or rows[j].d==v.d and rows[j].id>v.id)) do rows[j+1]=rows[j];j=j-1 end
     rows[j+1]=v
   end
   local out={}
