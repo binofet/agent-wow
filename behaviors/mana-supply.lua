@@ -140,19 +140,19 @@ local function capacity(rows,entry,meta,want)
     return room
 end
 -- The second result is the highest learned rank whose created item's template
--- the host has not answered yet. The item lookup answers a few entries a
+-- the host has not answered yet, with its spell and entry. The item lookup answers a few entries a
 -- second, so a freshly started client knows its low ranks first; conjuring
 -- then would make a lower water than the mage knows (DMW 15 Dec: rank 4 at
 -- full mana right after a restart, and that water was then given and drunk).
 local function ranks(v,metadata)
-    local toolkit=v.spell_toolkit or {};local out={};local unresolved=0
+    local toolkit=v.spell_toolkit or {};local out={};local unresolved={rank=0}
     if toolkit.sessionId~=v.actions.sessionId or id(toolkit.selfGuid)~=id(v.actions.selfGuid)
         or toolkit.spellbookKnown~=true then return out,unresolved end
     for _,spell in ipairs(toolkit.spells or {}) do
         local entry=n(spell.createdItemEntry);local meta=metadata[id(entry)]
         if n(spell.familyId)==M.water_family and entry>0 and not (meta and (meta.available==true
             or meta.pending~=true and meta.reason=='server_item_unavailable')) then
-            unresolved=math.max(unresolved,n(spell.rank))
+            if n(spell.rank)>unresolved.rank then unresolved={rank=n(spell.rank),spellId=n(spell.spellId),entry=entry} end
         end
         if n(spell.familyId)==M.water_family and entry>0 and meta and meta.available==true then
             local candidate={rank=n(spell.rank),spellId=n(spell.spellId),requiredLevel=n(meta.requiredLevel),meta=meta,spell=spell}
@@ -649,12 +649,20 @@ function M.plan(frame,disposal,gear)
     local all,unresolved=ranks(mage,frame.metadata or {})
     local own_entry,own_best=best_entry(compatible(all,world.self or {}))
     local _,known_top=best_entry(all)
-    if unresolved>(known_top and known_top.rank or 0) then
-        -- Bounded: a template the host never answers must not stop the supply.
+    if unresolved.rank>(known_top and known_top.rank or 0) then
+        -- Never make or give a lower water while the top rank is unknown
+        -- (Joel, 15 Dec). Casters keep drinking what they carry, best first.
+        -- Past the wait the phase names the missing template: the host has
+        -- not answered it, which is a host fault to report, not a reason to
+        -- make worse water. Each poll checks again.
         m.metadataWaitSinceMs=m.metadataWaitSinceMs or now
-        if now-n(m.metadataWaitSinceMs)<M.metadata_wait_ms then return result(m,'waiting_for_water_rank_metadata') end
+        m.missingTemplate={rank=unresolved.rank,spellId=unresolved.spellId,entry=unresolved.entry}
+        local out=result(m,now-n(m.metadataWaitSinceMs)<M.metadata_wait_ms and 'waiting_for_water_rank_metadata'
+            or 'water_rank_metadata_unavailable')
+        out.missingRank=unresolved.rank;out.missingSpellId=unresolved.spellId;out.missingEntry=unresolved.entry
+        return out
     else
-        m.metadataWaitSinceMs=nil
+        m.metadataWaitSinceMs=nil;m.missingTemplate=nil
     end
     stock=best_count(mage,guid,all,own_entry)
     local peers={}

@@ -276,10 +276,23 @@ class SupplyTest(unittest.TestCase):
         self.metadata[2136]=dict(itemId=2136,available=True,requiredLevel=15,rawTemplateFacts=dict(maxStackCount=20))
         self.assertEqual(self.turn(state,now=65000),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
 
-    def test_unanswered_template_is_bounded_and_a_definite_absence_does_not_wait(self):
+    def test_unanswered_top_template_past_the_wait_never_makes_or_gives_lower_water(self):
+        # Review 865: past 60 s the supply still makes and gives nothing lower;
+        # the phase names the missing template. Mana full, bags empty.
         self.metadata[2136]=dict(itemId=2136,reason='server_item_query_unconfirmed')
-        state={};self.assertEqual(self.turn(state),'waiting_for_water_rank_metadata')
-        self.assertEqual(self.turn(state,now=65000),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5505)
+        carried(self.mira,2288,8);self.mira['world']['self']['power']=100
+        state={}
+        for now in (1000,65000,200000):
+            self.assertEqual(self.turn(state,now=now),
+                'waiting_for_water_rank_metadata' if now<61000 else 'water_rank_metadata_unavailable')
+        self.assertEqual(self.calls,[])
+        memory=state['memory'];self.assertEqual(memory['phase'],'water_rank_metadata_unavailable')
+        self.assertEqual(memory['missingTemplate'],dict(rank=3,spellId=5506,entry=2136))
+        self.metadata[2136]=dict(itemId=2136,available=True,requiredLevel=15,rawTemplateFacts=dict(maxStackCount=20))
+        self.assertEqual(self.turn(state,now=205000),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
+        self.assertNotIn('missingTemplate',state['memory'])
+
+    def test_a_definite_server_absence_does_not_wait(self):
         self.metadata[2136]=dict(itemId=2136,reason='server_item_unavailable');self.calls.clear()
         self.mira['actions'].pop('lastSpellOperation',None)
         self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5505)
