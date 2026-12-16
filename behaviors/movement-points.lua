@@ -48,14 +48,21 @@ end
 -- A deliberate (forced) body pull walks the tank to its target. The target's
 -- own pack comes with it whatever the route does, so their clearance regions
 -- would only make the approach impossible; every other pack keeps its region.
-M.pull_pack_yards=15
+-- DMW 16 Dec 00:38: Go's navmesh replay showed the target's packmates 12-20
+-- yd from it, each with a 21-22 yd clearance, so every melee point lay inside
+-- one and the forced approach was refused. The pack is measured on the
+-- target's own floor (pull_pack_floor_yards of height), so creatures above or
+-- below keep their regions.
+M.pull_pack_yards=22
+M.pull_pack_floor_yards=5
 function M.release_pull_pack(clearances,obs,target)
     local boss=(obs.targets or {})[target]
     if type(clearances)~="table" or not boss or not number(boss.x) or not number(boss.y) or not number(boss.z) then return clearances end
     for id in pairs(clearances) do
         local unit=(obs.targets or {})[id]
         if id==target or unit and number(unit.x) and number(unit.y) and number(unit.z) and
-           (unit.x-boss.x)^2+(unit.y-boss.y)^2+(unit.z-boss.z)^2<=M.pull_pack_yards^2 then clearances[id]=nil end
+           math.abs(unit.z-boss.z)<=M.pull_pack_floor_yards and
+           (unit.x-boss.x)^2+(unit.y-boss.y)^2<=M.pull_pack_yards^2 then clearances[id]=nil end
     end
     return clearances
 end

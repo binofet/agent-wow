@@ -93,6 +93,8 @@ func TestBossPullCancelWithdrawsItsEngage(t *testing.T) {
 
 // A forced pull walks the tank to its target; the target's own pack must not
 // make that approach impossible, while every other pack keeps its region.
+// DMW 16 Dec 00:38: the packmates stood 12-20 yd from the target with 21-22 yd
+// clearances (Go's navmesh replay), and the approach was refused.
 func TestForcedPullReleasesOnlyTheTargetsOwnPackFromClearance(t *testing.T) {
 	module, err := os.ReadFile("../../behaviors/movement-points.lua")
 	if err != nil {
@@ -103,8 +105,9 @@ func TestForcedPullReleasesOnlyTheTargetsOwnPackFromClearance(t *testing.T) {
 end)()
 return {on_event=function()return true end,
 decide=function()
-    local obs={targets={boss={x=0,y=0,z=0},mate={x=10,y=5,z=0},other={x=40,y=0,z=0},above={x=0,y=0,z=20}}}
-    return {kept=points.release_pull_pack({boss=19,mate=19,other=19,above=19},obs,"boss")}
+    local obs={targets={boss={x=0,y=0,z=0},mate={x=10,y=5,z=0},mate18={x=18,y=0,z=1},mate20={x=0,y=-20,z=-2},
+      other={x=40,y=0,z=0},above={x=0,y=0,z=20},aboveNear={x=12,y=0,z=30}}}
+    return {kept=points.release_pull_pack({boss=19,mate=19,mate18=22,mate20=21,other=19,above=19,aboveNear=22},obs,"boss")}
 end,
 export_state=function()return {version=1,data={}} end,import_state=function()return true end}`
 	h, err := behavior.NewSession(context.Background(), fallbackSession, source)
@@ -114,7 +117,7 @@ export_state=function()return {version=1,data={}} end,import_state=function()ret
 	t.Cleanup(h.Close)
 	p := &fallbackPolicyTest{t: t, host: h}
 	kept, _ := p.decide(observeSparseEncounter(t, p, leaderPlanObservation())).Output["kept"].(map[string]any)
-	if len(kept) != 2 || kept["other"] != float64(19) || kept["above"] != float64(19) {
+	if len(kept) != 3 || kept["other"] != float64(19) || kept["above"] != float64(19) || kept["aboveNear"] != float64(22) {
 		t.Fatalf("want the boss and its mate released and the others kept: %+v", kept)
 	}
 }
