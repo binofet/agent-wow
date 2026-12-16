@@ -174,6 +174,7 @@ func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
 		}
 		if atGoal {
 			self.X = goalX
+			self.PositionEstimated = true // The client's own estimate, as live.
 		} else {
 			self.X += 5
 		}
