@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"log/slog"
 	"sync"
@@ -71,6 +72,8 @@ type Manager struct {
 	policyObserver                        PolicyObserver
 	policy                                *SessionPolicy
 	policySpells                          policySpellRegistry
+	selfRelog                             SelfRelogHandler // guarded by mu
+	policyStartEvents                     []behavior.Event // guarded by mu; queued once to the next attached policy
 }
 
 // New constructs a manager. Nil arguments select no modules, the Compose runner, and discarded logs.
