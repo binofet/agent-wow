@@ -2346,11 +2346,18 @@ local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 -- Returns true, or false and the blocker.
 local function way_clear(obs,from,to,skip,radius)
     local T=M.plan_tuning
-    local r=radius or (T.aggro_base or 20)+(T.aggro_margin or 3)
+    local r=(T.aggro_base or 20)+(T.aggro_margin or 3)
+    -- One danger policy (AGENTS.md; Gazlowe, 931 follow-up): the routes use
+    -- the level-adjusted creature clearances, so this check reads the same
+    -- regions. A creature without one (no observed level) keeps the default.
+    local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
+        encounter_movement_points.creature_clearances(obs,{}) or {}
     local danger={}
     for g,o in pairs(obs.targets or {}) do
         local op=not (skip and skip[g]) and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
-        if op then danger[#danger+1]={g=g,p=op,r2=math.min(r*r,(op.x-from.x)^2+(op.y-from.y)^2-1)} end
+        local rg=number(cl[g]) and cl[g] or r
+        if radius then rg=math.max(radius,number(cl[g]) and cl[g] or 0) end
+        if op then danger[#danger+1]={g=g,p=op,r2=math.min(rg*rg,(op.x-from.x)^2+(op.y-from.y)^2-1)} end
     end
     local d=flat(from,to);local step=T.way_step_yards or 3
     local n=math.max(1,math.ceil(d/step))

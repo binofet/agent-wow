@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -666,5 +667,49 @@ func TestClearAreaBodyPullRefusesAWalkPastAnotherPack(t *testing.T) {
 	t.Logf("starts %d blocked %d skipped %v", strings.Count(last, "event:boss_step_started"), strings.Count(last, "reason:boss_way_blocked"), strings.Contains(last, "target_skipped"))
 	if !strings.Contains(all, "reason:boss_way_blocked") || strings.Contains(all, "event:boss_engaged") {
 		t.Fatalf("want the body pull refused before its engage, the walk passes a pack: %s", all[max(0, len(all)-1500):])
+	}
+}
+
+// Gazlowe, 931 follow-up: one danger policy. The routes use the creature
+// clearances' level-adjusted radius (movement-points.lua), so way_clear reads
+// the same regions instead of a flat 23 yd. A level 66 pack 25 yd beside the
+// body pull's way (a 26 yd clearance for the level 60 tank) refuses it.
+func TestBodyPullWayUsesTheLevelAdjustedClearance(t *testing.T) {
+	module, err := os.ReadFile("../../behaviors/movement-points.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newRangedRoutePolicy(t, "local encounter_movement_points=(function()\n"+string(module)+"\nend)()\n")
+	o := leaderPlanObservation()
+	self := o.Players[fallbackGUID(fallbackSelf)]
+	self.MapKnown, self.MapId = true, o.MapId
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	const pack = 0xf130002cca000777
+	addFallbackTarget(o, pack, 0, 1000)
+	q := o.Targets[fallbackGUID(pack)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(66)
+	q.X, q.Y, q.Z = 40, 35, boss.Z
+	q.MapKnown, q.MapId, q.PositionKnown, q.Attackable = true, o.MapId, true, true
+	q.Protected = true
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	var all string
+	for i := 0; i < 12; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		all += fmt.Sprint(d.Output["task"])
+	}
+	if !strings.Contains(all, "reason:boss_way_blocked") || strings.Contains(all, "event:boss_engaged") {
+		t.Fatalf("want the walk past the level 66 pack refused: %s", all[max(0, len(all)-1500):])
 	}
 }

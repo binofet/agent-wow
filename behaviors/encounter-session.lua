@@ -249,6 +249,49 @@ local function usable_spell(obs, spell, capability)
         (not obs.worldObservationRevision or observed.capability == capability)
 end
 
+-- A clear spot at spell reach of a patient standing inside a creature
+-- clearance: on a ring of heal_reach_yards (reach-3) around the patient, the
+-- point nearest this body outside every clearance region (the same
+-- level-adjusted regions the routes use). Walking there is an ordinary go_to.
+local heal_fallback_tuning={retry_ms=5000,margin_yards=3,directions=16}
+local function heal_clearance_fallback(obs, frame, support)
+    local players=obs.players or {}
+    local me,pat=players[obs.selfGuid],players[support.targetGuid]
+    local function num(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
+    if not (me and pat and num(me.x) and num(me.y) and num(me.z) and num(pat.x) and num(pat.y) and num(pat.z)) then
+        return {reason="position_unknown"}
+    end
+    local rank=(obs.spells or {})[tostring(support.spellId)]
+    local reach=rank and num(rank.maxRange) and rank.maxRange or 40
+    local d=math.sqrt((me.x-pat.x)^2+(me.y-pat.y)^2+(me.z-pat.z)^2)
+    if d<=reach then return {reason="heal_from_here",yards=math.floor(d+.5)} end
+    local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
+        encounter_movement_points.creature_clearances(obs,{}) or {}
+    local ring=reach-heal_fallback_tuning.margin_yards
+    local best,bestD
+    for i=0,heal_fallback_tuning.directions-1 do
+        local a=i*6.283185307179586/heal_fallback_tuning.directions
+        local c={x=pat.x+ring*math.cos(a),y=pat.y+ring*math.sin(a),z=pat.z}
+        local clear=true
+        for g,radius in pairs(cl) do
+            local u=(obs.targets or {})[g]
+            if u and num(u.x) and num(u.y) and num(u.z) and num(radius) and math.abs(u.z-c.z)<=10 and
+               (u.x-c.x)^2+(u.y-c.y)^2<radius*radius then clear=false;break end
+        end
+        local dc=(c.x-me.x)^2+(c.y-me.y)^2
+        if clear and (not bestD or dc<bestD) then best,bestD=c,dc end
+    end
+    if not best then return {reason="no_clear_reach_hold",yards=math.floor(d+.5)} end
+    local now=frame and frame.clock and tonumber(frame.clock.monotonicMs)
+    local last=state.healSpot
+    if transient_tasks and not (last and last.target==support.targetGuid and now and last.at and now-last.at<heal_fallback_tuning.retry_ms) then
+        state.healSerial=(state.healSerial or 0)+1
+        local id="heal-reach-"..tostring(obs.selfGuid).."-"..state.healSerial
+        transient_tasks.on_event({kind="command",value={task="go_to",id=id,mapId=obs.mapId,x=best.x,y=best.y,z=best.z,arrivalDistance=2}})
+        state.healSpot={target=support.targetGuid,at=now,id=id}
+    end
+    return {reason="walk_to_clear_reach",to={x=best.x,y=best.y,z=best.z},id=state.healSpot and state.healSpot.id}
+end
 local function proposal(obs, kind, target, spell)
     return {capability=kind, sessionId=obs.sessionId, selfGuid=obs.selfGuid,
             targetGuid=target, spellId=spell, visitId=obs.visitId, observationSequence=state.sequence}
@@ -800,6 +843,23 @@ local function decide_encounter(frame)
             local needs_position = support.targetGuid ~= obs.selfGuid and
                 (support.needsApproach or not support.rangeUnknown and movement and movement.needs_position(support.targetGuid))
             local ready = true
+            -- Gazlowe, 931 follow-up: the approach routes around the creature
+            -- clearances, so with the patient (a tank fighting at a pack)
+            -- inside one it is refused. Never stand idle while he dies: heal
+            -- from here if he is in reach, else walk to a clear spot at spell
+            -- reach, else hold for him to come back (reported).
+            local tm = obs.targetMovement
+            if needs_position and type(tm)=="table" and tostring(tm.targetGuid)==tostring(support.targetGuid) and
+               (tm.phase=="creature_clearance_route_unavailable" or tm.clearanceBlock=="goal_inside_clearance") then
+                local fallback = heal_clearance_fallback(obs, frame, support)
+                out.healFallback = fallback
+                if fallback.reason=="heal_from_here" then
+                    out.action = proposal(obs, "heal", support.targetGuid, support.spellId)
+                elseif task_view and task_view.action then
+                    out.action = task_view.action -- the walk to the clear spot
+                end
+                return out
+            end
             if needs_position then out.action, ready = position_for(support.targetGuid, support.spellId) end
             if (ready or out.rangedSpellPosition) and not support.needsApproach then out.action = proposal(obs, "heal", support.targetGuid, support.spellId) end
         end
