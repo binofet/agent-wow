@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -35,29 +36,27 @@ func TestClearAreaPastTheIdleBudgetInterceptsAPatrol(t *testing.T) {
 	o.Players["4"].X = 10
 	p.decide(observeSparseEncounter(t, p, o))
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
-	var child, plan map[string]any
-	for i := 0; i < 12 && child == nil; i++ {
+	var walk map[string]any
+	var outs []any
+	for i := 0; i < 12 && walk == nil; i++ {
 		d := p.decide(observeSparseEncounter(t, p, o))
-		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "ranged_pull" {
-			child = task
-		} else if task["kind"] == "clear_area" {
-			plan, _ = task["plan"].(map[string]any)
+		task, _ := d.Output["task"].(map[string]any)
+		outs = append(outs, task["kind"], task["phase"])
+		if task["kind"] == "go_to" {
+			walk = task
 		}
 		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
 			settleSignal(t, p, d, behavior.ActionSettledUnverified)
 		}
 	}
-	if child == nil || child["targetGuid"] != fallbackGUID(clearPatrolNPC) {
-		t.Fatalf("want the never-stop ladder to intercept the patrol: %+v", plan)
+	if walk == nil {
+		t.Fatalf("want the tank to walk out to intercept the patrol: %v", outs)
 	}
-	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["closing"] != true {
-		t.Fatalf("want a closing ambush: %+v", child)
-	}
-	if !planHistoryHas(plan, "never_stop", "") {
-		t.Fatalf("want the rung reported: %+v", plan)
-	}
-	if l, _ := plan["ladder"].(map[string]any); l == nil || l["rung"] != "intercept" {
-		t.Fatalf("want plan.ladder to name the intercept rung: %+v", plan["ladder"])
+	// The patrol's loop runs along x=30; its nearest point to the anchor
+	// (10,10) is (30,10). The walk goes there.
+	to := fmt.Sprint(walk)
+	if !strings.Contains(to, "x:30") {
+		t.Fatalf("want the walk to the patrol's path nearest the anchor: %v", walk)
 	}
 }
 
@@ -145,5 +144,38 @@ func TestNeverStopLadderRelogsOnlyAsALastResort(t *testing.T) {
 	got := strings.Join(run(t, strings.Replace(src, "ladder_relog_ms=300000", "ladder_relog_ms=0", 1)), ",")
 	if strings.Count(got, "relog") != 1 {
 		t.Fatalf("want exactly one relog past ladder_relog_ms within ladder_relog_gap_ms: %v", got)
+	}
+}
+
+// The intercept of a patrol already within intercept_meet_yards of the tank
+// engages it at once, with no walk.
+func TestNeverStopInterceptEngagesAPatrolAlreadyInReach(t *testing.T) {
+	// The proximity guard (patrol_evade_yards) is off: this test is the intercept alone.
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	src = strings.Replace(src, "patrol_evade_yards=20,", "patrol_evade_yards=false,", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	walkPatrol(t, p, o, c, 30, patrolLoop()...)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 10, "maxAdvances": 0})
+	c.X, c.Y = 30, 25 // 25 yd from the tank at (10,10): inside 27.
+	c.PositionRevision++
+	var seen string
+	for i := 0; i < 12 && !strings.Contains(seen, "boss_engaged"); i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		seen += fmt.Sprint(d.Output)
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	if !strings.Contains(seen, "boss_engaged") || strings.Contains(seen, "intercept_walk") {
+		t.Fatalf("want the patrol in reach engaged at once, with no walk: %s", seen[max(0, len(seen)-2500):])
 	}
 }

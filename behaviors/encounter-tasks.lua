@@ -2256,7 +2256,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3056,7 +3056,8 @@ local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_ac
         attempts={},skipped={},history={},exclude={},sessionId=plan.sessionId,selfGuid=plan.selfGuid,visitId=plan.visitId,
         mapId=plan.mapId,anchor={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z},patrolPassed=plan.patrolPassed}
     if bstep.kind=="boss_script" then sub.script=bstep.script;sub.targetGuid=bstep.targetGuid;sub.stage="script_walk"
-    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait";sub.returnHome=bstep.returnHome;sub.unseenMs=plan.bossUnseenMs end
+    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait";sub.returnHome=bstep.returnHome;sub.unseenMs=plan.bossUnseenMs
+        sub.meet,sub.meetYards,sub.goGetMs=bstep.meet,bstep.meetYards,bstep.goGetMs end
     plan_note(plan,{event="boss_step_started",kind=sub.kind,id=sub.id,targetGuid=bstep.targetGuid,entry=bstep.entry,
         script=sub.script,stopYards=sub.stopYards,reason=why})
     plan.current=nil;plan.stage="gather"
@@ -3072,8 +3073,8 @@ end
 -- not attacking. From ladder_start_ms after combat end (inside the 60 s) the
 -- plan climbs a ladder, reported in plan.ladder:
 --   1 retry: forget this plan's skips so choose_target pulls at once;
---   2 intercept: ambush the nearest observed patrol wherever it walks,
---     bounded by ladder_intercept_ms;
+--   2 intercept: go and get the nearest observed patrol (walk to its path,
+--     engage it, bring it home), bounded by ladder_go_get_ms;
 --   3 step: a random walkable step (regain_floor walkable);
 --   4 relog: a self relog when the party is safe (regain_floor relog).
 -- A rung that cannot act falls through to the next at once; one that acts
@@ -3090,6 +3091,12 @@ local function ladder_rung(plan,obs,rung,now)
         plan.skipped={};plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
         return "retry"
     elseif rung=="intercept" then
+        -- Khadgar, DMW 16 Dec 10:30: waiting for patrols that never come
+        -- put 3-5 min between pulls. The tank goes and gets the nearest
+        -- observed patrol: it walks to the point where the patrol's observed
+        -- path (its server route ahead first, then where it walked) comes
+        -- nearest the anchor on this floor and clear of other packs, engages
+        -- it there and brings it home. The party holds at the anchor.
         local b=state.patrols;local best,bestd
         local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures or {}
         for g,row in pairs(book) do
@@ -3101,19 +3108,30 @@ local function ladder_rung(plan,obs,rung,now)
             end
         end
         if not best then return end
-        local trigger=T.patrol_ambush_yards
-        local sp=(obs.spells or {})[tostring(plan.spellId)]
-        local maxr=type(sp)=="table" and number(sp.maxRange) and sp.maxRange
-        if maxr and maxr>(T.ambush_range_margin or 3)+1 then trigger=math.min(trigger,maxr-(T.ambush_range_margin or 3)) end
-        local avoid={}
-        for g,other in pairs(book) do if g~=best and #avoid<8 and is_patrol(other) then avoid[#avoid+1]=g end end
-        local amb={triggerYards=trigger,closing=true,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil,qualifiedBy="never_stop"}
-        plan.pullSerial=(plan.pullSerial or 0)+1
-        plan_note(plan,{event="patrol_ambush_planned",targetGuid=best,reason="never_stop",triggerYards=trigger,qualifiedBy="never_stop"})
+        local row=book[best];local npc=obs.targets[best]
+        local danger=(T.aggro_base or 20)+(T.aggro_margin or 3)
+        local function safe(q)
+            for g,o in pairs(obs.targets or {}) do
+                local op=g~=best and not book[g] and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
+                if op and (op.x-q.x)^2+(op.y-q.y)^2<danger^2 and math.abs(op.z-q.z)<=(T.patrol_floor_yards or 10) then return false end
+            end
+            return true
+        end
+        local meet,meetd
+        local route=type(row.route)=="table" and type(row.route.samples)=="table" and (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
+        for _,list in ipairs({route,type(row.samples)=="table" and row.samples or {}}) do
+            for _,q in ipairs(list) do
+                if number(q.x) and number(q.y) and number(q.z) and math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards and safe(q) then
+                    local d=flat(q,plan.anchor)
+                    if not meetd or d<meetd then meet,meetd={x=q.x,y=q.y,z=q.z},d end
+                end
+            end
+            if meet then break end
+        end
+        if not meet then return end
         plan.skipped[best]=nil;plan.frontierSkipped[best]=nil
-        plan.current={targetGuid=best,pullId=plan.id.."-"..plan.pullSerial,points=ambush_points(plan,obs,best,amb),zones={},ambush=amb,intercept=true,index=1}
-        plan.stage="planned"
-        return "child"
+        return "push",{kind="boss_pull",entry=npc_entry(npc),targetGuid=best,key="intercept:"..best,stopYards=T.boss_stop_yards,
+            returnHome=true,meet=meet,meetYards=T.intercept_meet_yards or 27,goGetMs=T.ladder_go_get_ms or 45000}
     end
     local cmd={task="regain_floor",id=plan.id.."-n"..(plan.serial+1)}
     if rung=="step" then cmd.walkable={radius=T.never_stop_step_yards or 8}
@@ -3150,12 +3168,12 @@ local function never_stop(plan,obs,now,can_act)
     for _=1,#ladder_rungs do
         L.n=L.n+1
         local rung=ladder_rungs[(L.n-1)%#ladder_rungs+1]
-        local acted=ladder_rung(plan,obs,rung,now)
+        local acted,bstep=ladder_rung(plan,obs,rung,now)
         if acted then
             L.at=now
             plan.ladder={rung=rung,n=L.n,idleMs=now-plan.idleSince}
-            plan_note(plan,{event="never_stop",rung=rung,n=L.n,idleMs=now-plan.idleSince})
-            return acted
+            plan_note(plan,{event="never_stop",rung=rung,n=L.n,idleMs=now-plan.idleSince,targetGuid=bstep and bstep.targetGuid or nil})
+            return acted,bstep
         end
     end
     L.at=now
@@ -3433,8 +3451,31 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan.current={pullId=plan.id,targetGuid=boss};plan.stage="boss_fight"
                 return plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
+            if plan.meet then
+                -- A never-stop intercept: walk out to the meet point on the
+                -- patrol's path, then engage it as it comes within meetYards
+                -- of the body. Bounded by goGetMs from the start.
+                plan.meetSince=plan.meetSince or now
+                if number(now) and number(plan.goGetMs) and now-plan.meetSince>=plan.goGetMs then plan_end(plan,"intercept_timed_out");return end
+                local p=position(self,obs.mapId);local q=position(npc,obs.mapId)
+                local inRange=p and q and (p.x-q.x)^2+(p.y-q.y)^2<=(plan.meetYards or 27)^2
+                -- Already within reach of the body: engage now, no walk.
+                if inRange then plan.meetIssued=true end
+                if not plan.meetIssued then
+                    if not can_act then return wait("starting_intercept") end
+                    plan.meetIssued=true
+                    plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="boss_walk"
+                    M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=plan.meet.x,y=plan.meet.y,z=plan.meet.z,arrivalDistance=2}})
+                    if not state.next or state.next.id~=plan.child then
+                        plan_note(plan,{event="intercept_walk_not_admitted",error=state.inputError});plan.child=nil;plan_end(plan,"intercept_walk_not_admitted");return
+                    end
+                    plan_note(plan,{event="intercept_walk",targetGuid=boss,to=plan.meet})
+                    return wait("walking_to_intercept")
+                end
+                if not inRange then return wait("waiting_for_patrol_at_intercept") end
+            end
             if plan.near and (npc.x-plan.near.x)^2+(npc.y-plan.near.y)^2>plan.near.yards^2 then return wait("waiting_for_patrol_point") end
-            if plan.returnHome and not in_combat then
+            if plan.returnHome and not plan.meet and not in_combat then
                 -- A patrol body pulled is not waited on for its own path.
                 local skip={}
                 if plan.bossGuid then skip[plan.bossGuid]=true end
@@ -3586,9 +3627,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         return wait("waiting_for_combat_to_end")
     end
     if state.current or state.next then return wait("waiting_for_owner_task") end
-    if plan.stage=="gather" and never_stop(plan,obs,now,can_act)=="child" then
-        if plan.current then return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
-        return wait("never_stop_"..plan.ladder.rung)
+    if plan.stage=="gather" then
+        local acted,bstep=never_stop(plan,obs,now,can_act)
+        if acted=="push" then return push_boss_step(plan,obs,bstep,"never_stop",frame,sequence,in_combat,can_act) end
+        if acted=="child" then
+            if plan.current then return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
+            return wait("never_stop_"..plan.ladder.rung)
+        end
     end
     -- Never rest at an anchor inside an observed patrol's path: go back to the
     -- nearest safe anchor the party already reached. A patrol registered as a
