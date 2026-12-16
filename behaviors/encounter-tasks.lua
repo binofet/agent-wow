@@ -2291,25 +2291,46 @@ local function ambush_points(plan,obs,target,ambush)
     local T=M.plan_tuning;local b=state.patrols
     local row=type(b)=="table" and type(b.creatures)=="table" and b.creatures[target]
     local stand=math.max(5,(ambush and ambush.triggerYards or 27)-(T.ambush_stand_margin or 5))
-    local best,bestd
     local route=type(row)=="table" and type(row.route)=="table" and type(row.route.samples)=="table" and
         (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
-    local src
+    -- Candidate stands: one per observed path point on the anchor's floor,
+    -- stand yards short of it on the line from the anchor, nearest first.
+    -- DMW 15 Dec 22:00: the nearest one had no floor at the anchor's height
+    -- and was chosen on every retry; a stand whose route was refused
+    -- (plan.badStands) is passed over for the next.
+    local cands={}
     for i,list in ipairs({type(row)=="table" and type(row.samples)=="table" and row.samples or {},route}) do
         for _,q in ipairs(list) do
             if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
-                local d=flat(q,plan.anchor)
-                if not bestd or d<bestd then best,bestd,src=q,d,i==1 and "walked" or "server_route" end
+                cands[#cands+1]={q=q,d=flat(q,plan.anchor),src=i==1 and "walked" or "server_route"}
             end
         end
     end
     if type(ambush)=="table" then ambush.standSource="anchor" end
-    if not best or bestd<=stand+1 then return {{anchor=true}} end
-    local f=(bestd-stand)/bestd
-    local pt={x=plan.anchor.x+(best.x-plan.anchor.x)*f,y=plan.anchor.y+(best.y-plan.anchor.y)*f,z=plan.anchor.z}
-    if flat(pt,plan.anchor)>lane_yards()-1 then return {{anchor=true}} end
-    if type(ambush)=="table" then ambush.standSource=src end
-    return {pt,{anchor=true}}
+    if #cands==0 then return {{anchor=true}} end
+    -- Insertion sort: the policy sandbox has no table.sort.
+    for i=2,#cands do
+        local c=cands[i];local j=i-1
+        while j>=1 and cands[j].d>c.d do cands[j+1]=cands[j];j=j-1 end
+        cands[j+1]=c
+    end
+    if cands[1].d<=stand+1 then return {{anchor=true}} end
+    for _,c in ipairs(cands) do
+        if c.d>stand+1 then
+            local f=(c.d-stand)/c.d
+            local pt={x=plan.anchor.x+(c.q.x-plan.anchor.x)*f,y=plan.anchor.y+(c.q.y-plan.anchor.y)*f,z=plan.anchor.z}
+            if flat(pt,plan.anchor)>lane_yards()-1 then break end
+            local bad=false
+            for _,q in ipairs(type(plan.badStands)=="table" and plan.badStands or {}) do
+                if dist3(q,pt)<=(T.bad_stand_yards or 3) then bad=true end
+            end
+            if not bad then
+                if type(ambush)=="table" then ambush.standSource=c.src end
+                return {pt,{anchor=true}}
+            end
+        end
+    end
+    return {{anchor=true}}
 end
 local function plan_frontier(plan,obs)
     local T=M.plan_tuning;local best,bestr,bestd,bp
@@ -2721,6 +2742,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 firingPoint=report.firingPoint,routeRefused=report.routeRefused,shotRefused=report.shotRefused,
                 contact=report.contact and true or nil,go=report.cast and report.cast.receipt and report.cast.receipt.serverCastGo})
             local go=report.contact or report.cast and report.cast.receipt and report.cast.receipt.serverCastGo==true
+            -- DMW 15 Dec 21:58-22:06: the ambush stand point had no floor at
+            -- the anchor's height; every retry chose it again and the route
+            -- read was refused each time. Remember a refused stand.
+            local fp=cur and cur.ambush and reason=="route_read_refused" and cur.points and cur.points[cur.index]
+            if type(fp)=="table" and number(fp.x) and number(fp.y) and number(fp.z) then
+                plan.badStands=type(plan.badStands)=="table" and plan.badStands or {}
+                if #plan.badStands<16 then plan.badStands[#plan.badStands+1]={x=fp.x,y=fp.y,z=fp.z} end
+            end
             if plan.ownerEnded then plan.stage="end"
             elseif reason=="dead" or reason=="body_changed" or reason=="visit_changed" or reason=="canceled" or reason=="superseded" then
                 plan.abortReason="pull_"..tostring(reason)
