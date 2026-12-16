@@ -41,6 +41,12 @@ func (s *Service) bodyIdleLeaseCurrentLocked(r *actionsv1.BodyMovementRequest, n
 // MoveBody executes one caller-selected input. It neither chooses a direction
 // nor retries a failed route. Local physical proof does not call FindPath.
 func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest) (*actionsv1.State, error) {
+	out, err := s.moveBody(ctx, r)
+	s.noteMovementCall("move_body", err)
+	return out, err
+}
+
+func (s *Service) moveBody(ctx context.Context, r *actionsv1.BodyMovementRequest) (*actionsv1.State, error) {
 	// backpedal is an ordinary short ground step taken backward: the body keeps
 	// facing opposite its travel bearing and moves at its observed run-back rate.
 	backpedal := r.GetLanding() == "backpedal"
