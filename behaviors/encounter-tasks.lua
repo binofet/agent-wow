@@ -2193,7 +2193,11 @@ local function plan_unready(plan,obs)
         local q=m.online~=false and (obs.players or {})[m.guid]
         if m.online~=false and (not q or q.present~=true) then return m.guid,"unobserved" end
         local p=q and position(q,obs.mapId)
-        if q and q.present==true then
+        -- A body observed dead cannot walk to the anchor: its corpse lies
+        -- where it fell. It still holds the pull (ambush_unready names it
+        -- not_rested), where a healer's rezblock can be acted on.
+        local dead=q and q.aliveKnown==true and q.alive~=true
+        if q and q.present==true and not dead then
             if not p or not near(p,plan.anchor,M.plan_tuning.gather_yards) then return m.guid,"away_from_anchor" end
         end
     end

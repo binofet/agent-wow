@@ -64,6 +64,22 @@ func TestLeaderPlanPullsTheHealersNamedRezBlocker(t *testing.T) {
 			t.Fatalf("want the blocker %s pulled first: %+v", fallbackGUID(blocker), plan)
 		}
 	})
+	// Khadgar, 918 review: a corpse by its blocker lies well outside the
+	// 10 yd gather radius. Away from the anchor, the dead patient still
+	// holds the pull, and the report still pulls the blocker.
+	corpseFar := func(o *actionsv1.EncounterObservationResponse) { o.Players["3"].X = 40 }
+	t.Run("a corpse 30 yd out still holds the pull", func(t *testing.T) {
+		plan := run(t, corpseFar)
+		if u, _ := plan["unready"].(map[string]any); u == nil || u["guid"] != "3" || u["reason"] != "not_rested" || plan["stage"] == "survey" {
+			t.Fatalf("want the plan waiting on the far dead member: %+v", plan)
+		}
+	})
+	t.Run("a corpse 30 yd out: the report pulls the blocker", func(t *testing.T) {
+		plan := run(t, func(o *actionsv1.EncounterObservationResponse) { corpseFar(o); message(healer, rezblock)(o) })
+		if !planHistoryHas(plan, "rezblock_pull", "") || plan["unready"] != nil || plan["targetGuid"] != fallbackGUID(blocker) {
+			t.Fatalf("want the blocker pulled for the far corpse: %+v", plan)
+		}
+	})
 	t.Run("a non-member's report is ignored", func(t *testing.T) {
 		plan := run(t, message(77, rezblock))
 		if planHistoryHas(plan, "rezblock_pull", "") || plan["rezBlocked"] != nil {
