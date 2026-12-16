@@ -2783,6 +2783,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" or plan.childKind=="boss_return" then
             -- The boss step reads where the body is; the walk's report is history.
             plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
+            if plan.childKind=="boss_walk" and plan.current then plan.current.walkEnded=true end
         elseif plan.childKind=="go_to" then
             local p=position(self,obs.mapId)
             if plan.childDefended==child then
@@ -3039,6 +3040,18 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 end
             end
             if in_combat or row and row.engaged==true then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
+            -- DMW 16 Dec 00:42 and 00:58: the walk to the target ended blocked
+            -- (no route the creature clearances allow) 40-50 yd short, and the
+            -- step then waited boss_engage_wait_ms for an engagement that could
+            -- not come. A body pull whose walk ended far from its target and
+            -- drew no fight ends at once, so the clear takes another target.
+            if cur.walkEnded and not cur.fought then
+                local p,bp=position(self,obs.mapId),row and position(row,obs.mapId)
+                if p and bp and flat(p,bp)>(number(plan.stopYards) and plan.stopYards or 5)+T.home_yards+3 then
+                    plan_note(plan,{event="boss_walk_fell_short",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5)})
+                    return finish_with("boss_unreachable","abort")
+                end
+            end
             cur.quietSince=cur.quietSince or now
             if now-cur.quietSince<(cur.fought and T.boss_quiet_ms or T.boss_engage_wait_ms) then
                 return wait(cur.fought and "waiting_for_boss_outcome" or "waiting_for_boss_engagement")
