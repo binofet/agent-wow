@@ -38,6 +38,10 @@ func (e *engine) retainOwnMovementReport(ctx context.Context, op uint32, body []
 	if _, recovered := ctx.Value(knockbackRecoveryKey{}).(*knockbackMotion); recovered {
 		forced = true
 	}
+	if _, recovered := ctx.Value(selfSplineKey{}).(*selfSplineRecovery); recovered {
+		// The terminal STOP may carry the realm's held ROOT mode.
+		forced = true
+	}
 	if !forced && !(modsession.IsRouteBodyInput(ctx) && buddynav.RouteBodyFrame(op, body, scope.SelfGuid)) && !legacyGround && !waterStop && !normalBodyMovementImage(op, body, scope.SelfGuid, modsession.IsBodyInput(ctx)) {
 		return
 	}
