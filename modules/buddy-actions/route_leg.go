@@ -214,12 +214,15 @@ func validRouteLeg(path []position, start, goal position, adjusted ...bool) (flo
 
 // The walking contract a returned leg keeps (and Lua's route_leg check
 // enforces on every pair of points): segments of at most 2 yd, a rise of up
-// to a yard at any slope and more only along a slope of at most 50 degrees,
+// to 1.2 yd at any slope and more only along a slope of at most 50 degrees,
 // and a drop a body can walk off (MaxWalkOffDrop) or a slope as steep. A planner fallback may still verify a steeper lip (one it
 // expects a hop over); a leg never presents that as a walk.
 const (
-	routeWalkStep       = 2.0
-	routeWalkLip        = 1.0
+	routeWalkStep = 2.0
+	// The DMW hollow's rim is a 1.116 yd step over 0.06 yd that the tank's
+	// body walked (16 Dec, seq 16042); the library lip (1.5 yd over 0.1 yd)
+	// is still a lip.
+	routeWalkLip        = 1.2
 	routeWalkMaxGrade   = 1.19 // tan(50 degrees), as route_leg's slope rule
 	routeWalkMaxSegment = 256
 )

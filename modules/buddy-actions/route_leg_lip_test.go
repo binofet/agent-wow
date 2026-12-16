@@ -7,7 +7,7 @@ import (
 )
 
 // Lua's route_leg check (behaviors/instance-entry.lua) on every pair of
-// returned points: 3D step <= 2 yd; a rise <= 1 yd, or <= 1.6 yd along a
+// returned points: 3D step <= 2 yd; a rise <= 1.2 yd, or <= 1.6 yd along a
 // slope of at most 50 degrees; a drop <= 1.6 yd.
 func checkLuaWalkable(t *testing.T, path []position) {
 	t.Helper()
@@ -15,7 +15,7 @@ func checkLuaWalkable(t *testing.T, path []position) {
 		a, b := path[i-1], path[i]
 		rise := float64(b.z - a.z)
 		run := math.Hypot(float64(b.x-a.x), float64(b.y-a.y))
-		if distance(a, b) > 2.00001 || rise > 1.00001 && (rise > 1.60001 || rise > 1.19*run) || -rise > 1.60001 {
+		if distance(a, b) > 2.00001 || rise > 1.20001 && (rise > 1.60001 || rise > 1.19*run) || -rise > 1.60001 {
 			t.Fatalf("segment %d (%v -> %v) breaks the walking contract: rise %.2f run %.2f", i, a, b, rise, run)
 		}
 	}
@@ -58,7 +58,8 @@ func TestRouteLegSplitsSlopesAndKeepsWalkOffDrops(t *testing.T) {
 		{"walk-off drop 1.5 over 0.1", []position{start, {x: 1}, {x: 1.1, z: -1.5}}, false},
 		{"steep downhill 4 over 4", []position{start, {x: 4, z: -4}}, false},
 		{"rise 1.0 lip", []position{start, {x: 0.1, z: 1}}, false},
-		{"vertical rise 1.2", []position{start, {x: 1}, {x: 1.1, z: 1.2}}, true},
+		{"vertical rise 1.2", []position{start, {x: 1}, {x: 1.1, z: 1.2}}, false},
+		{"vertical rise 1.25", []position{start, {x: 1}, {x: 1.1, z: 1.25}}, true},
 		{"vertical drop 3", []position{start, {x: 1}, {x: 1.1, z: -3}}, true},
 	} {
 		path, edge, cut := walkableRoutePrefix(tc.path)
@@ -125,5 +126,25 @@ func TestRouteLegEndsAtAnUnwalkableStepAndReportsIt(t *testing.T) {
 		out.GoalReached || out.GuidanceStatus != "partial_corridor" || out.UnwalkedEdge == nil ||
 		math.Abs(float64(out.UnwalkedEdge.Rise)-1.5) > 1e-3 || math.Abs(float64(out.UnwalkedEdge.Run)-.1) > 1e-3 {
 		t.Fatal("leg starting at the step did not report it as a start-only leg", out, err)
+	}
+}
+
+// DMW 16 Dec: the tank's own route crosses the hollow's rim, a 1.116 yd rise
+// over 0.06 yd that its body walked (seq 16042). With a 1 yd lip the leg
+// stopped at the rim, the next leg started on the edge
+// (route_leg_starts_at_unwalked_edge) and every plan from the hollow ended
+// there. The recorded points are one walk.
+func TestRouteLegWalksTheHollowRimTheTankWalked(t *testing.T) {
+	rim := []position{{x: -1.623, y: 783.513, z: -33.062}, {x: -1.507, y: 783.479, z: -33.062}, {x: -1.449, y: 783.462, z: -33.062},
+		{x: -1.391, y: 783.445, z: -31.946}, {x: -0.928, y: 783.308, z: -31.849}, {x: 0, y: 783.034, z: -31.653}}
+	path, edge, cut := walkableRoutePrefix(rim)
+	if edge != nil || cut || path[len(path)-1] != rim[len(rim)-1] {
+		t.Fatalf("rim cut as a lip: edge %+v cut %v", edge, cut)
+	}
+	checkLuaWalkable(t, path)
+	// The planner reports this step as a hop fallback (its verification
+	// calls it a vertical ledge), so the leg is checked relaxed.
+	if _, ok := validRouteLeg(path, rim[0], rim[len(rim)-1], true); !ok {
+		t.Fatal("relaxed leg check refused the rim")
 	}
 }
