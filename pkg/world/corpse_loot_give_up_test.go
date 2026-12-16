@@ -40,9 +40,14 @@ return {on_event=function() end,export_state=function() return {version=1,data={
   local x=0
   for _=1,6 do local o=tick(x,3000);if o.phase=="corpse_given_up_no_progress" then return {ok=false,why="gave up while progressing"} end;x=x+1 end
   -- Stuck: same distance for 10 s and more.
-  local o
-  for _=1,6 do o=tick(x,2500) end
-  if o.phase~="corpse_given_up_no_progress" and o.phase~="no_eligible_corpse" then return {ok=false,why="still "..tostring(o.phase)} end
+  local o,given
+  for _=1,6 do o=tick(x,2500);if o.givenUpGuid then given=o;break end end
+  -- The give-up tick falls through to the next choice and never reports the
+  -- given-up corpse as corpseGuid (callers hold the plan for any corpseGuid).
+  if not given then return {ok=false,why="never given up: "..tostring(o.phase)} end
+  if given.givenUpGuid~="c1" or given.corpseGuid~=nil or given.phase~="no_eligible_corpse" or given.action~=nil then
+    return {ok=false,why="give-up tick: "..tostring(given.phase).." corpse "..tostring(given.corpseGuid)}
+  end
   o=tick(x,500)
   if not (o.phase=="no_eligible_corpse" and o.action==nil) then return {ok=false,why="chosen again: "..tostring(o.phase)} end
   -- A refused (not dispatched) approach gives its corpse up at once.
@@ -52,7 +57,27 @@ return {on_event=function() end,export_state=function() return {version=1,data={
   if o.phase~="approach_corpse" then return {ok=false,why="fresh: "..tostring(o.phase)} end
   loot.on_event({receipt={outcome="not_dispatched",payload={capability="approach_target",target_guid="c1"}}})
   o=tick(0,500)
-  return {ok=o.phase=="no_eligible_corpse" and o.action==nil,why="after not_dispatched: "..tostring(o.phase)}
+  if not (o.phase=="no_eligible_corpse" and o.action==nil) then return {ok=false,why="after not_dispatched: "..tostring(o.phase)} end
+  -- A body-level refusal pauses looting briefly, for every corpse, then resumes.
+  loot=(function()`+"\n"+string(raw)+"\n"+`end)()
+  seq,now=0,1000
+  o=tick(0,1000)
+  loot.on_event({receipt={outcome="not_dispatched",payload={capability="approach_target",target_guid="c1",
+    phase="admission_rejected",reason="client_control_lost"}}})
+  o=tick(0,500)
+  if o.phase~="loot_paused_body_refused" or o.corpseGuid~=nil or o.action~=nil then return {ok=false,why="body refusal: "..tostring(o.phase)} end
+  o=tick(0,2000)
+  if o.phase~="loot_paused_body_refused" then return {ok=false,why="pause too short: "..tostring(o.phase)} end
+  -- c1 itself was given up; a second corpse is approached once the pause ends.
+  loot.on_event({kind="corpse_loot_observation",sequence=seq+1,value={sessionId="s",selfGuid="6",
+    self={present=true,aliveKnown=true,alive=true,unitFlagsKnown=true,unitFlags=0,mapKnown=true,mapId=429},
+    actions={position={known=true,mapKnown=true,mapId=429,x=0,y=0,z=0,revision="9"}},
+    inventoryKnown=true,generalFreeSlots=10,inventoryRevision="1",
+    corpses={{guid="c2",present=true,mapKnown=true,mapId=429,aliveKnown=true,alive=false,healthKnown=true,health=0,
+      dynamicFlags=1,positionKnown=true,x=8,y=0,z=0,positionRevision="1"}}}})
+  seq=seq+1;now=now+3000
+  o=step(seq,now)
+  return {ok=o.phase=="approach_corpse" and o.corpseGuid=="c2",why="after pause: "..tostring(o.phase)}
 end}`
 	host, err := behavior.NewSession(context.Background(), "corpse-loot-test", source)
 	if err != nil {

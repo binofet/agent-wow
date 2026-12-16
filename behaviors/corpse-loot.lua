@@ -3,8 +3,12 @@
 -- share this policy. Native gathering executes only a caller-selected recipe.
 local M={tuning={searchRange=12,maxHeight=1.5,openRange=3.75,responseTimeoutMs=2000,windowTimeoutMs=12000,
  reserveQuestSlots=1,resumeMinFreeSlots=1,gatherSearchRange=12,gatherOpenRange=4.5,gatherPreferNearest=true,
- approachGiveUpMs=10000,approachProgressYards=1}}
+ approachGiveUpMs=10000,approachProgressYards=1,bodyRefusalPauseMs=5000}}
 local state={seen={},paused={},sequence=0}
+-- Refusals about the body itself (buddy-actions target_movement.go and
+-- movement_points.go): every corpse would be refused alike.
+local BODY_REFUSALS={client_control_lost=true,client_control_restoring=true,
+ ["current authenticated body, map and visit required"]=true}
 local observed
 local function id(value)return type(value)=="string" and value~="" and value~="0" end
 local function finite(value)local n=tonumber(value);return n and n==n and n-n==0 and n end
@@ -186,9 +190,17 @@ function M.on_event(event)
   -- back not sent (client_control_lost, then "current authenticated body, map
   -- and visit required") and was pressed again forever. A refused approach to
   -- the corpse being approached is a failed attempt: give that corpse up.
+  -- A refusal about the body itself (control lost; current body, map and
+  -- visit required) would refuse every corpse alike: pause looting briefly
+  -- instead of giving each corpse up in turn.
   local p,outcome=event.receipt.payload,event.receipt.outcome
-  if (outcome=="not_dispatched" or outcome=="failed") and state.approach and id(p.target_guid) and p.target_guid==state.approach.guid then
-   state.seen[p.target_guid]=true;state.approach=nil
+  if outcome=="not_dispatched" or outcome=="failed" then
+   for _,k in ipairs({"phase","reason","detail","grpc_message","error"}) do
+    if BODY_REFUSALS[p[k]] then state.pauseRequested=true end
+   end
+   if state.approach and id(p.target_guid) and p.target_guid==state.approach.guid then
+    state.seen[p.target_guid]=true;state.approach=nil
+   end
   end
  elseif event.receipt and event.receipt.payload and event.receipt.payload.capability=="loot_open" then
   local p=event.receipt.payload
@@ -357,6 +369,13 @@ function M.decide(frame,encounter,quiet,urgent)
   end
   return out
  end
+ local now0=frame.clock and tonumber(frame.clock.monotonicMs)
+ if state.pauseRequested then
+  state.pauseRequested=nil;state.approach=nil
+  state.pausedUntil=now0 and now0+M.tuning.bodyRefusalPauseMs or nil
+ end
+ if state.pausedUntil and now0 and now0<state.pausedUntil then return {phase="loot_paused_body_refused"} end
+ state.pausedUntil=nil
  local retired={};for _,g in ipairs(o.retiredSources or {}) do retired[g]=true end
  local gathering=gather_choice(frame,o,encounter)
  if gathering then return gathering end
@@ -380,8 +399,12 @@ function M.decide(frame,encounter,quiet,urgent)
  if not ap or ap.guid~=chosen.guid or not ap.since or ap.best-best>=M.tuning.approachProgressYards then
   ap={guid=chosen.guid,since=now,best=best};state.approach=ap
  elseif now and ap.since and now-ap.since>=M.tuning.approachGiveUpMs then
+  -- Fall through to the next choice in the same call, and never report the
+  -- given-up corpse as corpseGuid (callers hold the plan for any corpseGuid).
   state.seen[chosen.guid]=true;state.approach=nil
-  return {phase="corpse_given_up_no_progress",corpseGuid=chosen.guid}
+  local nextOut=M.decide(frame,encounter,quiet,urgent)
+  nextOut.givenUpGuid=chosen.guid
+  return nextOut
  end
  if best>M.tuning.openRange or a.moving then
   out.action={capability="approach_target",sessionId=o.sessionId,selfGuid=o.selfGuid,targetGuid=chosen.guid,
