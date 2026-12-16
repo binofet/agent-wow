@@ -38,6 +38,12 @@ func (b *spellBook) onPacket(op uint32, payload []byte) error {
 		return errors.New("malformed profession spell knowledge packet")
 	}
 	if op == opcode.SMSGInitialSpells {
+		// A complete zero-spell packet is AzerothCore's cooldown-only notice
+		// (spell_pvp_trinket_wotf_shared_cd), not a spellbook: keep recipes.
+		if len(payload) == 5+16 && payload[0] == 0 && binary.LittleEndian.Uint16(payload[1:]) == 0 &&
+			binary.LittleEndian.Uint16(payload[3:]) == 1 {
+			return nil
+		}
 		b.invalidate()
 		if len(payload) < 5 {
 			return bad()

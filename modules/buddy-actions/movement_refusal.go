@@ -2,7 +2,7 @@ package buddyactions
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -11,7 +11,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const movementPointsBindingRefusal = "current authenticated body, map and visit required"
+// bindingRefusal is a gRPC refusal whose wire status stays exactly the
+// refusal text (policies match it); the failed binding travels in process
+// to State.last_movement_refusal only.
+type bindingRefusal struct {
+	st      *status.Status
+	binding string
+}
+
+func (e bindingRefusal) Error() string              { return e.st.Err().Error() }
+func (e bindingRefusal) GRPCStatus() *status.Status { return e.st }
 
 // processStart anchors the monotonic milliseconds reported in State.
 var processStart = time.Now()
@@ -49,11 +58,12 @@ func (s *Service) noteMovementCall(ctx context.Context, method string, err error
 		return
 	}
 	reason, binding := st.Message(), ""
-	if method == "set_movement_points" && strings.HasPrefix(reason, movementPointsBindingRefusal+": ") {
-		binding = strings.TrimPrefix(reason, movementPointsBindingRefusal+": ")
+	var b bindingRefusal
+	if errors.As(err, &b) {
+		binding = b.binding
 	}
 	r := s.lastMovementRefusal
-	if r != nil && r.Method == method && r.Code == st.Code().String() && r.Reason == reason {
+	if r != nil && r.Method == method && r.Code == st.Code().String() && r.Reason == reason && r.Binding == binding {
 		r.LastSeenMonotonicMs = now
 		r.Count++
 		return

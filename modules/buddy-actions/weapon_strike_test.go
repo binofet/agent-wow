@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
@@ -312,5 +313,43 @@ func TestFreshHostAcquiresOwnWeaponProofWithoutNativeCombatOrReconnect(t *testin
 	s.Tick(context.Background())
 	if countPackets(f, opcode.CMSGItemQuerySingle) != 1 {
 		t.Fatal("known weapon metadata was queried again", f.packets)
+	}
+}
+
+// AzerothCore spell_pvp_trinket_wotf_shared_cd: Will of the Forsaken (7744)
+// triggers 72757, which sends Horde players this exact cooldown-only
+// SMSG_INITIAL_SPELLS. Live DMW 2026-12-16 02:13:54: it erased the tank's
+// spellbook, MeleeKnown fell, Lua stopped claiming the encounter and every
+// movement was refused until a relog.
+func TestWillOfTheForsakenCooldownNoticeKeepsTheSpellbook(t *testing.T) {
+	s, f, _ := rig(t)
+	s.sessionID = f.party.SessionId
+	self := f.world.Self
+	self.ClassId, self.PowerType, self.Power, self.MaxPower = 4, 3, 100, 100
+	self.ChannelSpellKnown, self.ChannelObjectKnown = true, true
+	self.Mainhand = &worldv1.EquippedWeapon{SlotKnown: true, ItemGuid: 11, MetadataKnown: true, Entry: 2092, DurabilityKnown: true, Durability: 10, MaxDurability: 10}
+	learnSpells(s, autoAttack, 1760, 6770, 1784, 7744)
+	activateEncounterWriter(t, s, f)
+	s.Tick(context.Background())
+	emitPolymorph(s, opcode.SMSGItemQuerySingleResponse, weaponQueryFixture(2092, 15, 13))
+	before, revision := len(s.knownSpells), s.spellbookRevision
+	// uint8 0, uint16 0 spells, uint16 1 cooldown: 42292, item 0, category
+	// 1182, 0 ms, 120000 ms category recovery.
+	notice := []byte{0, 0, 0, 1, 0}
+	notice = binary.LittleEndian.AppendUint32(notice, 42292)
+	notice = binary.LittleEndian.AppendUint16(notice, 0)
+	notice = binary.LittleEndian.AppendUint16(notice, 1182)
+	notice = binary.LittleEndian.AppendUint32(notice, 0)
+	notice = binary.LittleEndian.AppendUint32(notice, 120000)
+	emitPolymorph(s, opcode.SMSGInitialSpells, notice)
+	if len(s.knownSpells) != before || s.spellbookRevision != revision || !s.knownSpells[7744] || !s.state.KnownAutoAttack {
+		t.Fatal("cooldown notice replaced the spellbook", s.knownSpells, s.spellbookRevision, revision)
+	}
+	if !s.serverSpellReady[42292].Equal(s.now().Add(2*time.Minute)) || !s.serverCategoryReady[1182].Equal(s.now().Add(2*time.Minute)) {
+		t.Fatal("shared cooldown not observed", s.serverSpellReady, s.serverCategoryReady)
+	}
+	out, err := s.EncounterObservation(context.Background(), &emptypb.Empty{})
+	if err != nil || !out.GetMeleeKnown() || !out.GetSpellbookKnown() || !out.Spells["1760"].GetReady() {
+		t.Fatal("host lost its melee and spells after the notice", out, err)
 	}
 }

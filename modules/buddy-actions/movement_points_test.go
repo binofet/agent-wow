@@ -671,8 +671,12 @@ func TestMovementPointsRefusalNamesTheFailedBinding(t *testing.T) {
 	refusal := func(want string) {
 		t.Helper()
 		_, err := s.SetMovementPoints(ctx, r)
-		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), want) {
-			t.Fatalf("refusal %v, want it to name %q", err, want)
+		// Policies (corpse-loot.lua) match the wire text exactly.
+		if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "current authenticated body, map and visit required" {
+			t.Fatalf("refusal text changed: %v", err)
+		}
+		if got := s.lastMovementRefusal.GetBinding(); !strings.Contains(got, want) {
+			t.Fatalf("refusal binding %q, want it to name %q", got, want)
 		}
 	}
 	r.VisitId = 2
