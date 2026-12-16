@@ -444,22 +444,31 @@ func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
 }
 
 // Khadgar, DMW 16 Dec 13:33: a plan whose observed targets are all skipped
-// as unreachable goes back to the latest other anchor where the party
-// fought, once per plan.
-func TestClearAreaGoesBackToAFightAnchorWhenEveryTargetIsUnreachable(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+// as unreachable goes back to a known-safe anchor, once per plan: the latest
+// other anchor where the party fought, else the nearest anchor it reached
+// on this map (explore memory), else the instance arrival point.
+func anchorBackRun(t *testing.T, edit func(string) string, fight bool) map[string]any {
+	t.Helper()
+	host, err := behavior.NewSession(context.Background(), fallbackSession, edit(rangedRouteSource(t, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
 	p.decide(observeSparseEncounter(t, p, o))
-	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "first", "spellId": 3018, "settleMs": 0, "markIcon": 0})
 	o.Players["3"].X = 12
-	// The party fights at the first anchor (10,10,10).
-	me := o.Players[fallbackGUID(fallbackSelf)]
-	me.CombatKnown, me.InCombat = true, true
-	for i := 0; i < 3; i++ {
+	if fight {
+		waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "first", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+		// The party fights at the first anchor (10,10,10).
+		me := o.Players[fallbackGUID(fallbackSelf)]
+		me.CombatKnown, me.InCombat = true, true
+		for i := 0; i < 3; i++ {
+			p.decide(observeSparseEncounter(t, p, o))
+		}
+		me.InCombat = false
+		waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "first"})
 		p.decide(observeSparseEncounter(t, p, o))
 	}
-	me.InCombat = false
-	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "first"})
-	p.decide(observeSparseEncounter(t, p, o))
 	// Later, 110 yd away beside a ledge: the only target has no firing point
 	// and cannot be body pulled.
 	for _, q := range o.Players {
@@ -472,8 +481,7 @@ func TestClearAreaGoesBackToAFightAnchorWhenEveryTargetIsUnreachable(t *testing.
 	p.decide(observeSparseEncounter(t, p, o)) // witness the new stopped spot
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "second", "spellId": 3018, "settleMs": 0, "markIcon": 0})
 	var pl map[string]any
-	back := false
-	for i := 0; i < 30 && !back; i++ {
+	for i := 0; i < 30 && !planHistoryHas(pl, "anchor_back_to_fight", ""); i++ {
 		d := p.decide(observeSparseEncounter(t, p, o))
 		a, _ := d.Output["action"].(map[string]any)
 		switch {
@@ -489,10 +497,36 @@ func TestClearAreaGoesBackToAFightAnchorWhenEveryTargetIsUnreachable(t *testing.
 		if x, _ := task["plan"].(map[string]any); x != nil {
 			pl = x
 		}
-		back = planHistoryHas(pl, "anchor_back_to_fight", "")
 	}
+	return pl
+}
+
+func wantAnchorBack(t *testing.T, pl map[string]any, source string, x float64) {
+	t.Helper()
 	a, _ := pl["anchor"].(map[string]any)
-	if !back || a == nil || a["x"].(float64) > 20 {
-		t.Fatalf("want the plan back at the anchor where the party fought: %+v", pl)
+	if !planHistoryHas(pl, "anchor_back_to_fight", "") || !strings.Contains(fmt.Sprint(pl["history"]), "source:"+source) ||
+		a == nil || a["x"].(float64) < x-1 || a["x"].(float64) > x+1 {
+		t.Fatalf("want the plan back at the %s anchor x=%v: %+v", source, x, pl)
 	}
+}
+
+func TestClearAreaGoesBackToAFightAnchorWhenEveryTargetIsUnreachable(t *testing.T) {
+	wantAnchorBack(t, anchorBackRun(t, func(s string) string { return s }, true), "fight", 10)
+}
+
+// The explore memory (915: every anchor reached on this map, and the arrival
+// point) is seeded here as the running client would hold it.
+func seedExplored(points, arrival string) func(string) string {
+	return func(s string) string {
+		return strings.Replace(s, "function fallback_anchor(plan,obs)\n",
+			"function fallback_anchor(plan,obs)\n    state.explored={mapId=plan.mapId,points={"+points+"},arrival="+arrival+"}\n", 1)
+	}
+}
+
+func TestClearAreaGoesBackToAReachedAnchorWithNoFightRecorded(t *testing.T) {
+	wantAnchorBack(t, anchorBackRun(t, seedExplored("{x=40,y=10,z=10},{x=60,y=10,z=10}", "{x=0,y=10,z=10}"), false), "reached", 60)
+}
+
+func TestClearAreaGoesBackToTheArrivalPointWithNothingElseKnown(t *testing.T) {
+	wantAnchorBack(t, anchorBackRun(t, seedExplored("", "{x=0,y=10,z=10}"), false), "arrival", 0)
 }
