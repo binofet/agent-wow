@@ -1966,7 +1966,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- alive, out of combat and at boss_ready_health, and every observed member
     -- of a boss_mana_classes class (or of unknown class) at boss_ready_mana.
     -- A target skipped for a body_pull_reasons reason is body pulled; each
-    -- boss step is tried at most boss_step_attempts times per plan.
+    -- boss step is tried at most boss_step_attempts times per visit.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
     boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true},
     body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,boss_unseen_ms=20000,
@@ -2605,13 +2605,38 @@ end
 -- boss script for its entry (while that script's boss is observed alive), else
 -- a registered body pull, else a body pull of a target that would be skipped
 -- for one of body_pull_reasons. Each step has its own attempt budget.
+-- Boss step attempts per visit, not per plan: a driver starting plan after
+-- plan must not restart a script that keeps ending boss_not_engaged (DMW 16
+-- Dec 00:02-00:07, dmw_illyanna started in four plans running and nothing
+-- was pulled). A new visit (instance reset, re-entry) starts again.
+local function boss_tries(obs)
+    local b=state.bossTries
+    if type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.tries)~="table" then
+        b={visitId=obs.visitId,mapId=obs.mapId,tries={}};state.bossTries=b
+    end
+    -- Progress elsewhere gives every spent boss step one more try, so a boss
+    -- is never skipped for good (Grommash, 889): each creature observed alive
+    -- and later observed dead decays the counts by one.
+    if type(b.seenAlive)~="table" then b.seenAlive={} end
+    for g,npc in pairs(obs.targets or {}) do
+        if type(npc)=="table" and npc.present==true and npc.aliveKnown==true then
+            if npc.alive~=false then b.seenAlive[g]=true
+            elseif b.seenAlive[g] then
+                b.seenAlive[g]=nil
+                for k,n in pairs(b.tries) do if number(n) and n>0 then b.tries[k]=n-1 end end
+            end
+        end
+    end
+    return b.tries
+end
 local function boss_step_for(plan,obs,g,why)
     local T=M.plan_tuning
     local npc=(obs.targets or {})[g]
     local entry=alive(npc) and npc_entry(npc)
-    if not entry or plan.kind~="clear_area" then return end
-    local tries=plan.bossAttempts or {}
+    if not entry or plan.kind~="clear_area" or excluded(plan,npc) then return end
+    local tries=boss_tries(obs)
     local def=encounter_commands and encounter_commands.boss_script_for and encounter_commands.boss_script_for(entry,obs.mapId)
+    if def then for _,e in ipairs(plan.exclude) do if e==def.entry then def=nil;break end end end
     if def and (tries["script:"..def.name] or 0)<T.boss_step_attempts then
         for bg,b in pairs(obs.targets or {}) do
             if npc_entry(b)==def.entry and alive(b) and position(b,obs.mapId) then
@@ -2680,8 +2705,8 @@ local plan_step
 -- Push a boss step as this clear_area's child plan; plan_step awaits it and
 -- pops its result. The child keeps the parent's body, visit and anchor binding.
 local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_act)
-    plan.bossAttempts=plan.bossAttempts or {}
-    plan.bossAttempts[bstep.key]=(plan.bossAttempts[bstep.key] or 0)+1
+    local tries=boss_tries(obs)
+    tries[bstep.key]=(tries[bstep.key] or 0)+1
     plan.serial=plan.serial+1
     local sub={id=plan.id.."-b"..plan.serial,kind=bstep.kind,parentId=plan.id,entry=bstep.entry,serial=0,pulls=0,
         attempts={},skipped={},history={},exclude={},sessionId=plan.sessionId,selfGuid=plan.selfGuid,visitId=plan.visitId,
@@ -3713,6 +3738,8 @@ local function plan_advance_watch(plan,obs)
     end
 end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    -- Seen-alive and seen-dead creatures for the boss step decay, every step.
+    if guid(obs.visitId) and number(obs.mapId) and state.bossTries then boss_tries(obs) end
     plan_child_watchdog(plan_top(state.plan),frame)
     plan_advance_watch(plan_top(state.plan),obs)
     plan_child_defend(plan_top(state.plan),obs)
