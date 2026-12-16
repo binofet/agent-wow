@@ -317,3 +317,95 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvanceWithoutPatrolsFirst(t 
 	}
 	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
 }
+
+// Grommash, review of 870: Joel's 60 s starts when combat ends, not when the
+// ambush child starts. With the idle budget already spent, the ambush ends at
+// once although ambush_child_ms (50 s) has not passed, and the next attempt
+// surveys firing points against where the patrol stands.
+func TestLeaderPlanEndsAnAmbushWhenTheIdleBudgetIsSpent(t *testing.T) {
+	host, err := behavior.NewSession(context.Background(), fallbackSession,
+		strings.Replace(rangedRouteSource(t, ""), "idle_budget_ms=60000", "idle_budget_ms=15000", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	var plan map[string]any
+	watchdog, surveyed := false, false
+	for i := 0; i < 60 && !surveyed; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		sig, _ := d.Output["action"].(map[string]any)
+		if sig != nil && sig["capability"] == "send_party_message" {
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+				Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "send_party_message", "policy_request_id": d.Output["actionRequestId"], "transport_written": true}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" {
+			plan, _ = task["plan"].(map[string]any)
+		}
+		if planHistoryHas(plan, "pull_child_watchdog", "") {
+			watchdog = true
+		}
+		if watchdog && sig != nil && sig["capability"] == "ground_layers" {
+			surveyed = true
+		}
+	}
+	if !watchdog || !surveyed {
+		t.Fatalf("want the ambush ended on the idle budget and a firing-point survey (watchdog=%v surveyed=%v): %+v", watchdog, surveyed, plan)
+	}
+}
+
+// Grommash, review of 870: when the hold for an unseen blocking patrol runs
+// out, the plan must not skip its only frontier target into
+// nothing_left_to_advance_toward. It walks on past the patrol's recorded
+// path; the mid-walk check stops it where the patrol shows up.
+func TestLeaderPlanWalksPastAnUnseenPatrolWhenTheHoldRunsOut(t *testing.T) {
+	host, err := behavior.NewSession(context.Background(), fallbackSession,
+		strings.Replace(rangedRouteSource(t, ""), "idle_budget_ms=60000", "idle_budget_ms=15000", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, y := range []float32{60, 53, 47, 53, 60} {
+		walker.X, walker.Y, walker.Z = 10, y, 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	delete(o.Targets, fallbackGUID(patrol)) // Out of sight on its loop.
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 80, 10}, [3]float64{110, 80, 10})
+	if plan["result"] != nil || !planHistoryHas(plan, "patrol_hold_expired", "") {
+		t.Fatalf("want the hold ended on the idle budget, not the plan: %+v", plan)
+	}
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || plan["phase"] != "advancing_anchor" {
+		t.Fatalf("want an advance past the unseen patrol's path: %+v", plan)
+	}
+}

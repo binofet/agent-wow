@@ -576,6 +576,9 @@ local function patrol_observe(o)
 end
 -- The observed patrol whose danger zone covers q, if any: guid, row, sample.
 -- level is the observer's level (aggro range is level relative).
+-- Recorded patrols an advance may route past after its hold expired
+-- (plan.unseenPassed); set only while that advance is planned.
+local patrol_skip
 local function patrol_hit(obs,q,level)
     local b=state.patrols
     if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
@@ -583,7 +586,7 @@ local function patrol_hit(obs,q,level)
     for g,row in pairs(b.creatures) do
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
-        if not dead and type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) then
+        if not dead and not (patrol_skip and patrol_skip[g]) and type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) then
             local l=number(row.level) and row.level or level
             local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
             for _,s in ipairs(row.samples) do
@@ -1925,7 +1928,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2113,6 +2116,24 @@ local function party_fighting(obs)
         local q=(obs.players or {})[m.guid]
         if q and q.present==true and q.combatKnown==true and q.inCombat==true then return true end
     end
+end
+-- Joel, 15 Dec: "As soon as combat ends you start a timer. If it hits 60
+-- seconds and you aren't attacking the next thing, you fucked up." One idle
+-- clock for the whole plan (Grommash, review of 870): started at plan start
+-- or combat end, restarted by the plan's own shot, stopped while the party
+-- fights. Every wait ends idle_reserve_ms before the budget so the next action
+-- still lands inside it.
+local function plan_idle_clock(obs,frame,in_combat)
+    local plan=state.plan
+    local now=frame.clock and frame.clock.monotonicMs
+    if not plan or not number(now) then return end
+    if in_combat or party_fighting(obs) then plan.idleSince=nil;return end
+    if not number(plan.idleSince) then plan.idleSince=now end
+end
+local function idle_left_ms(now)
+    local plan=state.plan;local T=M.plan_tuning
+    if not plan or not number(plan.idleSince) or not number(now) then return math.huge end
+    return plan.idleSince+(T.idle_budget_ms or 60000)-(T.idle_reserve_ms or 15000)-now
 end
 -- Who is not ready: away from the anchor, dead, fighting or not rested.
 local function plan_unready(plan,obs)
@@ -2605,7 +2626,7 @@ local plan_status
 function plan_status(plan)
     return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
-        unready=plan.unready,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
+        unready=plan.unready,pulls=plan.pulls,idleSince=plan.idleSince,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
         advances=plan.advances,advanceTo=plan.advanceTo,frontierPull=plan.frontierPull,entry=plan.entry,script=plan.script,parentId=plan.parentId,
         patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
@@ -2727,7 +2748,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 if reason=="dead" or reason=="body_changed" or reason=="visit_changed" then plan_end(plan,plan.abortReason);return end
                 next_signal(plan,"end","send_party_message",{body="abort|"..cur.pullId})
             elseif go or in_combat then
-                cur.shotAt=now;plan.stage="fight"
+                cur.shotAt=now;plan.stage="fight";if state.plan then state.plan.idleSince=now end
             else
                 cur.index=cur.index+1;plan.stage="pull"
             end
@@ -3176,7 +3197,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.frontierPull=blocker;plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
             return wait("pulling_frontier_blocker")
         end
-        if not to and stop=="patrol_path" and guid(blocker) and not (obs.targets or {})[blocker] and number(now) and
+        if not to and stop=="patrol_path" and guid(blocker) and not (obs.targets or {})[blocker] and number(now) and idle_left_ms(now)>0 and
            (not plan.patrolWait or plan.patrolWait.guid~=blocker or now-plan.patrolWait.since<T.patrol_wait_ms) then
             -- The recorded patrol is out of sight on its loop: it cannot be
             -- pulled now, and nothing behind it can be reached. Hold at the
@@ -3188,6 +3209,20 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.patrolWait.at=now
             plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
             return wait("waiting_for_blocking_patrol")
+        end
+        if not to and stop=="patrol_path" and guid(blocker) and not (obs.targets or {})[blocker] then
+            -- The hold ran out (Grommash, review of 870: never a skip that can
+            -- end the plan). The patrol is still out of sight, so the walk
+            -- goes on past its recorded path; the mid-walk check stops it
+            -- where the patrol shows up, and the frontier pull takes it.
+            plan.unseenPassed=plan.unseenPassed or {};plan.unseenPassed[blocker]=true
+            plan_note(plan,{event="patrol_hold_expired",towards=cur.targetGuid,blocker=blocker})
+            plan.patrolWait=nil
+            patrol_skip=plan.unseenPassed
+            to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints)
+            patrol_skip=nil
+            plan_note(plan,{event="advance_route",towards=cur.targetGuid,pathLength=leg.pathLength,points=#leg.plannedPoints,
+                walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z},pastUnseenPatrol=true})
         end
         if not to then return advance_skipped("no_clear_route") end
         to.walked=nil
@@ -3436,7 +3471,8 @@ local function plan_child_watchdog(plan,frame)
     -- ambushes waited until the plan froze. After ambush_child_ms the ambush
     -- counts as failed and the next attempt shoots the patrol where it stands.
     local limit=(plan.current or {}).ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
-    if not plan.childTimedOut and now-plan.childSince.at>=limit then
+    local ambush=(plan.current or {}).ambush
+    if not plan.childTimedOut and (now-plan.childSince.at>=limit or ambush and idle_left_ms(now)<=0) then
         plan.childTimedOut=true
         plan_note(plan,{event="pull_child_watchdog",child=plan.child})
         M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
@@ -3554,6 +3590,7 @@ local function patrol_evade(obs,frame,in_combat,can_act)
     state.evaded={id=id,patrolGuid=g,to={x=best.x,y=best.y,z=best.z}}
 end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    plan_idle_clock(obs,frame,in_combat)
     plan_child_watchdog(plan_top(state.plan),frame)
     plan_child_defend(plan_top(state.plan),obs)
     patrol_evade(obs,frame,in_combat,can_act)
