@@ -1794,6 +1794,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- boss step is tried at most boss_step_attempts times per plan.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
     boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true},
+    body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,
     -- Observed patrols (see patrol_observe): a creature observed
     -- patrol_move_yards from where it was first seen out of combat is a
     -- patrol once it has been observed at patrol_min_samples distinct
@@ -2310,6 +2311,28 @@ end
 local function npc_entry(npc)
     return uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or nil
 end
+-- A body pull walks the tank out to its target. Joel, DMW 15 Dec: the Ironbark
+-- patrol walked into two such fights. An observed patrol whose path passes
+-- within its reach (+ body_pull_patrol_path_yards) of the target, and which is
+-- now nearer the target than body_pull_patrol_clear_yards, holds the walk.
+local function patrol_due_at(obs,q,level)
+    local b=state.patrols
+    local T=M.plan_tuning
+    if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
+    for g,row in pairs(b.creatures) do
+        local npc=(obs.targets or {})[g]
+        local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
+        local engaged=type(npc)=="table" and npc.engaged==true
+        if not dead and not engaged and type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) then
+            local l=number(row.level) and row.level or level
+            local reach=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+(T.body_pull_patrol_path_yards or 20)
+            local crosses
+            for _,smp in ipairs(row.samples) do if flat(smp,q)<=reach then crosses=true;break end end
+            local now=position(npc,obs.mapId) or row.samples[#row.samples]
+            if crosses and now and flat(now,q)<(T.body_pull_patrol_clear_yards or 80) then return g end
+        end
+    end
+end
 -- The boss step for a clear_area's chosen target, if it is one: the registered
 -- boss script for its entry (while that script's boss is observed alive), else
 -- a registered body pull, else a body pull of a target that would be skipped
@@ -2335,7 +2358,7 @@ local function boss_step_for(plan,obs,g,why)
             stopYards=reg.stopYards==nil and T.boss_stop_yards or reg.stopYards}
     end
     if why and (T.body_pull_reasons or {})[why] then
-        return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards}
+        return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards,returnHome=true}
     end
 end
 -- The boss step of an observed, living patrol whose observed path comes within
@@ -2388,7 +2411,7 @@ local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_ac
         attempts={},skipped={},history={},exclude={},sessionId=plan.sessionId,selfGuid=plan.selfGuid,visitId=plan.visitId,
         mapId=plan.mapId,anchor={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}}
     if bstep.kind=="boss_script" then sub.script=bstep.script;sub.targetGuid=bstep.targetGuid;sub.stage="script_walk"
-    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait" end
+    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait";sub.returnHome=bstep.returnHome end
     plan_note(plan,{event="boss_step_started",kind=sub.kind,id=sub.id,targetGuid=bstep.targetGuid,entry=bstep.entry,
         script=sub.script,stopYards=sub.stopYards,reason=why})
     plan.current=nil;plan.stage="gather"
@@ -2463,7 +2486,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
-        elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" then
+        elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" or plan.childKind=="boss_return" then
             -- The boss step reads where the body is; the walk's report is history.
             plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
         elseif plan.childKind=="go_to" then
@@ -2609,6 +2632,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 return plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
             if plan.near and (npc.x-plan.near.x)^2+(npc.y-plan.near.y)^2>plan.near.yards^2 then return wait("waiting_for_patrol_point") end
+            if plan.returnHome and not in_combat then
+                local due=patrol_due_at(obs,position(npc,obs.mapId),number(self and self.level) and self.level or 60)
+                if due then plan.patrolDue=due;return wait("waiting_for_patrol_to_pass") end
+                plan.patrolDue=nil
+            end
             local who,why
             if in_combat then who,why=obs.selfGuid,"in_combat"
             elseif plan.parentId then who,why=boss_unready(obs)
@@ -2666,6 +2694,25 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if row and row.present==true and row.aliveKnown==true and row.alive==false then
                 plan_note(plan,{event="boss_dead",targetGuid=cur.targetGuid})
                 return finish_with("boss_dead","done")
+            end
+            -- A body pull (no firing point could see the target) brings its
+            -- pull home: once engaged, the tank runs back to the anchor so the
+            -- enemies follow into the party's chosen ground (around the corner).
+            if plan.returnHome and not cur.returnIssued and (in_combat or row and row.engaged==true) and plan.anchor then
+                local p=position(self,obs.mapId)
+                if p and not near(p,plan.anchor,T.home_yards) then
+                    cur.returnIssued=true
+                    plan.serial=plan.serial+1;plan.child=plan.id.."-r"..plan.serial;plan.childKind="boss_return"
+                    M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,
+                        x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})
+                    if not state.next or state.next.id~=plan.child then
+                        plan_note(plan,{event="boss_return_not_admitted",error=state.inputError});plan.child=nil
+                    else
+                        plan_note(plan,{event="boss_return_home",targetGuid=cur.targetGuid})
+                        cur.fought=true;cur.quietSince=nil
+                        return wait("returning_with_pull")
+                    end
+                end
             end
             if in_combat or row and row.engaged==true then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
             cur.quietSince=cur.quietSince or now
@@ -3204,7 +3251,9 @@ end
 -- four others 40 yd behind him.
 local defend_yields={go_to=true,regain_floor=true,script_walk=true}
 local function plan_child_defend(plan,obs)
-    if not plan or not plan.child or not defend_yields[plan.childKind] or plan.childDefended==plan.child then return end
+    if not plan or not plan.child or plan.childDefended==plan.child then return end
+    -- A body pull's walk out ends as soon as the pull is engaged: it returns home with it.
+    if not (defend_yields[plan.childKind] or plan.childKind=="boss_walk" and plan.returnHome) then return end
     if not party_fighting(obs) then return end
     plan.childDefended=plan.child
     plan_note(plan,{event="walk_yields_to_defense",child=plan.child,kind=plan.childKind})
