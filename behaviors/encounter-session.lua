@@ -1374,7 +1374,7 @@ end
 -- converges on a rooted owner when an enemy is on someone else, and holds
 -- its attack while the owner's pull is still on its way in.
 local proximity={enabled=true,margin=4,retry_ms=1500,ring={4,7,10,14,18,24},directions=16,
-    knockback_yards=15,melee_yards=6,converge_yards=5,settle_ms=2000,arrived_yards=8,rooted_aura_types={[26]=true}}
+    knockback_yards=28,melee_yards=6,converge_yards=5,settle_ms=2000,arrived_yards=8,rooted_aura_types={[26]=true}}
 local function prox_finite(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
 local function prox_pose(unit) return movement and movement.current_pose and movement.current_pose(unit) end
 local function prox_alive(npc)
@@ -1483,7 +1483,8 @@ local function proximity_guard(frame,current,out)
         local a=out.action
         local target=a and (a.targetGuid or (a.targets or {}).objectGuid)
         local npc=target and (current.targets or {})[target]
-        local attack=a and (a.capability=="approach_target" or a.capability=="offense" or a.capability=="melee_start" or a.capability=="cast_spell")
+        local attack=a and (a.capability=="approach_target" or a.capability=="offense" or a.capability=="melee_start" or a.capability=="cast_spell" or
+            a.capability=="pet_action" and a.targetGuid and a.targetGuid~="0")
         if attack and prox_alive(npc) and prox_victim(current,target,npc)==ownerGuid and
            not prox_owner_rooted(current,ownerGuid) and not prox_loose_enemy(current,ownerGuid) then
             local np=prox_pose(npc) or prox_finite(npc.x) and prox_finite(npc.y) and {x=npc.x,y=npc.y,z=npc.z or 0}
