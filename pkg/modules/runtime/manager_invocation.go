@@ -126,7 +126,11 @@ func (m *Manager) invokeMessage(ctx context.Context, full string, params json.Ra
 	m.recordSpellEffect(name, trailers)
 	if !emitDefaults {
 		// Not the policy's own observation read: a call from another actor.
-		m.recordHostCall(full, inst.definition.Manifest().ScriptAPI[alias].Effect, params, invokeErr)
+		effect := inst.definition.Manifest().ScriptAPI[alias].Effect
+		m.recordHostCall(full, effect, params, invokeErr)
+		// Policy-less bodies record their external reads and action calls too;
+		// this is a no-op when an attached policy is recording or recording is off.
+		m.recordExternalCall(full, effect, params, result, inst.definition.Types(), invokeErr)
 	}
 	if invokeErr != nil {
 		return fault(-32000, invokeErr)

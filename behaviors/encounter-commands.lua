@@ -294,6 +294,91 @@ local function settle_saved_ready_approach(o)
     o.operation=nil
 end
 
+-- A lead's START that the realm never confirmed (Go settles it as
+-- outcome_unconfirmed_no_retry), or whose own write was uncertain
+-- (UNKNOWN, transport_unconfirmed_no_retry), leaves the client's encounter melee owning
+-- the body until a realm STOP arrives. Keep that START's result in custody,
+-- never replay it, and owe the documented withdrawal: one distinct STOP press
+-- naming its revision (buddy-actions.melee {stop:true, expectedStartRevision}).
+-- The STOP is owed whether or not the lead is still active.
+local MELEE_WITHDRAWAL_PRESSES=3
+local function unconfirmed_melee_start(receipt)
+    local p=type(receipt)=="table" and receipt.payload
+    if type(p)~="table" or p.capability~="melee_start" or p.enabled~=true or p.reconciliationRequired==true then return false end
+    return receipt.outcome=="settled_unverified" and p.phase=="outcome_unconfirmed_no_retry" and p.transport_written==true or
+        receipt.outcome=="unknown" and p.phase=="transport_unconfirmed_no_retry" and p.transport_written~=true
+end
+local function owe_melee_withdrawal(o,op,receipt)
+    local p=receipt.payload
+    local old=state.meleeWithdrawal
+    if old then
+        local rows={}
+        for _,row in ipairs(state.meleeWithdrawalHistory or {}) do rows[#rows+1]=row end
+        rows[#rows+1]=old
+        local kept={}
+        for i=math.max(1,#rows-3),#rows do kept[#kept+1]=rows[i] end
+        state.meleeWithdrawalHistory=kept
+    end
+    local revision=guid(p.operation_revision) and p.operation_revision or nil
+    state.meleeWithdrawal={start=receipt,startRequestId=op and op.id,leadId=o and o.id,sessionId=o and o.sessionId,
+        selfGuid=p.self_guid,targetGuid=p.target_guid,visitId=p.visit_id,revision=revision,
+        phase=revision and "due" or "start_revision_unavailable",presses=0}
+    if o then
+        o.operation,o.issued=nil,nil
+        if o.positionCheck then o.positionCheck.superseded=true end
+    end
+end
+-- State saved while the lead waited on such a START holds its receipt only
+-- as lastReceipt for the open operation.
+-- buddy-actions withdraws only the newest START. Another own START in the
+-- same visit, seen after the owed STOP was recorded, supersedes it: a STOP
+-- naming the older revision is definitely refused, and the newer press has
+-- its own receipt and lifecycle. Revisions are compared for identity only:
+-- a recreated module draws a new random epoch, so a newer revision can be
+-- numerically lower, and the counter is shared with other presses.
+local function observe_newer_melee_start(receipt)
+    local w=state.meleeWithdrawal
+    local p=type(receipt)=="table" and receipt.payload
+    if not w or not w.revision or (w.phase~="due" and w.phase~="pressed") or type(p)~="table" or
+       p.capability~="melee_start" or p.self_guid~=w.selfGuid or p.visit_id~=w.visitId or
+       not guid(p.operation_revision) or p.operation_revision==w.revision then return end
+    w.phase,w.newerStart="superseded_by_newer_start",receipt
+end
+local function settle_saved_unconfirmed_melee(o)
+    local op,last=o and o.operation,o and o.lastReceipt
+    if not op or op.kind~="melee_start" or not guid(op.actionId) or type(last)~="table" or
+       last.action_id~=op.actionId or not unconfirmed_melee_start(last) then return end
+    owe_melee_withdrawal(o,op,last)
+end
+local function melee_withdrawal_open()
+    local w=state.meleeWithdrawal
+    return w and (w.phase=="due" or w.phase=="pressed" or w.phase=="start_revision_unavailable") and w or nil
+end
+local function melee_withdrawal(frame,obs)
+    local w=state.meleeWithdrawal
+    if not w or w.phase~="due" or not obs or frame.input.kind~="encounter" or
+       frame.input.observationSequence~=state.sequence or state.settledAt==state.sequence or #frame.pending>0 or
+       obs.sessionId~=frame.session_id then return end
+    if obs.sessionId~=w.sessionId or obs.selfGuid~=w.selfGuid or obs.visitId~=w.visitId then
+        -- The client's START custody is scoped to its own session and visit.
+        w.phase="scope_changed";return
+    end
+    if guid(obs.activeMeleeTargetGuid) and obs.activeMeleeTargetGuid==w.targetGuid then
+        -- The realm acknowledged the swing after all; it is an ordinary swing now.
+        w.phase="swing_observed";return
+    end
+    local self=(obs.players or {})[obs.selfGuid]
+    local nav=obs.navigation or {}
+    if not self or self.aliveKnown~=true or self.alive~=true or self.movementKnown~=true or self.moving==true or
+       nav.motionUnconfirmed or (nav.movementOwner or {}).active or (obs.recovery or {}).active or
+       (obs.interaction or {}).owner and obs.interaction.owner~="" then return end
+    w.presses=(w.presses or 0)+1
+    w.phase="pressed"
+    w.requestId="melee-withdraw:"..w.revision..":"..w.presses
+    return {capability="melee_stop",sessionId=obs.sessionId,selfGuid=obs.selfGuid,targetGuid=w.targetGuid,
+        visitId=obs.visitId,observationSequence=frame.input.observationSequence,expectedStartRevision=w.revision},w.requestId
+end
+
 local function confirmed_swing(o)
     local receipt=o.meleeStart or o.lastReceipt
     if type(receipt)~="table" or type(receipt.payload)~="table" then return end
@@ -386,6 +471,18 @@ local objective_route_refusals={creature_clearance_route_unavailable=true,range_
     positioning_route_unavailable=true,rear_route_blocked_by_creature_clearance=true,
     follow_navigation_unavailable=true,follow_navigation_invalid_target=true}
 
+-- A lead whose selected target keeps answering a definite route refusal
+-- must not wait for a route alternative forever (K24, 15 Dec: Hollin held
+-- waiting_for_route_alternative for 15+ minutes). After this many current
+-- decisions with the refusal standing, the lead sets that target aside for a
+-- bounded number of observation sequences and selects another; when every
+-- remaining observed survivor is set aside, the lead ends with that fact.
+local ROUTE_GIVEUP_DECISIONS,ROUTE_EXCLUDE_SEQUENCES=40,1200
+local function route_excluded(o,id)
+    local until_seq=(o.unroutable or {})[id]
+    local now=tonumber(state.sequence)
+    return until_seq~=nil and now~=nil and now<until_seq
+end
 local function objective_route_refusal(o,obs)
     local view=obs.targetMovement or {}
     local phase=view.phase
@@ -469,6 +566,7 @@ local function objective_wait(o,frame,obs,in_combat,readiness)
     -- reloads. The canonical frame separates historical UNKNOWN custody from
     -- still-entered actions; an unrelated old UNKNOWN is not this child's wait.
     if o.operation or state.priorLead and state.priorLead.operation then return "waiting_for_action_receipt" end
+    if melee_withdrawal_open() then return "waiting_for_melee_withdrawal" end
     if #frame.pending>0 then return "waiting_for_action_receipt" end
     local group=(obs.party or {}).group or {}
     if not group.known or not o.members or group.groupGuid~=o.groupGuid or group.leaderGuid~=obs.selfGuid then return "waiting_for_group" end
@@ -484,7 +582,9 @@ local function objective_wait(o,frame,obs,in_combat,readiness)
     local sameApproach=o.approach and o.approach==o.selected and not o.defeated[o.approach] and
         move.targetGuid==o.approach and move.visitId==o.visitId
     local idleApproach=move.phase=="stopped" or move.phase=="awaiting_movement_decision" or
-        guid(move.visitId) and move.visitId~=o.visitId and move.phase=="in_position" and move.ready==true
+        guid(move.visitId) and move.visitId~=o.visitId and move.phase=="in_position" and move.ready==true or
+        -- A refused route to a target this lead set aside wrote nothing and moves nothing.
+        objective_route_refusals[move.phase] and move.ready~=true and route_excluded(o,move.targetGuid)
     if not sameApproach and (not self or not self.movementKnown or self.moving or guid(move.targetGuid) and
        not idleApproach and (move.visitId~=o.visitId or not move.ready)) then
         return "waiting_for_stopped_body"
@@ -703,7 +803,7 @@ local function objective_status(frame,obs,out,busy,directive)
             for _,row in ipairs(out.queue or {}) do
                 local id=row.targetGuid
                 local npc=(obs.targets or {})[id]
-                if (not preferred or id==preferred) and o.observed[id] and not o.defeated[id] and not row.protected and npc and npc.attackable and
+                if (not preferred or id==preferred) and o.observed[id] and not o.defeated[id] and not route_excluded(o,id) and not row.protected and npc and npc.attackable and
                    npc.aliveKnown and npc.alive and npc.entry==o.observed[id] and inside_objective(o,npc) and
                    (not o.pullSpellId or ranged_objective_lane(o,obs,id)) then
                     o.selected,o.selectedAt=id,state.sequence;break
@@ -716,7 +816,14 @@ local function objective_status(frame,obs,out,busy,directive)
                     observed=observed+1
                     if not o.defeated[id] then remaining=remaining+1 end
                 end
+                local excluded,open=0,0
+                for id in pairs(o.observed) do
+                    if not o.defeated[id] then
+                        if route_excluded(o,id) then excluded=excluded+1 else open=open+1 end
+                    end
+                end
                 if observed>0 and remaining==0 then o.ended="observed_guardians_defeated_pylon_unverified";reason=o.ended
+                elseif excluded>0 and open==0 then o.ended="remaining_targets_route_unavailable";reason=o.ended
                 elseif objective_observation_empty(o,obs) then reason="waiting_for_objective_candidates" end
             end
         end
@@ -772,11 +879,28 @@ local function objective_status(frame,obs,out,busy,directive)
         route_phase,route_receipt=objective_route_refusal(o,obs)
         if route_phase then reason="waiting_for_route_alternative" end
     end
+    if o.issued or confirmed_swing(o) then o.routeBlocked=nil end
+    if route_phase and o.selected and not o.operation then
+        local b=o.routeBlocked
+        if not b or b.target~=o.selected then b={target=o.selected,decisions=0};o.routeBlocked=b end
+        if b.sequence~=state.sequence then b.decisions,b.sequence=b.decisions+1,state.sequence end
+        local now=tonumber(state.sequence)
+        if b.decisions>=ROUTE_GIVEUP_DECISIONS and now then
+            o.unroutable=o.unroutable or {}
+            o.unroutable[o.selected]=now+ROUTE_EXCLUDE_SEQUENCES
+            o.lastRouteGiveUp={target=o.selected,phase=route_phase,decisions=b.decisions,
+                receipt=route_receipt and route_receipt.action_id,untilSequence=o.unroutable[o.selected]}
+            o.selected,o.selectedAt,o.issued,o.meleeStart,o.positionedSwing,o.rangedAim,o.openingStarted=nil,nil,nil,nil,nil,nil,nil
+            o.positionCheck,o.routeBlocked=nil,nil
+            proposed_objective=nil
+            route_phase,route_receipt,reason=nil,nil,"route_unavailable_target_set_aside"
+        end
+    end
     out.leadObjective={id=o.id,phase=o.ended or (o.operation and "waiting_for_action_receipt") or reason or
         (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated,
         partyReadiness=readiness,
         goalStatus=(reason=="waiting_for_objective_candidates" or area_blocked or route_phase) and "blocked" or nil,
-        movementReceipt=route_receipt,
+        movementReceipt=route_receipt,routeGiveUp=o.lastRouteGiveUp,
         reason=reason=="waiting_for_objective_candidates" and "no_observed_living_targets_in_objective_area" or
             area_blocked and "leader_outside_authorized_objective_area" or route_phase}
 end
@@ -845,6 +969,28 @@ local function on_event(event,current)
             banish.actionId,banish.outcome=event.receipt.action_id,outcome
             banish.refused=(outcome=="failed" or outcome=="not_dispatched") and not payload.reconciliationRequired
         end
+        observe_newer_melee_start(event.receipt)
+        local w=state.meleeWithdrawal
+        if w and payload.capability=="melee_stop" and w.requestId and guid(event.receipt.action_id) and
+           (w.actionId==event.receipt.action_id or payload.policy_request_id==w.requestId or
+            not w.actionId and payload.expected_start_revision==w.revision and payload.target_guid==w.targetGuid and
+            payload.visit_id==w.visitId and payload.self_guid==w.selfGuid and payload.enabled==false) then
+            w.actionId=event.receipt.action_id
+            w.receipts=w.receipts or {}
+            if #w.receipts<6 then w.receipts[#w.receipts+1]=event.receipt end
+            if w.phase=="pressed" then
+                if outcome=="unknown" or payload.reconciliationRequired==true then
+                    w.phase="withdrawal_unknown"
+                elseif (outcome=="not_dispatched" or outcome=="failed") and payload.transport_written~=true and
+                       payload.transport_outcome_unknown~=true then
+                    -- Nothing was written. A later press is a new operation.
+                    w.actionId,w.requestId=nil,nil
+                    w.phase=(w.presses or 0)<MELEE_WITHDRAWAL_PRESSES and "due" or "withdrawal_refused"
+                elseif terminal[outcome] then
+                    w.phase=type(payload.phase)=="string" and payload.phase or outcome
+                end
+            end
+        end
         local o=state.priorLead and state.priorLead.operation and state.priorLead or state.leadObjective
         local op=o and o.operation
         if op and payload.capability==op.kind and guid(event.receipt.action_id) and
@@ -855,6 +1001,10 @@ local function on_event(event,current)
             op.actionId=event.receipt.action_id
             o.lastReceipt=event.receipt
             if outcome=="unknown" and op.kind=="approach_target" then op.unknown=event.receipt end
+            if op.kind=="melee_start" and outcome=="unknown" and unconfirmed_melee_start(event.receipt) then
+                -- The UNKNOWN START stays in the withdrawal's custody; never replayed.
+                owe_melee_withdrawal(o,op,event.receipt)
+            end
             if o.pullSpellId and op.kind=="approach_target" and not payload.grpc_status and not payload.reconciliationRequired and
                outcome=="settled_unverified" and
                (payload.phase=="transport_written" and payload.transport_written==true or
@@ -900,6 +1050,8 @@ local function on_event(event,current)
                         bodyPose=op.bodyPose,targetPose=op.targetPose,rangeUnavailable=op.rangeUnavailable}
                     if o.meleeStart then o.positionedSwing=o.meleeStart.action_id end
                     o.operation=nil
+                elseif op.kind=="melee_start" and unconfirmed_melee_start(event.receipt) then
+                    owe_melee_withdrawal(o,op,event.receipt)
                 elseif outcome=="not_dispatched" or outcome=="failed" then
                     continue_refused_pull(o,op,event.receipt)
                 end
@@ -1010,6 +1162,8 @@ local function on_event(event,current)
         settle_unknown_approach(state.leadObjective,obs)
         settle_unknown_approach(state.priorLead,obs)
         settle_saved_ready_approach(state.leadObjective)
+        settle_saved_unconfirmed_melee(state.leadObjective)
+        settle_saved_unconfirmed_melee(state.priorLead)
         if state.leadObjective and not state.leadObjective.ended then
             observe_objective(state.leadObjective,obs)
             observe_refused_ranged_lane(state.leadObjective,obs)
@@ -1794,6 +1948,12 @@ local function valid_saved_objective(o,seen)
         (o.lastRejectedMovement==nil or type(o.lastRejectedMovement)=="table" and definite_pull_refusal(o.lastRejectedMovement.receipt)) and
         (o.lastPositionCheck==nil or type(o.lastPositionCheck)=="table" and type(o.lastPositionCheck.receipt)=="table") and
         (o.openingStarted==nil or type(o.openingStarted)=="boolean") and
+        (o.unroutable==nil or type(o.unroutable)=="table" and (function()
+            for id,until_seq in pairs(o.unroutable) do if not guid(id) or type(until_seq)~="number" then return false end end
+            return true end)()) and
+        (o.routeBlocked==nil or type(o.routeBlocked)=="table" and guid(o.routeBlocked.target) and
+            type(o.routeBlocked.decisions)=="number") and
+        (o.lastRouteGiveUp==nil or type(o.lastRouteGiveUp)=="table" and guid(o.lastRouteGiveUp.target)) and
         (o.rangedAim==nil or type(o.rangedAim)=="table" and ranged_endpoint(o.rangedAim.from) and ranged_endpoint(o.rangedAim.to)) and
         (o.approach==nil or guid(o.approach)) and (o.positionCheck==nil or type(o.positionCheck)=="table" and
             guid(o.positionCheck.target) and type(o.positionCheck.receipt)=="table" and type(o.positionCheck.request)=="table") and
@@ -1904,6 +2064,12 @@ local function import_state(saved)
     end
     local hold=saved.data.rangedHold
     if hold~=nil and (type(hold)~="table" or type(hold.owner)~="string" or type(hold.sessionId)~="string" or not guid(hold.selfGuid) or type(hold.untilUnixMs)~="number" or hold.token~=nil and type(hold.token)~="string" or hold.visitId~=nil and not guid(hold.visitId) or hold.mapId~=nil and (type(hold.mapId)~="number" or hold.mapId<0 or hold.mapId>4294967295 or hold.mapId%1~=0) or hold.followScope~=nil and (type(hold.followScope)~="string" or #hold.followScope==0 or #hold.followScope>512)) then return false end
+    local mw=saved.data.meleeWithdrawal
+    if mw~=nil and (type(mw)~="table" or type(mw.phase)~="string" or type(mw.start)~="table" or
+       mw.revision~=nil and not guid(mw.revision) or mw.requestId~=nil and type(mw.requestId)~="string" or
+       mw.presses~=nil and type(mw.presses)~="number") then return false end
+    if saved.data.meleeWithdrawalHistory~=nil and (type(saved.data.meleeWithdrawalHistory)~="table" or
+       #saved.data.meleeWithdrawalHistory>4) then return false end
     state = saved.data
     return true
 end
@@ -2470,7 +2636,7 @@ local function ranged_positioning(obs,frame,sequence,out,row,status,choose_spell
     if not self or self.aliveKnown~=true or self.alive~=true then return end
     local action=out.action
     local positionFailed=row.bodyStandoff and obs.hostTargetRangeBandSupported~=true and action and movement.position_failure(action.targetGuid)
-    local cleanup=action and (action.capability=="fear_break" or action.capability=="cancel_spell" or action.capability=="loot_close" or action.capability=="release_interaction" or action.capability=="melee_stop")
+    local cleanup=action and (action.capability=="fear_break" or action.controlBreak==true or action.capability=="cancel_spell" or action.capability=="loot_close" or action.capability=="release_interaction" or action.capability=="melee_stop")
     if cleanup then return end
     if #frame.pending~=0 then status.phase="waiting_for_native_custody";return end
     local swinging=guid(obs.activeMeleeTargetGuid)
@@ -2788,7 +2954,7 @@ local function commit_banish(selected)
     end
 end
 
-return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,objective_authorized=objective_authorized,patrol_first=patrol_first,patrol_area=patrol_area,
+return {on_event=on_event, melee_withdrawal=melee_withdrawal, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,objective_authorized=objective_authorized,patrol_first=patrol_first,patrol_area=patrol_area,
         engage_status=engage_status,
         boss_script_status=function() return boss_script_status(state.bossScript) end,
         boss_script_for=boss_script_for,

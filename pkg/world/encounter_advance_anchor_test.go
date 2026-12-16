@@ -129,12 +129,41 @@ func TestLeaderPlanAdvanceStopsBeforeAPackOnTheRoute(t *testing.T) {
 	}
 }
 
-// No route point clears the target's aggro range: skip it, and end when nothing is left.
-func TestLeaderPlanEndsWhenNoRouteIsClear(t *testing.T) {
+// No route point clears the target's own aggro range: it is already within
+// pull reach of the anchor, so it is pulled from here instead of ending.
+func TestLeaderPlanPullsTheFrontierWhoseRangeBlocksTheRoute(t *testing.T) {
 	p, o, d := advancePlan(t, 45, nil)
 	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{45, 10, 10})
 	if plan["advanceTo"] != nil {
 		t.Fatalf("want no advance without a clear route: %+v", plan)
+	}
+	npc := fallbackGUID(fallbackNPC)
+	if plan["frontierPull"] != npc || plan["phase"] != "pulling_frontier_blocker" {
+		t.Fatalf("want the blocking frontier chosen for a pull: %+v", plan)
+	}
+	plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if plan["targetGuid"] != npc || plan["pullId"] == nil || plan["result"] != nil {
+		t.Fatalf("want the blocking frontier pulled from the anchor: %+v", plan)
+	}
+}
+
+// No route point clears an observed creature that cannot be pulled: skip the
+// frontier, and end when nothing is left.
+func TestLeaderPlanEndsWhenNoRouteIsClear(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	wall := uint64(0xf130002c37000002)
+	addFallbackTarget(o, wall, 0, 1000)
+	w := o.Targets[fallbackGUID(wall)]
+	w.X, w.Y, w.Z, w.Attackable = 30, 10, 10, false
+	w.FactionTemplateHostileToSelf = proto.Bool(true)
+	w.LevelKnown, w.Level = true, proto.Uint32(60)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 15, "maxAdvances": 1})
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	if plan["advanceTo"] != nil || plan["frontierPull"] != nil {
+		t.Fatalf("want no advance and no pull past an unpullable creature: %+v", plan)
 	}
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	if plan := planOf(t, out); plan["result"] != "nothing_left_to_advance_toward" {
@@ -220,5 +249,38 @@ func TestLeaderPlanAdvancesTowardAnotherFloorWhenThisOneIsClear(t *testing.T) {
 	to, _ := plan["advanceTo"].(map[string]any)
 	if plan["phase"] != "advancing_anchor" || to == nil || to["z"].(float64) >= 10 {
 		t.Fatalf("want an advance down the ramp: %+v", plan)
+	}
+}
+
+// DMW 15 Dec 12:00-14:20: every live hostile was on the floor 32 yd above, no
+// route reached it, and each advance toward it ended on this floor. Each
+// arrival forgot the skipped targets, so the plan walked between two anchors
+// for two hours without a pull. An advance toward another floor that ends on
+// this one keeps that target out of the frontier.
+func TestLeaderPlanAdvanceThatStaysOnThisFloorKeepsTheOtherFloorSkipped(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Z = 110, 42 // 32 yd above the anchor's floor
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	// The navmesh reaches no ramp: the route ends on this floor.
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{60, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || to["z"].(float64) != 10 {
+		t.Fatalf("want an advance along this floor: %+v", plan)
+	}
+	child, _ := plan["child"].(string)
+	if child == "" {
+		child = "adv-a3"
+	}
+	o.Players["4"].X, o.Players["4"].PositionRevision = float32(to["x"].(float64)), 12
+	o.Players["3"].X = float32(to["x"].(float64)) + 2
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": child})
+	for i := 0; i < 6; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+			t.Fatalf("advanced toward the unreachable floor again: %+v", d.Output)
+		}
 	}
 }

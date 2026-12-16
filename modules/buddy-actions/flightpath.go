@@ -32,6 +32,40 @@ type flightpathTracker struct {
 	arrivalReplyScope            *modv1.TransportScope
 	certifiedArrivalMenuRevision uint64
 	naturalNpcRevision           uint64
+	superseded                   []*actionsv1.FlightpathOperation
+	// ambiguousNpc: a superseded query possibly reached this flightmaster, so
+	// its next reply may answer either query.
+	ambiguousNpc uint64
+}
+
+const maxSupersededFlightpath = 16
+
+// supersedeLocked ends an unresolved query's custody when Lua makes a new
+// distinct press. Its facts stay on its own record; it is never replayed.
+func (f *flightpathTracker) supersedeLocked(next uint64) {
+	op := f.operation
+	f.ambiguousNpc = 0
+	if !op.GetPending() {
+		return
+	}
+	old := proto.Clone(op).(*actionsv1.FlightpathOperation)
+	old.Pending, old.Phase = false, "superseded_unresolved"
+	f.superseded = append(f.superseded, old)
+	if n := len(f.superseded); n > maxSupersededFlightpath {
+		f.superseded = f.superseded[n-maxSupersededFlightpath:]
+	}
+	if old.NpcGuid == next && (old.TransportWritten || old.TransportUnknown) {
+		f.ambiguousNpc = next
+	}
+}
+
+// settleLocked records a reply on the current query, marking it ambiguous
+// when a superseded query to the same NPC may be the one answered.
+func (f *flightpathTracker) settleLocked(op *actionsv1.FlightpathOperation) {
+	if f.ambiguousNpc != 0 && f.ambiguousNpc == op.NpcGuid {
+		op.CorrelationAmbiguous = true
+	}
+	f.ambiguousNpc = 0
 }
 
 func (s *Service) flightpathObservationLocked() *actionsv1.FlightpathObservationResponse {
@@ -41,6 +75,9 @@ func (s *Service) flightpathObservationLocked() *actionsv1.FlightpathObservation
 	}
 	if s.flightpath.operation != nil {
 		out.Operation = proto.Clone(s.flightpath.operation).(*actionsv1.FlightpathOperation)
+	}
+	for _, op := range s.flightpath.superseded {
+		out.SupersededQueries = append(out.SupersededQueries, proto.Clone(op).(*actionsv1.FlightpathOperation))
 	}
 	s.flightpathActivationObservationLocked(out)
 	return out
@@ -297,11 +334,9 @@ func (s *Service) QueryFlightpath(ctx context.Context, request *actionsv1.Flight
 			f.operation.GetNaturalLandingRevision() == r.NaturalLandingRevision && (f.operation.TransportWritten || f.operation.TransportUnknown) {
 			return nil, status.Error(codes.FailedPrecondition, "natural landing menu already attempted")
 		}
-	} else if s.flightpathActivation.operation.GetPending() {
+	} else if a := s.flightpathActivation.operation; a.GetPending() && !s.flightpathActivationUncertainLocked() {
+		// An accepted flight is a known live booking; its menu custody stays.
 		return nil, status.Error(codes.FailedPrecondition, "flightpath activation remains unsettled; its menu custody is retained")
-	}
-	if f.operation.GetPending() {
-		return nil, status.Error(codes.FailedPrecondition, "previous flightpath query remains unresolved")
 	}
 	if f.revision == math.MaxUint64 {
 		return nil, status.Error(codes.ResourceExhausted, "flightpath revision exhausted")
@@ -327,6 +362,10 @@ func (s *Service) QueryFlightpath(ctx context.Context, request *actionsv1.Flight
 	// Reserve before callbacks as well as transport. A known refusal after
 	// reservation remains inspectable if the unary reply is lost; it cannot be
 	// confused with an uncertain game send by the existing task-call ledger.
+	if r.Mode != "arrival" {
+		s.supersedeUncertainActivationLocked()
+	}
+	f.supersedeLocked(r.NpcGuid)
 	f.revision++
 	f.request, f.expectLearning = r, expectLearning
 	f.arrivalReplyScope = nil
@@ -430,6 +469,7 @@ func (s *Service) flightpathPacketLocked(opcodeID uint32, payload []byte, scopes
 			return true, nil
 		}
 		op.StatusKnown, op.NodeKnown = true, known
+		s.flightpath.settleLocked(op)
 		if op.Mode == "status" {
 			op.Pending = false
 			op.Phase = "status_observed"
@@ -464,6 +504,7 @@ func (s *Service) flightpathPacketLocked(opcodeID uint32, payload []byte, scopes
 		arrival := current && op.Mode == "arrival" && s.flightpathArrivalReplyScopeLocked(op, scope)
 		if current && npc == op.NpcGuid && (op.Mode == "discover" || arrival) {
 			op.MenuKnown, op.SourceNode, op.KnownNodes = true, source, nodes
+			s.flightpath.settleLocked(op)
 			op.Pending = false
 			op.Phase = "menu_observed"
 			if arrival {

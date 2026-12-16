@@ -464,17 +464,9 @@ func TestServerCanceledTradeWithUncertainCleanupStaysUnconfirmed(t *testing.T) {
 	s.Tick(context.Background())
 	statusPacket(s, 3)
 	packet(s, opcode.SMSGTradeStatus, append(u32(12), make([]byte, 9)...))
-	old := s.snapshot()
-	bound := &tradev1.BoundRequest{SessionId: old.SessionId, Revision: old.Revision}
-	if _, err := s.Open(context.Background(), bound); err == nil {
-		t.Fatal("unconfirmed cleanup was replaced by a new outbound trade")
-	}
-	if _, err := s.Cancel(context.Background(), bound); err != nil {
-		t.Fatal(err)
-	}
 	st := s.snapshot()
 	if st.LastServerStatus != 12 || st.Phase != "CANCEL_SENT" || st.Reason != "transport_unconfirmed_no_retry" || f.count(opcode.CMSGCancelTrade) != 1 {
-		t.Fatal(st, f.packets)
+		t.Fatal("Go replayed the uncertain cleanup on its own", st, f.packets)
 	}
 	// A new invitation may still start its own trade.
 	packet(s, opcode.SMSGTradeStatus, append(u32(1), u64(ownerGUID)...))
@@ -496,5 +488,87 @@ func TestNewRealmInvitationSupersedesQueuedCleanup(t *testing.T) {
 	s.Tick(context.Background())
 	if st := s.snapshot(); st.Phase != "INVITED" || f.count(opcode.CMSGBeginTrade) != 2 || f.count(opcode.CMSGCancelTrade) != 0 {
 		t.Fatal("old cleanup canceled the current realm invitation", st, f.packets)
+	}
+}
+
+// An uncertain cancel write keeps its own record; a Lua cancel press is a new
+// distinct write, and a Lua open press is admitted after cancelling whatever
+// trade the realm may still hold (it ignores INITIATE while one exists).
+func TestUncertainCancelAdmitsNewCancelAndOpenPresses(t *testing.T) {
+	uncertain := func(t *testing.T) (*Service, *fakeSession) {
+		s, f := fixture()
+		openIncoming(s)
+		statusPacket(s, 3)
+		f.fail = opcode.CMSGCancelTrade
+		s.Tick(context.Background())
+		f.fail = 0
+		if st := s.snapshot(); st.Phase != "CANCEL_SENT" || st.Reason != "transport_unconfirmed_no_retry" || f.count(opcode.CMSGCancelTrade) != 1 {
+			t.Fatal("fixture must hold an uncertain cancel", st)
+		}
+		return s, f
+	}
+	t.Run("cancel", func(t *testing.T) {
+		s, f := uncertain(t)
+		st := s.snapshot()
+		if _, err := s.Cancel(context.Background(), &tradev1.BoundRequest{SessionId: st.SessionId, Revision: st.Revision}); err != nil {
+			t.Fatal(err)
+		}
+		st = s.snapshot()
+		if f.count(opcode.CMSGCancelTrade) != 2 || st.Phase != "CANCEL_SENT" || st.Reason != "cancel_pressed_after_uncertain_trade" ||
+			st.UncertainTradesSuperseded != 1 || st.LastSupersededTrade != "CANCEL_SENT:transport_unconfirmed_no_retry" {
+			t.Fatal("a new cancel press was not written as its own press", st, f.packets)
+		}
+		statusPacket(s, 3)
+		if st = s.snapshot(); st.Phase != "CLOSED" || st.Reason != cancelIndicatedAndWritten {
+			t.Fatal("the new cancel's answer did not settle it", st)
+		}
+	})
+	t.Run("open", func(t *testing.T) {
+		s, f := uncertain(t)
+		st, err := s.Open(context.Background(), &tradev1.BoundRequest{SessionId: "session-A", Revision: s.snapshot().Revision})
+		if err != nil || st.Phase != "REQUESTED" || f.count(opcode.CMSGCancelTrade) != 2 || f.count(opcode.CMSGInitiateTrade) != 1 ||
+			f.packets[len(f.packets)-1].Opcode != opcode.CMSGInitiateTrade || st.UncertainTradesSuperseded != 1 || st.PreOpenCancel != "written" {
+			t.Fatal("an open press was refused or not preceded by its own reported cancel", err, st, f.packets)
+		}
+		// A 3 before this request's window opens may answer either trade.
+		statusPacket(s, 3)
+		if st = s.snapshot(); st.Phase != "REQUESTED" || st.AmbiguousTradeStatuses != 1 {
+			t.Fatal("an ambiguous cancel status was applied to the new request", st)
+		}
+		statusPacket(s, 2)
+		if st = s.snapshot(); st.Phase != "OPEN" {
+			t.Fatal("the new request's own window", st)
+		}
+	})
+}
+
+// WINDOW_UNCONFIRMED ignored every later status and made Cancel a no-op, so the
+// body could never trade again in that session.
+func TestUnconfirmedWindowAdmitsANewCancelPress(t *testing.T) {
+	s, f := fixture()
+	openIncoming(s)
+	statusPacket(s, 4)
+	f.fail = opcode.CMSGAcceptTrade
+	s.Tick(context.Background())
+	packet(s, opcode.SMSGTradeStatusExtended, extended(true, 159, 5, 0, 0))
+	f.fail = 0
+	st := s.snapshot()
+	if st.Phase != "WINDOW_UNCONFIRMED" {
+		t.Fatal("fixture must hold an unconfirmed window", st)
+	}
+	cancels := f.count(opcode.CMSGCancelTrade)
+	if _, err := s.Cancel(context.Background(), &tradev1.BoundRequest{SessionId: st.SessionId, Revision: st.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	st = s.snapshot()
+	if f.count(opcode.CMSGCancelTrade) != cancels+1 || st.Phase != "CANCEL_SENT" || st.LastSupersededTrade != "WINDOW_UNCONFIRMED:trade_terms_changed_during_accept" || st.CompletedTrades != 0 {
+		t.Fatal("Cancel stayed a no-op behind the unconfirmed window", st, f.packets)
+	}
+	statusPacket(s, 3)
+	if st = s.snapshot(); st.Phase != "CLOSED" {
+		t.Fatal("the cancel's answer did not settle it", st)
+	}
+	if _, err := s.Open(context.Background(), &tradev1.BoundRequest{SessionId: st.SessionId, Revision: st.Revision}); err != nil || f.count(opcode.CMSGInitiateTrade) != 1 {
+		t.Fatal("a new trade could not start after the cancel", err)
 	}
 }

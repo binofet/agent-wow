@@ -2,7 +2,13 @@
 -- reclaim timing and continuation. Go supplies facts and exact physical inputs.
 local M={tuning={release_delay_ms=0,resurrection_wait_ms=0,route_retry_ms=1000,reclaim_range=35,
     route_refusal_limit=3,route_unavailable_retry_ms=30000,
-    unknown_reclaim_delay_ms=120000,deadline_ms=0,offer_max_age_ms=60000,offer_scope='party',trusted_offer_casters={}}}
+    unknown_reclaim_delay_ms=120000,deadline_ms=0,offer_max_age_ms=60000,offer_scope='party',trusted_offer_casters={},
+    -- Joel's rule: a dead party healer (any class that can resurrect) is the
+    -- party's way back. She waits for recovery (a GM or another rescuer)
+    -- instead of running from the graveyard, unless the party leader or a
+    -- living party healer instructs a release. false restores the old
+    -- release-when-no-rescuer behaviour for this body.
+    healer_waits_for_recovery=true}}
 local state={}
 local function valid_id(v)return type(v)=='string' and v~='' and v~='0' end
 local function alive(p)return p and p.present==true and p.aliveKnown==true and p.alive==true end
@@ -185,7 +191,15 @@ function M.decide(frame,obs,sequence)
         if self.health~=0 then return {phase='waiting_for_zero_health'} end
         if M.tuning.release_delay_ms>0 and (not now or not state.observedAt or now-state.observedAt<M.tuning.release_delay_ms) then return {phase='release_delay'} end
         local rescuer=observed_rescuer(obs,self)
-        if rescuer and not release_instructed(obs) then
+        local instructed=release_instructed(obs)
+        local group=(obs.party or {}).group or {}
+        local own=classes.for_player(self)
+        if not rescuer and not instructed and M.tuning.healer_waits_for_recovery~=false and
+           group.known==true and group.inGroup==true and own and own.can_resurrect==true then
+            -- No timer: the party has no other way back, so the body stays.
+            return {phase='party_healer_waiting_for_recovery',releaseRequiresInstructionFrom='leader_or_healer'}
+        end
+        if rescuer and not instructed then
             -- resurrection_wait_ms<=0 (default): wait for the living healer for
             -- as long as one is present. A positive value is an opt-in limit.
             local limit=tonumber(M.tuning.resurrection_wait_ms) or 0

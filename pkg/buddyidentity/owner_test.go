@@ -2,6 +2,7 @@ package buddyidentity
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -39,5 +40,28 @@ func TestOwnerEnvironmentDistinguishesUnsetFromExplicitEmpty(t *testing.T) {
 	t.Setenv("BUDDY_INDEPENDENT", "false")
 	if got, err := FromEnvironment(); err != nil || got.OwnerGUID != 3 {
 		t.Fatal("legacy default changed", got, err)
+	}
+}
+
+func TestValidateOwnerEnvironment(t *testing.T) {
+	t.Setenv("BUDDY_OWNER_GUID", "91")
+	if err := ValidateOwnerEnvironment(); err != nil {
+		t.Fatalf("canonical owner rejected: %v", err)
+	}
+	t.Setenv("BUDDY_OWNER_GUID", "")
+	if err := ValidateOwnerEnvironment(); err == nil || !strings.Contains(err.Error(), "BUDDY_OWNER_GUID") {
+		t.Fatalf("empty owner accepted: %v", err)
+	}
+	if err := os.Unsetenv("BUDDY_OWNER_GUID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateOwnerEnvironment(); err != nil {
+		t.Fatalf("absent owner rejected: %v", err)
+	}
+	for _, owner := range []string{"0", "-91", "+91", "091", " 91", "91 ", "281474976710656", "4294967296", "not-a-guid"} {
+		t.Setenv("BUDDY_OWNER_GUID", owner)
+		if err := ValidateOwnerEnvironment(); err == nil || !strings.Contains(err.Error(), "BUDDY_OWNER_GUID") {
+			t.Fatalf("malformed owner %q accepted: %v", owner, err)
+		}
 	}
 }

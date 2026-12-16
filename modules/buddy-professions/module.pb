@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-¥Û
+ùÞ
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"¤
 PlayerState
 guid (Rguid
@@ -429,7 +429,7 @@ slot_known (R	slotKnown
 
 durability (R
 durability%
-max_durability (RmaxDurability"ƒ
+max_durability (RmaxDurability"·
 SnapshotRequest#
 creature_guid (RcreatureGuid%
 creature_entry (RcreatureEntry*
@@ -438,7 +438,8 @@ durability%
 creature_faction_template (RcreatureFactionTemplate)
 creature_entries (RcreatureEntries.
 game_object_entries (RgameObjectEntries%
-requested_only (RrequestedOnly"ƒ
+requested_only (RrequestedOnly2
+include_party_members	 (RincludePartyMembers"ƒ
 ClientMovementRequest
 	self_guid (RselfGuid
 map_id (RmapId8
@@ -730,7 +731,7 @@ SkillState
 value (Rvalue
 	max_value (RmaxValue'
 temporary_bonus (RtemporaryBonus'
-permanent_bonus (RpermanentBonus"Ô"
+permanent_bonus (RpermanentBonus"¦#
 SnapshotResponse7
 self (2#.warcraftbuddy.world.v1.PlayerStateRself9
 owner (2#.warcraftbuddy.world.v1.PlayerStateRowner'
@@ -804,7 +805,22 @@ own_corpse, (2#.warcraftbuddy.world.v1.CorpseStateR	ownCorpseR
 summoning_objectsA (2'.warcraftbuddy.world.v1.GameObjectStateRsummoningObjects^
 ,requested_creature_stationary_position_knownB (R(requestedCreatureStationaryPositionKnownn
  selected_creature_outside_nearbyC (2%.warcraftbuddy.world.v1.CreatureStateRselectedCreatureOutsideNearbyT
-moving_transportsD (2'.warcraftbuddy.world.v1.GameObjectStateRmovingTransports"q
+moving_transportsD (2'.warcraftbuddy.world.v1.GameObjectStateRmovingTransportsP
+party_membersE (2+.warcraftbuddy.world.v1.PartyMemberLocationRpartyMembers"Ë
+PartyMemberLocation
+guid (Rguid
+
+zone_known (R	zoneKnown
+zone_id (RzoneId
+zone_age_ms (R	zoneAgeMs%
+position_known (RpositionKnown
+x (Rx
+y (Ry&
+position_age_ms (RpositionAgeMs!
+status_known	 (RstatusKnown
+living
+ (Rliving"
+status_age_ms (RstatusAgeMs"q
 CombatEventsRequest
 
 session_id (	R	sessionId%
@@ -887,7 +903,7 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-ù3
+™4
 +modules/buddy-professions/professions.protowarcraftbuddy.professions.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto"P
 Skill
 skill_id (RskillId
@@ -910,7 +926,7 @@ castTimeMs.
 channel_duration_ms (RchannelDurationMs
 ready (Rready
 reason (	Rreason/
-metadata_provenance (	RmetadataProvenance"¸
+metadata_provenance (	RmetadataProvenance"Ø
 	Operation!
 operation_id (	RoperationId
 
@@ -968,7 +984,10 @@ targetGuid8
 source_bag, (R	sourceBag
 source_slot- (R
 sourceSlot6
-input_consumed_observed. (RinputConsumedObserved"©
+input_consumed_observed. (RinputConsumedObserved
+
+superseded/ (R
+superseded"©
 SkinningTargetA
 creature (2%.warcraftbuddy.world.v1.CreatureStateRcreature2
 fully_looted_observed (RfullyLootedObserved

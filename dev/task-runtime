@@ -31,7 +31,11 @@ ALIAS = re.compile(r'[a-z][a-z0-9-]*\.[a-z][a-z0-9_]*')
 # The body's own attached in-client policy, outside the module catalog. A goal
 # admits these by name; the runtime binds them to its own session and GUID, so
 # a task can command or read only the policy of the body it runs on.
-SESSION_METHODS = {'session.send_event': 'mutation', 'session.policy_state': 'read'}
+SESSION_METHODS = {'session.send_event': 'mutation', 'session.policy_state': 'read', 'session.policy_service': 'read'}
+# Service decisions a goal may ask of the body's current accepted policy
+# (follow-formation service_destination): the same export town hosts consult.
+POLICY_SERVICE_KINDS = ('vendor', 'inventory_maintenance')
+POLICY_SOURCE_REPLY_BYTES = 24 * 1024 * 1024  # An 8 MiB source limit, JSON-escaped.
 POLICY_SOURCE_ALIASES = {
     ROOT / 'behaviors/fishing.lua': ROOT / 'behaviors/professions/fishing.lua',
     ROOT / 'behaviors/disenchant.lua': ROOT / 'behaviors/professions/enchanting.lua',
@@ -47,6 +51,22 @@ class RPCRejected(Error):
         super().__init__('rpc_rejected('+str(code)+'): '+message)
         self.method, self.url, self.request_id = method, url, request_id
         self.code, self.data = code, copy.deepcopy(data)
+
+
+# A JSON-RPC rejection proves no write only when the call never reached the
+# module (unknown method, undecodable params) or the called module itself
+# answered with an argument or precondition refusal. Transport failures
+# (DeadlineExceeded, Unavailable, Canceled, Internal, ...) stay UNKNOWN.
+DEFINITE_REJECTION_STATUSES = ('InvalidArgument', 'FailedPrecondition')
+
+
+def rejected_before_write(error, method):
+    if not isinstance(error, RPCRejected) or error.method != method: return False
+    data = error.data if isinstance(error.data, dict) else {}
+    module, _, alias = method.partition('.')
+    if data.get('module') != module or data.get('method') != alias: return False
+    if error.code in (-32601, -32602): return True
+    return error.code == -32000 and data.get('grpc_status') in DEFINITE_REJECTION_STATUSES
 
 
 class BridgeFailure(Error):
@@ -275,6 +295,13 @@ class RPC:
         self.url, self.sequence = url, 0
         self.request_bytes,self.response_bytes=request_bytes,response_bytes
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def with_response_bytes(self, response_bytes):
+        # A wider reply bound for one known large read (an accepted policy
+        # source); the request bound, loopback URL and opener stay the same.
+        wider = RPC(self.url, self.request_bytes, response_bytes)
+        wider.sequence = self.sequence
+        return wider
 
     def call(self, method, params, timeout=5):
         self.sequence += 1
@@ -655,7 +682,8 @@ class Runner:
                     and isinstance(row.get('params'), dict) and isinstance(row.get('requestSHA256'), str)
                     and row['requestSHA256'] == hashlib.sha256(packed(dict(method=row['method'], params=row['params']))).hexdigest()
                     and type(row.get('reservedAt')) in (float, int) and math.isfinite(row['reservedAt']) and row['reservedAt'] > 0
-                    and row.get('outcome') in ('pending', 'rpc_result', 'policy_observation_resolution', 'not_dispatched'), 'saved_attempt_invalid')
+                    and row.get('outcome') in ('pending', 'rpc_result', 'policy_observation_resolution', 'not_dispatched',
+                                               'rejected_before_write'), 'saved_attempt_invalid')
         require(len({r['id'] for r in attempts}) == len(attempts)
                 and all(r in attempts and r.get('outcome') == 'pending' for r in self.data['pending'])
                 and len({r['id'] for r in self.data['pending']}) == len(self.data['pending'])
@@ -687,6 +715,7 @@ class Runner:
         if not finishing: self.active()
         timeout = self.rpc_timeout if self.deadline is None else min(self.rpc_timeout, max(.001, self.deadline - time.monotonic()))
         if issued is not None: issued[0] = True
+        if method == 'session.policy_service': return self.policy_service(params, timeout)
         return self.rpc.call(method, params, timeout=timeout)
 
     def bind(self, finishing=False):
@@ -701,8 +730,42 @@ class Runner:
             require(isinstance(params, dict) and set(params) == {'kind', 'value'} and params['kind'] == 'command'
                     and isinstance(params['value'], dict), 'session_event_command_object_required')
             return dict(sessionId=self.sid, characterGuid=str(self.guid), kind='command', value=params['value'])
+        if method == 'session.policy_service':
+            require(isinstance(params, dict) and set(params) == {'input'} and isinstance(params['input'], dict)
+                    and params['input'].get('kind') in POLICY_SERVICE_KINDS, 'policy_service_input_required')
+            return dict(sessionId=self.sid, characterGuid=str(self.guid), input=params['input'])
         require(params == {}, 'session_read_takes_no_parameters')
         return dict(sessionId=self.sid, characterGuid=str(self.guid))
+
+    def policy_service(self, params, timeout):
+        # Evaluate the body's current accepted service export, exactly as the
+        # town hosts do; the decision stays in that policy, never in this host.
+        identity = dict(sessionId=params['sessionId'], characterGuid=params['characterGuid'])
+        # A full encounter policy is larger than the ordinary 1 MiB reply bound.
+        wide = getattr(self.rpc, 'with_response_bytes', None)
+        view = (wide(POLICY_SOURCE_REPLY_BYTES) if wide else self.rpc).call('session.policy_source', identity, timeout=timeout)
+        source, revision, generation = view.get('source'), view.get('revision'), str(view.get('generation', ''))
+        limit = view.get('sourceLimitBytes', MAX_SOURCE)
+        require(view.get('sessionId') == identity['sessionId'] and str(view.get('characterGuid')) == identity['characterGuid']
+                and isinstance(source, str) and source and re.fullmatch('[a-f0-9]{64}', str(revision))
+                and hashlib.sha256(source.encode()).hexdigest() == revision and re.fullmatch('[1-9][0-9]*', generation)
+                and view.get('faulted', False) is False and type(limit) is int and 0 < len(source.encode()) <= limit,
+                'current_service_policy_source_required')
+        wrapped = ('local policy=(function()\n'+source+'\nend)()\nreturn {decide=function(input) '
+            'if type(policy.service_destination)~="function" then return {available=false} end '
+            'return {available=true,decision=policy.service_destination(input)} end}\n')
+        bridge = Bridge(self.bridge.binary, self.bridge.modules, source_bytes=max(limit, len(wrapped.encode())),
+                        value_bytes=8*1024*1024, execution_ms=1000)
+        result = bridge.evaluate(wrapped, params['input'])
+        current = self.rpc.call('session.attach', identity, timeout=timeout)
+        policy = current.get('policy', {})
+        require(current.get('sessionId') == identity['sessionId'] and isinstance(policy, dict)
+                and policy.get('revision') == revision and str(policy.get('generation')) == generation
+                and policy.get('faulted', False) is False, 'service_policy_replaced_during_decision')
+        available = isinstance(result, dict) and result.get('available') is True
+        return dict(sessionId=identity['sessionId'], available=available,
+                    decision=result.get('decision') if available else None,
+                    policyBinding=dict(identity, revision=revision, generation=generation))
 
     def request(self, action, observation=False, select=None):
         require(not observation or isinstance(select,list) and 1<=len(select)<=32, 'observation_projection_required')
@@ -751,6 +814,12 @@ class Runner:
                     row.update(outcome='not_dispatched', stoppedAt=time.time())
                     self.data['pending'] = [r for r in self.data['pending'] if r['id'] != request_id]
                     if not observation: self.data['last'].update(outcome='not_dispatched')
+                elif rejected_before_write(error, method):
+                    # A definite refusal is a factual result for Lua, not an
+                    # uncertain write: the runner keeps going (AGENTS.md).
+                    row.update(outcome='rejected_before_write', rejectedAt=time.time())
+                    self.data['pending'] = [r for r in self.data['pending'] if r['id'] != request_id]
+                    if not observation: self.data['last'].update(outcome='rejected_before_write')
             self.persist()
             if observation or str(error) == 'body_changed': raise
             return None

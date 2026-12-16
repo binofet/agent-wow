@@ -19,7 +19,14 @@ import (
 )
 
 const (
-	MaxPoints         = 256
+	// MaxPoints bounds Detour corridor corners and polygons, and route legs
+	// returned to Lua.
+	MaxPoints = 256
+	// MaxSampledPoints bounds a sampled ground route. Sampling is at most one
+	// yard apart plus stair subdivisions, so a route within MaxRouteLength
+	// needs more than MaxPoints: Northshire's walled courtyard to the east
+	// path is 83 yd straight, 235 yd on the mesh and 268 samples.
+	MaxSampledPoints  = 1024
 	MaxRouteLength    = 240.0
 	EndpointTolerance = 2.0
 	MaxWadingDepth    = 1.8
@@ -392,8 +399,8 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 					default:
 						return &physicalDiscontinuity{from: previousMesh, to: meshPoint, floorFrom: prev, floorTo: q}
 					}
-					if len(out) >= MaxPoints {
-						return errors.New("navigation sampled path exceeds 256 points")
+					if len(out) >= MaxSampledPoints {
+						return fmt.Errorf("navigation sampled path exceeds %d points", MaxSampledPoints)
 					}
 					out = append(out, q)
 					previousMesh = meshPoint
@@ -413,8 +420,8 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 				return errors.New("navigation physical floor segment exceeds 2 yards")
 			}
 		}
-		if len(out) >= MaxPoints {
-			return errors.New("navigation sampled path exceeds 256 points")
+		if len(out) >= MaxSampledPoints {
+			return fmt.Errorf("navigation sampled path exceeds %d points", MaxSampledPoints)
 		}
 		out = append(out, q)
 		previousMesh = meshPoint

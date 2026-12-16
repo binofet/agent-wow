@@ -18,7 +18,16 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-const packetTimeout = 5 * time.Second
+// A packet delivery that takes longer than packetSlow is reported, not ended:
+// the handler is usually waiting on its own module's work and will finish.
+// Cancelling and resending would risk applying the same packet twice, and
+// skipping it would break the per-module order, so the worker keeps waiting
+// on the same delivery. Only one still unfinished after packetLimit, a module
+// that has stopped answering, ends the session.
+var (
+	packetSlow  = 5 * time.Second
+	packetLimit = 2 * time.Minute
+)
 
 // Publish copies each packet into the ordered, dynamically sized subscriber
 // queues. It must not wait for consumption: the world owner calling Publish
@@ -43,6 +52,7 @@ func (m *Manager) publishObserved(op uint16, body []byte, scope *modv1.Transport
 	if m.err != nil {
 		return m.err
 	}
+	m.noteWakePacket(op)
 	for _, name := range m.order {
 		inst := m.instances[name]
 		if inst == nil {
@@ -113,11 +123,7 @@ func (m *Manager) packetWorker(name string, inst *instance) {
 		case <-inst.queueReady:
 		}
 		for packet := m.nextPacket(inst); packet != nil; packet = m.nextPacket(inst) {
-			ctx, cancel := context.WithTimeout(m.ctx, packetTimeout)
-			md, _ := inst.definition.Packet(uint16(packet.Opcode))
-			var trailers metadata.MD
-			err := m.invoke(ctx, packetCall, "worldserver", name, inst, md, packet, &emptypb.Empty{}, grpc.Trailer(&trailers))
-			cancel()
+			trailers, err := m.deliverPacket(name, inst, packet)
 			if err != nil {
 				m.fail(name, fmt.Errorf("packet 0x%x: %w", packet.Opcode, err))
 				return
@@ -163,6 +169,45 @@ func (m *Manager) packetWorker(name string, inst *instance) {
 			m.mu.Unlock()
 		}
 	}
+}
+
+// deliverPacket sends one packet to one module and waits for its answer,
+// reporting a slow delivery every packetSlow until it finishes.
+func (m *Manager) deliverPacket(name string, inst *instance, packet *modv1.WorldPacket) (metadata.MD, error) {
+	ctx, cancel := context.WithTimeout(m.ctx, packetLimit)
+	defer cancel()
+	md, _ := inst.definition.Packet(uint16(packet.Opcode))
+	var trailers metadata.MD
+	answered := make(chan error, 1)
+	go func() {
+		answered <- m.invoke(ctx, packetCall, "worldserver", name, inst, md, packet, &emptypb.Empty{}, grpc.Trailer(&trailers))
+	}()
+	started := time.Now()
+	slow := time.NewTicker(packetSlow)
+	defer slow.Stop()
+	for {
+		select {
+		case err := <-answered:
+			if waited := time.Since(started); waited >= packetSlow {
+				m.mu.Lock()
+				m.slowPackets++
+				m.mu.Unlock()
+				m.logger.Warn("module packet delivered late", "module", name, "opcode", fmt.Sprintf("0x%x", packet.Opcode),
+					"waited", waited.Round(time.Millisecond), "error", err)
+			}
+			return trailers, err
+		case <-slow.C:
+			m.logger.Warn("module packet delivery is slow; still waiting", "module", name,
+				"opcode", fmt.Sprintf("0x%x", packet.Opcode), "waited", time.Since(started).Round(time.Second), "limit", packetLimit)
+		}
+	}
+}
+
+// SlowPackets counts packet deliveries that finished after packetSlow.
+func (m *Manager) SlowPackets() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.slowPackets
 }
 
 // FlushPackets waits for accepted packets to drain. The owner loop must keep servicing callback writes.

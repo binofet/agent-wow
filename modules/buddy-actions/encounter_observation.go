@@ -394,8 +394,9 @@ func (s *Service) encounterCreatures(w *worldv1.SnapshotResponse, out *actionsv1
 			view.DetectRangeAuraBaseYards = visibleDetectRangeBase(c.VisibleAuras)
 			if c.FactionTemplateKnown {
 				if self, npc, known := s.observedFactionTemplates(w.Self.FactionTemplate, c.FactionTemplate); known {
-					_, hostile := templateRelation(npc, self)
+					friendly, hostile := templateRelation(npc, self)
 					view.FactionTemplateHostileToSelf = proto.Bool(npc[0] != self[0] && hostile)
+					view.FactionTemplateFriendlyToSelf = proto.Bool(npc[0] == self[0] || friendly && !hostile)
 				}
 			}
 			if c.NpcFlagsKnown {
@@ -468,7 +469,7 @@ func (s *Service) encounterSpells(w *worldv1.SnapshotResponse, online map[uint64
 	// rogues whose non-mana healing view does not enter learnedContractsLocked.
 	contracts := s.learnedContractsLocked()
 	self := w.Self
-	currentCaster := safeSelfCombat(w, s.selfGUID) == ""
+	currentCaster := safeSelfCast(w, s.selfGUID) == ""
 	controlCaster := currentCaster && s.crowdControlIdleLocked() &&
 		self.ClassKnown && self.MovementFlags&0xff == 0 && channelstate.Idle(self)
 	polyCaster := controlCaster && self.ClassId == 8
@@ -570,7 +571,7 @@ func (s *Service) reportPolledPolicyEffectsLocked(ctx context.Context) {
 		op.reportPolicySpellEffect(ctx, s.state.CastPending)
 		op.policySpellToken = token
 	}
-	if op := s.meleeOp; op != nil && op.token != "" {
+	if op := s.nextReportableMeleePressLocked(); op != nil {
 		token := op.token
 		op.reportPolicyMeleeEffect(ctx)
 		op.token = token

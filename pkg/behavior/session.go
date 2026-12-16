@@ -563,26 +563,51 @@ func (s *Session) drainWindow(ctx, window context.Context, through uint64, bound
 		}
 	}
 	s.mu.Unlock()
+	// The committed checkpoint is exported once for the applied prefix, not
+	// after every event: a tick usually drains several events, and exporting
+	// the whole Lua state each time was a large share of an idle companion's
+	// CPU. The cursor and checkpoint still advance together, so a reload or a
+	// State reader never sees one without the other. A failed event faults
+	// the VM before anything in this prefix is committed, so recovery replays
+	// the whole prefix from the previous checkpoint.
+	applied := 0
+	var stop error
 	for index := 0; index < count; index++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			stop = err
+			break
 		}
 		if index > 0 && window.Err() != nil {
-			return ErrFenced
+			stop = ErrFenced
+			break
 		}
 		s.mu.Lock()
-		row := s.queue[0]
+		row := s.queue[index]
 		s.mu.Unlock()
-		state, err := applyEvent(ctx, s.vm, row)
+		if err := s.vm.onEvent(ctx, row.body); err != nil {
+			err = fmt.Errorf("event %d: %w", row.sequence, err)
+			return s.failClassified(err, false, false, errors.Is(err, ErrExecutionBudget))
+		}
+		applied++
+	}
+	if applied > 0 {
+		// A caller that gave up after these events still commits them, as
+		// before; the export keeps its own execution budget.
+		exportCtx := ctx
+		if ctx.Err() != nil {
+			exportCtx = context.WithoutCancel(ctx)
+		}
+		state, err := s.vm.exportState(exportCtx)
 		if err != nil {
-			// Classify under the same lock that records the fault, so a
-			// concurrent Reload can never leave a stale budget flag behind.
 			return s.failClassified(err, false, false, errors.Is(err, ErrExecutionBudget))
 		}
 		s.mu.Lock()
 		s.state = state
-		s.commitEvents(1)
+		s.commitEvents(applied)
 		s.mu.Unlock()
+	}
+	if stop != nil {
+		return stop
 	}
 	return ctx.Err()
 }

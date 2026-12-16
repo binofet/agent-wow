@@ -14,7 +14,7 @@ import (
 // deliberately does not choose a patient, an enemy cast, or an interrupt rank.
 func (s *Service) encounterSupportLocked(ctx context.Context, w *worldv1.SnapshotResponse, online map[uint64]bool) *actionsv1.EncounterSupport {
 	out := &actionsv1.EncounterSupport{CasterInCombat: w.Self.UnitFlags&0x80000 != 0,
-		PlayerAuras: s.observedPlayerAurasLocked(w), ControlRecovery: s.controlBreakObservationLocked(w)}
+		PlayerAuras: s.observedPlayerAurasLocked(w), ControlRecovery: s.controlBreakObservationLocked(w), EquippedUseItems: s.equippedUseItemsLocked(w)}
 	catalog := s.spellData
 	if catalog == nil {
 		catalog = spellcatalog.Default()
@@ -30,7 +30,7 @@ func (s *Service) encounterSupportLocked(ctx context.Context, w *worldv1.Snapsho
 		}
 	}
 	s.supportSnapshotLocked(w)
-	if !s.spellbookKnown || safeSelfCombat(w, s.selfGUID) != "" {
+	if !s.spellbookKnown || safeSelfCast(w, s.selfGUID) != "" {
 		return out
 	}
 	self := w.Self
@@ -124,7 +124,7 @@ func (s *Service) encounterSupportLocked(ctx context.Context, w *worldv1.Snapsho
 
 func (s *Service) resurrectionCasterAvailableLocked(w *worldv1.SnapshotResponse) bool {
 	self := w.GetSelf()
-	return !s.closed && safeSelfCombat(w, s.selfGUID) == "" && self.PositionKnown && finite(playerPosition(self)) &&
+	return !s.closed && safeSelfCast(w, s.selfGUID) == "" && self.PositionKnown && finite(playerPosition(self)) &&
 		self.UnitFlags&(0x80000|0x2000) == 0 && self.ChannelSpellId == 0 && !s.hasObservedSelfAttackerLocked(w) &&
 		!s.clientControlLost && !s.clientControlRestoring && !s.state.CastPending && !s.state.MotionUnconfirmed &&
 		!s.state.AutoAttackUnconfirmed && s.state.InteractionOwner == "" && !s.recovery.state.Active
@@ -137,7 +137,7 @@ func (s *Service) resurrectionRankAvailableLocked(r spellcatalog.Spell, self *wo
 
 func (s *Service) interruptCasterAvailableLocked(w *worldv1.SnapshotResponse) bool {
 	self := w.GetSelf()
-	return !s.closed && safeSelfCombat(w, s.selfGUID) == "" && self.PositionKnown && finite(playerPosition(self)) &&
+	return !s.closed && safeSelfCast(w, s.selfGUID) == "" && self.PositionKnown && finite(playerPosition(self)) &&
 		self.UnitFlags&0x2000 == 0 && self.ChannelSpellId == 0 && !s.clientControlLost && !s.clientControlRestoring &&
 		!s.state.CastPending && !s.state.MotionUnconfirmed && s.state.InteractionOwner == "" && !s.recovery.state.Active
 }

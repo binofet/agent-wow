@@ -81,6 +81,17 @@ local function reward_proof(context, frame)
        and number(q.questLogRevision)>=number(receipt.confirmedLogRevision)
        and not log[tostring(frame.data.questId)] and receipt
 end
+-- The server answered this claim by offering the reward again (a full
+-- backpack, for one): a definite refusal of this press, not an UNKNOWN.
+local function reward_refusal(context, frame)
+    local q=journal(context)
+    local receipt=(q or {}).lastReward or {}
+    if not (q and frame.binding and equal(receipt.questId,frame.data.questId) and equal(receipt.npcGuid,frame.guid)
+       and equal(receipt.offerRevision,frame.binding.offerRevision)
+       and equal(receipt.baselineLogRevision,frame.binding.baselineLogRevision)
+       and (receipt.status=="REWARD_REJECTED" or receipt.status==4)) then return nil end
+    return "reward_rejected:"..tostring(receipt.failure or "unknown")
+end
 local function acceptance_proof(context, frame)
     local q,log=journal(context)
     local receipt=(q or {}).lastAcceptance or {}
@@ -195,6 +206,23 @@ local function travel_anchor(context,frame,p)
     end
     return best,index
 end
+-- The native planner refuses a destination sample that lies just off the
+-- walkable ground polygon (an NPC standing on a step or rug). Arrival already
+-- accepts 3 yards, so a refused point may be approached by ground samples on a
+-- 2-yard ring, nearest the current pose first. Only this exact refusal: any
+-- other route failure keeps its normal blocked outcome.
+local OFF_GROUND_DESTINATION="rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = complete recovery corridor: destination: sample is outside ground polygon"
+local NEAR_RING_YARDS=2
+local NEAR_RING={{1,0},{0.7071,0.7071},{0.7071,-0.7071},{0,1},{0,-1},{-0.7071,0.7071},{-0.7071,-0.7071},{-1,0}}
+local function near_destination(frame,p,index)
+    local d=frame.data;local dx,dy=number(p.x)-number(d.x),number(p.y)-number(d.y)
+    local length=math.sqrt(dx*dx+dy*dy)
+    if length<0.01 then dx,dy,length=1,0,1 end
+    dx,dy=dx/length,dy/length
+    local r=NEAR_RING[index]
+    return {mapId=d.mapId or 0,x=number(d.x)+(dx*r[1]-dy*r[2])*NEAR_RING_YARDS,
+            y=number(d.y)+(dx*r[2]+dy*r[1])*NEAR_RING_YARDS,z=number(d.z)}
+end
 local function travel_blocked(context,reason)
     tasks.pop(context,{status="blocked",reason=reason})
 end
@@ -232,9 +260,15 @@ handlers.travel=function(context,frame)
             local p=position(context)
             if not equal(p.mapId or 0,frame.data.mapId or 0) then travel_blocked(context,"travel_map_change_required");return end
             if distance(p,frame.data)<=3 then tasks.pop(context,{status="arrived"});return end
+            -- Ground beside an off-ground destination can sit a yard above
+            -- its sample; standing on the verified ring point is arrival.
+            local n=frame.nearPoint
+            if n and math.sqrt((number(p.x)-n.x)^2+(number(p.y)-n.y)^2)<=1.5 and math.abs(number(p.z)-n.z)<=4 then
+                tasks.pop(context,{status="arrived"});return
+            end
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
-            frame.planGoal=frame.data;frame.planAnchor=nil
-            if distance(p,frame.data)>=1200 then
+            frame.planGoal=frame.nearPoint or frame.data;frame.planAnchor=nil
+            if not frame.nearPoint and distance(p,frame.data)>=1200 then
                 frame.planGoal,frame.planAnchor=travel_anchor(context,frame,p)
                 if not frame.planGoal then travel_blocked(context,"travel_goal_outside_native_plan_bound");return end
             end
@@ -247,6 +281,12 @@ handlers.travel=function(context,frame)
         if out then return out end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
+            if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
+                frame.nearTried=number(frame.nearTried)+1
+                frame.nearPoint=near_destination(frame,position(context),frame.nearTried)
+                frame.planGoal=nil
+                return tasks.await(context,"travel_trying_ground_near_destination")
+            end
             if frame.planAnchor then
                 frame.anchorTried=frame.anchorTried or {};frame.anchorTried[tostring(frame.planAnchor)]=true
                 frame.planGoal=nil;frame.planAnchor=nil
@@ -362,6 +402,233 @@ local function near_limit(context)
     assert(type(yards)=="number" and yards>=5 and yards<=60,"bounded nearbyGiverYards required")
     return yards
 end
+-- Vendor trips (K25, 15 Dec: full backpacks refused quest rewards). The
+-- sale candidates are buddy-inventory's safe-junk facts; which vendor and
+-- which item come from the body's accepted service export
+-- (session.policy_service), the decision the town hosts already consult.
+-- A goal opts in with params.vendorTrips=true.
+local VENDOR_SCAN_SECONDS, VENDOR_NEAR_YARDS, VENDOR_SALES_PER_VISIT, VENDOR_REVISIT_SECONDS = 60, 35, 24, 600
+-- buddy-inventory.discover answers the current inventory with the vendors
+-- around; keep only what the decision needs: free slots, sale candidates and
+-- the revisions a sale must name.
+local function remember_inventory(context,discovery)
+    local inv=(discovery or {}).state
+    if type(inv)~="table" or not equal(inv.sessionId,context.state.body.sessionId) or inv.inventoryKnown~=true then return nil end
+    local free=0
+    for _,bag in ipairs(inv.inventoryBags or {}) do
+        if bag.contentsKnown==true then
+            for _,slot in ipairs(bag.slots or {}) do
+                if tostring(slot.itemGuid or "0")=="0" then free=free+1 end
+            end
+        end
+    end
+    local sales={}
+    for _,row in ipairs(inv.items or {}) do
+        local it=row.item or {}
+        if row.metadataKnown==true and row.safeJunkSaleEligible==true and number(row.unitSellPriceCopper)>0
+           and number(it.entry)>0 and tostring(it.itemGuid or "0")~="0" and #sales<VENDOR_SALES_PER_VISIT then
+            sales[#sales+1]={bag=number(it.bag),slot=number(it.slot),itemGuid=tostring(it.itemGuid),entry=number(it.entry),
+                stackCount=number(it.stackCount)>0 and number(it.stackCount) or 1,unit=number(row.unitSellPriceCopper)}
+        end
+    end
+    local facts={free=free,sales=sales,revision=inv.revision,inventoryRevision=inv.inventoryRevision,
+        copperKnown=inv.copperKnown==true,copperRevision=inv.copperRevision,at=context.state.now}
+    context.memory.bagFacts=facts
+    return facts
+end
+-- Room is short when a reward was refused for it, or when at most
+-- bagFreeSlotsLow slots are free; it matters only with junk to sell.
+local function bag_pressure(context)
+    local params=context.state.goal.params or {}
+    local facts=context.memory.bagFacts
+    if params.vendorTrips~=true or type(facts)~="table" then return nil end
+    local low=number(params.bagFreeSlotsLow)>0 and number(params.bagFreeSlotsLow) or 2
+    local refused=false
+    for _,row in pairs(context.memory.deferredQuests or {}) do
+        if row.taskKind=="hand_in" and row.reason=="reward_rejected:server_offered_reward_again" then refused=true end
+    end
+    local pressure=#(facts.sales or {})>0 and (number(facts.free)<=low or refused)
+    context.memory.bagState={free=number(facts.free),sales=#(facts.sales or {}),pressure=pressure,at=facts.at}
+    return pressure
+end
+local function remember_vendors(context,rows)
+    local seen=context.memory.vendors or {}
+    context.memory.vendors=seen
+    for _,row in ipairs(rows or {}) do
+        local c=row.creature or {}
+        if c.present==true and c.positionKnown==true and c.alive==true and number(c.npcFlags)%256>=128
+           and tostring(c.guid or "0")~="0" then
+            seen[tostring(c.guid)]={guid=tostring(c.guid),entry=number(c.entry),mapId=number(c.mapId),x=number(c.x),y=number(c.y),
+                z=number(c.z),at=context.state.now}
+        end
+    end
+    local count=0
+    for guid,row in pairs(seen) do
+        count=count+1
+        if count>32 or number(context.state.now)-number(row.at)>3600 then seen[guid]=nil end
+    end
+end
+local function service_choice(reply,field)
+    if type(reply)=="table" and reply.available==true and type(reply.decision)=="table" then return reply.decision[field] end
+end
+
+-- One vendor visit: walk up, then sell one item at a time, each the item the
+-- body's accepted policy chooses, with the revisions just observed.
+handlers.sell=function(context,frame)
+    local vendor=frame.data
+    local function finish(status,reason)
+        context.memory.vendorVisits=context.memory.vendorVisits or {}
+        context.memory.vendorVisits[tostring(vendor.guid)]={at=context.state.now,status=status,reason=reason,sold=number(frame.sold)}
+        if status=="blocked" then return defer_child(context,frame,reason) end
+        tasks.pop(context,{status=status,taskKind="sell",data=vendor})
+        return tasks.await(context,"vendor_sales_"..status)
+    end
+    if frame.waiting and frame.stage=="look" then
+        local reply,out=tasks.call(context,frame,"buddy-inventory.discover",{},"looking_at_vendor")
+        if out then return out end
+        if reply.readError then return finish("blocked","vendor_discovery_failed") end
+        remember_vendors(context,reply.nearby)
+        frame.facts=remember_inventory(context,reply)
+        bag_pressure(context)
+        frame.interactable=false
+        for _,row in ipairs(reply.nearby or {}) do
+            if equal((row.creature or {}).guid,vendor.guid) and row.interactable==true then frame.interactable=true end
+        end
+        frame.stage="looked"
+    elseif frame.waiting and frame.stage=="choose" then
+        local reply,out=tasks.call(context,frame,"session.policy_service",{},"asking_policy_which_item_to_sell")
+        if out then return out end
+        frame.choice=service_choice(reply,"choice") or false
+        frame.stage="chosen"
+    elseif frame.waiting and frame.stage=="sell" then
+        local reply,out=tasks.call(context,frame,"buddy-inventory.sell",{},"selling_to_vendor")
+        if out then return out end
+        frame.sold=number(frame.sold)+1;frame.stage="start"
+        return tasks.await(context,"vendor_sale_answered")
+    end
+    if not quiet(context,false) then return tasks.await(context,"vendor_waiting_for_safe_idle") end
+    frame.stage=frame.stage or "start"
+    if frame.stage=="start" then
+        local p=position(context)
+        if not p or not equal(p.mapId or 0,vendor.mapId) then return finish("blocked","vendor_map_or_position_unknown") end
+        if distance(p,vendor)>4 and not frame.walked then
+            frame.walked=true
+            tasks.push(context,"travel",{mapId=vendor.mapId,x=vendor.x,y=vendor.y,z=vendor.z});return
+        end
+        frame.stage="look"
+        local _,out=tasks.call(context,frame,"buddy-inventory.discover",{},"looking_at_vendor")
+        return out
+    end
+    local facts=frame.facts
+    if frame.stage=="looked" then
+        if not facts then return finish("blocked","own_inventory_unknown") end
+        if not frame.interactable then return finish("blocked","vendor_not_interactable") end
+        if number(frame.sold)>=VENDOR_SALES_PER_VISIT then return finish("sold","visit_sale_bound") end
+        if frame.lastGuid then
+            for _,row in ipairs(facts.sales) do
+                if row.itemGuid==frame.lastGuid then return finish("blocked","vendor_sale_not_observed") end
+            end
+        end
+        local candidates={}
+        for _,row in ipairs(facts.sales) do
+            candidates[#candidates+1]={bag=row.bag,slot=row.slot,itemGuid=row.itemGuid,entry=row.entry,stackCount=row.stackCount}
+        end
+        frame.stage="choose"
+        local _,out=tasks.call(context,frame,"session.policy_service",{input={kind="inventory_maintenance",
+            counts={equip=0,claim=0,sell=number(frame.sold)},emptyEquipmentSlots={},bagCandidates={},saleCandidates=candidates,
+            vendors={{guid=vendor.guid,distance=0}},vendorsKnown=true,mailAvailable=false,freeGeneralSlot=number(facts.free)>0,
+            claimsOnly=false,vendorExplicit=true}},"asking_policy_which_item_to_sell")
+        return out
+    end
+    if frame.stage=="chosen" then
+        local choice=frame.choice
+        frame.choice=nil
+        if type(choice)~="table" then return finish("blocked","service_policy_unavailable") end
+        if choice.kind=="finish" then return finish("sold",tostring(choice.reason or choice.phase or "finished")) end
+        if choice.kind~="sell" or not equal(choice.vendorGuid,vendor.guid) or type(choice.source)~="table" then
+            return finish("blocked","service_policy_choice_not_a_sale_here")
+        end
+        local pick
+        for _,row in ipairs(facts.sales) do
+            if row.itemGuid==tostring(choice.source.itemGuid) and row.bag==number(choice.source.bag)
+               and row.slot==number(choice.source.slot) then pick=row end
+        end
+        if not pick then return finish("blocked","chosen_sale_item_not_observed") end
+        if not facts.copperKnown then return finish("blocked","wallet_unknown") end
+        frame.lastGuid=pick.itemGuid
+        context.memory.saleSerial=number(context.memory.saleSerial)+1
+        frame.stage="sell"
+        local _,out=tasks.call(context,frame,"buddy-inventory.sell",{sessionId=context.state.body.sessionId,
+            -- buddy-inventory takes [A-Za-z0-9_-]{1,64}; the clock keeps it unique across runners.
+            requestId="sale-"..tostring(math.floor(number(context.state.now)*1000)).."-"..tostring(context.memory.saleSerial),
+            expectedRevision=facts.revision,expectedInventoryRevision=facts.inventoryRevision,
+            source={bag=pick.bag,slot=pick.slot,itemGuid=pick.itemGuid,entry=pick.entry,stackCount=pick.stackCount},
+            vendorGuid=vendor.guid,expectedUnitSellPriceCopper=pick.unit,expectedCopperRevision=facts.copperRevision},
+            "selling_to_vendor")
+        return out
+    end
+    return tasks.await(context,"vendor_stage_unknown")
+end
+
+-- Once a minute: read bags and vendors around. With room short, go to the
+-- vendor the body's policy ranks first; a vendor just visited waits.
+handlers.vendor_scan=function(context,frame)
+    if frame.waiting and frame.stage=="scan" then
+        local reply,out=tasks.call(context,frame,"buddy-inventory.discover",{},"looking_at_bags_and_vendors")
+        if out then return out end
+        if not reply.readError then remember_vendors(context,reply.nearby);remember_inventory(context,reply) end
+        frame.stage="scanned"
+    elseif frame.waiting and frame.stage=="rank" then
+        local reply,out=tasks.call(context,frame,"session.policy_service",{},"asking_policy_which_vendor")
+        if out then return out end
+        local ranked=service_choice(reply,"vendors")
+        local vendor=type(ranked)=="table" and ranked[1] and (context.memory.vendors or {})[tostring(ranked[1])]
+        tasks.pop(context,{status="vendor_ranked",taskKind="vendor_scan"})
+        if vendor then tasks.push(context,"sell",vendor) end
+        return tasks.await(context,vendor and "vendor_chosen" or "no_vendor_ranked")
+    end
+    if (frame.stage or "start")=="start" then
+        frame.stage="scan"
+        local _,out=tasks.call(context,frame,"buddy-inventory.discover",{},"looking_at_bags_and_vendors")
+        return out
+    end
+    local p=position(context)
+    local candidates={}
+    local facts=context.memory.bagFacts or {}
+    local wanted=bag_pressure(context) or frame.data.any==true and #(facts.sales or {})>0
+    if wanted and p and frame.data.sell then
+        for guid,row in pairs(context.memory.vendors or {}) do
+            local visit=(context.memory.vendorVisits or {})[guid]
+            if equal(row.mapId,p.mapId or 0) and distance(p,row)<=VENDOR_NEAR_YARDS
+               and not (visit and number(context.state.now)-number(visit.at)<VENDOR_REVISIT_SECONDS) and #candidates<96 then
+                candidates[#candidates+1]={guid=guid,distance=distance(p,row)}
+            end
+        end
+    end
+    if #candidates==0 then
+        tasks.pop(context,{status="no_vendor_needed_or_near",taskKind="vendor_scan"})
+        return tasks.await(context,"no_vendor_needed_or_near")
+    end
+    frame.stage="rank"
+    local _,out=tasks.call(context,frame,"session.policy_service",{input={kind="vendor",scope="nearby",candidates=candidates}},
+        "asking_policy_which_vendor")
+    return out
+end
+-- A vendor scan is due once a minute.
+-- may_sell false still reads bags (so a member can tell the party), but
+-- leaves the junk until the body may go to a vendor.
+local function vendor_step(context,may_sell)
+    if (context.state.goal.params or {}).vendorTrips~=true then return false end
+    -- A body that told its party it is short (or a leader on a trip) sells
+    -- all its junk and looks more often until it is gone.
+    local any=(context.memory.bagsTold or {}).pressure==true or context.memory.vendorTrip~=nil
+    local every=any and 15 or VENDOR_SCAN_SECONDS
+    if number(context.state.now)-number(context.memory.vendorsScannedAt)<every then return false end
+    context.memory.vendorsScannedAt=context.state.now
+    tasks.push(context,"vendor_scan",{sell=may_sell==true,any=any})
+    return true
+end
+
 local function auto_mode(context)
     return context.state.goal.params.autoQuests==true and near_limit(context)~=nil
 end
@@ -396,10 +663,16 @@ local function locate(context,frame)
         return nil,defer_child(context,frame,"giver_reference_unknown")
     end
     if not p or not equal(p.mapId or 0,to.mapId or 0) then return nil,defer_child(context,frame,"giver_map_or_position_unknown") end
-    if distance(p,to)>3 then
+    -- Within the interaction bound of an observed giver (ground beside an
+    -- off-ground spot), refresh discovery instead of travelling; travel on
+    -- only if a fresh observation says it cannot be reached from here.
+    local fresh=frame.discoveryAt and context.state.now-frame.discoveryAt<=10
+    local reachable=near and distance(p,to)<=4 and (near.canInteract or not fresh)
+    if distance(p,to)>3 and not reachable then
         tasks.push(context,"travel",{mapId=to.mapId or 0,x=to.x,y=to.y,z=to.z});return nil,nil
     end
-    if not frame.discoveryAt or context.state.now-frame.discoveryAt>=30 or frame.waiting then
+    if not frame.discoveryAt or context.state.now-frame.discoveryAt>=30 or frame.waiting
+       or (reachable and not fresh) then
         local _,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_actual_giver")
         if out then return nil,out end
         frame.discoveryAt=context.state.now
@@ -416,7 +689,14 @@ handlers.hand_in=function(context,frame)
         context.memory.completed[tostring(frame.data.questId)]=receipt
         tasks.pop(context,{status="reward_confirmed",taskKind=frame.kind,data=frame.data});return
     end
-    if frame.stage=="receipt" then return tasks.await(context,"waiting_for_reward_and_own_log_removal") end
+    if frame.stage=="receipt" then
+        -- Live 15 Dec: Maribel and Corwick waited 20 min on quest 18 after the
+        -- server re-offered the reward to a full backpack. Defer, and a later
+        -- hand-in is a new press once the body has room.
+        local refused=reward_refusal(context,frame)
+        if refused then return defer_child(context,frame,refused) end
+        return tasks.await(context,"waiting_for_reward_and_own_log_removal")
+    end
     if frame.stage=="claim" and frame.waiting then
         local _,out=tasks.call(context,frame,"buddy-quests.claim_reward",{},"claiming_exact_offered_reward")
         if out then return out end
@@ -484,7 +764,14 @@ handlers.hand_in=function(context,frame)
         end
         local choices=offer.choices or {}
         local override
-        if auto_mode(context) and #choices>1 and not context.state.goal.params.rewardSelection then
+        -- Auto mode, or a configured goal that admits buddy-trade.lookup_items
+        -- (params.lookupRewardItems), reads the offered items' templates when no
+        -- selection data was supplied; otherwise a multi-choice reward is
+        -- deferred forever with reward_choice_requires_selection.
+        local supplied=context.state.goal.params.rewardSelection
+            or type(rewardConfig)=="table" and type(rewardConfig.items)=="table"
+        local lookup=auto_mode(context) or context.state.goal.params.lookupRewardItems==true
+        if lookup and #choices>1 and not supplied then
             local known,missing=context.memory.itemTemplates or {},{}
             for _,choice in ipairs(choices) do
                 if not known[tostring(choice.itemId)] then missing[#missing+1]=number(choice.itemId) end
@@ -594,13 +881,63 @@ local function self_level(context)
     local w=(context.observations.world or {}).self or {}
     return w.levelKnown==true and number(w.level) or 0
 end
+-- Which of this body's quests are complete. Collecting the last quest item
+-- completes a quest without changing the log revision, and a giver read
+-- before that offered no hand-in: the read is stale once this key changes.
+local function complete_key(log)
+    local n,sum,squares=0,0,0
+    for _,row in pairs(log or {}) do
+        local id=number(row.questId)
+        if id>0 and row.complete==true and not row.failed then n=n+1;sum=sum+id;squares=squares+id*id end
+    end
+    return tostring(n)..":"..tostring(sum)..":"..tostring(squares)
+end
+-- A party member reads givers only while its leader is in sight nearby, as a
+-- person does on the way past; when the leader moves on, it follows instead
+-- of staying behind to re-read givers. Solo bodies and the leader are free.
+-- params.leaderNearYards tunes the distance (default 45, bounded 10..200).
+-- Quest-giver marks (buddy-quests.query_giver_statuses): like a player
+-- looking for a "!" or "?", read only givers whose latest mark offers a quest
+-- or a reward. A goal opts in with params.giverMarks=true (and must then allow
+-- the method); without it, or before any full list, every giver whose offers
+-- may have changed is read as before.
+local GIVER_MARKS_METHOD="buddy-quests.query_giver_statuses"
+local GIVER_WANTED={available=true,available_rep=true,reward=true,reward2=true,reward_rep=true}
+local GIVER_MARKS_REQUERY_SECONDS=30
+local function giver_marks_allowed(context)
+    return (context.state.goal.params or {}).giverMarks==true
+end
+local function giver_marks(q)
+    local summary=q.giverStatusesSummary
+    if type(summary)~="table" or number(summary.multipleResponses)<=0 then return nil end
+    return type(q.giverStatuses)=="table" and q.giverStatuses or {}
+end
+
+local function leader_near(context)
+    local yards=number(context.state.goal.params.leaderNearYards)
+    if yards<=0 then yards=45 end
+    yards=math.max(10,math.min(200,yards))
+    local group=((context.observations.party or {}).group) or {}
+    if group.inGroup~=true or equal(group.leaderGuid,context.state.body.selfGuid) then return true end
+    local p=position(context)
+    local world=context.observations.world or {}
+    -- A follower's follow owner is world.owner, not one of world.nearbyPlayers.
+    local rows={world.owner}
+    for _,player in ipairs(world.nearbyPlayers or {}) do rows[#rows+1]=player end
+    for _,player in ipairs(rows) do
+        if equal(player.guid,group.leaderGuid) and player.present==true and player.positionKnown==true and p then
+            return distance(p,player)<=yards
+        end
+    end
+    return false
+end
 handlers.browse=function(context,frame)
     local q,log=journal(context)
     if not q then return tasks.await(context,"own_quest_log_unknown") end
     local function done(result)
         context.memory.browsed=context.memory.browsed or {}
         context.memory.browsed[tostring(frame.guid or frame.data.guid)]={revision=q.questLogRevision,
-            level=self_level(context),at=context.state.now}
+            level=self_level(context),complete=complete_key(log),at=context.state.now}
         tasks.pop(context,{status=result,taskKind="browse",data=frame.data})
     end
     if frame.stage=="offer" and frame.waiting then
@@ -615,7 +952,8 @@ handlers.browse=function(context,frame)
             if not out then return end
             if (context.memory.stack[#context.memory.stack] or {}).kind~="browse" then
                 context.memory.browsed=context.memory.browsed or {}
-                context.memory.browsed[tostring(frame.data.guid)]={revision=q.questLogRevision,level=self_level(context),at=context.state.now}
+                context.memory.browsed[tostring(frame.data.guid)]={revision=q.questLogRevision,level=self_level(context),
+                    complete=complete_key(log),at=context.state.now}
             end
             return out
         end
@@ -782,7 +1120,8 @@ handlers.journal_sync=function(context,frame)
             return tasks.await(context,"nearby_givers_discovered")
         end
     end
-    if auto_mode(context) then
+    if vendor_step(context,leader_near(context)) then return end
+    if auto_mode(context) and leader_near(context) then
         local queue=context.memory.autoTodo or {}
         while #queue>0 do
             local entry=queue[1]
@@ -797,11 +1136,42 @@ handlers.journal_sync=function(context,frame)
         local best,bestDistance
         local p=position(context)
         local yards=near_limit(context)
+        if giver_marks_allowed(context) then
+            -- Ask again when the log or level changed, or when a giver in reach
+            -- is missing from the last list (it may have come into view since).
+            local asked=context.memory.giverMarks
+            local marks=giver_marks(q)
+            local unseen=false
+            for _,near in ipairs(q.nearby or {}) do
+                local npc=near.creature or {}
+                if marks and p and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
+                   and not marks[tostring(npc.guid)] then unseen=true end
+            end
+            local due=not asked or asked.pending or not equal(asked.revision,q.questLogRevision)
+                or number(asked.level)~=self_level(context)
+                or ((unseen or not marks) and number(context.state.now)-number(asked.at)>=GIVER_MARKS_REQUERY_SECONDS)
+            if due then
+                local requestId=asked and asked.pending or ("giver-marks-"..tostring(math.floor(number(context.state.now)*1000)))
+                context.memory.giverMarks={revision=(asked or {}).revision,level=(asked or {}).level,at=(asked or {}).at,pending=requestId}
+                local reply,out=tasks.call(context,frame,GIVER_MARKS_METHOD,
+                    {sessionId=context.state.body.sessionId,requestId=requestId},"querying_giver_marks")
+                if out then return out end
+                context.memory.giverMarks={revision=q.questLogRevision,level=self_level(context),at=context.state.now,
+                    failure=type(reply)=="table" and type(reply.receipt)=="table" and reply.receipt.failure or nil}
+                return tasks.await(context,"giver_marks_read")
+            end
+        end
+        local marks=giver_marks_allowed(context) and giver_marks(q)
         for _,near in ipairs(q.nearby or {}) do
             local npc=near.creature or {}
             local seen=(context.memory.browsed or {})[tostring(npc.guid)]
+            -- A giver's offers change with this body's quest log, level or completed
+            -- quests, not with time: re-reading on a timer kept members at givers
+            -- while the leader left.
             local stale=not seen or not equal(seen.revision,q.questLogRevision) or number(seen.level)~=self_level(context)
-                or number(context.state.now)-number(seen.at)>=600
+                or seen.complete~=complete_key(log)
+            local mark=marks and marks[tostring(npc.guid)]
+            if marks and not (mark and GIVER_WANTED[mark.statusName]) then stale=false end
             if p and stale and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
                and (not best or distance(p,npc)<bestDistance) then
                 best,bestDistance=npc,distance(p,npc)
@@ -955,6 +1325,11 @@ local function decide(state)
             end
             -- The completed-quest query is a pure server read; an uncertain
             -- outcome cannot have changed gameplay, so retire it and continue.
+            -- The quest-map query is likewise a pure server read.
+            local acts=context.observations.actions or {}
+            if frame.waiting.method=="buddy-quests.query_quest_poi" and equal(acts.sessionId,state.body.sessionId) then
+                return tasks.resolve(context,frame,"actions","sessionId",acts.sessionId,"quest_map_query_read_only_outcome_unknown")
+            end
             local c=context.observations.completed
             if frame.waiting.method==COMPLETED_QUERY and type(c)=="table" and equal(c.sessionId,state.body.sessionId) then
                 return tasks.resolve(context,frame,"completed","sessionId",c.sessionId,"completed_quest_query_read_only_outcome_unknown")
@@ -1043,5 +1418,89 @@ local function progress(state,out)
     else memory.health=nil end
     return out
 end
+-- Optional params.holdMovementWhileBusy: while this body's runner has a task
+-- on its stack (travel, objective, giver, hand-in) it holds a finite movement
+-- owner, so native follow formation does not drag it away mid-route. Healing,
+-- defense and explicit travel are unaffected (buddy-actions acquire_movement).
+-- The hold is acquired and renewed only on a tick with no other call in
+-- flight, released when the runner is idle, and expires natively if the
+-- runner stops. A refused or unknown hold call is retired by observation.
+local HOLD_OWNER,HOLD_LEASE_MS,HOLD_RENEW_MS="expedition_member_work",30000,15000
+local HOLD_KINDS={travel=true,pickup=true,browse=true,hand_in=true,followup=true}
+local function hold_movement(state,out)
+    local params=(state.goal or {}).params or {}
+    if params.holdMovementWhileBusy~=true then return out end
+    local memory=out.memory or state.memory or {}
+    out.memory=memory
+    local hold=memory.movementHold or {frame={}}
+    memory.movementHold=hold
+    if out.resolve or #(state.pending or {})>0 then return out end
+    local a=(state.observations or {}).actions or {}
+    if not equal(a.sessionId,state.body.sessionId) or not equal(a.selfGuid,state.body.selfGuid) then return out end
+    local owner=a.movementOwner or {}
+    local ours=owner.active==true and owner.owner==HOLD_OWNER and hold.token~=nil
+    -- Busy means one of this runner's own giver or travel tasks is on top. A
+    -- composed task that only waits (a member's objective in not_party_leader)
+    -- is not, so the member keeps following.
+    local stack=memory.stack or {}
+    local busy=#stack>1 and HOLD_KINDS[(stack[#stack] or {}).kind]==true and not out.done
+    if out.action then
+        -- A route plan is a pure read planned from the current pose. Without a
+        -- hold, drop this undispatched read and hold first; travel plans again.
+        local renew=not ours or number(owner.remainingMs)<HOLD_RENEW_MS
+        if not (busy and renew and out.action.method=="buddy-actions.plan_route_leg") then return out end
+        for _,frame in ipairs(memory.stack or {}) do
+            if frame.waiting and frame.waiting.id==out.action.id then frame.waiting=nil end
+        end
+    end
+    for _,frame in ipairs(memory.stack or {}) do if frame.waiting then return out end end
+    local context={state=state,memory=memory,observations=state.observations or {}}
+    if busy and (not ours or number(owner.remainingMs)<HOLD_RENEW_MS) then
+        hold.call="acquire"
+        local _,wait=tasks.call(context,hold.frame,"buddy-actions.acquire_movement",{sessionId=state.body.sessionId,
+            selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=ours and hold.token or nil,leaseMs=HOLD_LEASE_MS},"holding_movement_for_own_task")
+        return wait
+    end
+    if not busy and ours then
+        hold.call="release"
+        local _,wait=tasks.call(context,hold.frame,"buddy-actions.release_movement",{sessionId=state.body.sessionId,
+            selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=hold.token},"releasing_movement_hold")
+        return wait
+    end
+    return out
+end
+-- Consume our own hold call's reply or retire its refusal before anything else.
+local function hold_reply(state)
+    local memory=state.memory or {}
+    local hold=memory.movementHold
+    if not hold or not hold.frame or not hold.frame.waiting then return nil end
+    local f=hold.frame
+    local context={state=state,memory=memory,observations=state.observations or {}}
+    for _,row in ipairs(state.pending or {}) do
+        if row.id==f.waiting.id then
+            local a=context.observations.actions or {}
+            local owner=a.movementOwner or {}
+            if not equal(a.sessionId,state.body.sessionId) then return {memory=memory,phase="movement_hold_waiting_for_body",done=false} end
+            -- Whatever happened, the observed owner decides: ours only with a token we hold.
+            if not (owner.active==true and owner.owner==HOLD_OWNER) then hold.token=nil end
+            hold.call=nil
+            return tasks.resolve(context,f,"actions","sessionId",a.sessionId,"movement_hold_outcome_observed")
+        end
+    end
+    local last=state.last
+    if not last or last.id~=f.waiting.id then return nil end
+    local reply,wait=tasks.call(context,f,f.waiting.method,{})
+    if wait then return nil end
+    if hold.call=="acquire" and type(reply.token)=="string" and reply.token~="" then hold.token=reply.token
+    elseif hold.call=="release" then hold.token=nil end
+    hold.call=nil
+    return nil
+end
 policy.decide=function(state) return progress(state,decide(state)) end
+local undecorated=policy.decide
+policy.decide=function(state)
+    local resolved=hold_reply(state)
+    if resolved then return resolved end
+    return hold_movement(state,undecorated(state))
+end
 return policy

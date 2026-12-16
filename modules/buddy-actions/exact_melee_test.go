@@ -63,19 +63,27 @@ func TestExactMeleeStartsOnceAndStopsAcknowledgedOwnTargetAfterLoss(t *testing.T
 		t.Fatalf("start = %v, %v, packets %v", st, err, f.packets)
 	}
 	request.Stop = true
-	if _, err := s.Melee(ctx, request); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 1 {
-		t.Fatal("unacknowledged swing authorized a stop", err, f.packets)
+	// A STOP before the realm acknowledged any swing is written and withdraws
+	// the request: the realm answers a STOP only when it had a victim.
+	st, err = s.Melee(ctx, request)
+	if err != nil || len(f.packets) != 2 || f.packets[1].Opcode != opcode.CMSGAttackstop || st.AutoAttackRequested || st.AutoAttackUnconfirmed ||
+		st.LastMeleeOperation.Phase != "outcome_unconfirmed_no_retry" || st.MeleePresses[0].Phase != "waiting_server" {
+		t.Fatal("a STOP before acknowledgement was refused or waits for an answer that cannot come", err, st, f.packets)
 	}
+	// A late realm START still settles the START press's own receipt.
 	acknowledgeExactMeleeStart(t, s, enemyGUID)
+	if st := s.stateLocked(); !st.AutoAttacking || st.MeleePresses[0].Phase != "confirmed_attack_start" {
+		t.Fatal("late START lost its own receipt", st)
+	}
 	f.world.RequestedCreature = nil
 	request.TargetGuid++
-	if _, err := s.Melee(ctx, request); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 1 {
+	if _, err := s.Melee(ctx, request); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 2 {
 		t.Fatal("an unrelated GUID stopped the acknowledged attack", err, f.packets)
 	}
 	request.TargetGuid = enemyGUID
 	st, err = s.Melee(ctx, request)
 	op = st.GetLastMeleeOperation()
-	if err != nil || len(f.packets) != 2 || f.packets[1].Opcode != opcode.CMSGAttackstop || len(f.packets[1].Payload) != 0 ||
+	if err != nil || len(f.packets) != 3 || f.packets[2].Opcode != opcode.CMSGAttackstop || len(f.packets[2].Payload) != 0 ||
 		!st.GetAutoAttacking() || !st.GetAutoAttackUnconfirmed() || op.GetEnabled() || op.GetTargetGuid() != enemyGUID ||
 		!op.GetTransportWritten() || op.GetPhase() != "waiting_server" || len(f.lookups) != 1 {
 		t.Fatalf("exact stop = %v, %v, packets %v; lookups %v", st, err, f.packets, f.lookups)
@@ -126,8 +134,11 @@ func TestExactMeleeStopRequiresItsOwnVisitAndDoesNotRetry(t *testing.T) {
 		acknowledgeExactMeleeStart(t, s, enemyGUID)
 		encounterTestPacket(t, s, opcode.SMSGNewWorld, make([]byte, 20))
 		f.world.VisitRevision, request.VisitId, request.Stop = 2, 2, true
-		if _, err := s.Melee(exactMeleeContext(), request); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-			t.Fatal("old visit acknowledged a current stop", err, f.packets)
+		// The old visit's acknowledgement is gone; the STOP is written and does
+		// not wait for an answer the realm has no reason to send.
+		st, err := s.Melee(exactMeleeContext(), request)
+		if err != nil || len(f.packets) != 1 || st.AutoAttackUnconfirmed || st.LastMeleeOperation.Phase != "outcome_unconfirmed_no_retry" {
+			t.Fatal("a current STOP after transfer", err, st, f.packets)
 		}
 	})
 	for _, stop := range []bool{false, true} {
@@ -147,8 +158,16 @@ func TestExactMeleeStopRequiresItsOwnVisitAndDoesNotRetry(t *testing.T) {
 				t.Fatalf("ambiguous %s repeated or was confirmed: %v, %v, packets %v", name, st, err, f.packets)
 			}
 			advance(3 * time.Second)
-			if _, err := s.Melee(exactMeleeContext(), request); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 1 {
-				t.Fatalf("ambiguous %s replayed after receipt expiry: %v, %v", name, err, f.packets)
+			// Go never replays the uncertain press. A new Lua press is written
+			// once with its own identity; the first keeps its receipt.
+			f.failSend = false
+			again, err := s.Melee(exactMeleeContext(), request)
+			if err != nil || len(f.packets) != 2 || again.LastMeleeOperation.OperationRevision == op.OperationRevision {
+				t.Fatalf("a new %s press after an uncertain one: %v, %v", name, err, f.packets)
+			}
+			first := again.MeleePresses[len(again.MeleePresses)-2]
+			if first.OperationRevision != op.OperationRevision || first.TransportWritten || first.Phase != "outcome_unconfirmed_no_retry" {
+				t.Fatalf("the uncertain %s lost its own receipt: %v", name, first)
 			}
 		})
 	}

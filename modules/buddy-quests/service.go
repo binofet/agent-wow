@@ -47,6 +47,7 @@ type Service struct {
 	pushes                              questShareRuntime
 	completed                           completedRuntime
 	poi                                 poiRuntime
+	giverStatus                         giverStatusRuntime
 	explorationRequest                  *questsv1.ExploreRequest
 	explorations                        map[uint32]*explorationRecord
 	activeItemGiver                     *itemGiverBinding
@@ -73,10 +74,13 @@ func newService(session sessionAPI, sessionID string, selfGUID, ownerGUID uint64
 	return &Service{session: session, selfGUID: selfGUID, ownerGUID: ownerGUID, now: time.Now, state: &questsv1.StateResponse{SessionId: sessionID, SharedQuestsEnabled: sessionID != "" && selfGUID != 0 && selfGUID != ownerGUID && selfGUID>>48 == 0, CompletedQuests: &questsv1.CompletedQuestsSummary{}, QuestPoi: &questsv1.QuestPoiSummary{}}}
 }
 
+// NewIndependentService has no configured owner. A party member's quest share
+// is still received and offered to Lua, as for any party leader or member:
+// accepting it stays Lua's press (accept_shared), and the sharer must be an
+// online member of the current party.
 func NewIndependentService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
 	s := NewService(session, sessionID, selfGUID)
 	s.ownerGUID = 0
-	s.state.SharedQuestsEnabled = false
 	return s
 }
 
@@ -571,7 +575,7 @@ wait:
 }
 
 func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*emptypb.Empty, error) {
-	if packet != nil && (s.handleCompletedPacket(packet) || s.handlePOIPacket(packet) || s.handlePushResultPacket(packet) || s.handleSharedPacket(packet)) {
+	if packet != nil && (s.handleCompletedPacket(packet) || s.handlePOIPacket(packet) || s.handleGiverStatusPacket(packet) || s.handlePushResultPacket(packet) || s.handleSharedPacket(packet)) {
 		return &emptypb.Empty{}, nil
 	}
 	if packet != nil && (s.handleJournalPacket(packet) || s.handleTurnInPacket(packet)) {
@@ -653,6 +657,7 @@ func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*empty
 			s.wait = nil
 		}
 	} else if giver != nil {
+		s.recordSingleGiverStatusLocked(giver)
 		if giver.NpcGuid == s.queryNPC && s.now().Before(s.queryUntil) {
 			s.state.GiverStatus = giver
 		} else {

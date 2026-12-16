@@ -531,6 +531,44 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(m.Error,'stopped_or_deadline'):runner.tick()
             self.assertEqual(len(self.purchases()),1)
 
+    def reject_buy(self, status):
+        def hook(method, params):
+            if method == 'vendor.buy':
+                raise m.RPCRejected(method, self.rpc.url, 1, -32000, 'rpc error: code = ' + status,
+                    dict(module='vendor', method='buy', grpc_status=status, grpc_message='refused', grpc_details=[]))
+        self.rpc.hook = hook
+
+    def test_module_refusal_before_write_is_a_definite_result_and_the_runner_continues(self):
+        # Live 14 Dec: share_quest refused a malformed request_id with
+        # InvalidArgument and two questing runners stopped on it for good.
+        self.bridge.decide = lambda state: self.buy('buy-2' if (state.get('last') or {}).get('outcome') == 'rejected_before_write' else 'buy-1')
+        for status in ('InvalidArgument', 'FailedPrecondition'):
+            with self.subTest(status=status), m.Store(self.folder / status) as store:
+                self.rpc.calls = []
+                self.reject_buy(status)
+                runner = self.runner(store); self.enable_run(runner, store)
+                runner.tick()
+                saved = store.load()
+                self.assertEqual(saved['pending'], [])
+                self.assertEqual(saved['attempts'][0]['outcome'], 'rejected_before_write')
+                self.assertEqual(saved['last']['outcome'], 'rejected_before_write')
+                self.rpc.hook = lambda method, params: None
+                runner.tick()  # A new, distinct press is admitted; the refused one is not replayed.
+                self.assertEqual([p for p in self.purchases()], [('vendor.buy', {'quantity': 1})] * 2)
+                self.assertEqual(store.load()['attempts'][1]['outcome'], 'rpc_result')
+
+    def test_transport_or_foreign_rejection_stays_unknown(self):
+        self.bridge.decide = lambda _: self.buy()
+        for status in ('DeadlineExceeded', 'Unavailable', 'Internal'):
+            with self.subTest(status=status), m.Store(self.folder / status) as store:
+                self.reject_buy(status)
+                runner = self.runner(store); self.enable_run(runner, store)
+                runner.tick()
+                self.assertEqual(store.load()['attempts'][0]['outcome'], 'pending')
+                self.assertEqual(len(store.load()['pending']), 1)
+        error = m.RPCRejected('vendor.buy', self.rpc.url, 1, -32000, 'x', dict(module='other', method='buy', grpc_status='InvalidArgument'))
+        self.assertFalse(m.rejected_before_write(error, 'vendor.buy'))  # Another module's refusal proves nothing here.
+
     def test_stop_after_reservation_prevents_write_and_records_no_dispatch_not_success(self):
         self.bridge.decide=lambda _:self.buy()
         with m.Store(self.folder) as store:
@@ -885,6 +923,17 @@ class RuntimeTests(unittest.TestCase):
                     runner.request(dict(id='issued',method=method,params={}))
         rpc=m.RPC(self.rpc.url)
         raw=json.dumps(dict(jsonrpc='2.0',id=1,result=dict(payload='x'*1048576))).encode()
+        with patch.object(rpc.opener,'open',return_value=io.BytesIO(raw)):
+            with self.assertRaisesRegex(m.Error,'rpc_response_size_bound'):rpc.call('vendor.state',{})
+
+    def test_policy_source_reply_may_exceed_the_ordinary_bound(self):
+        # Live 15 Dec: Hollin's accepted policy source is 1.76 MB, so every
+        # session.policy_service read failed the 1 MiB reply bound.
+        rpc=m.RPC(self.rpc.url)
+        raw=json.dumps(dict(jsonrpc='2.0',id=1,result=dict(source='x'*(2*1048576)))).encode()
+        wide=rpc.with_response_bytes(m.POLICY_SOURCE_REPLY_BYTES)
+        with patch.object(wide.opener,'open',return_value=io.BytesIO(raw)):
+            self.assertEqual(len(wide.call('session.policy_source',{})['source']),2*1048576)
         with patch.object(rpc.opener,'open',return_value=io.BytesIO(raw)):
             with self.assertRaisesRegex(m.Error,'rpc_response_size_bound'):rpc.call('vendor.state',{})
 
