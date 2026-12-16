@@ -2850,11 +2850,16 @@ local function frontier_blocker(plan,obs,g)
     return npc and alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
         npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId) and true or false
 end
-local function advance_clear(obs,level,q)
+-- DMW 16 Dec 13:59: the party stood beside a ledge step, already inside a
+-- pack's radius across a wall and unaggroed; every route's first step was
+-- refused, so no advance could leave. A creature whose radius the start
+-- already lies in only refuses the points closer to it than the start.
+local function advance_clear(obs,level,q,start)
     for g,other in pairs(obs.targets or {}) do
         local p=alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
         local r=p and floor_radius(p,plan_aggro(other,level)+M.plan_tuning.advance_clear_yards,q.z)
-        if r and flat(p,q)<r then return false,g end
+        local already=r and start and flat(p,start)<r and flat(p,q)>=flat(p,start)-.5
+        if r and flat(p,q)<r and not already then return false,g end
     end
     return true
 end
@@ -2882,7 +2887,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
         if walked>cap then stop="advance_yards";break end
         -- The start is where the tank already stands.
         if i>1 then
-            local clear,g=advance_clear(obs,level,q)
+            local clear,g=advance_clear(obs,level,q,points[1])
             if not clear then stop="aggro_range";blocker=g;break end
         end
         -- Never across, or into, an observed patrol's path.
@@ -4675,7 +4680,7 @@ local function plan_advance_watch(plan,obs)
     end
     for i=at+1,#route do
         local q=route[i]
-        local clear,g=advance_clear(obs,level,q)
+        local clear,g=advance_clear(obs,level,q,route[1])
         local stop=not clear and "aggro_range" or nil
         if clear then
             -- A patrol this advance is walking past unseen (870) stays passed
