@@ -18,6 +18,14 @@ import (
 // DMW 2026-12-15 23:41, warlock guid 95: speed orders pending
 // "source=spline_active", ROOT and UNROOT never acknowledged).
 //
+// The realm can also end the spline itself with a STOP header. That header
+// starts a new spline revision, so no own pose matches the scope afterwards,
+// and the same orders stay refused ("source=own_source_scope_mismatch") until
+// reconnect (live DMW 2026-12-16 02:13:54, tank guid 91, 30 s after a
+// recovered fear). The STOP header carries the point the realm stopped the
+// body at; once control is with the client, the same single terminal STOP is
+// written there and the held orders are answered from it.
+//
 // A real client finishes a server spline once its advertised duration has
 // elapsed, with the body at the endpoint the realm computed, and answers the
 // orders it holds from there. This recovery does the same, once, and only
@@ -56,11 +64,14 @@ type selfSplineRecovery struct {
 	due                                   time.Duration
 	// The realm's endpoint when measured, otherwise the realm's own start
 	// point from the same header: the last position it proved for this body.
-	point           [3]float32
-	measured        bool
-	facing          float32
-	facingKnown     bool
-	controlLost     bool
+	point       [3]float32
+	measured    bool
+	facing      float32
+	facingKnown bool
+	controlLost bool
+	// The realm's own STOP header ended this spline at point. An own write
+	// since then gives the body a source in the new scope and supersedes it.
+	stopped         bool
 	recoverAt       <-chan time.Time
 	held            []heldRootOrder
 	builtHeld       int
@@ -176,6 +187,24 @@ func parseSelfSplineHeader(body []byte) (start, end [3]float32, facing float32, 
 	return
 }
 
+// parseSelfSplineStop reads the start point of a self STOP header (kind 1):
+// the position the realm stopped the body at.
+func parseSelfSplineStop(body []byte) (point [3]float32, ok bool) {
+	c := teleportCursor{body: body}
+	c.guid()
+	c.take(1)
+	for n := range point {
+		v := math.Float32frombits(c.u32())
+		if c.bad || math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) || math.Abs(float64(v)) >= 1e6 {
+			return point, false
+		}
+		point[n] = v
+	}
+	c.u32() // spline id
+	kind := c.take(1)
+	return point, !c.bad && len(kind) == 1 && kind[0] == 1 && c.complete()
+}
+
 // Called by the owner after the transport scope observed this packet.
 func (e *engine) observeSelfSpline(op uint16, body []byte, received time.Time) {
 	scope := e.transport.scope
@@ -183,12 +212,26 @@ func (e *engine) observeSelfSpline(op uint16, body []byte, received time.Time) {
 	if old != nil && !e.selfSplineCurrent(old) {
 		e.selfSpline = nil
 	}
+	if received.IsZero() {
+		received = time.Now()
+	}
+	if op == opcode.SMSGMonsterMove && scope != nil && scope.VisitBound && !scope.SplineActive &&
+		scope.SplineSourceOpcode == uint32(opcode.SMSGMonsterMove) && scope.SplineSourceRevision == scope.MotionRevision && scope.SplineIdKnown {
+		if point, ok := parseSelfSplineStop(body); ok {
+			r := &selfSplineRecovery{visit: scope.VisitRevision, splineRevision: scope.SplineRevision, sourceRevision: scope.SplineSourceRevision,
+				splineID: scope.SplineId, at: received, point: point, measured: true, controlLost: true, stopped: true}
+			if old != nil && old.visit == scope.VisitRevision {
+				// Orders held under the spline this header ended.
+				r.held = old.held
+			}
+			e.selfSpline = r
+			e.armSelfSplineRecovery()
+			return
+		}
+	}
 	if op != opcode.SMSGMonsterMove || scope == nil || !scope.SplineActive ||
 		scope.SplineSourceOpcode != uint32(opcode.SMSGMonsterMove) || scope.SplineSourceRevision != scope.MotionRevision {
 		return
-	}
-	if received.IsZero() {
-		received = time.Now()
 	}
 	start, end, facing, facingKnown, duration, durationKnown, endKnown, flags, ground := parseSelfSplineHeader(body)
 	if !ground {
@@ -222,6 +265,15 @@ func (e *engine) observeSelfSplineControl(disabled bool) {
 
 func (e *engine) selfSplineCurrent(r *selfSplineRecovery) bool {
 	s := e.transport.scope
+	if r != nil && r.stopped {
+		written := e.lastWrittenPose.packet.GetTransportScope()
+		ownSince := written != nil && written.VisitRevision == r.visit && written.SplineRevision == r.splineRevision &&
+			written.SplineSourceRevision == r.sourceRevision
+		return !r.written && !r.failed && s != nil && !e.transport.exhausted && s.VisitBound && !s.SplineActive && !ownSince &&
+			s.VisitRevision == r.visit && s.SplineRevision == r.splineRevision &&
+			s.SplineSourceRevision == r.sourceRevision && s.SplineSourceOpcode == uint32(opcode.SMSGMonsterMove) &&
+			s.SplineIdKnown && s.SplineId == r.splineID && e.logout == nil
+	}
 	return r != nil && !r.written && !r.failed && s != nil && !e.transport.exhausted && s.VisitBound && s.SplineActive &&
 		s.VisitRevision == r.visit && s.SplineRevision == r.splineRevision && s.SplineSourceRevision == r.sourceRevision &&
 		s.SplineSourceOpcode == uint32(opcode.SMSGMonsterMove) && s.SplineIdKnown && s.SplineId == r.splineID && e.logout == nil
@@ -325,8 +377,13 @@ func (e *engine) recoverStalledSelfSpline() error {
 		}
 		return err
 	}
-	e.s.logger.Info("stalled self spline finished at its advertised endpoint", "measured_endpoint", r.measured,
-		"age_ms", time.Since(r.at).Milliseconds(), "held_root_orders", len(r.held))
+	if r.stopped {
+		e.s.logger.Info("realm-stopped self spline finished at its stop point",
+			"age_ms", time.Since(r.at).Milliseconds(), "held_root_orders", len(r.held))
+	} else {
+		e.s.logger.Info("stalled self spline finished at its advertised endpoint", "measured_endpoint", r.measured,
+			"age_ms", time.Since(r.at).Milliseconds(), "held_root_orders", len(r.held))
+	}
 	e.selfSpline = nil
 	// Older speed orders first (when the body is unrooted), then the held
 	// ROOT/UNROOT orders, each from the frame just written and with its
@@ -350,8 +407,16 @@ func (e *engine) recoverStalledSelfSpline() error {
 }
 
 func (e *engine) reserveSelfSplineRecovery(r *selfSplineRecovery, requested *modv1.TransportScope) error {
-	if e.selfSpline != r || e.selfSplineRecoveryRefusal(r) != "" || len(r.held) != r.builtHeld ||
-		!sameTransferSource(requested, e.transport.scope) {
+	source := sameTransferSource(requested, e.transport.scope)
+	if r.stopped {
+		// The STOP header ended the spline: the request must name the same
+		// header with no own motion since.
+		cur := e.transport.scope
+		source = sameTransferVisit(requested, cur) && !requested.SplineActive && requested.SplineIdKnown &&
+			requested.SplineId == r.splineID && requested.SplineRevision == r.splineRevision &&
+			requested.SplineSourceRevision == r.sourceRevision && requested.MotionRevision <= cur.MotionRevision
+	}
+	if e.selfSpline != r || e.selfSplineRecoveryRefusal(r) != "" || len(r.held) != r.builtHeld || !source {
 		return modcb.PacketNotDispatchedError("stalled self spline recovery source changed")
 	}
 	// Entered from here on: even an uncertain transport result is never retried.
@@ -414,6 +479,7 @@ func rootOrderCounter(body []byte) uint32 {
 type selfSplineReport struct {
 	packet   *modv1.WorldPacket
 	measured bool
+	stopped  bool
 }
 
 // publishedOwnMovementReport is the own movement report modules may read.
@@ -427,6 +493,9 @@ func (e *engine) publishedOwnMovementReport() *modv1.WorldPacket {
 // writtenFrameSource names a written own frame for movement health.
 func (e *engine) writtenFrameSource(p *modv1.WorldPacket) string {
 	if r := e.selfSplineReport; r != nil && p != nil && r.packet == p {
+		if r.stopped {
+			return "self_spline_recovery_stop_point"
+		}
 		if r.measured {
 			return "self_spline_recovery_endpoint"
 		}
