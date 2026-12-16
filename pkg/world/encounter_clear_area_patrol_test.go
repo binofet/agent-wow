@@ -268,4 +268,3 @@ func TestClearAreaTreatsAWandererAsStanding(t *testing.T) {
 		t.Fatalf("want the ordinary advance past a wanderer 35 yd off the route: %+v", plan)
 	}
 }
-
