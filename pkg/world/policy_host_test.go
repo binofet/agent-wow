@@ -206,7 +206,9 @@ return {
 			return behavior.ActionNotDispatched, nil
 		}}, nil
 	})
-	if receipt != nil || status.Code(err) != codes.FailedPrecondition {
+	// The fence is factual: Lua is told its proposal was not sent.
+	if receipt == nil || receipt.Outcome != behavior.ActionNotDispatched || receipt.Payload["admissionPhase"] != "reservation" ||
+		receipt.Payload["transport_written"] != false || status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("logout did not fence the proposed cast: %+v %v", receipt, err)
 	}
 	writes := trace.Snapshot()

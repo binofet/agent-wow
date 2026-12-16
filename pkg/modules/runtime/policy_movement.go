@@ -26,25 +26,28 @@ import (
 )
 
 type policyMovement struct {
-	self           uint64
-	stop           bool
-	body           bool
-	jump           bool
-	landing        bool
-	backpedal      bool
-	followsOwner   bool
-	airborne       bool
-	idleBound      bool
-	unknown        bool
-	sequence       uint64
-	durationMs     uint32
-	surface        *policySurfaceInput
-	phase          string
-	detail         string
-	approachBound  bool
-	approachReady  bool
-	approachMoving bool
-	reconciliation bool
+	self         uint64
+	stop         bool
+	body         bool
+	jump         bool
+	landing      bool
+	backpedal    bool
+	followsOwner bool
+	airborne     bool
+	idleBound    bool
+	unknown      bool
+	sequence     uint64
+	durationMs   uint32
+	surface      *policySurfaceInput
+	phase        string
+	detail       string
+	// From the bound approach reply only.
+	clearanceBlock    string
+	clearanceBlocking []uint64
+	approachBound     bool
+	approachReady     bool
+	approachMoving    bool
+	reconciliation    bool
 }
 
 func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispatch, error) {
@@ -241,13 +244,16 @@ func (op *policySpell) observeApproachResult(req proto.Message, state *actionsv1
 	v := state.TargetMovement
 	if v == nil || !proto.Equal(v, &actionsv1.TargetMovementState{TargetGuid: r.TargetGuid, VisitId: r.VisitId,
 		RangeYards: r.RangeYards, RequireLos: r.RequireLos, Behind: r.Behind, MinRangeYards: r.MinRangeYards,
-		ClearanceYards: r.ClearanceYards, ClearanceTargetGuids: r.ClearanceTargetGuids, Phase: v.Phase, Ready: v.Ready}) {
+		ClearanceYards: r.ClearanceYards, ClearanceTargetGuids: r.ClearanceTargetGuids, Phase: v.Phase, Ready: v.Ready,
+		ClearanceBlock: v.ClearanceBlock, ClearanceBlockingGuids: v.ClearanceBlockingGuids}) {
 		return
 	}
 	op.movement.approachBound = true
 	op.movement.approachReady = v.Ready
 	op.movement.approachMoving = state.Moving
 	op.movement.phase = v.Phase
+	op.movement.clearanceBlock = v.ClearanceBlock
+	op.movement.clearanceBlocking = append([]uint64(nil), v.ClearanceBlockingGuids...)
 	op.movement.reconciliation = state.MotionUnconfirmed
 	if !v.Ready && strings.HasPrefix(v.Phase, "follow_navigation_") {
 		// The same reply's navmesh diagnostic says why, for example a
@@ -408,6 +414,15 @@ func (op *policySpell) movementPayload(phase string, written bool) map[string]an
 		"transport_written": written, "effect_observed": false, "detail": op.movement.detail}
 	if op.movement.approachBound {
 		payload["native_movement_phase"] = op.movement.phase
+		if op.movement.clearanceBlock != "" {
+			// Which creature clearances refused the route: facts for Lua.
+			guids := make([]any, len(op.movement.clearanceBlocking))
+			for i, guid := range op.movement.clearanceBlocking {
+				guids[i] = strconv.FormatUint(guid, 10)
+			}
+			payload["clearance_block"] = op.movement.clearanceBlock
+			payload["clearance_blocking_guids"] = guids
+		}
 		if op.movement.reconciliation {
 			payload["motion_unconfirmed"] = true
 		}

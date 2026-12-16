@@ -15,14 +15,21 @@ type routeTargetKey struct{}
 type bodyRouteClearanceKey struct{}
 
 func (s *Service) routeClearances(ctx context.Context, w *worldv1.SnapshotResponse) []buddynav.GroundClearance {
+	regions, _ := s.routeClearanceSet(ctx, w)
+	return regions
+}
+
+// routeClearanceSet also returns each region's creature GUID, in order.
+func (s *Service) routeClearanceSet(ctx context.Context, w *worldv1.SnapshotResponse) ([]buddynav.GroundClearance, []uint64) {
 	input := &s.movementPoints
 	if len(input.creatures) == 0 || input.session != s.sessionID || input.self != s.selfGUID || input.visit != s.encounterVisit.revision ||
 		input.mapID != s.encounterVisit.mapID || !s.matchesCurrentEncounterVisitLocked(w) {
-		return nil
+		return nil, nil
 	}
 	request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
 	target := request.GetTargetGuid()
 	regions := make([]buddynav.GroundClearance, 0, len(input.creatures))
+	guids := make([]uint64, 0, len(input.creatures))
 	rows := append([]*worldv1.CreatureState{w.OwnerTarget, w.SelectedCreatureOutsideNearby, w.RequestedCreature}, w.NearbyCreatures...)
 	seen := make(map[uint64]bool)
 	for _, c := range rows {
@@ -49,9 +56,10 @@ func (s *Service) routeClearances(ctx context.Context, w *worldv1.SnapshotRespon
 		if located {
 			seen[c.Guid] = true
 			regions = append(regions, buddynav.GroundClearance{Center: surfacePoint(pos), Radius: radius})
+			guids = append(guids, c.Guid)
 		}
 	}
-	return regions
+	return regions, guids
 }
 
 func routeAroundCreatures(ctx context.Context, dir string, mapID uint32, path []position, regions []buddynav.GroundClearance, replan bool) ([]position, error) {

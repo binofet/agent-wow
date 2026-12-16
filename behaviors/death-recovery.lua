@@ -26,12 +26,35 @@ local function observed_rescuer(obs,self)
     local group=(obs.party or {}).group or {}
     if group.known==true and group.inGroup==true then
         for _,member in ipairs(group.members or {}) do
-            if member.online==true and eligible(member.guid) then return member.guid end
+            if member.online==true and eligible(member.guid) then return member.guid,true end
         end
     end
     if type(M.tuning.trusted_offer_casters)=='table' then
         for guid,trusted in pairs(M.tuning.trusted_offer_casters) do
-            if trusted==true and eligible(guid) then return guid end
+            if trusted==true and eligible(guid) then return guid,false end
+        end
+    end
+end
+-- Joel's rule: a rescuer seen alive during this death stays the rescuer while
+-- it is offline or unobserved (a client restart, a stale or missing record).
+-- Only an observed fact ends it: the rescuer observed dead, observed on
+-- another map, or observed to have left the party it was seen in. A missing
+-- observation never releases.
+local function remembered_rescuer_gone(obs,self,seen)
+    local ally=(obs.players or {})[seen.guid]
+    if ally and ally.guid==seen.guid and ally.present==true then
+        if ally.aliveKnown==true and ally.alive~=true then return 'rescuer_observed_dead' end
+        if ally.mapKnown==true and self.mapKnown==true and type(ally.mapId)=='number' and
+           type(self.mapId)=='number' and ally.mapId~=self.mapId then return 'rescuer_observed_out_of_instance' end
+    end
+    if seen.party==true then
+        local group=(obs.party or {}).group or {}
+        if group.known==true then
+            if group.inGroup~=true then return 'rescuer_observed_out_of_party' end
+            for _,member in ipairs(group.members or {}) do
+                if member.guid==seen.guid then return end
+            end
+            return 'rescuer_observed_out_of_party'
         end
     end
 end
@@ -190,7 +213,14 @@ function M.decide(frame,obs,sequence)
         if r.releaseAttempted==true or state.release_spirit then return {phase='waiting_for_actual_ghost'} end
         if self.health~=0 then return {phase='waiting_for_zero_health'} end
         if M.tuning.release_delay_ms>0 and (not now or not state.observedAt or now-state.observedAt<M.tuning.release_delay_ms) then return {phase='release_delay'} end
-        local rescuer=observed_rescuer(obs,self)
+        local rescuer,party=observed_rescuer(obs,self)
+        local unobserved,rescuerGone
+        if rescuer then
+            state.rescuer={guid=rescuer,party=party==true}
+        elseif type(state.rescuer)=='table' and valid_id(state.rescuer.guid) then
+            rescuerGone=remembered_rescuer_gone(obs,self,state.rescuer)
+            if rescuerGone then state.rescuer=nil else rescuer=state.rescuer.guid;unobserved=true end
+        end
         local instructed=release_instructed(obs)
         local group=(obs.party or {}).group or {}
         local own=classes.for_player(self)
@@ -206,10 +236,10 @@ function M.decide(frame,obs,sequence)
             local remaining=limit>0 and now and state.deathAt and limit-(now-state.deathAt) or nil
             if limit<=0 or not remaining or remaining>0 then
                 return {phase='waiting_for_resurrection_offer',rescuerGuid=rescuer,remainingMs=remaining,
-                    releaseRequiresInstructionFrom='healer_or_leader'}
+                    rescuerUnobserved=unobserved,releaseRequiresInstructionFrom='healer_or_leader'}
             end
         end
-        return {phase='release_spirit',action=action('release_spirit')}
+        return {phase='release_spirit',action=action('release_spirit'),rescuerGone=rescuerGone}
     end
     state.ghostAt=state.ghostAt or now
     if r.ghostMovementSupported==true and r.motionPending==true and r.active~=true and (obs.navigation or {}).motionUnconfirmed~=true then return stop('graveyard_stationary_baseline_stop') end
