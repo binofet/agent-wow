@@ -5,7 +5,7 @@
 #
 # Environment (all optional):
 #   RENDERS   output dir (default: <repo>/.artifact-jobs/dmw-nav-deepdive/renders)
-#   NAV_DATA  client navigation assets (maps, mmaps, vmaps; read only)
+#   NAV_DATA  client navigation assets (maps, mmaps, vmaps; read only); required
 #   MAP_ID    map id (default 429)
 #   CORPUS    recorded refusal corpus (default: $RENDERS/data/dmw_refusals.json; "none" to skip)
 #   TITLE     image title (default: name)
@@ -25,7 +25,7 @@
 #   DANGER_ENTRIES  comma list of creature entries for DANGER (default: every
 #             creature with at least 3 observed patrol samples)
 #   EXPORTER  dmw-nav-render-export binary (default $RENDERS/bin/dmw-nav-render-export)
-#   BLENDER   blender binary (default ~/dev/meme_machine_exploration/toolkit/blender/blender)
+#   BLENDER   blender binary (default: blender on PATH)
 #
 # Everything runs at nice 19 with 8 threads, CPU Cycles (no GPU use).
 set -euo pipefail
@@ -36,12 +36,13 @@ fi
 name=$1 x=$2 y=$3 z=$4 radius=$5
 shift 5
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-RENDERS=${RENDERS:-/home/jmax/dev/warcraft_buddy/.artifact-jobs/dmw-nav-deepdive/renders}
-NAV_DATA=${NAV_DATA:-/home/jmax/dev/agent-wow/data/runtime/quasar-c918-20261122/assets/navigation}
+top=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || { echo "render_area.sh: run inside the repository or set RENDERS" >&2; exit 2; }
+RENDERS=${RENDERS:-$top/.artifact-jobs/dmw-nav-deepdive/renders}
+NAV_DATA=${NAV_DATA:?set NAV_DATA to the client navigation assets (maps, mmaps, vmaps)}
 MAP_ID=${MAP_ID:-429}
 CORPUS=${CORPUS:-$RENDERS/data/dmw_refusals.json}
 EXPORTER=${EXPORTER:-$RENDERS/bin/dmw-nav-render-export}
-BLENDER=${BLENDER:-$HOME/dev/meme_machine_exploration/toolkit/blender/blender}
+BLENDER=${BLENDER:-blender}
 data=$RENDERS/data
 mkdir -p "$data"
 
