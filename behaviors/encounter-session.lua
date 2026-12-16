@@ -25,6 +25,7 @@ local transient_tasks = encounter_tasks
 local patrol_policy = encounter_patrol
 local flightpoint = encounter_flightpoint
 local goal_intent=encounter_goal_intent
+local players_policy=encounter_players
 local intent = encounter_intent or {}
 if encounter_priors and encounter_priors.set_role then encounter_priors.set_role(intent.role) end
 local state = {bindings={}, defeated={}, controls={}, engaged={}}
@@ -77,6 +78,9 @@ local function goal_child_kind(command)
     if transient_tasks and transient_tasks.supports and transient_tasks.supports(command.task) then return "task" end
 end
 local function on_event(event)
+    -- Enemy players join the targets before any module reads the observation,
+    -- so every module sees one picture (Tyrande, 16 Dec).
+    if players_policy and event.kind=="encounter_observation" then event.value=players_policy.admit(event.value) end
     local value=event.kind=="command" and event.value
     if type(value)=="table" and value.task=="engage" and value.expectedCommandSequence~=nil and
        (value.cancel==true or value.enabled==false) then
