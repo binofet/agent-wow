@@ -13,8 +13,10 @@ local M={tuning={canceled_walk_still_ms=3000,lease_ms=30000,renew_below_ms=28000
 local function host_ledger_empty(frame)
     if type(frame)~="table" then return false end
     if frame.pending_active~=nil then return tostring(frame.pending_active)=="0" end
-    return type(frame.pending)=="table" and next(frame.pending)==nil and
-        tostring(frame.pending_total)=="0" and frame.pending_truncated~=true
+    -- A host from before pending_total trimmed nothing: its empty pending is
+    -- complete (the same rule as spell-invocation.lua host_idle).
+    return type(frame.pending)=="table" and next(frame.pending)==nil and frame.pending_truncated~=true and
+        (frame.pending_total==nil or tostring(frame.pending_total)=="0")
 end
 -- Whether a live pending row shows this operation entered at the host. A
 -- retained UNKNOWN row is an earlier operation's history, not this one.

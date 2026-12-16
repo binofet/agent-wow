@@ -43,6 +43,11 @@ func TestGoToEndsAWriteTheHostNeverEntered(t *testing.T) {
         until v.status.phase~="waiting_for_travel_to" or now>20000
         return {ok=abandoned()=="write_never_entered_with_nothing_pending" and task.blockedBy=="travel_to"}
     end
+    if input.case=="old host" then
+        -- A host from before pending_total sends only pending; empty is complete.
+        repeat v=framed({pending={}}) until v.status.phase~="waiting_for_travel_to" or now>20000
+        return {ok=abandoned()=="write_never_entered_with_nothing_pending" and task.blockedBy=="travel_to"}
+    end
     if input.case=="active trimmed" then
         for _=1,40 do v=framed({pending={},pending_total="3",pending_active="1",pending_truncated=true}) end
         return {ok=v.status.phase=="waiting_for_travel_to" and abandoned()==nil}
@@ -94,7 +99,7 @@ func TestGoToEndsAWriteTheHostNeverEntered(t *testing.T) {
         task.error=="operation_never_entered" and last.abandoned=="write_never_entered_with_nothing_pending" and
         last.operation.capability=="travel_to", phase=v.status.phase}
 `
-	for _, scenario := range []string{"never entered", "host busy", "late receipt", "trimmed frame", "slow write", "seen then unmatched", "unknown history", "active trimmed", "other token"} {
+	for _, scenario := range []string{"never entered", "host busy", "late receipt", "trimmed frame", "slow write", "seen then unmatched", "unknown history", "active trimmed", "other token", "old host"} {
 		t.Run(scenario, func(t *testing.T) {
 			decision, err := entryTaskSession(t, body).Decide(context.Background(), map[string]any{"case": scenario})
 			if err != nil || decision.Output["ok"] != true {
