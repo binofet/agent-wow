@@ -3421,15 +3421,18 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     -- cut. Every boss_wait_progress_yards the creature it waits on (the
     -- passing patrol, else its own target) closes on the pull point
     -- (plan.near, else the anchor) restarts
-    -- the step's clock (931's progress rule); boss_wait_cap_ms past the
-    -- idle bound ends it anyway, so a looping patrol cannot hold it. The
-    -- clock restarts whenever the plan is not idle.
+    -- the step's clock (931's progress rule); boss_wait_cap_ms after the
+    -- step's own idle wait began ends it anyway, so a looping patrol cannot
+    -- hold it. DMW 16 Dec 13:09-13:12: measured from the plan's idle time,
+    -- the cap cut every step on its first tick once the plan had been idle
+    -- for minutes. The clocks restart whenever the plan is not idle.
     local sb=plan.sub
     local idleNow=sb and sb.stage=="boss_wait" and not sb.meet and not in_combat and not party_down_or_fighting(obs) and
         number(now) and number(plan.idleSince)
-    if sb and not idleNow then sb.waitSince=nil;sb.waitBest=nil end
+    if sb and not idleNow then sb.waitSince=nil;sb.waitBest=nil;sb.waitFirst=nil end
     if idleNow and now-plan.idleSince>=(T.boss_wait_idle_ms or 45000) then
         sb.waitSince=sb.waitSince or now
+        sb.waitFirst=sb.waitFirst or now
         -- The creature it waits on: the passing patrol, else its own target
         -- (a patrol target walking in toward the anchor).
         local pg=sb.phase=="waiting_for_patrol_to_pass" and sb.patrolDue or sb.bossGuid
@@ -3442,7 +3445,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 sb.waitBest=dd
             end
         end
-        local capped=now-plan.idleSince>=(T.boss_wait_idle_ms or 45000)+(T.boss_wait_cap_ms or 30000)
+        local capped=now-sb.waitFirst>=(T.boss_wait_cap_ms or 30000)
         if capped or now-sb.waitSince>=(T.boss_wait_min_ms or 10000) then
             state.bossIdleCut=type(state.bossIdleCut)=="table" and state.bossIdleCut or {}
             if sb.bossGuid then state.bossIdleCut[sb.bossGuid]=now end
@@ -3976,8 +3979,23 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- drew no fight ends at once, so the clear takes another target.
             if cur.walkEnded and not cur.fought then
                 local p,bp=position(self,obs.mapId),row and position(row,obs.mapId)
+                -- DMW 16 Dec 13:22: the walk's goal, stopYards short of the
+                -- target on the straight line at its height, lay off the
+                -- ground mesh at a ledge ("sample is outside ground polygon").
+                -- The target stands on walkable ground: one more walk goes to
+                -- the target itself (arrivalDistance 3) before giving up.
+                if p and bp and not cur.walkRetargeted and flat(p,bp)>(number(plan.stopYards) and plan.stopYards or 5)+T.home_yards+3 then
+                    cur.walkRetargeted=true;cur.walkEnded=nil
+                    plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="boss_walk"
+                    M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=bp.x,y=bp.y,z=bp.z,arrivalDistance=3}})
+                    if state.next and state.next.id==plan.child then
+                        plan_note(plan,{event="boss_walk_retarget",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5)})
+                        return wait("walking_to_boss")
+                    end
+                    plan.child=nil
+                end
                 if p and bp and flat(p,bp)>(number(plan.stopYards) and plan.stopYards or 5)+T.home_yards+3 then
-                    plan_note(plan,{event="boss_walk_fell_short",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5)})
+                    plan_note(plan,{event="boss_walk_fell_short",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5),retargeted=cur.walkRetargeted or nil})
                     return finish_with("boss_unreachable","abort")
                 end
             end

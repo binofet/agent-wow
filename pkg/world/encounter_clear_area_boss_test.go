@@ -612,6 +612,17 @@ func TestClearAreaBodyPullEndsWhenItsWalkFallsShort(t *testing.T) {
 	}
 	// The walk ends with the tank still at the anchor, 45 yd short; no fight.
 	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w2"}) // -w1: the hold signal took serial 1
+	// DMW 16 Dec 13:22: its goal may lie off the ground mesh; one more walk
+	// goes to the target's own position.
+	retarget := false
+	for i := 0; i < 4 && !retarget; i++ {
+		plan = planOf(t, decideSettling(t, p, o).Output)
+		retarget = strings.Contains(fmt.Sprint(plan["boss"]), "event:boss_walk_retarget")
+	}
+	if !retarget || planHistoryHas(plan, "boss_step_ended", "boss_unreachable") {
+		t.Fatalf("want one more walk, to the target itself, before giving up: %+v", plan)
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w3"})
 	ended := false
 	for i := 0; i < 6 && !ended; i++ {
 		plan = planOf(t, decideSettling(t, p, o).Output)
