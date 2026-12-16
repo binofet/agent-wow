@@ -231,7 +231,9 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 		}
 	}
 	s.mu.Lock()
-	maxSamples := 24
+	// The planner samples every 50 ms of a press up to 2500 ms (f50cfe8a);
+	// a fixed 24 refused every step longer than 1150 ms as invalid.
+	maxSamples := buddynav.BodyInputSampleLimit
 	if r.Landing != "" {
 		maxSamples = buddynav.BodyLandingSampleLimit(speed)
 	}
