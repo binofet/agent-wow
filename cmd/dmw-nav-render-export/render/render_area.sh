@@ -19,6 +19,7 @@
 #   MAX_ROUTES  planned routes per area (default 40; 0 for none)
 #   NO_EMBEDDED_CREATURES=1  ignore creatures/patrolSamples embedded in point
 #             entries (use a creatures file, e.g. from patrol_track.py, instead)
+#   NAV_CEILING  hide navmesh polygons more than this many yd above z
 #   NO_FLOOR_CELLS=1  hide the physical-floor ledge/gap markers
 #   DANGER    draw patrol danger spheres of this radius on the navmesh (0 = off)
 #   DANGER_ENTRIES  comma list of creature entries for DANGER (default: every
@@ -29,7 +30,7 @@
 # Everything runs at nice 19 with 8 threads, CPU Cycles (no GPU use).
 set -euo pipefail
 if [ $# -lt 5 ]; then
-	sed -n '2,31p' "$0"
+	sed -n '2,32p' "$0"
 	exit 2
 fi
 name=$1 x=$2 y=$3 z=$4 radius=$5
@@ -61,6 +62,6 @@ OMP_NUM_THREADS=8 nice -n 19 "$BLENDER" -b --factory-startup -t 8 \
 	--samples "${SAMPLES:-48}" --azimuth "${AZIMUTH:-135}" --elevation "${ELEVATION:-50}" \
 	--ceiling "${CEILING:-10}" --views "${VIEWS:-oblique,top,detail}" \
 	--focus="${FOCUS:-}" --detail "${DETAIL:-10}" \
-	--danger-radius "${DANGER:-0}" ${NO_FLOOR_CELLS:+--no-floor-cells} --danger-entries "${DANGER_ENTRIES:-}" 2>&1 |
+	--danger-radius "${DANGER:-0}" ${NO_FLOOR_CELLS:+--no-floor-cells} ${NAV_CEILING:+--nav-ceiling "$NAV_CEILING"} --danger-entries "${DANGER_ENTRIES:-}" 2>&1 |
 	grep -E "^(wrote|Error|Traceback|  File|[A-Za-z]*Error)" || true
 ls -l "$RENDERS/$name"-*.png

@@ -33,6 +33,7 @@ ap.add_argument("--height", type=int, default=1000)
 ap.add_argument("--views", default="oblique,top,detail")
 ap.add_argument("--focus", default="", help="x,y,z WoW focus of the detail view (default: first overlay self point, else centre)")
 ap.add_argument("--detail", type=float, default=10.0, help="detail view half-width in yards")
+ap.add_argument("--nav-ceiling", type=float, default=None, help="hide navmesh polygons whose lowest point is more than this many yd above the centre z")
 ap.add_argument("--no-floor-cells", action="store_true", help="hide the physical-floor ledge/gap markers")
 ap.add_argument("--danger-radius", type=float, default=0.0, help="patrol danger sphere radius drawn on the navmesh (0 = off)")
 ap.add_argument("--danger-entries", default="", help="comma list of creature entries for danger spheres (default all patrols)")
@@ -295,6 +296,9 @@ def text3d(name, body, loc, size, mat, cam=None, align="CENTER"):
 # ---------------------------------------------------------------- navmesh
 verts, faces = [], []
 outline, boundary = [], []
+if args.nav_ceiling is not None:
+    EX["polygons"] = [p for p in EX["polygons"] if p["minZ"] - CZ <= args.nav_ceiling]
+    EX["floorGrid"] = [g for g in EX.get("floorGrid") or [] if g["mesh"] - CZ <= args.nav_ceiling]
 for poly in EX["polygons"]:
     for tri in poly["triangles"]:
         base = len(verts)
