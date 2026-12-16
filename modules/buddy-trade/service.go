@@ -40,6 +40,8 @@ type Service struct {
 	token                       string // protected by opMu, never returned through status
 	pendingBegin, pendingCancel bool
 	cancelWritten               bool
+	// cancelWrittenAt bounds the wait for the realm to answer an own cancel.
+	cancelWrittenAt             time.Time
 	tradeWindows                uint64
 	windowScope                 *modv1.TransportScope // retained for the original ordinary trade
 	opening                     bool
@@ -568,6 +570,7 @@ func (s *Service) cancelTrade(ctx context.Context, queued bool) error {
 		indicated := s.state.LastServerStatus == 3 && (s.state.Reason == cancelWritePending || s.state.Reason == "server_closed_or_rejected_trade")
 		if !s.pendingCancel && (s.state.Phase == "CANCEL_SENT" || s.state.Phase == "CLOSED" && indicated) {
 			s.cancelWritten = true
+			s.cancelWrittenAt = s.now()
 			if indicated {
 				s.state.Phase, s.state.Reason = "CLOSED", cancelIndicatedAndWritten
 				s.state.Revision++
@@ -628,6 +631,19 @@ func (s *Service) Tick(ctx context.Context) {
 		s.giftTick(call, g)
 		return
 	}
+	s.mu.Lock()
+	if phase == "CANCEL_SENT" && s.cancelWritten && !s.pendingCancel && !s.cancelUnconfirmedLocked() && !s.cancelWrittenAt.IsZero() &&
+		!s.now().Before(s.cancelWrittenAt.Add(giftCancelSettleWait)) {
+		// No realm answer to a written cancel: the trade is over for this
+		// client (the realm already closed it, or the partner left).
+		s.state.Phase, s.state.Reason = "CLOSED", "cancel_unanswered"
+		s.state.PartnerAccepted = false
+		s.state.Revision++
+		s.mu.Unlock()
+		s.release(call)
+		return
+	}
+	s.mu.Unlock()
 	if unresolved {
 		s.release(call)
 		return
@@ -873,6 +889,12 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			}
 			fallthrough
 		default:
+			if (s.state.Phase == "IDLE" || s.state.Phase == "COMPLETE") && !s.pendingCancel && !s.pendingBegin {
+				// No window is known here: a late close (such as the realm's
+				// answer to a gift cancel already settled) closes nothing and
+				// must not leave a CLOSED that holds the next gift.
+				break
+			}
 			// Several server rejection paths only tell the normal client to
 			// close its window; they leave TradeData allocated until the client
 			// cancels. Send that cleanup once so another trade can start.
