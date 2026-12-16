@@ -111,7 +111,14 @@ func (m *Manager) StartPolicyWithOptions(ctx context.Context, source string, opt
 	m.policyObserver = host.observe
 	m.policy = host
 	record, act := m.policyRecord, m.policyAct
+	// A policy attaching on a policy-less body ends the external recording; the
+	// normal policy recording takes over from here.
+	external := m.policyExternal
+	m.policyExternal = nil
 	m.mu.Unlock()
+	if external != nil {
+		external.close("policy_attached")
+	}
 	host.startRecording(record)
 	host.startActing(act)
 	context.AfterFunc(m.ctx, host.close)
