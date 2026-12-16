@@ -406,4 +406,48 @@ func TestClearAreaPullsAPatrolThatNeverPassesFirst(t *testing.T) {
 			t.Fatalf("want the patrol itself pulled first: %+v", h)
 		}
 	}
+	// DMW 16 Dec 00:26-00:29: the patrol walked out of sight, its pull ended
+	// boss_not_observed, and the blocked pull waited on it again, looping.
+	// While unseen it no longer holds that pull.
+	delete(o.Targets, fallbackGUID(clearPatrolNPC))
+	firsts := func() int {
+		n := 0
+		for _, raw := range plan["history"].([]any) {
+			if raw.(map[string]any)["event"] == "pull_patrol_first" {
+				n++
+			}
+		}
+		return n
+	}
+	before := firsts()
+	for i := 0; i < 40; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "ground_layers":
+				settleSurvey(t, p, d, anchorFloor)
+				continue
+			case "line_of_sight":
+				settleSight(t, p, d, func(int) bool { return true })
+				continue
+			}
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil {
+			if pl, _ := task["plan"].(map[string]any); pl != nil {
+				plan = pl
+			}
+		}
+		if planHistoryHas(plan, "pull_first_unseen_passed", "") {
+			step, _ := plan["boss"].(map[string]any)
+			if step != nil && step["phase"] == "walking_to_boss" {
+				break
+			}
+		}
+	}
+	if !planHistoryHas(plan, "pull_first_unseen_passed", "") {
+		t.Fatalf("want the unseen patrol marked passed: %+v", plan["history"])
+	}
+	if firsts() != before {
+		t.Fatalf("want no second patrol-first loop while it is unseen: %+v", plan["history"])
+	}
 }
