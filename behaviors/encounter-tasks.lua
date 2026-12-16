@@ -1,6 +1,6 @@
 -- Temporary script tasks. The host transports structured intent and finite
 -- movement ownership; this module owns the task's conditions and lifecycle.
-local M = {tuning={rooted_owner_aura_types={[26]=true},lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
+local M = {tuning={rooted_owner_aura_types={[7]=true,[12]=true,[26]=true},hold_escape_ms=7000,hold_escape_health=35,lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
 local return_step_settled
 local state = {retired={}}
 local plan_owns_child,owner_end_chain
@@ -551,7 +551,7 @@ end
 -- addon message; each follower turns it into its own ordinary wait_for_pull
 -- (or a cancel) through the same command path. A signal never replaces a task
 -- the owner gave directly, and an old message is never acted on.
-M.signal_tuning={max_age_ms=10000,response_yards=30}
+M.signal_tuning={max_age_ms=10000,response_yards=30,hold_ms=90000}
 local function signal_task(t)
     local i=t and t.id
     return type(i)=="string" and #i>4 and byte_at(i,1)==115 and byte_at(i,2)==105 and byte_at(i,3)==103 and byte_at(i,4)==58 -- "sig:"
@@ -614,7 +614,12 @@ local function party_signal(o)
         if busy then state.signalIgnored={id=sid,reason="owner_task_active"};return end
         local yards=tonumber(f[4] or "") or M.signal_tuning.response_yards
         if yards<=0 or yards>40 then yards=M.signal_tuning.response_yards end
-        return {task="wait_for_pull",id=sid,ownerGuid=leader,responseYards=yards}
+        -- Grommash, review of 931: a leader who relogs, crashes or drops
+        -- mid-pull may never send the done/abort. A signal hold (not an
+        -- owner's own wait_for_pull) ends by hold_ms: a pull and its walk home.
+        local d=tonumber(state.clockMs)
+        return {task="wait_for_pull",id=sid,ownerGuid=leader,responseYards=yards,
+            deadlineMonotonicMs=d and d+(M.signal_tuning.hold_ms or 90000) or nil}
     elseif f[1]=="cc" and #f>=4 and guid(f[3]) and key_task_id(f[4]) and #f[4]<=24 then
         -- The leader orders a crowd control before a boss pull. Whoever's
         -- class has that technique takes it as an ordinary explicit control
@@ -1511,6 +1516,31 @@ local function owner_rooted_in_combat(obs,task,targets)
         if npc.engaged==true and alive(npc) then return target end
     end
 end
+-- Grommash, review of 931: a root is not the only way a tank ends up fighting
+-- out of the party's reach (fear, stun, a knockback, walks home that failed).
+-- The owner observed in combat beyond responseYards of the hold anchor for
+-- hold_escape_ms, or at once below hold_escape_health percent, ends the hold:
+-- the party resumes ordinary following and healing at the owner.
+local function owner_out_of_reach(obs,task,targets,now)
+    local owner=task.ownerGuid or (obs.navigation or {}).ownerGuid
+    local q=guid(owner) and (obs.players or {})[owner]
+    local op=alive(q) and task.anchor and position(q,obs.mapId)
+    local fighting=q and q.combatKnown==true and q.inCombat==true
+    if not fighting then
+        for _,npc in pairs(targets or {}) do if npc.engaged==true and alive(npc) then fighting=true;break end end
+    end
+    if not (op and fighting) or near(task.anchor,op,task.responseYards or M.tuning.response_yards) then task.outOfReachSince=nil;return end
+    local hp=q.healthKnown==true and number(q.health) and number(q.maxHealth) and q.maxHealth>0 and q.health*100/q.maxHealth
+    if hp and hp<(M.tuning.hold_escape_health or 35) then return "owner_low_out_of_reach" end
+    if not number(now) then return end
+    -- An owner still closing on the anchor (a pull being walked home) is
+    -- not stuck: the clock restarts whenever he is 2 yd nearer than before.
+    local d=math.sqrt((task.anchor.x-op.x)^2+(task.anchor.y-op.y)^2)
+    if not task.outOfReachSince or not number(task.outOfReachBest) or d<=task.outOfReachBest-2 then
+        task.outOfReachSince,task.outOfReachBest=now,d
+    end
+    if now-task.outOfReachSince>=(M.tuning.hold_escape_ms or 7000) then return "owner_out_of_reach" end
+end
 local function pulled_to_anchor(obs,task,targets)
     for target,npc in pairs(targets or {}) do
         -- Raw task observations carry the attack on each target, not the
@@ -2032,6 +2062,16 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if task.deadline and now>=task.deadline then finish(task,"deadline") end
     if task.ownerGuid and players[task.ownerGuid] and players[task.ownerGuid].aliveKnown==true and
        players[task.ownerGuid].alive==false then finish(task,"owner_dead") end
+    -- Grommash, review of 931: a signal hold also ends when its leader is
+    -- observed offline or out of the group.
+    if signal_task(task) and task.ownerGuid then
+        local group=(obs.party or {}).group or {}
+        if group.known==true and group.inGroup==true then
+            local member
+            for _,m in ipairs(group.members or {}) do if m.guid==task.ownerGuid then member=m end end
+            if not member then finish(task,"owner_left_group") elseif member.online~=true then finish(task,"owner_offline") end
+        end
+    end
     if task.uncertain then
         task.uncertainUntil=task.uncertainUntil or now+M.tuning.lease_ms
         if now<task.uncertainUntil or owner.active==true or (here or ritual) and
@@ -2082,7 +2122,8 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         local current=position(self,obs.mapId)
         if current and not near(task.anchor,current,M.tuning.anchor_yards) then finish(task,"anchor_abandoned")
         elseif pulled_to_anchor(obs,task,targets) then finish(task,"pull_arrived")
-        elseif task.kind=="wait_for_pull" and owner_rooted_in_combat(obs,task,targets) then finish(task,"owner_rooted_join") end
+        elseif task.kind=="wait_for_pull" and owner_rooted_in_combat(obs,task,targets) then finish(task,"owner_rooted_join")
+        elseif task.kind=="wait_for_pull" and owner_out_of_reach(obs,task,targets,now) then finish(task,"owner_out_of_reach_join") end
     end
     if task.kind=="pull_back" and not task.finishing then
         local view=pull_step(task,obs,frame,sequence,can_act)
@@ -3744,6 +3785,16 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 cur.controlGuid=add;cur.announced=true
                 plan_note(plan,{event="control_ordered",targetGuid=add,technique=plan.control.technique})
                 next_signal(plan,"boss_control","send_party_message",{body="cc|"..plan.id.."|"..add.."|"..plan.control.technique})
+            elseif plan.returnHome and guid(group.groupGuid) then
+                -- DMW 16 Dec 11:33: a body pull sent no hold, so the healer
+                -- followed the tank out into the packs and stood 40 yd off,
+                -- out of reach, as the tank died coming home. The pull-back
+                -- rule: the party holds at the anchor (the same pull signal
+                -- as a shot pull), the tank brings the pull back to it.
+                cur.announced=true
+                plan_note(plan,{event="party_hold_announced",targetGuid=boss})
+                next_signal(plan,"boss_engage","send_party_message",
+                    {body="pull|"..plan.id.."|"..boss.."|"..math.floor(T.response_yards or 30)},{announce=true,pullId=plan.id})
             else plan.stage="boss_engage" end
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
@@ -3808,10 +3859,15 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- A body pull (no firing point could see the target) brings its
             -- pull home: once engaged, the tank runs back to the anchor so the
             -- enemies follow into the party's chosen ground (around the corner).
-            if plan.returnHome and not cur.returnIssued and (in_combat or row and row.engaged==true) and plan.anchor then
+            -- Khadgar, 16 Dec (pull-back rule): every body pull comes back,
+            -- into the healer's reach at the anchor. A walk home that ended
+            -- short (blocked, cancelled, knocked back) is sent again, up to
+            -- boss_return_tries walks per pull.
+            if plan.returnHome and (cur.returns or 0)<(T.boss_return_tries or 3) and (in_combat or row and row.engaged==true) and plan.anchor then
                 local p=position(self,obs.mapId)
                 if p and not near(p,plan.anchor,T.home_yards) then
-                    cur.returnIssued=true
+                    cur.returnIssued=true;cur.returns=(cur.returns or 0)+1
+                    if cur.returns>1 then plan_note(plan,{event="boss_return_again",n=cur.returns,yards=math.floor(flat(p,plan.anchor)+.5)}) end
                     plan.serial=plan.serial+1;plan.child=plan.id.."-r"..plan.serial;plan.childKind="boss_return"
                     M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,
                         x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})

@@ -13,6 +13,22 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// decideSettling decides once more after settling each party message the
+// decision sends (a body pull first announces the party hold).
+func decideSettling(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse) behavior.Decision {
+	t.Helper()
+	d := p.decide(observeSparseEncounter(t, p, o))
+	for i := 0; i < 3; i++ {
+		a, _ := d.Output["action"].(map[string]any)
+		if a == nil || a["capability"] != "send_party_message" {
+			break
+		}
+		settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		d = p.decide(observeSparseEncounter(t, p, o))
+	}
+	return d
+}
+
 func planHistoryHas(plan map[string]any, event, reason string) bool {
 	history, _ := plan["history"].([]any)
 	for _, raw := range history {
@@ -42,7 +58,7 @@ func TestClearAreaBodyPullsATargetNoFiringPointCanSee(t *testing.T) {
 	// Nothing in the lane sees it: a wider search first, also blocked here.
 	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
 	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
-	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	out := decideSettling(t, p, o).Output
 	plan := planOf(t, out)
 	if !planHistoryHas(plan, "sight_search_widened", "") {
 		t.Fatalf("want the wider sight search before the body pull: %+v", plan["history"])
@@ -63,10 +79,10 @@ func TestClearAreaBodyPullsATargetNoFiringPointCanSee(t *testing.T) {
 	}
 	// The walk is the step's own child; it ends, the boss is observed dead,
 	// the step pops and the clear resumes (and finds the area clear).
-	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w1"})
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w2"}) // -w1: the hold signal took serial 1
 	boss.Alive = proto.Bool(false)
 	for i := 0; i < 8 && plan["result"] == nil; i++ {
-		plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+		plan = planOf(t, decideSettling(t, p, o).Output)
 	}
 	if plan["result"] != "no_observed_target_in_area" || !planHistoryHas(plan, "boss_step_ended", "boss_dead") {
 		t.Fatalf("want the clear resumed after the boss step: %+v", plan)
@@ -186,14 +202,14 @@ func TestClearAreaBodyPullBringsThePullHome(t *testing.T) {
 	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
 	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
 	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
-	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	plan := planOf(t, decideSettling(t, p, o).Output)
 	step, _ := plan["boss"].(map[string]any)
 	id, _ := step["id"].(string)
 	if step == nil || step["phase"] != "walking_to_boss" {
 		t.Fatalf("want the body pull walking out: %+v", plan)
 	}
 	// The tank reached it and it is engaged, 40 yd from the anchor at (10,10).
-	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w1"})
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w2"}) // -w1: the hold signal took serial 1
 	for _, pl := range o.Players {
 		if pl.Guid == fallbackSelf {
 			pl.X, pl.Y = 50, 10
@@ -216,6 +232,49 @@ func TestClearAreaBodyPullBringsThePullHome(t *testing.T) {
 	d, _ := task["destination"].(map[string]any)
 	if task == nil || d["x"] != float64(10) || d["y"] != float64(10) || !planHistoryHas(step, "boss_return_home", "") {
 		t.Fatalf("want the tank sent back to the anchor with the pull: task=%+v step=%+v", task, step)
+	}
+}
+
+// Khadgar, 16 Dec (pull-back rule): every body pull comes back into the
+// healer's reach. A walk home that ends short (here cancelled, the tank still
+// 40 yd out and fighting) is sent again, up to boss_return_tries walks.
+func TestClearAreaBodyPullSendsTheWalkHomeAgain(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	step, _ := planOf(t, decideSettling(t, p, o).Output)["boss"].(map[string]any)
+	id, _ := step["id"].(string)
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w2"})
+	o.Players[fallbackGUID(fallbackSelf)].X = 50
+	boss.Engaged = true
+	boss.AttackObservation = &actionsv1.EncounterAttackObservation{TargetKnown: true, TargetGuid: fallbackSelf, VictimKnown: true, VictimGuid: fallbackSelf}
+	me := o.Players[fallbackGUID(fallbackSelf)]
+	me.CombatKnown, me.InCombat = true, true
+	walks := map[string]bool{}
+	var plan map[string]any
+	for i := 0; i < 16 && len(walks) < 2; i++ {
+		out := p.decide(observeSparseEncounter(t, p, o)).Output
+		plan = planOf(t, out)
+		if task := taskStatus(t, out); task != nil && task["kind"] == "go_to" {
+			tid, _ := task["id"].(string)
+			if !walks[tid] {
+				walks[tid] = true
+				// The walk home ends where it stands: still 40 yd out.
+				waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": tid})
+			}
+		}
+	}
+	step, _ = plan["boss"].(map[string]any)
+	if len(walks) < 2 || !planHistoryHas(step, "boss_return_again", "") {
+		t.Fatalf("want the walk home sent again: walks=%v step=%+v", walks, step)
 	}
 }
 
@@ -293,7 +352,12 @@ func TestClearAreaBodyPullEndsWhenItsTargetStaysUnseen(t *testing.T) {
 		t.Fatalf("want the body pull step: %+v", plan["history"])
 	}
 	o.Targets[fallbackGUID(fallbackNPC)].Present = false
-	for i := 0; i < 20 && !planHistoryHas(plan, "boss_step_ended", "boss_not_observed"); i++ {
+	// The step may already have announced the party hold (then the target
+	// is gone at the engage) or still wait for it (then it is unobserved).
+	ended := func() bool {
+		return planHistoryHas(plan, "boss_step_ended", "boss_not_observed") || planHistoryHas(plan, "boss_step_ended", "boss_gone")
+	}
+	for i := 0; i < 20 && !ended(); i++ {
 		time.Sleep(2 * time.Millisecond)
 		d := p.decide(observeSparseEncounter(t, p, o))
 		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
@@ -304,7 +368,7 @@ func TestClearAreaBodyPullEndsWhenItsTargetStaysUnseen(t *testing.T) {
 			plan = pl
 		}
 	}
-	if !planHistoryHas(plan, "boss_step_ended", "boss_not_observed") {
+	if !ended() {
 		t.Fatalf("want the unseen body pull ended: %+v", plan["history"])
 	}
 }
@@ -383,7 +447,7 @@ func TestClearAreaPullsAPatrolThatNeverPassesFirst(t *testing.T) {
 	boss.X, boss.Y = 55, 10
 	var plan map[string]any
 	for i := 0; i < 30 && !planHistoryHas(plan, "pull_patrol_first", ""); i++ {
-		d := p.decide(observeSparseEncounter(t, p, o))
+		d := decideSettling(t, p, o)
 		if a, _ := d.Output["action"].(map[string]any); a != nil {
 			switch a["capability"] {
 			case "ground_layers":
@@ -540,17 +604,17 @@ func TestClearAreaBodyPullEndsWhenItsWalkFallsShort(t *testing.T) {
 	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
 	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
 	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
-	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	plan := planOf(t, decideSettling(t, p, o).Output)
 	step, _ := plan["boss"].(map[string]any)
 	id, _ := step["id"].(string)
 	if step == nil || step["phase"] != "walking_to_boss" {
 		t.Fatalf("want the body pull walking out: %+v", plan)
 	}
 	// The walk ends with the tank still at the anchor, 45 yd short; no fight.
-	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w1"})
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w2"}) // -w1: the hold signal took serial 1
 	ended := false
 	for i := 0; i < 6 && !ended; i++ {
-		plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+		plan = planOf(t, decideSettling(t, p, o).Output)
 		ended = planHistoryHas(plan, "boss_step_ended", "boss_unreachable")
 		if s, _ := plan["boss"].(map[string]any); s != nil && s["phase"] == "waiting_for_boss_engagement" && i > 3 {
 			break
@@ -566,7 +630,7 @@ func TestClearAreaBossScriptAttemptsSpanPlans(t *testing.T) {
 	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "clear"})
 	p.decide(observeSparseEncounter(t, p, o))
 	step := func() map[string]any {
-		d := p.decide(observeSparseEncounter(t, p, o))
+		d := decideSettling(t, p, o)
 		if a, _ := d.Output["action"].(map[string]any); a != nil {
 			switch a["capability"] {
 			case "ground_layers":
@@ -661,7 +725,7 @@ func TestClearAreaBodyPullRefusesAWalkPastAnotherPack(t *testing.T) {
 	var all string
 	var last string
 	for i := 0; i < 12; i++ {
-		last = fmt.Sprint(planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output))
+		last = fmt.Sprint(planOf(t, decideSettling(t, p, o).Output))
 		all += last
 	}
 	t.Logf("starts %d blocked %d skipped %v", strings.Count(last, "event:boss_step_started"), strings.Count(last, "reason:boss_way_blocked"), strings.Contains(last, "target_skipped"))
