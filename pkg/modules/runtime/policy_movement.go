@@ -213,6 +213,7 @@ func (m *Manager) invokePolicyMovement(ctx context.Context, inst *instance, md m
 		if op.movement.unknown {
 			payload["transport_outcome_unknown"] = true
 		}
+		m.retainUnsettledMovement(op)
 		return behavior.ActionUnknown, payload
 	}
 	if outcome == behavior.ActionTransportAccepted || outcome == behavior.ActionUnknown {

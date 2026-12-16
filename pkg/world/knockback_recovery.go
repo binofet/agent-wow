@@ -143,6 +143,7 @@ func (e *engine) observeKnockbackRecoveryFacts(op uint16, body []byte) {
 		guid, n := movementinfo.CanonicalMover(body)
 		if guid == self && guid != 0 && n != 0 && len(body) == n+1 && body[n] <= 1 {
 			e.selfControlDisabled = body[n] == 0
+			e.observeSelfSplineControl(e.selfControlDisabled)
 		}
 	case opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot:
 		guid, n := movementinfo.CanonicalMover(body)

@@ -1,7 +1,7 @@
 -- Public party-mana policy. The existing worker supplies observations and
 -- invokes the selected installed primitive; it does not choose water or peers.
 local M={stock_minimum=5,peer_reorder_threshold=12,poll_ms=4000,trade_yards=10,
-    water_family=5504,conjure_stale_ms=30000,recipient_priority={},loot_yards=12,cleanup_cooldown_ms=30000,cleanup_recheck_ms=5000}
+    water_family=5504,conjure_stale_ms=30000,metadata_wait_ms=60000,recipient_priority={},loot_yards=12,cleanup_cooldown_ms=30000,cleanup_recheck_ms=5000}
 local function n(v) return tonumber(v) or 0 end
 local function id(v)
     if type(v)=='string' then return v end
@@ -139,19 +139,49 @@ local function capacity(rows,entry,meta,want)
     end
     return room
 end
+-- The second result is the highest learned rank whose created item's template
+-- the host has not answered yet, with its spell and entry. The item lookup answers a few entries a
+-- second, so a freshly started client knows its low ranks first; conjuring
+-- then would make a lower water than the mage knows (DMW 15 Dec: rank 4 at
+-- full mana right after a restart, and that water was then given and drunk).
 local function ranks(v,metadata)
-    local toolkit=v.spell_toolkit or {};local out={}
+    local toolkit=v.spell_toolkit or {};local out={};local unresolved={rank=0}
     if toolkit.sessionId~=v.actions.sessionId or id(toolkit.selfGuid)~=id(v.actions.selfGuid)
-        or toolkit.spellbookKnown~=true then return out end
+        or toolkit.spellbookKnown~=true then return out,unresolved end
     for _,spell in ipairs(toolkit.spells or {}) do
         local entry=n(spell.createdItemEntry);local meta=metadata[id(entry)]
+        if n(spell.familyId)==M.water_family and entry>0 and not (meta and (meta.available==true
+            or meta.pending~=true and meta.reason=='server_item_unavailable')) then
+            if n(spell.rank)>unresolved.rank then unresolved={rank=n(spell.rank),spellId=n(spell.spellId),entry=entry} end
+        end
         if n(spell.familyId)==M.water_family and entry>0 and meta and meta.available==true then
             local candidate={rank=n(spell.rank),spellId=n(spell.spellId),requiredLevel=n(meta.requiredLevel),meta=meta,spell=spell}
             local old=out[entry]
             if not old or candidate.rank>old.rank or candidate.rank==old.rank and candidate.spellId>old.spellId then out[entry]=candidate end
         end
     end
-    return out
+    return out,unresolved
+end
+-- The best water a player can use: the highest compatible rank.
+local function best_entry(usable)
+    local entry,best
+    for key,rank in pairs(usable) do
+        if not best or rank.rank>best.rank or rank.rank==best.rank and rank.spellId>best.spellId then entry,best=key,rank end
+    end
+    return entry,best
+end
+-- Stock that counts toward supply is the player's best water. Lower conjured
+-- ranks still in the bags are not subtracted from the host's drink count
+-- unless every bag slot is observed; they are drunk after the best water, but
+-- they never stop the mage from replacing them with it.
+local function best_count(v,guid,all,entry)
+    local total=count(v,guid);if total==nil or not entry then return total end
+    local lower=0
+    for _,slot in ipairs(slots(v) or {}) do
+        local e=n(slot.entry)
+        if e~=entry and all[e] and slot.metadataKnown==true then lower=lower+n(slot.stackCount) end
+    end
+    return math.max(0,total-lower)
 end
 local function affordable(rank,player)
     local spell=rank.spell;local base=n(player.maxPower)
@@ -616,22 +646,43 @@ function M.plan(frame,disposal,gear)
     if not group_id or not body(world.self,guid) then return result(m,'waiting_for_live_mage_and_party') end
     if (world.owner or {}).present and not body(world.owner,b.ownerGuid) then return result(m,'waiting_for_party_combat_to_end') end
     local stock=count(mage,guid);if stock==nil then return result(m,'waiting_for_mage_water_count') end
+    local all,unresolved=ranks(mage,frame.metadata or {})
+    local own_entry,own_best=best_entry(compatible(all,world.self or {}))
+    local _,known_top=best_entry(all)
+    if unresolved.rank>(known_top and known_top.rank or 0) then
+        -- Never make or give a lower water while the top rank is unknown
+        -- (Joel, 15 Dec). Casters keep drinking what they carry, best first.
+        -- Past the wait the phase names the missing template: the host has
+        -- not answered it, which is a host fault to report, not a reason to
+        -- make worse water. Each poll checks again.
+        m.metadataWaitSinceMs=m.metadataWaitSinceMs or now
+        m.missingTemplate={rank=unresolved.rank,spellId=unresolved.spellId,entry=unresolved.entry}
+        local out=result(m,now-n(m.metadataWaitSinceMs)<M.metadata_wait_ms and 'waiting_for_water_rank_metadata'
+            or 'water_rank_metadata_unavailable')
+        out.missingRank=unresolved.rank;out.missingSpellId=unresolved.spellId;out.missingEntry=unresolved.entry
+        return out
+    else
+        m.metadataWaitSinceMs=nil;m.missingTemplate=nil
+    end
+    stock=best_count(mage,guid,all,own_entry)
     local peers={}
     for _,binding in ipairs(b.recipients or {}) do
         local v=views[id(binding.port)];local recipient=id(binding.guid)
         if v and free(v,recipient) and group(v,recipient,b.ownerGuid)==group_id and body(v.world.self,recipient)
             and near(position(mage),nearby(mage,recipient)) and near(position(v),nearby(v,guid)) then
-            local amount=count(v,recipient);local player=v.world.self
+            local player=v.world.self;local entry=best_entry(compatible(all,player))
+            local amount=best_count(v,recipient,all,entry)
             local wanted=m.request and m.request.remaining[recipient]
             if amount~=nil and (wanted or not m.request and amount<M.peer_reorder_threshold) and player.levelKnown and player.powerKnown
                 and n(player.powerType)==0 and n(player.maxPower)>0 then
-                peers[#peers+1]={view=v,port=id(binding.port),guid=recipient,count=amount,priority=n(M.recipient_priority[recipient])}
+                peers[#peers+1]={view=v,port=id(binding.port),guid=recipient,count=amount,entry=entry,
+                    priority=n(M.recipient_priority[recipient])}
             end
         end
     end
     if #peers==0 and m.request then return result(m,'awaiting_requested_water_recipient') end
     if #peers==0 and stock>=M.stock_minimum then return result(m,'water_stock_sufficient') end
-    local all=ranks(mage,frame.metadata or {});local usable={};local needs_space=false
+    local usable={};local needs_space=false
     local chosen={}
     for _=1,#peers do
         local peer,index
@@ -640,7 +691,11 @@ function M.plan(frame,disposal,gear)
                 (row.count<peer.count or row.count==peer.count and row.port<peer.port)) then peer,index=row,i end
         end
         chosen[index]=true
-        local available=compatible(all,peer.view.world.self);local receiving=slots(peer.view)
+        -- Give and conjure only the peer's best water (Joel, 15 Dec: never
+        -- hand over lower water). A lower stack the mage still carries stays
+        -- with her; she drinks her best water first.
+        local available={};if peer.entry then available[peer.entry]=all[peer.entry] end
+        local receiving=slots(peer.view)
         local spare=peer.count==0 and stock or stock-M.stock_minimum
         local excluded={}
         for _,unresolved in ipairs(m.unresolvedGifts or {}) do
@@ -663,7 +718,7 @@ function M.plan(frame,disposal,gear)
         if empty and next(available) then usable=available;break end
         if next(available) and not needs_space then needs_space=peer.port end
     end
-    if not next(usable) and stock<M.stock_minimum then usable=compatible(all,world.self or {}) end
+    if not next(usable) and stock<M.stock_minimum and own_entry then usable={[own_entry]=own_best} end
     if not next(usable) then
         if needs_space then return cleanup(frame,m,needs_space,disposal,gear) end
         local out=result(m,needs_space and 'recipient_needs_bag_space' or 'no_compatible_conjure_water_rank')
@@ -674,6 +729,8 @@ function M.plan(frame,disposal,gear)
         if op.phase=='transport_unconfirmed_no_retry' or op.phase=='outcome_unconfirmed_no_retry' then return result(m,'conjure_outcome_unconfirmed') end
         if op.phase=='waiting_server' or op.phase=='waiting_created_item' then return result(m,'conjure_pending') end
     end
+    -- Only the best rank: wait for its mana, and make room for it with the
+    -- existing cleanup, rather than conjure a lower water.
     local best;local own_slots=slots(mage);local room=false
     for entry,rank in pairs(usable) do
         if capacity(own_slots,entry,rank.meta,1)>0 then
