@@ -142,6 +142,9 @@ func (m *Manager) invokeModule(ctx context.Context, callerName string, req *modv
 	if req.GetModule() == actionsModule && req.GetMethod() == modcb.OwnedKeyGuardMethod {
 		return m.invokeOwnedKeyGuard(ctx, callerName, req)
 	}
+	if req.GetModule() == "session" && req.GetMethod() == modcb.MovementHealthMethod {
+		return m.readMovementHealth(ctx, callerName, req)
+	}
 	if req.GetModule() == "session" && req.GetMethod() == modcb.KnockbackReportMethod {
 		return m.readKnockback(ctx, callerName, req)
 	}
