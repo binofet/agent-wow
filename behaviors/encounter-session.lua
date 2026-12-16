@@ -34,6 +34,7 @@ local observation
 local healing_input
 local policy_observation
 local task_view
+local M_proximity_danger -- defined with the proximity guard below
 local ranged_config,ranged_status
 local prior_intent
 local prior_requested_spell
@@ -1152,6 +1153,7 @@ local function decide_policy(frame,out)
     if consumables and (policy_observation or observation) then
         local wait_owner=task_view and task_view.stationary and task_view.status.phase=="waiting_here" and
             task_view.task.observationSequence==frame.input.observationSequence and "task:"..task_view.task.id
+        if consumables.set_unsafe then consumables.set_unsafe(M_proximity_danger(policy_observation or observation)~=nil) end
         local resting=consumables.decide(frame,policy_observation or observation,out.action==nil and #frame.pending==0,wait_owner)
         out.consumable=resting
         if resting.hold then out.followFormation=nil;out.portalCatchup=nil end
@@ -1363,6 +1365,201 @@ local function patrol_response(frame,current,out)
     end
 end
 
+
+-- Proximity (Joel 15 Dec: "proximity as a core function of their survival ...
+-- drinking, fighting"). Every body without a task of its own asks each tick:
+-- can an unengaged enemy, or a patrol's path, reach me here? It steps out
+-- before it casts, drinks or fights there, never follows its owner into that
+-- reach, keeps a melee attacker's knockback lane clear of other enemies,
+-- converges on a rooted owner when an enemy is on someone else, and holds
+-- its attack while the owner's pull is still on its way in.
+local proximity={enabled=true,margin=4,retry_ms=1500,ring={4,7,10,14,18,24},directions=16,
+    knockback_yards=15,melee_yards=6,converge_yards=5,settle_ms=2000,arrived_yards=8,rooted_aura_types={[26]=true}}
+local function prox_finite(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
+local function prox_pose(unit) return movement and movement.current_pose and movement.current_pose(unit) end
+local function prox_alive(npc)
+    return type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==true and npc.positionKnown==true
+end
+local function prox_unengaged(g,npc)
+    return prox_alive(npc) and npc.factionTemplateHostileToSelf==true and npc.engaged~=true and not (state.engaged or {})[g]
+end
+local function prox_aggro(npc,level)
+    local T=transient_tasks and transient_tasks.plan_tuning or {}
+    local base=prox_finite(T.aggro_base) and T.aggro_base or 20
+    local l=npc.levelKnown==true and prox_finite(npc.level) and npc.level or level
+    return math.min(45,math.max(5,base+(l-level)))+proximity.margin
+end
+-- The unengaged enemy or patrol path whose reach covers q, and which kind.
+local function prox_reach(obs,q,level)
+    for g,npc in pairs(obs.targets or {}) do
+        if prox_unengaged(g,npc) then
+            local p=prox_pose(npc)
+            if p then
+                local r=prox_aggro(npc,level);local dz=math.abs(p.z-q.z)
+                if dz<r and (p.x-q.x)^2+(p.y-q.y)^2<r*r-dz*dz then return g,"aggro" end
+            end
+        end
+    end
+    if transient_tasks and transient_tasks.patrol_path_at then
+        local g=transient_tasks.patrol_path_at(obs,q,level)
+        local npc=g and (obs.targets or {})[g]
+        if g and not (state.engaged or {})[g] and not (type(npc)=="table" and npc.engaged==true) then return g,"patrol_path" end
+    end
+end
+-- Whom an engaged enemy is attacking: its current target, else its last witnessed victim.
+local function prox_victim(obs,g,npc)
+    local a=type(npc)=="table" and npc.attackObservation
+    if type(a)=="table" and a.targetKnown==true and a.targetGuid and a.targetGuid~="0" then return a.targetGuid end
+    if type(a)=="table" and a.victimKnown==true and a.victimGuid and a.victimGuid~="0" then return a.victimGuid end
+    local e=(obs.engagement or {})[g]
+    return e and e.victimGuid
+end
+-- The engaged enemy in melee reach that is attacking this body, if any.
+local function prox_melee_attacker(obs,me)
+    for g,npc in pairs(obs.targets or {}) do
+        if prox_alive(npc) and (npc.engaged==true or (state.engaged or {})[g]) and prox_victim(obs,g,npc)==obs.selfGuid then
+            local p=prox_pose(npc)
+            if p and (p.x-me.x)^2+(p.y-me.y)^2<=proximity.melee_yards^2 then return p end
+        end
+    end
+end
+local function prox_knockback_lane(me,attacker)
+    local dx,dy=me.x-attacker.x,me.y-attacker.y;local d=math.sqrt(dx*dx+dy*dy)
+    if d<.1 then return end
+    return {x=me.x+dx/d*proximity.knockback_yards,y=me.y+dy/d*proximity.knockback_yards,z=me.z}
+end
+local function prox_safe(obs,q,level,attacker)
+    if prox_reach(obs,q,level) then return false end
+    local lane=attacker and prox_knockback_lane(q,attacker)
+    return not (lane and prox_reach(obs,lane,level))
+end
+local function prox_owner_rooted(obs,owner)
+    for _,set in ipairs((obs.support or {}).playerAuras or {}) do
+        if set.targetGuid==owner then
+            for _,aura in ipairs(set.auras or {}) do
+                if aura.negative==true then
+                    for _,kind in ipairs(aura.auraTypes or {}) do if proximity.rooted_aura_types[kind] then return true end end
+                end
+            end
+        end
+    end
+end
+-- An engaged enemy attacking a party member other than the owner.
+local function prox_loose_enemy(obs,owner)
+    for g,npc in pairs(obs.targets or {}) do
+        if prox_alive(npc) and (npc.engaged==true or (state.engaged or {})[g]) then
+            local v=prox_victim(obs,g,npc)
+            if v and v~=owner and (obs.players or {})[v] then return g end
+        end
+    end
+end
+M_proximity_danger=function(obs)
+    if not proximity.enabled or type(obs)~="table" then return end
+    local me=(obs.players or {})[obs.selfGuid]
+    local q=me and prox_pose(me)
+    if not q then return end
+    local level=prox_finite(me.level) and me.level or 60
+    return prox_reach(obs,q,level)
+end
+local function proximity_guard(frame,current,out)
+    if not proximity.enabled or not movement or not movement.anchor_step or not current or frame.input.kind~="encounter" or
+       frame.input.observationSequence~=state.sequence or not host_can_decide(current) or not current_visit(current) or
+       #frame.pending~=0 or state.settledAt==state.sequence or spell_invocation and spell_invocation.pending() or
+       task_view and (task_view.hold or task_view.action or task_view.task) then return end
+    local me=(current.players or {})[current.selfGuid]
+    local q=me and me.aliveKnown==true and me.alive==true and me.positionInferred~=true and prox_pose(me)
+    if not q then return end
+    local level=prox_finite(me.level) and me.level or 60
+    local nav=current.navigation or {}
+    local ownerGuid=nav.ownerGuid~=current.selfGuid and nav.ownerGuid or nil
+    local owner=ownerGuid and (current.players or {})[ownerGuid]
+    local op=owner and owner.present==true and owner.aliveKnown==true and owner.alive==true and owner.mapId==current.mapId and prox_pose(owner)
+    local now=(frame.clock or {}).monotonicMs
+    local view={phase="clear",observationSequence=state.sequence}
+    out.proximity=view
+    -- Hold the attack while the owner's pull is still on its way in.
+    if op and prox_finite(now) then
+        if owner.moving==true then state.ownerMovedAt=now end
+        local a=out.action
+        local target=a and (a.targetGuid or (a.targets or {}).objectGuid)
+        local npc=target and (current.targets or {})[target]
+        local attack=a and (a.capability=="approach_target" or a.capability=="offense" or a.capability=="melee_start" or a.capability=="cast_spell")
+        if attack and prox_alive(npc) and prox_victim(current,target,npc)==ownerGuid and
+           not prox_owner_rooted(current,ownerGuid) and not prox_loose_enemy(current,ownerGuid) then
+            local np=prox_pose(npc) or prox_finite(npc.x) and prox_finite(npc.y) and {x=npc.x,y=npc.y,z=npc.z or 0}
+            -- Still on its way in: an unfinished path that ends nearer the owner.
+            local t=npc.trajectory
+            local age=type(t)=="table" and tonumber(t.ageMs or "0")
+            local running=type(t)=="table" and t.known==true and t.stopped~=true and t.destinationKnown==true and
+                prox_finite(t.durationMs) and age and age<t.durationMs and np and prox_finite(t.destinationX) and prox_finite(t.destinationY) and
+                (t.destinationX-op.x)^2+(t.destinationY-op.y)^2+4<(np.x-op.x)^2+(np.y-op.y)^2
+            local away=running and (np.x-op.x)^2+(np.y-op.y)^2>proximity.arrived_yards^2
+            local settling=state.ownerMovedAt and now-state.ownerMovedAt<proximity.settle_ms
+            if away or settling then
+                out.action,out.actionRequestId=nil,nil
+                view.phase="holding_for_pull";view.targetGuid=target;view.reason=away and "pull_not_arrived" or "tank_settling"
+                return
+            end
+        end
+    end
+    for _,row in ipairs(frame.retainedUnknownActions or {}) do
+        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId then view.phase="awaiting_move_receipt";return end
+    end
+    local goal
+    -- Rooted owner and an enemy loose on the party: everyone to the owner.
+    if op and prox_owner_rooted(current,ownerGuid) and prox_loose_enemy(current,ownerGuid) then
+        local dx,dy=q.x-op.x,q.y-op.y;local d=math.sqrt(dx*dx+dy*dy)
+        if d>proximity.converge_yards then
+            goal={x=op.x+dx/d*2,y=op.y+dy/d*2,z=q.z};view.phase="converging_on_rooted_owner"
+        else view.phase="with_rooted_owner";return end
+    end
+    if not goal then
+        local attacker=prox_melee_attacker(current,q)
+        local g,kind=prox_reach(current,q,level)
+        local lane=not g and attacker and prox_knockback_lane(q,attacker)
+        local lg=lane and prox_reach(current,lane,level)
+        if not g and not lg then
+            -- Safe here: never follow the owner into an unengaged enemy's reach.
+            if out.followFormation and op and prox_reach(current,op,level) then
+                out.followFormation,out.portalCatchup=nil,nil;view.phase="not_following_into_reach"
+            end
+            return
+        end
+        view.phase=g and "in_reach" or "knockback_lane_unsafe";view.sourceGuid=g or lg;view.kind=kind or "knockback"
+        local home=op and prox_safe(current,op,level) and op or q
+        local last=state.proximityLast
+        local skip=0
+        if last and (last.x-q.x)^2+(last.y-q.y)^2<1 then
+            if prox_finite(now) and last.at and now-last.at<proximity.retry_ms then view.phase=view.phase.."_waiting";return end
+            skip=(last.skip or 0)+1
+        end
+        local cands={}
+        for _,r in ipairs(proximity.ring) do
+            for i=0,proximity.directions-1 do
+                local t=i*6.283185307179586/proximity.directions
+                local c={x=q.x+r*math.cos(t),y=q.y+r*math.sin(t),z=q.z}
+                if prox_safe(current,c,level,attacker) then
+                    cands[#cands+1]={p=c,score=math.sqrt((c.x-home.x)^2+(c.y-home.y)^2)+.5*r}
+                end
+            end
+        end
+        if #cands==0 then view.phase="no_safe_point";return end
+        -- No table library in the sandbox: pick the (skip+1)th best by selection.
+        local used={}
+        for _=0,math.min(skip,#cands-1) do
+            local bi
+            for i,c in ipairs(cands) do if not used[i] and (not bi or c.score<cands[bi].score) then bi=i end end
+            used[bi]=true;goal=cands[bi].p
+        end
+        state.proximityLast={x=q.x,y=q.y,at=now,skip=skip}
+    end
+    local step=movement.anchor_step(current,state.sequence,goal,nil,{maxMs=2500})
+    if step then
+        out.action,out.actionRequestId=step,nil
+        out.followFormation,out.portalCatchup=nil,nil
+        view.goal=goal;view.moving=true
+    else view.phase=view.phase.."_blocked" end
+end
 local spell_press_capabilities={heal=true,cast_self=true,cast_spell=true,cast_heal=true,offense=true,buff=true,dispel=true}
 local stale_press_ms=5000
 local function pending_for_current_goals(frame)
@@ -1594,6 +1791,7 @@ local function decide_core(frame)
         if not transient_tasks.allow(task_view,current,out.action) then out.action=nil;out.actionRequestId=nil end
     end
     patrol_response(frame,current,out)
+    proximity_guard(frame,current,out)
     if shot_proposal and shot_proposal.action==out.action then state.pulseShot={key=shot_proposal.key,target=shot_proposal.target} end
     if commands and commands.ranged_finish then commands.ranged_finish(out.action) end
     if transient_tasks and task_view and task_view.action==out.action then

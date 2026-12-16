@@ -41,8 +41,12 @@ local function nearby_followed_owner(obs,self,owner,policy)
   return dx*dx+dy*dy+dz*dz<=policy.drink_follow_yards^2
 end
 
+-- Set each tick by the encounter session: an unengaged enemy or patrol path reaches this body.
+local unsafe_here=false
+function M.set_unsafe(v) unsafe_here=v==true end
 local function quiet(obs,keep_drinking,drink,follow_owner)
   local self=(obs.players or {})[obs.selfGuid]
+  if unsafe_here then return false end
   if not alive(self) or self.inCombat==true then return false end
   for _,npc in pairs(obs.targets or {}) do if alive(npc) and npc.engaged==true then return false end end
   local nav=obs.navigation or {}

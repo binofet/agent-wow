@@ -559,6 +559,8 @@ local function patrol_hit(obs,q,level)
         end
     end
 end
+-- For the session's proximity guard: the patrol whose path reaches q.
+function M.patrol_path_at(obs,q,level) return patrol_hit(obs,q,level) end
 -- Patrol zones for status: creature, entry and observed sample count.
 local function patrol_summary(obs)
     local b=state.patrols;local out={}
