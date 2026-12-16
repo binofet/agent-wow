@@ -1,0 +1,149 @@
+package world
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
+)
+
+// Khadgar, DMW 16 Dec 09:46-10:01 (c1127-c1129): fifteen minutes with no
+// pull. Every plan kept trying: shots refused for line of sight, advances
+// refused at the Ironbark paths, plans ended at anchor_in_patrol_path. From
+// ladder_start_ms the plan climbs the never-stop ladder. With nothing skipped
+// the retry rung cannot act and falls through at once (Grommash, review of
+// 926) to the intercept: an ambush of the nearest observed patrol wherever it
+// walks, even one too far for an ordinary ambush. The plan reports the rung.
+func TestClearAreaPastTheIdleBudgetInterceptsAPatrol(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	o.Players["4"].X = -60
+	walkPatrol(t, p, o, c, 30, patrolLoop()...)
+	// Seen last 150 yd out: too far for the ordinary ambush.
+	c.X, c.Y = 10, 160
+	c.PositionRevision++
+	o.Players["4"].X = 10
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	var child, plan map[string]any
+	for i := 0; i < 12 && child == nil; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "ranged_pull" {
+			child = task
+		} else if task["kind"] == "clear_area" {
+			plan, _ = task["plan"].(map[string]any)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	if child == nil || child["targetGuid"] != fallbackGUID(clearPatrolNPC) {
+		t.Fatalf("want the never-stop ladder to intercept the patrol: %+v", plan)
+	}
+	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["closing"] != true {
+		t.Fatalf("want a closing ambush: %+v", child)
+	}
+	if !planHistoryHas(plan, "never_stop", "") {
+		t.Fatalf("want the rung reported: %+v", plan)
+	}
+	if l, _ := plan["ladder"].(map[string]any); l == nil || l["rung"] != "intercept" {
+		t.Fatalf("want plan.ladder to name the intercept rung: %+v", plan["ladder"])
+	}
+}
+
+// Grommash, review of 926: the first attack attempt must come inside Joel's
+// 60 s. The ladder starts at ladder_start_ms; its first acting rung (a retry,
+// pulled by choose_target at once, or an intercept) is bounded by
+// ladder_intercept_ms before the next rung. Both lie inside the budget.
+func TestNeverStopLadderActsInsideTheIdleBudget(t *testing.T) {
+	src := rangedRouteSource(t, "")
+	tuning := func(name string) int {
+		t.Helper()
+		i := strings.Index(src, name+"=")
+		if i < 0 {
+			t.Fatalf("no %s in plan_tuning", name)
+		}
+		var v int
+		for _, c := range src[i+len(name)+1:] {
+			if c < '0' || c > '9' {
+				break
+			}
+			v = v*10 + int(c-'0')
+		}
+		return v
+	}
+	budget, start, rung, intercept := tuning("idle_budget_ms"), tuning("ladder_start_ms"), tuning("ladder_rung_ms"), tuning("ladder_intercept_ms")
+	if start >= budget || start+rung >= budget || intercept > rung+5000 {
+		t.Fatalf("the ladder's first attempts must fall inside the %d ms budget: start %d, rung %d, intercept %d", budget, start, rung, intercept)
+	}
+}
+
+// DMW 16 Dec 10:12 and 10:16: the ladder relogged the tank at 219 s and then
+// 102 s idle, twice in four minutes, while targets were in reach and only the
+// pulls missed. The relog rung is the last resort: after ladder_relog_ms idle,
+// at most once per ladder_relog_gap_ms.
+func TestNeverStopLadderRelogsOnlyAsALastResort(t *testing.T) {
+	src := rangedRouteSource(t, "")
+	src = strings.Replace(src, "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	src = strings.Replace(src, "ladder_rung_ms=15000", "ladder_rung_ms=0", 1)
+	run := func(t *testing.T, src string) []string {
+		t.Helper()
+		host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(host.Close)
+		p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+		// Nothing to pull, nothing skipped, no patrol: only step and relog act.
+		delete(o.Targets, fallbackGUID(fallbackNPC))
+		o.Players["3"].X = 12
+		for _, q := range o.Players { // A safe party: every member alive and out of combat.
+			q.AliveKnown, q.Alive, q.CombatKnown, q.InCombat = true, proto.Bool(true), true, false
+		}
+		p.decide(observeSparseEncounter(t, p, o))
+		waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+		var floors []string
+		seen := map[any]bool{}
+		for i := 0; i < 40; i++ {
+			d := p.decide(observeSparseEncounter(t, p, o))
+			task, _ := d.Output["task"].(map[string]any)
+			if task["kind"] == "regain_floor" && !seen[task["id"]] {
+				seen[task["id"]] = true
+				if task["phase"] == "regaining_floor_relog" {
+					floors = append(floors, "relog")
+				} else {
+					floors = append(floors, "step")
+				}
+			}
+			// Every floor action fails, so each rung's child ends at once.
+			if a, _ := d.Output["action"].(map[string]any); a != nil {
+				id, err := p.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+					Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": a["capability"], "policy_request_id": d.Output["actionRequestId"], "error": "test_refused"}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return floors
+	}
+	if got := run(t, src); len(got) == 0 || strings.Contains(strings.Join(got, ","), "relog") {
+		t.Fatalf("want walkable steps and no relog before ladder_relog_ms: %v", got)
+	}
+	got := strings.Join(run(t, strings.Replace(src, "ladder_relog_ms=300000", "ladder_relog_ms=0", 1)), ",")
+	if strings.Count(got, "relog") != 1 {
+		t.Fatalf("want exactly one relog past ladder_relog_ms within ladder_relog_gap_ms: %v", got)
+	}
+}

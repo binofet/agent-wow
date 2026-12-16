@@ -2294,7 +2294,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3073,7 +3073,7 @@ local plan_status
 function plan_status(plan)
     return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
-        unready=plan.unready,rezBlocked=plan.rezBlocked,pulls=plan.pulls,idleSince=plan.idleSince,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
+        unready=plan.unready,rezBlocked=plan.rezBlocked,ladder=plan.ladder,pulls=plan.pulls,idleSince=plan.idleSince,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
         advances=plan.advances,advanceTo=plan.advanceTo,frontierPull=plan.frontierPull,entry=plan.entry,script=plan.script,parentId=plan.parentId,
         patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
@@ -3101,6 +3101,102 @@ local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_ac
     if plan.dryRun then plan_end(plan,"dry_run");return end
     plan.sub=sub
     return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+end
+-- Joel, 15 Dec: companions never stop. "As soon as combat ends you start a
+-- timer. If it hits 60 seconds and you aren't attacking the next thing, you
+-- fucked up." Khadgar, DMW 16 Dec 09:46-10:01 (c1127-c1129): fifteen minutes
+-- with no pull while every plan kept "trying" (LOS-refused shots, advances
+-- refused at patrol paths, plans ended at anchor_in_patrol_path). Trying is
+-- not attacking. From ladder_start_ms after combat end (inside the 60 s) the
+-- plan climbs a ladder, reported in plan.ladder:
+--   1 retry: forget this plan's skips so choose_target pulls at once;
+--   2 intercept: ambush the nearest observed patrol wherever it walks,
+--     bounded by ladder_intercept_ms;
+--   3 step: a random walkable step (regain_floor walkable);
+--   4 relog: a self relog when the party is safe (regain_floor relog).
+-- A rung that cannot act falls through to the next at once; one that acts
+-- holds the next for ladder_rung_ms. Then rung 1 again. Combat (the idle
+-- clock) resets it. Grommash, review of 926: starting at 60 s guaranteed the
+-- breach, and a 120 s intercept put the first attack near 195 s.
+local ladder_rungs={"retry","intercept","step","relog"}
+local function ladder_rung(plan,obs,rung,now)
+    local T=M.plan_tuning
+    if rung=="retry" then
+        local any=next(plan.skipped or {})~=nil or next(plan.frontierSkipped or {})~=nil or
+            type(plan.ambushFailures)=="table" and next(plan.ambushFailures)~=nil or plan.patrolWait~=nil
+        if not any then return end
+        plan.skipped={};plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
+        return "retry"
+    elseif rung=="intercept" then
+        local b=state.patrols;local best,bestd
+        local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures or {}
+        for g,row in pairs(book) do
+            local npc=(obs.targets or {})[g];local q=npc and position(npc,obs.mapId)
+            if is_patrol(row) and q and alive(npc) and npc.attackable==true and npc.protected~=true and npc.engaged~=true and
+               npc.factionTemplateHostileToSelf==true and not excluded(plan,npc) then
+                local d=dist3(q,plan.anchor)
+                if not bestd or d<bestd then best,bestd=g,d end
+            end
+        end
+        if not best then return end
+        local trigger=T.patrol_ambush_yards
+        local sp=(obs.spells or {})[tostring(plan.spellId)]
+        local maxr=type(sp)=="table" and number(sp.maxRange) and sp.maxRange
+        if maxr and maxr>(T.ambush_range_margin or 3)+1 then trigger=math.min(trigger,maxr-(T.ambush_range_margin or 3)) end
+        local avoid={}
+        for g,other in pairs(book) do if g~=best and #avoid<8 and is_patrol(other) then avoid[#avoid+1]=g end end
+        local amb={triggerYards=trigger,closing=true,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil,qualifiedBy="never_stop"}
+        plan.pullSerial=(plan.pullSerial or 0)+1
+        plan_note(plan,{event="patrol_ambush_planned",targetGuid=best,reason="never_stop",triggerYards=trigger,qualifiedBy="never_stop"})
+        plan.skipped[best]=nil;plan.frontierSkipped[best]=nil
+        plan.current={targetGuid=best,pullId=plan.id.."-"..plan.pullSerial,points=ambush_points(plan,obs,best,amb),zones={},ambush=amb,intercept=true,index=1}
+        plan.stage="planned"
+        return "child"
+    end
+    local cmd={task="regain_floor",id=plan.id.."-n"..(plan.serial+1)}
+    if rung=="step" then cmd.walkable={radius=T.never_stop_step_yards or 8}
+    else
+        -- DMW 16 Dec 10:12 and 10:16: the relog came at 102-219 s idle,
+        -- twice in four minutes, while targets were in reach and only the
+        -- pulls missed; each relog cost about 30 s. A relog is the last
+        -- resort: after ladder_relog_ms idle, at most once per
+        -- ladder_relog_gap_ms.
+        local idle=number(now) and number(plan.idleSince) and now-plan.idleSince or 0
+        if idle<(T.ladder_relog_ms or 300000) then return end
+        if number(state.ladderRelogAt) and number(now) and now>=state.ladderRelogAt and now-state.ladderRelogAt<(T.ladder_relog_gap_ms or 600000) then return end
+        if not relog_party_safe(obs) then return end
+        state.ladderRelogAt=now
+        cmd.relog="never_stop_ladder"
+    end
+    plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
+    M.on_event({kind="command",value=cmd})
+    if not state.next or state.next.id~=plan.child then plan.child=nil;return end
+    return "child"
+end
+-- Returns "child" when a rung started a child, "retry" when the plan should
+-- go on choosing now, nil when nothing happened.
+local function never_stop(plan,obs,now,can_act)
+    local T=M.plan_tuning
+    if T.never_stop==false or not number(now) or not number(plan.idleSince) then return end
+    local start=T.ladder_start_ms or 30000
+    if now-plan.idleSince<start then plan.ladder=nil;return end
+    if party_down_or_fighting(obs) then return end
+    if plan.child or plan.current or not can_act then return end
+    local L=state.ladder
+    if type(L)~="table" or L.since~=plan.idleSince then L={since=plan.idleSince,n=0};state.ladder=L end
+    if number(L.at) and now-L.at<(T.ladder_rung_ms or 15000) then return end
+    for _=1,#ladder_rungs do
+        L.n=L.n+1
+        local rung=ladder_rungs[(L.n-1)%#ladder_rungs+1]
+        local acted=ladder_rung(plan,obs,rung,now)
+        if acted then
+            L.at=now
+            plan.ladder={rung=rung,n=L.n,idleMs=now-plan.idleSince}
+            plan_note(plan,{event="never_stop",rung=rung,n=L.n,idleMs=now-plan.idleSince})
+            return acted
+        end
+    end
+    L.at=now
 end
 function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local T=M.plan_tuning
@@ -3528,6 +3624,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         return wait("waiting_for_combat_to_end")
     end
     if state.current or state.next then return wait("waiting_for_owner_task") end
+    if plan.stage=="gather" and never_stop(plan,obs,now,can_act)=="child" then
+        if plan.current then return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
+        return wait("never_stop_"..plan.ladder.rung)
+    end
     -- Never rest at an anchor inside an observed patrol's path: go back to the
     -- nearest safe anchor the party already reached. A patrol registered as a
     -- boss step is started instead when there is none.
@@ -4125,7 +4225,10 @@ local function plan_child_watchdog(plan,frame,obs)
     -- counts as failed and the next attempt shoots the patrol where it stands.
     local limit=(plan.current or {}).ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
     local ambush=(plan.current or {}).ambush
-    if not plan.childTimedOut and (now-plan.childSince.at>=limit or ambush and idle_left_ms(now)<=0) then
+    -- A never-stop intercept runs after the budget by design: its own bound.
+    local intercept=(plan.current or {}).intercept
+    if intercept then limit=M.plan_tuning.ladder_intercept_ms or 20000 end
+    if not plan.childTimedOut and (now-plan.childSince.at>=limit or ambush and not intercept and idle_left_ms(now)<=0) then
         plan.childTimedOut=true
         plan_note(plan,{event="pull_child_watchdog",child=plan.child})
         M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
