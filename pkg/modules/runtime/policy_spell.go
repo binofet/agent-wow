@@ -34,6 +34,9 @@ type policySpellRegistry struct {
 	mu      sync.Mutex
 	active  map[string]*policySpell
 	pending []*behavior.ActionReceipt
+	// Movement dispatches that returned UNKNOWN, awaiting observed evidence
+	// that the body's motion settled (movement_settlement.go).
+	unsettled map[string]*unsettledMovement
 }
 
 type policySpell struct {
@@ -80,6 +83,8 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		return p.resolveOwnedItemObject(action, capability)
 	case "query_creature_template":
 		return p.resolveCreatureTemplateQuery(action)
+	case SelfRelogCapability:
+		return p.resolveSelfRelog(action)
 	case "set_raid_mark", "send_party_message":
 		return p.resolvePartySignal(action, capability)
 	case "pet_action":
@@ -442,7 +447,7 @@ func (m *Manager) invokePolicySpell(ctx context.Context, inst *instance, md modd
 	case op.attempted:
 		return behavior.ActionUnknown, policyDispatchError(op.payload("transport_unconfirmed_no_retry", false, false, false), err)
 	}
-	if err == nil && op.movement != nil && op.movement.body && (op.movement.phase == "local_physics_refused" || op.movement.phase == "body_scope_not_dispatched") {
+	if err == nil && op.movement != nil && op.movement.body && (op.movement.phase == "local_physics_refused" || op.movement.phase == "body_scope_not_dispatched" || op.movement.phase == "witness_pose_refused") {
 		// The binding measured and refused the input before any packet write.
 		// This is a known non-dispatch, not an ambiguous transport outcome.
 		return behavior.ActionNotDispatched, op.payload(op.movement.phase, false, false, false)

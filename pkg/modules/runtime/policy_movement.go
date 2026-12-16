@@ -26,25 +26,28 @@ import (
 )
 
 type policyMovement struct {
-	self           uint64
-	stop           bool
-	body           bool
-	jump           bool
-	landing        bool
-	backpedal      bool
-	followsOwner   bool
-	airborne       bool
-	idleBound      bool
-	unknown        bool
-	sequence       uint64
-	durationMs     uint32
-	surface        *policySurfaceInput
-	phase          string
-	detail         string
-	approachBound  bool
-	approachReady  bool
-	approachMoving bool
-	reconciliation bool
+	self         uint64
+	stop         bool
+	body         bool
+	jump         bool
+	landing      bool
+	backpedal    bool
+	followsOwner bool
+	airborne     bool
+	idleBound    bool
+	unknown      bool
+	sequence     uint64
+	durationMs   uint32
+	surface      *policySurfaceInput
+	phase        string
+	detail       string
+	// From the bound approach reply only.
+	clearanceBlock    string
+	clearanceBlocking []uint64
+	approachBound     bool
+	approachReady     bool
+	approachMoving    bool
+	reconciliation    bool
 }
 
 func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispatch, error) {
@@ -58,10 +61,16 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 	bearing, _ := action["bearingRadians"].(float64)
 	duration, _ := action["durationMs"].(float64)
 	jump, _ := action["jump"].(bool)
+	witness, _ := action["witnessPose"].(bool)
+	if raw, supplied := action["witnessPose"]; supplied {
+		if _, ok := raw.(bool); !ok || witness && (jump || duration != 0 || bearing != 0 || action["landing"] != nil || action["idleToken"] != nil) {
+			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "a witness_pose press is zero-distance: no bearing, duration, jump, landing or idle token")
+		}
+	}
 	if sessionID != p.vm.Status().SessionID || self != p.body || selfID == 0 || visitErr != nil || visitID == 0 ||
 		sequenceErr != nil || sequenceID == 0 || visit != strconv.FormatUint(visitID, 10) || sequence != strconv.FormatUint(sequenceID, 10) ||
 		math.IsNaN(bearing) || math.IsInf(bearing, 0) || math.Abs(bearing) > math.Pi+.001 ||
-		math.IsNaN(duration) || math.IsInf(duration, 0) || duration != math.Trunc(duration) || duration < 0 || duration > 2500 || !jump && duration < 1 {
+		math.IsNaN(duration) || math.IsInf(duration, 0) || duration != math.Trunc(duration) || duration < 0 || duration > 2500 || !jump && !witness && duration < 1 {
 		return PolicyDispatch{}, status.Error(codes.InvalidArgument, "current body, visit, sequence and bounded relative input required")
 	}
 	values := map[protoreflect.Name]protoreflect.Value{
@@ -70,6 +79,19 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 		"bearing_radians": protoreflect.ValueOfFloat32(float32(bearing)), "duration_ms": protoreflect.ValueOfUint32(uint32(duration)), "jump": protoreflect.ValueOfBool(jump),
 	}
 	landing, backpedalStep := false, false
+	if witness {
+		_, method, err := p.manager.lookup(actionsModule, "move_body", true)
+		if err != nil {
+			return PolicyDispatch{}, err
+		}
+		// An older native server would ignore the field and refuse a zero
+		// duration as an ordinary input; say so exactly instead.
+		field := method.Descriptor().Input().Fields().ByName("witness_pose")
+		if field == nil || field.Number() != 11 || field.Kind() != protoreflect.BoolKind || field.IsList() || field.IsMap() {
+			return PolicyDispatch{}, status.Error(codes.FailedPrecondition, "installed body input lacks witness_pose")
+		}
+		values["witness_pose"] = protoreflect.ValueOfBool(true)
+	}
 	if raw, supplied := action["respectCreatureClearances"]; supplied {
 		enabled, ok := raw.(bool)
 		if !ok {
@@ -213,6 +235,7 @@ func (m *Manager) invokePolicyMovement(ctx context.Context, inst *instance, md m
 		if op.movement.unknown {
 			payload["transport_outcome_unknown"] = true
 		}
+		m.retainUnsettledMovement(op)
 		return behavior.ActionUnknown, payload
 	}
 	if outcome == behavior.ActionTransportAccepted || outcome == behavior.ActionUnknown {
@@ -240,13 +263,16 @@ func (op *policySpell) observeApproachResult(req proto.Message, state *actionsv1
 	v := state.TargetMovement
 	if v == nil || !proto.Equal(v, &actionsv1.TargetMovementState{TargetGuid: r.TargetGuid, VisitId: r.VisitId,
 		RangeYards: r.RangeYards, RequireLos: r.RequireLos, Behind: r.Behind, MinRangeYards: r.MinRangeYards,
-		ClearanceYards: r.ClearanceYards, ClearanceTargetGuids: r.ClearanceTargetGuids, Phase: v.Phase, Ready: v.Ready}) {
+		ClearanceYards: r.ClearanceYards, ClearanceTargetGuids: r.ClearanceTargetGuids, Phase: v.Phase, Ready: v.Ready,
+		ClearanceBlock: v.ClearanceBlock, ClearanceBlockingGuids: v.ClearanceBlockingGuids}) {
 		return
 	}
 	op.movement.approachBound = true
 	op.movement.approachReady = v.Ready
 	op.movement.approachMoving = state.Moving
 	op.movement.phase = v.Phase
+	op.movement.clearanceBlock = v.ClearanceBlock
+	op.movement.clearanceBlocking = append([]uint64(nil), v.ClearanceBlockingGuids...)
 	op.movement.reconciliation = state.MotionUnconfirmed
 	if !v.Ready && strings.HasPrefix(v.Phase, "follow_navigation_") {
 		// The same reply's navmesh diagnostic says why, for example a
@@ -407,6 +433,15 @@ func (op *policySpell) movementPayload(phase string, written bool) map[string]an
 		"transport_written": written, "effect_observed": false, "detail": op.movement.detail}
 	if op.movement.approachBound {
 		payload["native_movement_phase"] = op.movement.phase
+		if op.movement.clearanceBlock != "" {
+			// Which creature clearances refused the route: facts for Lua.
+			guids := make([]any, len(op.movement.clearanceBlocking))
+			for i, guid := range op.movement.clearanceBlocking {
+				guids[i] = strconv.FormatUint(guid, 10)
+			}
+			payload["clearance_block"] = op.movement.clearanceBlock
+			payload["clearance_blocking_guids"] = guids
+		}
 		if op.movement.reconciliation {
 			payload["motion_unconfirmed"] = true
 		}

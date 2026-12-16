@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -29,6 +30,10 @@ Built for AI agents.`,
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
 	err := rootCmd.Execute()
+	var coded *exitCodeError
+	if errors.As(err, &coded) {
+		os.Exit(coded.code)
+	}
 	if err != nil {
 		os.Exit(1)
 	}

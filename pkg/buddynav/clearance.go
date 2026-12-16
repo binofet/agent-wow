@@ -3,6 +3,7 @@ package buddynav
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/o0olele/detour-go/detour"
@@ -16,6 +17,47 @@ type GroundClearance struct {
 }
 
 var ErrGroundClearance = errors.New("ground route enters a visible clearance region")
+
+// ClearanceBlock says which of the caller's regions refused a route. It is
+// ErrGroundClearance (errors.Is) and carries any planner cause. GoalInside:
+// the destination itself lies in sight inside Regions. Otherwise Regions are
+// the regions the physically planned route enters in sight, and no corridor
+// around them was found. Regions index the caller's slice.
+type ClearanceBlock struct {
+	GoalInside bool
+	Regions    []int
+	cause      error
+}
+
+func (b *ClearanceBlock) Error() string {
+	kind := "route through"
+	if b.GoalInside {
+		kind = "goal inside"
+	}
+	message := fmt.Sprintf("%s: %s %d visible clearance region(s)", ErrGroundClearance, kind, len(b.Regions))
+	if b.cause != nil {
+		message += ": " + b.cause.Error()
+	}
+	return message
+}
+
+func (b *ClearanceBlock) Is(target error) bool { return target == ErrGroundClearance }
+func (b *ClearanceBlock) Unwrap() error        { return b.cause }
+
+// The regions a route enters in sight, as the per-leg check measures them.
+func (p *planner) enteredClearances(ctx context.Context, path []Point, regions []GroundClearance) ([]int, error) {
+	var entered []int
+	for i, region := range regions {
+		clear, err := p.pathClearances(ctx, path, []GroundClearance{region})
+		if err != nil {
+			return nil, err
+		}
+		if !clear {
+			entered = append(entered, i)
+		}
+	}
+	return entered, nil
+}
 
 func pointOnLeg(a, b Point, t float64) Point {
 	return Point{
@@ -204,16 +246,30 @@ func RouteWithClearances(ctx context.Context, dir string, mapID uint32, path []P
 		if clear {
 			return path, nil
 		}
-		if !replan {
-			return nil, ErrGroundClearance
+		through := func(cause error) error {
+			entered, err := p.enteredClearances(ctx, path, regions)
+			if err != nil {
+				return errors.Join(ErrGroundClearance, cause, err)
+			}
+			return &ClearanceBlock{Regions: entered, cause: cause}
 		}
-		for _, region := range regions {
+		if !replan {
+			return nil, through(nil)
+		}
+		var inside []int
+		for i, region := range regions {
 			if distance(end, region.Center) < min(float64(region.Radius), distance(start, region.Center)) {
 				visible, err := p.clearSight(ctx, end, region.Center)
-				if err != nil || visible {
+				if err != nil {
 					return nil, errors.Join(ErrGroundClearance, err)
 				}
+				if visible {
+					inside = append(inside, i)
+				}
 			}
+		}
+		if len(inside) != 0 {
+			return nil, &ClearanceBlock{GoalInside: true, Regions: inside}
 		}
 		// A wide polygon can contain both the hazard and a legal line around
 		// it. First try physically planned turns inside that connected space.
@@ -236,14 +292,14 @@ func RouteWithClearances(ctx context.Context, dir string, mapID uint32, path []P
 			}
 		}()
 		if err := p.restrictClearances(ctx, w, start, end, regions, restore); err != nil {
-			return nil, errors.Join(ErrGroundClearance, err)
+			return nil, through(err)
 		}
 		route, err := p.groundAccessRoute(ctx, w, "ground clearance", start, end)
 		if err != nil {
-			return nil, errors.Join(ErrGroundClearance, err)
+			return nil, through(err)
 		}
 		if clear, err = p.pathClearances(ctx, route, regions); err != nil || !clear {
-			return nil, errors.Join(ErrGroundClearance, err)
+			return nil, through(err)
 		}
 		return route, nil
 	})

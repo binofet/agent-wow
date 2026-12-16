@@ -137,6 +137,10 @@ func (s *Session) readKnockback(p *modv1.WorldPacket, landing bool) *modv1.World
 			return nil
 		}
 	}
+	if out == nil {
+		// A stalled-fall report has a landing and no ACK.
+		return nil
+	}
 	return proto.Clone(out).(*modv1.WorldPacket)
 }
 

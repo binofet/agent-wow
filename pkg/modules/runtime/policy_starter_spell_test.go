@@ -192,7 +192,7 @@ func TestPolicyStarterSpellUsesCurrentSourceWithoutAdvancingOrSettlingActions(t 
 		t.Fatal("source inspection lost current starter identity", string(raw), err)
 	}
 	reflected := false
-	for _, method := range hostMethods() {
+	for _, method := range hostMethods(false) {
 		if method.Name != "session.policy_source" {
 			continue
 		}

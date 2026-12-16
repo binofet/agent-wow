@@ -381,9 +381,13 @@ func (p *SessionPolicy) enqueueCapturedObservation(ctx context.Context, event be
 }
 
 func (m *Manager) readPolicyObservation(ctx context.Context, sid, method string) (map[string]any, error) {
+	readStarted := m.unsettledMovementClock()
 	answer, types, err := m.invokeMessage(ctx, method, nil, true)
 	if err != nil {
 		return nil, err
+	}
+	if method == encounterObservationMethod {
+		m.settleUnknownMovement(sid, answer, readStarted)
 	}
 	if method == inventoryModule+".rolls" {
 		if err := m.reconcileRollReceipts(sid, answer); err != nil {
