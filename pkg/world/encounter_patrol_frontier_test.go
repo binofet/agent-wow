@@ -101,6 +101,8 @@ func TestRangedPullAnchorAmbushPreparesFacingBeforeTheShot(t *testing.T) {
 		task, _ := d.Output["task"].(map[string]any)
 		seen = append(seen, a["capability"], task["phase"])
 		switch a["capability"] {
+		case "line_of_sight":
+			settleSight(t, p, d, allClear)
 		case "cast_spell":
 			t.Fatalf("ambush shot sent without facing preparation: %v %+v", seen, d.Output)
 		case "movement_owner":
