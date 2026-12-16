@@ -24,6 +24,18 @@ It does not require a GM command or server-internal access.
 - A failed attempt must return an explicit factual result and keep the controller running. Do not return silent null/no-op success, erase the goal, or leave autonomous agents indefinitely motionless or undefended. Lua owns alternatives, continued defense, recovery and intentional drink/wait behavior.
 - An explicit human stop, logout or pause remains authoritative. This rule does not restart a cancelled run.
 
+## Companions never stop — direct Joel instruction, 15 December 2026
+
+- An autonomous companion must never enter a stop or idle state. A failed plan, refused route, unreachable target, timed-out pull or uncertain action is an observation that leads to the next action, never a terminal state.
+- Escalate in order, all within the 60-second time-between-pulls budget:
+  1. Try the next candidate target, point or route, remembering the refused ones.
+  2. Take a random walkable step away from the failure, then replan.
+  3. Run self-diagnostics: check the authenticated body, spellbook, movement owner, pending actions and position progress, and repair every known edge case.
+  4. If it still cannot be self-righted, log out and back in through the managed launcher, then resume the same goal.
+- Time between pulls: when combat ends, a timer starts. If 60 seconds pass without attacking the next enemy, that is a failure to detect and correct automatically. A reliable check must exist for it.
+- The only legitimate stops are an explicit human stop, logout or pause; death, which hands off to resurrection; and the instance or goal actually being complete.
+- Review every change for new stop states: a give-up branch, an ended plan that never retires, or a wait without a bound or a next action is a bug.
+
 ## Go harness and Lua behavior
 
 - Go provides the game harness: transport, observations, reflected capabilities, and encoding and execution of Lua button presses and reporting their outcomes. Go does not grant gameplay permission to press them. Keep gameplay decisions in Lua, including target ranking, pull plans, role choices, rotations, and tuning. Put a missing mechanic in Go as a reusable capability, then make the decision about when to use it in Lua.
