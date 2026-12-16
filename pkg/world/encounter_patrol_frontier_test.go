@@ -301,7 +301,9 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvanceWithoutPatrolsFirst(t 
 	walker := o.Targets[fallbackGUID(patrol)]
 	walker.FactionTemplateHostileToSelf = proto.Bool(true)
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
-	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+	// A 22 yd walk: movement under patrol_zone_min_span_yards (20) is a
+	// standing creature, not a patrol.
+	for _, q := range [][2]float32{{10, 66}, {10, 58}, {10, 50}, {10, 44}, {16, 44}, {10, 50}, {10, 58}, {10, 66}, {10, 58}} {
 		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))

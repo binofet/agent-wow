@@ -245,3 +245,26 @@ func TestClearAreaAdvanceStopsShortOfAPatrolWalkingTheNearEnd(t *testing.T) {
 		t.Fatalf("want the advance to stop before the patrol: %+v", plan)
 	}
 }
+
+// DMW 15 Dec 23:03: standing mobs that wandered, or walked home after a pull,
+// over 14-15 yd were patrols with a 34 yd zone, so the party would not stand
+// within 34 yd of them and two of them held each other's body pull. A
+// creature whose movement spans under 20 yd is standing: its zone is its
+// own aggro range where it is now.
+func TestClearAreaTreatsAWandererAsStanding(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	// Wandering 41-49 yd north of the route; last seen 35 yd from it.
+	c := addPatrol(o, 50, 45)
+	for _, xy := range [][2]float32{{50, 45}, {44, 49}, {38, 45}, {44, 41}, {50, 45}, {44, 49}, {38, 45}} {
+		c.X, c.Y = xy[0], xy[1]
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) < 48 {
+		t.Fatalf("want the ordinary advance past a wanderer 35 yd off the route: %+v", plan)
+	}
+}

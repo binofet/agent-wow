@@ -576,6 +576,15 @@ local function patrol_observe(o)
 end
 -- The observed patrol whose danger zone covers q, if any: guid, row, sample.
 -- level is the observer's level (aggro range is level relative).
+-- The widest distance between two of a patrol row's samples, squared.
+local function patrol_span2(row)
+    local span=0
+    for i=1,#row.samples do for j=i+1,#row.samples do
+        local a,c=row.samples[i],row.samples[j];local d=(a.x-c.x)^2+(a.y-c.y)^2
+        if d>span then span=d end
+    end end
+    return span
+end
 local function patrol_hit(obs,q,level)
     local b=state.patrols
     if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
@@ -596,7 +605,15 @@ local function patrol_hit(obs,q,level)
             local cp=type(npc)=="table" and npc.present==true and alive(npc) and position(npc,obs.mapId)
             local h=T.patrol_horizon_yards or 45
             local zone=row.samples
-            if cp then
+            -- DMW 15 Dec 23:03: standing mobs that wandered or walked home
+            -- after a pull (6822, 9601: 14-15 yd of movement) had a 34 yd
+            -- patrol zone, and the healer would not stand within 34 yd of
+            -- them. Movement spanning under patrol_zone_min_span_yards is a
+            -- standing creature where it is now, at its own aggro range.
+            if cp and patrol_span2(row)<(T.patrol_zone_min_span_yards or 20)^2 then
+                r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin
+                zone={cp}
+            elseif cp then
                 zone={cp}
                 for _,s in ipairs(row.samples) do if (s.x-cp.x)^2+(s.y-cp.y)^2+(s.z-cp.z)^2<=h*h then zone[#zone+1]=s end end
             end
@@ -1963,7 +1980,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,patrol_horizon_yards=45,patrol_floor_yards=10,
+    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,patrol_horizon_yards=45,patrol_floor_yards=10,patrol_zone_min_span_yards=20,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -2554,8 +2571,16 @@ local function patrol_due_at(obs,q,level)
             local l=number(row.level) and row.level or level
             local reach=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+(T.body_pull_patrol_path_yards or 20)
             local crosses
-            for _,smp in ipairs(row.samples) do if flat(smp,q)<=reach then crosses=true;break end end
-            local now=position(npc,obs.mapId) or row.samples[#row.samples]
+            -- A creature that moved under patrol_zone_min_span_yards (a
+            -- wanderer, a walk home) never "passes": it is pulled, not
+            -- waited on (DMW 23:14: 6820 and 9600 held each other's pull).
+            if patrol_span2(row)<(T.patrol_zone_min_span_yards or 20)^2 then row=nil end
+            -- Same floor only (DMW 15 Dec 23:01: Illyanna on the z 29 floor held
+            -- a body pull at z -4).
+            for _,smp in ipairs(row and row.samples or {}) do
+                if math.abs(smp.z-q.z)<=(T.patrol_floor_yards or 10) and flat(smp,q)<=reach then crosses=true;break end
+            end
+            local now=row and (position(npc,obs.mapId) or row.samples[#row.samples])
             if crosses and now and flat(now,q)<(T.body_pull_patrol_clear_yards or 80) then return g end
         end
     end
