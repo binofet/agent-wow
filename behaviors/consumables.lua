@@ -407,6 +407,8 @@ function M.decide(frame,obs,available,wait_owner)
     return {phase=state.phase,hold=state.token~=nil and not state.restAbandoned}
   end
   if interrupted then return release(frame,obs,available,"rest_interrupted",true) end
+  -- Review 853: make a refused drink visible (a body holding a task is not moved by the proximity guard).
+  if not attempt and unsafe_here then return {phase="unsafe_to_drink"} end
   if not available then return {phase=state.phase} end
   if not attempt then
     if owner.active==true and not held_wait then return {phase="other_movement_owner"} end

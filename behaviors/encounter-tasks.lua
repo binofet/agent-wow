@@ -3266,6 +3266,16 @@ end
 -- cubby the plan ambushes the patrol), a leader without a plan steps to the
 -- nearest point outside every observed patrol path that is not closer to
 -- the patrol. A leader running a plan is left to the plan's ambush. patrol_evade_yards=false turns it off.
+-- Review 853: an escape point must also stay out of every unengaged hostile's
+-- aggro reach (the session guard's check), not only out of patrol paths.
+local function standing_reach(obs,c,level)
+    for g,npc in pairs(obs.targets or {}) do
+        if alive(npc) and npc.factionTemplateHostileToSelf==true and npc.engaged~=true then
+            local q=position(npc,obs.mapId)
+            if q and dist3(q,c)<plan_aggro(npc,level) then return g end
+        end
+    end
+end
 local function patrol_evade(obs,frame,in_combat,can_act)
     local T=M.plan_tuning
     if not number(T.patrol_evade_yards) or in_combat or not can_act or state.current or state.next or state.plan then return end
@@ -3298,7 +3308,7 @@ local function patrol_evade(obs,frame,in_combat,can_act)
             for i=0,7 do
                 local a=i*0.7853981633974483
                 local c={x=p.x+rad*math.cos(a),y=p.y+rad*math.sin(a),z=p.z}
-                if not best and not patrol_hit(obs,c,level) and flat(c,q)>=far then best=c end
+                if not best and not patrol_hit(obs,c,level) and not standing_reach(obs,c,level) and flat(c,q)>=far then best=c end
             end
         end
     end

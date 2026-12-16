@@ -123,3 +123,33 @@ func TestFollowersConvergeOnARootedOwnerWhenAnEnemyIsLoose(t *testing.T) {
 		t.Fatalf("want the goal beside the owner at (30,10): %+v", g)
 	}
 }
+
+// Review 853: the tank repositioning mid-fight does not stop the followers'
+// damage. With the owner moving while he tanks an enemy in melee (not one
+// seen running in), the follower keeps attacking.
+func TestFollowerKeepsAttackingWhileTheOwnerRepositionsInMelee(t *testing.T) {
+	p, o := proximitySetup(t)
+	o.Party.Group.LeaderGuid = 3
+	o.Navigation.OwnerGuid = 3
+	owner := o.Players["3"]
+	owner.X, owner.Y, owner.Z = 14, 10, 10
+	owner.MovementKnown, owner.Moving = true, true
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 16, 10, 10
+	npc.Engaged = true
+	npc.AttackObservation = &actionsv1.EncounterAttackObservation{TargetKnown: true, TargetGuid: 3, VictimKnown: true, VictimGuid: 3}
+	attacked := false
+	for i := 0; i < 6 && !attacked; i++ {
+		out := p.decide(observeSparseEncounter(t, p, o)).Output
+		view, _ := out["proximity"].(map[string]any)
+		if view != nil && view["phase"] == "holding_for_pull" {
+			t.Fatalf("a fight in melee is not a pull to hold for: %+v", view)
+		}
+		if a, _ := out["action"].(map[string]any); a != nil && a["targetGuid"] == fallbackGUID(fallbackNPC) {
+			attacked = true
+		}
+	}
+	if !attacked {
+		t.Fatal("want the follower attacking the enemy its owner tanks")
+	}
+}

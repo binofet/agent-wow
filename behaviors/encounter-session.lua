@@ -1155,6 +1155,7 @@ local function decide_policy(frame,out)
             task_view.task.observationSequence==frame.input.observationSequence and "task:"..task_view.task.id
         if consumables.set_unsafe then consumables.set_unsafe(M_proximity_danger(policy_observation or observation)~=nil) end
         local resting=consumables.decide(frame,policy_observation or observation,out.action==nil and #frame.pending==0,wait_owner)
+        if consumables.set_unsafe then consumables.set_unsafe(false) end
         out.consumable=resting
         if resting.hold then out.followFormation=nil;out.portalCatchup=nil end
         if not out.action and #frame.pending==0 then out.action=resting.action end
@@ -1477,9 +1478,13 @@ local function proximity_guard(frame,current,out)
     local now=(frame.clock or {}).monotonicMs
     local view={phase="clear",observationSequence=state.sequence}
     out.proximity=view
-    -- Hold the attack while the owner's pull is still on its way in.
+    -- Hold the attack on an enemy this body saw running in at the owner until
+    -- shortly after it arrives (review 853: not on owner movement in general,
+    -- which would stall damage whenever the tank repositions mid-fight).
     if op and prox_finite(now) then
-        if owner.moving==true then state.ownerMovedAt=now end
+        local watch=state.pullWatch or {}
+        state.pullWatch=watch
+        for g in pairs(watch) do if not prox_alive((current.targets or {})[g]) then watch[g]=nil end end
         local a=out.action
         local target=a and (a.targetGuid or (a.targets or {}).objectGuid)
         local npc=target and (current.targets or {})[target]
@@ -1494,12 +1499,20 @@ local function proximity_guard(frame,current,out)
             local running=type(t)=="table" and t.known==true and t.stopped~=true and t.destinationKnown==true and
                 prox_finite(t.durationMs) and age and age<t.durationMs and np and prox_finite(t.destinationX) and prox_finite(t.destinationY) and
                 (t.destinationX-op.x)^2+(t.destinationY-op.y)^2+4<(np.x-op.x)^2+(np.y-op.y)^2
-            local away=running and (np.x-op.x)^2+(np.y-op.y)^2>proximity.arrived_yards^2
-            local settling=state.ownerMovedAt and now-state.ownerMovedAt<proximity.settle_ms
-            if away or settling then
+            local away=np and (np.x-op.x)^2+(np.y-op.y)^2>proximity.arrived_yards^2
+            local w=watch[target]
+            if running and away then
+                watch[target]={arrivedAt=nil}
                 out.action,out.actionRequestId=nil,nil
-                view.phase="holding_for_pull";view.targetGuid=target;view.reason=away and "pull_not_arrived" or "tank_settling"
+                view.phase="holding_for_pull";view.targetGuid=target;view.reason="pull_not_arrived"
                 return
+            elseif w then
+                if not w.arrivedAt then w.arrivedAt=now end
+                if now-w.arrivedAt<proximity.settle_ms then
+                    out.action,out.actionRequestId=nil,nil
+                    view.phase="holding_for_pull";view.targetGuid=target;view.reason="pull_settling"
+                    return
+                end
             end
         end
     end
