@@ -10486,8 +10486,19 @@ type EncounterPlayer struct {
 	// Actions' monotonic counter for the actual scoped client-written pose.
 	// Does not replace/refresh the separate raw World position_revision.
 	WrittenPositionRevision uint64 `protobuf:"varint,45,opt,name=written_position_revision,json=writtenPositionRevision,proto3" json:"written_position_revision,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// The body's own running cast or channel, from server cast observation
+	// (SMSG_SPELL_START/GO/FAILURE and the observed channel spell). Absent
+	// when the body is not casting/channeling or before any server evidence.
+	// Observation only: Lua owns every press decision; these facts never gate,
+	// delay, refuse or coalesce a press.
+	Casting *EncounterSelfCast `protobuf:"bytes,46,opt,name=casting,proto3,oneof" json:"casting,omitempty"`
+	// Milliseconds until the body's global cooldown ends; 0 when the body is
+	// not on one. Derived from server-evidenced cast starts/launches plus the
+	// spell catalog's GcdMs; absent until the first such evidence this session.
+	// Observation only.
+	GcdRemainingMs *uint32 `protobuf:"varint,47,opt,name=gcd_remaining_ms,json=gcdRemainingMs,proto3,oneof" json:"gcd_remaining_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *EncounterPlayer) Reset() {
@@ -10835,6 +10846,87 @@ func (x *EncounterPlayer) GetWrittenPositionRevision() uint64 {
 	return 0
 }
 
+func (x *EncounterPlayer) GetCasting() *EncounterSelfCast {
+	if x != nil {
+		return x.Casting
+	}
+	return nil
+}
+
+func (x *EncounterPlayer) GetGcdRemainingMs() uint32 {
+	if x != nil && x.GcdRemainingMs != nil {
+		return *x.GcdRemainingMs
+	}
+	return 0
+}
+
+// The body's own cast or channel while the server evidences one running.
+// Read-only facts for Lua; they never gate, delay, refuse or coalesce a
+// press in this layer or any other.
+type EncounterSelfCast struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	SpellId uint32                 `protobuf:"varint,1,opt,name=spell_id,json=spellId,proto3" json:"spell_id,omitempty"`
+	// Server-evidenced remaining cast time in milliseconds, never negative.
+	// Absent when the server reported no remaining time (a channel seen in
+	// the unit-field observation).
+	RemainingMs *uint32 `protobuf:"varint,2,opt,name=remaining_ms,json=remainingMs,proto3,oneof" json:"remaining_ms,omitempty"`
+	// Target the server attributed to the cast; 0 when none was observed.
+	TargetGuid    uint64 `protobuf:"varint,3,opt,name=target_guid,json=targetGuid,proto3" json:"target_guid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EncounterSelfCast) Reset() {
+	*x = EncounterSelfCast{}
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[99]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EncounterSelfCast) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EncounterSelfCast) ProtoMessage() {}
+
+func (x *EncounterSelfCast) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[99]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EncounterSelfCast.ProtoReflect.Descriptor instead.
+func (*EncounterSelfCast) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{99}
+}
+
+func (x *EncounterSelfCast) GetSpellId() uint32 {
+	if x != nil {
+		return x.SpellId
+	}
+	return 0
+}
+
+func (x *EncounterSelfCast) GetRemainingMs() uint32 {
+	if x != nil && x.RemainingMs != nil {
+		return *x.RemainingMs
+	}
+	return 0
+}
+
+func (x *EncounterSelfCast) GetTargetGuid() uint64 {
+	if x != nil {
+		return x.TargetGuid
+	}
+	return 0
+}
+
 // Static tooltip facts from SMSG_CREATURE_QUERY_RESPONSE, never a sighting or a level.
 type EncounterCreatureTemplate struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -10851,7 +10943,7 @@ type EncounterCreatureTemplate struct {
 
 func (x *EncounterCreatureTemplate) Reset() {
 	*x = EncounterCreatureTemplate{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[99]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10863,7 +10955,7 @@ func (x *EncounterCreatureTemplate) String() string {
 func (*EncounterCreatureTemplate) ProtoMessage() {}
 
 func (x *EncounterCreatureTemplate) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[99]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10876,7 +10968,7 @@ func (x *EncounterCreatureTemplate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterCreatureTemplate.ProtoReflect.Descriptor instead.
 func (*EncounterCreatureTemplate) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{99}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *EncounterCreatureTemplate) GetEntry() uint32 {
@@ -11004,7 +11096,7 @@ type EncounterCreature struct {
 
 func (x *EncounterCreature) Reset() {
 	*x = EncounterCreature{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[100]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11016,7 +11108,7 @@ func (x *EncounterCreature) String() string {
 func (*EncounterCreature) ProtoMessage() {}
 
 func (x *EncounterCreature) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[100]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11029,7 +11121,7 @@ func (x *EncounterCreature) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterCreature.ProtoReflect.Descriptor instead.
 func (*EncounterCreature) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{100}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *EncounterCreature) GetGuid() uint64 {
@@ -11398,7 +11490,7 @@ type EncounterFlightmaster struct {
 
 func (x *EncounterFlightmaster) Reset() {
 	*x = EncounterFlightmaster{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[101]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11410,7 +11502,7 @@ func (x *EncounterFlightmaster) String() string {
 func (*EncounterFlightmaster) ProtoMessage() {}
 
 func (x *EncounterFlightmaster) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[101]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11423,7 +11515,7 @@ func (x *EncounterFlightmaster) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterFlightmaster.ProtoReflect.Descriptor instead.
 func (*EncounterFlightmaster) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{101}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *EncounterFlightmaster) GetStationaryPositionKnown() bool {
@@ -11476,7 +11568,7 @@ type FlightmasterTarget struct {
 
 func (x *FlightmasterTarget) Reset() {
 	*x = FlightmasterTarget{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[102]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11488,7 +11580,7 @@ func (x *FlightmasterTarget) String() string {
 func (*FlightmasterTarget) ProtoMessage() {}
 
 func (x *FlightmasterTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[102]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11501,7 +11593,7 @@ func (x *FlightmasterTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightmasterTarget.ProtoReflect.Descriptor instead.
 func (*FlightmasterTarget) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{102}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *FlightmasterTarget) GetGuid() uint64 {
@@ -11555,7 +11647,7 @@ type EncounterAttackObservation struct {
 
 func (x *EncounterAttackObservation) Reset() {
 	*x = EncounterAttackObservation{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[103]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11567,7 +11659,7 @@ func (x *EncounterAttackObservation) String() string {
 func (*EncounterAttackObservation) ProtoMessage() {}
 
 func (x *EncounterAttackObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[103]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11580,7 +11672,7 @@ func (x *EncounterAttackObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterAttackObservation.ProtoReflect.Descriptor instead.
 func (*EncounterAttackObservation) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{103}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *EncounterAttackObservation) GetVictimKnown() bool {
@@ -11628,7 +11720,7 @@ type EncounterEngagement struct {
 
 func (x *EncounterEngagement) Reset() {
 	*x = EncounterEngagement{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[104]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11640,7 +11732,7 @@ func (x *EncounterEngagement) String() string {
 func (*EncounterEngagement) ProtoMessage() {}
 
 func (x *EncounterEngagement) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[104]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11653,7 +11745,7 @@ func (x *EncounterEngagement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterEngagement.ProtoReflect.Descriptor instead.
 func (*EncounterEngagement) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{104}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *EncounterEngagement) GetVictimGuid() uint64 {
@@ -11712,13 +11804,19 @@ type EncounterSpell struct {
 	FamilyFlags             []uint32               `protobuf:"varint,35,rep,packed,name=family_flags,json=familyFlags,proto3" json:"family_flags,omitempty"`
 	AuraEffects             []*EncounterAuraEffect `protobuf:"bytes,36,rep,name=aura_effects,json=auraEffects,proto3" json:"aura_effects,omitempty"`
 	GroundMountSpeedPercent uint32                 `protobuf:"varint,37,opt,name=ground_mount_speed_percent,json=groundMountSpeedPercent,proto3" json:"ground_mount_speed_percent,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Remaining milliseconds of this spell's own cooldown deadline as the
+	// harness holds it (login spellbook cooldowns, cast-GO mirrors, or a
+	// control-break reservation); 0 once the deadline has passed. Absent when
+	// no deadline is held. Category cooldowns stay folded into ready/available.
+	// Observation only.
+	CooldownRemainingMs *uint32 `protobuf:"varint,38,opt,name=cooldown_remaining_ms,json=cooldownRemainingMs,proto3,oneof" json:"cooldown_remaining_ms,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *EncounterSpell) Reset() {
 	*x = EncounterSpell{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[105]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11730,7 +11828,7 @@ func (x *EncounterSpell) String() string {
 func (*EncounterSpell) ProtoMessage() {}
 
 func (x *EncounterSpell) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[105]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11743,7 +11841,7 @@ func (x *EncounterSpell) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterSpell.ProtoReflect.Descriptor instead.
 func (*EncounterSpell) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{105}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *EncounterSpell) GetKnown() bool {
@@ -12005,6 +12103,13 @@ func (x *EncounterSpell) GetGroundMountSpeedPercent() uint32 {
 	return 0
 }
 
+func (x *EncounterSpell) GetCooldownRemainingMs() uint32 {
+	if x != nil && x.CooldownRemainingMs != nil {
+		return *x.CooldownRemainingMs
+	}
+	return 0
+}
+
 // Raw catalog effect facts, without class-specific preference or ranking.
 type EncounterAuraEffect struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -12019,7 +12124,7 @@ type EncounterAuraEffect struct {
 
 func (x *EncounterAuraEffect) Reset() {
 	*x = EncounterAuraEffect{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[106]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12031,7 +12136,7 @@ func (x *EncounterAuraEffect) String() string {
 func (*EncounterAuraEffect) ProtoMessage() {}
 
 func (x *EncounterAuraEffect) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[106]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12044,7 +12149,7 @@ func (x *EncounterAuraEffect) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterAuraEffect.ProtoReflect.Descriptor instead.
 func (*EncounterAuraEffect) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{106}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *EncounterAuraEffect) GetKind() uint32 {
@@ -12092,7 +12197,7 @@ type EncounterPeriodicDamage struct {
 
 func (x *EncounterPeriodicDamage) Reset() {
 	*x = EncounterPeriodicDamage{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[107]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12104,7 +12209,7 @@ func (x *EncounterPeriodicDamage) String() string {
 func (*EncounterPeriodicDamage) ProtoMessage() {}
 
 func (x *EncounterPeriodicDamage) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[107]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12117,7 +12222,7 @@ func (x *EncounterPeriodicDamage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterPeriodicDamage.ProtoReflect.Descriptor instead.
 func (*EncounterPeriodicDamage) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{107}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *EncounterPeriodicDamage) GetDamagePerTick() float64 {
@@ -12154,7 +12259,7 @@ type ApproachTargetRequest struct {
 
 func (x *ApproachTargetRequest) Reset() {
 	*x = ApproachTargetRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[108]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12166,7 +12271,7 @@ func (x *ApproachTargetRequest) String() string {
 func (*ApproachTargetRequest) ProtoMessage() {}
 
 func (x *ApproachTargetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[108]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12179,7 +12284,7 @@ func (x *ApproachTargetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproachTargetRequest.ProtoReflect.Descriptor instead.
 func (*ApproachTargetRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{108}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *ApproachTargetRequest) GetSessionId() string {
@@ -12277,7 +12382,7 @@ type TargetMovementState struct {
 
 func (x *TargetMovementState) Reset() {
 	*x = TargetMovementState{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[109]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12289,7 +12394,7 @@ func (x *TargetMovementState) String() string {
 func (*TargetMovementState) ProtoMessage() {}
 
 func (x *TargetMovementState) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[109]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12302,7 +12407,7 @@ func (x *TargetMovementState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TargetMovementState.ProtoReflect.Descriptor instead.
 func (*TargetMovementState) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{109}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *TargetMovementState) GetTargetGuid() uint64 {
@@ -12390,7 +12495,7 @@ type EncounterSupport struct {
 
 func (x *EncounterSupport) Reset() {
 	*x = EncounterSupport{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[110]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12402,7 +12507,7 @@ func (x *EncounterSupport) String() string {
 func (*EncounterSupport) ProtoMessage() {}
 
 func (x *EncounterSupport) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[110]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12415,7 +12520,7 @@ func (x *EncounterSupport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterSupport.ProtoReflect.Descriptor instead.
 func (*EncounterSupport) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{110}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *EncounterSupport) GetCasterInCombat() bool {
@@ -12480,7 +12585,7 @@ type ControlRecoveryObservation struct {
 
 func (x *ControlRecoveryObservation) Reset() {
 	*x = ControlRecoveryObservation{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[111]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12492,7 +12597,7 @@ func (x *ControlRecoveryObservation) String() string {
 func (*ControlRecoveryObservation) ProtoMessage() {}
 
 func (x *ControlRecoveryObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[111]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12505,7 +12610,7 @@ func (x *ControlRecoveryObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlRecoveryObservation.ProtoReflect.Descriptor instead.
 func (*ControlRecoveryObservation) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{111}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *ControlRecoveryObservation) GetFleeingKnown() bool {
@@ -12548,7 +12653,7 @@ type EquippedUseItem struct {
 
 func (x *EquippedUseItem) Reset() {
 	*x = EquippedUseItem{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[112]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12560,7 +12665,7 @@ func (x *EquippedUseItem) String() string {
 func (*EquippedUseItem) ProtoMessage() {}
 
 func (x *EquippedUseItem) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[112]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12573,7 +12678,7 @@ func (x *EquippedUseItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EquippedUseItem.ProtoReflect.Descriptor instead.
 func (*EquippedUseItem) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{112}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *EquippedUseItem) GetSlot() uint32 {
@@ -12641,7 +12746,7 @@ type BreakControlRequest struct {
 
 func (x *BreakControlRequest) Reset() {
 	*x = BreakControlRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[113]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12653,7 +12758,7 @@ func (x *BreakControlRequest) String() string {
 func (*BreakControlRequest) ProtoMessage() {}
 
 func (x *BreakControlRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[113]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12666,7 +12771,7 @@ func (x *BreakControlRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BreakControlRequest.ProtoReflect.Descriptor instead.
 func (*BreakControlRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{113}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *BreakControlRequest) GetSessionId() string {
@@ -12739,7 +12844,7 @@ type ResurrectionOption struct {
 
 func (x *ResurrectionOption) Reset() {
 	*x = ResurrectionOption{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[114]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12751,7 +12856,7 @@ func (x *ResurrectionOption) String() string {
 func (*ResurrectionOption) ProtoMessage() {}
 
 func (x *ResurrectionOption) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[114]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12764,7 +12869,7 @@ func (x *ResurrectionOption) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResurrectionOption.ProtoReflect.Descriptor instead.
 func (*ResurrectionOption) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{114}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *ResurrectionOption) GetPatientGuid() uint64 {
@@ -12826,7 +12931,7 @@ type InterruptOption struct {
 
 func (x *InterruptOption) Reset() {
 	*x = InterruptOption{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[115]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12838,7 +12943,7 @@ func (x *InterruptOption) String() string {
 func (*InterruptOption) ProtoMessage() {}
 
 func (x *InterruptOption) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[115]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12851,7 +12956,7 @@ func (x *InterruptOption) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InterruptOption.ProtoReflect.Descriptor instead.
 func (*InterruptOption) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{115}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *InterruptOption) GetTargetGuid() uint64 {
@@ -12930,7 +13035,7 @@ type InterruptCastRequest struct {
 
 func (x *InterruptCastRequest) Reset() {
 	*x = InterruptCastRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[116]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12942,7 +13047,7 @@ func (x *InterruptCastRequest) String() string {
 func (*InterruptCastRequest) ProtoMessage() {}
 
 func (x *InterruptCastRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[116]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12955,7 +13060,7 @@ func (x *InterruptCastRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InterruptCastRequest.ProtoReflect.Descriptor instead.
 func (*InterruptCastRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{116}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *InterruptCastRequest) GetSessionId() string {
@@ -13005,7 +13110,7 @@ type CastBuffRequest struct {
 
 func (x *CastBuffRequest) Reset() {
 	*x = CastBuffRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[117]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13017,7 +13122,7 @@ func (x *CastBuffRequest) String() string {
 func (*CastBuffRequest) ProtoMessage() {}
 
 func (x *CastBuffRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[117]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13030,7 +13135,7 @@ func (x *CastBuffRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CastBuffRequest.ProtoReflect.Descriptor instead.
 func (*CastBuffRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{117}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *CastBuffRequest) GetSessionId() string {
@@ -13076,7 +13181,7 @@ type CastCleanseRequest struct {
 
 func (x *CastCleanseRequest) Reset() {
 	*x = CastCleanseRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[118]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13088,7 +13193,7 @@ func (x *CastCleanseRequest) String() string {
 func (*CastCleanseRequest) ProtoMessage() {}
 
 func (x *CastCleanseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[118]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13101,7 +13206,7 @@ func (x *CastCleanseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CastCleanseRequest.ProtoReflect.Descriptor instead.
 func (*CastCleanseRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{118}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *CastCleanseRequest) GetSessionId() string {
@@ -13164,7 +13269,7 @@ type EncounterControlCapability struct {
 
 func (x *EncounterControlCapability) Reset() {
 	*x = EncounterControlCapability{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[119]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13176,7 +13281,7 @@ func (x *EncounterControlCapability) String() string {
 func (*EncounterControlCapability) ProtoMessage() {}
 
 func (x *EncounterControlCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[119]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13189,7 +13294,7 @@ func (x *EncounterControlCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncounterControlCapability.ProtoReflect.Descriptor instead.
 func (*EncounterControlCapability) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{119}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *EncounterControlCapability) GetGuid() uint64 {
@@ -13226,7 +13331,7 @@ type ActionBarButton struct {
 
 func (x *ActionBarButton) Reset() {
 	*x = ActionBarButton{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[120]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13238,7 +13343,7 @@ func (x *ActionBarButton) String() string {
 func (*ActionBarButton) ProtoMessage() {}
 
 func (x *ActionBarButton) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[120]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13251,7 +13356,7 @@ func (x *ActionBarButton) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionBarButton.ProtoReflect.Descriptor instead.
 func (*ActionBarButton) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{120}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *ActionBarButton) GetSlot() uint32 {
@@ -13288,7 +13393,7 @@ type ActionBarWrite struct {
 
 func (x *ActionBarWrite) Reset() {
 	*x = ActionBarWrite{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[121]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13300,7 +13405,7 @@ func (x *ActionBarWrite) String() string {
 func (*ActionBarWrite) ProtoMessage() {}
 
 func (x *ActionBarWrite) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[121]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13313,7 +13418,7 @@ func (x *ActionBarWrite) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionBarWrite.ProtoReflect.Descriptor instead.
 func (*ActionBarWrite) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{121}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *ActionBarWrite) GetSlot() uint32 {
@@ -13361,7 +13466,7 @@ type ActionBarRequest struct {
 
 func (x *ActionBarRequest) Reset() {
 	*x = ActionBarRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[122]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13373,7 +13478,7 @@ func (x *ActionBarRequest) String() string {
 func (*ActionBarRequest) ProtoMessage() {}
 
 func (x *ActionBarRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[122]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13386,7 +13491,7 @@ func (x *ActionBarRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionBarRequest.ProtoReflect.Descriptor instead.
 func (*ActionBarRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{122}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *ActionBarRequest) GetSessionId() string {
@@ -13414,7 +13519,7 @@ type SetActionButtonsRequest struct {
 
 func (x *SetActionButtonsRequest) Reset() {
 	*x = SetActionButtonsRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[123]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13426,7 +13531,7 @@ func (x *SetActionButtonsRequest) String() string {
 func (*SetActionButtonsRequest) ProtoMessage() {}
 
 func (x *SetActionButtonsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[123]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13439,7 +13544,7 @@ func (x *SetActionButtonsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetActionButtonsRequest.ProtoReflect.Descriptor instead.
 func (*SetActionButtonsRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{123}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *SetActionButtonsRequest) GetSessionId() string {
@@ -13480,7 +13585,7 @@ type ActionBarState struct {
 
 func (x *ActionBarState) Reset() {
 	*x = ActionBarState{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[124]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13492,7 +13597,7 @@ func (x *ActionBarState) String() string {
 func (*ActionBarState) ProtoMessage() {}
 
 func (x *ActionBarState) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[124]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13505,7 +13610,7 @@ func (x *ActionBarState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionBarState.ProtoReflect.Descriptor instead.
 func (*ActionBarState) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{124}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *ActionBarState) GetSessionId() string {
@@ -13556,7 +13661,7 @@ type ResurrectOnceRequest struct {
 
 func (x *ResurrectOnceRequest) Reset() {
 	*x = ResurrectOnceRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[125]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13568,7 +13673,7 @@ func (x *ResurrectOnceRequest) String() string {
 func (*ResurrectOnceRequest) ProtoMessage() {}
 
 func (x *ResurrectOnceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[125]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13581,7 +13686,7 @@ func (x *ResurrectOnceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResurrectOnceRequest.ProtoReflect.Descriptor instead.
 func (*ResurrectOnceRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{125}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *ResurrectOnceRequest) GetSessionId() string {
@@ -13634,7 +13739,7 @@ type AcceptResurrectionRequest struct {
 
 func (x *AcceptResurrectionRequest) Reset() {
 	*x = AcceptResurrectionRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[126]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13646,7 +13751,7 @@ func (x *AcceptResurrectionRequest) String() string {
 func (*AcceptResurrectionRequest) ProtoMessage() {}
 
 func (x *AcceptResurrectionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[126]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13659,7 +13764,7 @@ func (x *AcceptResurrectionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AcceptResurrectionRequest.ProtoReflect.Descriptor instead.
 func (*AcceptResurrectionRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{126}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *AcceptResurrectionRequest) GetSessionId() string {
@@ -13707,7 +13812,7 @@ type PickLockRequest struct {
 
 func (x *PickLockRequest) Reset() {
 	*x = PickLockRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[127]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13719,7 +13824,7 @@ func (x *PickLockRequest) String() string {
 func (*PickLockRequest) ProtoMessage() {}
 
 func (x *PickLockRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[127]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13732,7 +13837,7 @@ func (x *PickLockRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PickLockRequest.ProtoReflect.Descriptor instead.
 func (*PickLockRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{127}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *PickLockRequest) GetSessionId() string {
@@ -13763,7 +13868,7 @@ type PolicyDecisionFailure struct {
 
 func (x *PolicyDecisionFailure) Reset() {
 	*x = PolicyDecisionFailure{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[128]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13775,7 +13880,7 @@ func (x *PolicyDecisionFailure) String() string {
 func (*PolicyDecisionFailure) ProtoMessage() {}
 
 func (x *PolicyDecisionFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[128]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13788,7 +13893,7 @@ func (x *PolicyDecisionFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyDecisionFailure.ProtoReflect.Descriptor instead.
 func (*PolicyDecisionFailure) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{128}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *PolicyDecisionFailure) GetMode() string {
@@ -13843,7 +13948,7 @@ type FlightpathQueryRequest struct {
 
 func (x *FlightpathQueryRequest) Reset() {
 	*x = FlightpathQueryRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[129]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13855,7 +13960,7 @@ func (x *FlightpathQueryRequest) String() string {
 func (*FlightpathQueryRequest) ProtoMessage() {}
 
 func (x *FlightpathQueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[129]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13868,7 +13973,7 @@ func (x *FlightpathQueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathQueryRequest.ProtoReflect.Descriptor instead.
 func (*FlightpathQueryRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{129}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *FlightpathQueryRequest) GetSessionId() string {
@@ -13983,7 +14088,7 @@ type FlightpathOperation struct {
 
 func (x *FlightpathOperation) Reset() {
 	*x = FlightpathOperation{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[130]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13995,7 +14100,7 @@ func (x *FlightpathOperation) String() string {
 func (*FlightpathOperation) ProtoMessage() {}
 
 func (x *FlightpathOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[130]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14008,7 +14113,7 @@ func (x *FlightpathOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathOperation.ProtoReflect.Descriptor instead.
 func (*FlightpathOperation) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{130}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{131}
 }
 
 func (x *FlightpathOperation) GetRevision() uint64 {
@@ -14196,7 +14301,7 @@ type FlightpathObservationResponse struct {
 
 func (x *FlightpathObservationResponse) Reset() {
 	*x = FlightpathObservationResponse{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[131]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14208,7 +14313,7 @@ func (x *FlightpathObservationResponse) String() string {
 func (*FlightpathObservationResponse) ProtoMessage() {}
 
 func (x *FlightpathObservationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[131]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14221,7 +14326,7 @@ func (x *FlightpathObservationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathObservationResponse.ProtoReflect.Descriptor instead.
 func (*FlightpathObservationResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{131}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *FlightpathObservationResponse) GetSessionId() string {
@@ -14331,7 +14436,7 @@ type FlightpathActivationRequest struct {
 
 func (x *FlightpathActivationRequest) Reset() {
 	*x = FlightpathActivationRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[132]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14343,7 +14448,7 @@ func (x *FlightpathActivationRequest) String() string {
 func (*FlightpathActivationRequest) ProtoMessage() {}
 
 func (x *FlightpathActivationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[132]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14356,7 +14461,7 @@ func (x *FlightpathActivationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathActivationRequest.ProtoReflect.Descriptor instead.
 func (*FlightpathActivationRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{132}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *FlightpathActivationRequest) GetSessionId() string {
@@ -14493,7 +14598,7 @@ type FlightpathActivationOperation struct {
 
 func (x *FlightpathActivationOperation) Reset() {
 	*x = FlightpathActivationOperation{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[133]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14505,7 +14610,7 @@ func (x *FlightpathActivationOperation) String() string {
 func (*FlightpathActivationOperation) ProtoMessage() {}
 
 func (x *FlightpathActivationOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[133]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14518,7 +14623,7 @@ func (x *FlightpathActivationOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathActivationOperation.ProtoReflect.Descriptor instead.
 func (*FlightpathActivationOperation) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{133}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *FlightpathActivationOperation) GetRevision() uint64 {
@@ -14725,7 +14830,7 @@ type FlightpathCurrentSegment struct {
 
 func (x *FlightpathCurrentSegment) Reset() {
 	*x = FlightpathCurrentSegment{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[134]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[135]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14737,7 +14842,7 @@ func (x *FlightpathCurrentSegment) String() string {
 func (*FlightpathCurrentSegment) ProtoMessage() {}
 
 func (x *FlightpathCurrentSegment) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[134]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[135]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14750,7 +14855,7 @@ func (x *FlightpathCurrentSegment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathCurrentSegment.ProtoReflect.Descriptor instead.
 func (*FlightpathCurrentSegment) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{134}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{135}
 }
 
 func (x *FlightpathCurrentSegment) GetVisitId() uint64 {
@@ -14815,7 +14920,7 @@ type AdoptFlightpathTransferRequest struct {
 
 func (x *AdoptFlightpathTransferRequest) Reset() {
 	*x = AdoptFlightpathTransferRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[135]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[136]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14827,7 +14932,7 @@ func (x *AdoptFlightpathTransferRequest) String() string {
 func (*AdoptFlightpathTransferRequest) ProtoMessage() {}
 
 func (x *AdoptFlightpathTransferRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[135]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[136]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14840,7 +14945,7 @@ func (x *AdoptFlightpathTransferRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdoptFlightpathTransferRequest.ProtoReflect.Descriptor instead.
 func (*AdoptFlightpathTransferRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{135}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{136}
 }
 
 func (x *AdoptFlightpathTransferRequest) GetSessionId() string {
@@ -14939,7 +15044,7 @@ type FlightpathTransferAttempt struct {
 
 func (x *FlightpathTransferAttempt) Reset() {
 	*x = FlightpathTransferAttempt{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[136]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[137]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14951,7 +15056,7 @@ func (x *FlightpathTransferAttempt) String() string {
 func (*FlightpathTransferAttempt) ProtoMessage() {}
 
 func (x *FlightpathTransferAttempt) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[136]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[137]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14964,7 +15069,7 @@ func (x *FlightpathTransferAttempt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathTransferAttempt.ProtoReflect.Descriptor instead.
 func (*FlightpathTransferAttempt) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{136}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{137}
 }
 
 func (x *FlightpathTransferAttempt) GetRequest() *AdoptFlightpathTransferRequest {
@@ -15014,7 +15119,7 @@ type SettleFlightpathRequest struct {
 
 func (x *SettleFlightpathRequest) Reset() {
 	*x = SettleFlightpathRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[137]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[138]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15026,7 +15131,7 @@ func (x *SettleFlightpathRequest) String() string {
 func (*SettleFlightpathRequest) ProtoMessage() {}
 
 func (x *SettleFlightpathRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[137]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[138]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15039,7 +15144,7 @@ func (x *SettleFlightpathRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SettleFlightpathRequest.ProtoReflect.Descriptor instead.
 func (*SettleFlightpathRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{137}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{138}
 }
 
 func (x *SettleFlightpathRequest) GetSessionId() string {
@@ -15128,7 +15233,7 @@ type FlightpathReferenceRequest struct {
 
 func (x *FlightpathReferenceRequest) Reset() {
 	*x = FlightpathReferenceRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[138]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[139]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15140,7 +15245,7 @@ func (x *FlightpathReferenceRequest) String() string {
 func (*FlightpathReferenceRequest) ProtoMessage() {}
 
 func (x *FlightpathReferenceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[138]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[139]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15153,7 +15258,7 @@ func (x *FlightpathReferenceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathReferenceRequest.ProtoReflect.Descriptor instead.
 func (*FlightpathReferenceRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{138}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{139}
 }
 
 func (x *FlightpathReferenceRequest) GetNodeId() uint32 {
@@ -15179,7 +15284,7 @@ type FlightpathReferenceNode struct {
 
 func (x *FlightpathReferenceNode) Reset() {
 	*x = FlightpathReferenceNode{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[139]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[140]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15191,7 +15296,7 @@ func (x *FlightpathReferenceNode) String() string {
 func (*FlightpathReferenceNode) ProtoMessage() {}
 
 func (x *FlightpathReferenceNode) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[139]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[140]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15204,7 +15309,7 @@ func (x *FlightpathReferenceNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathReferenceNode.ProtoReflect.Descriptor instead.
 func (*FlightpathReferenceNode) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{139}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{140}
 }
 
 func (x *FlightpathReferenceNode) GetNodeId() uint32 {
@@ -15271,7 +15376,7 @@ type FlightpathReferencePath struct {
 
 func (x *FlightpathReferencePath) Reset() {
 	*x = FlightpathReferencePath{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[140]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[141]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15283,7 +15388,7 @@ func (x *FlightpathReferencePath) String() string {
 func (*FlightpathReferencePath) ProtoMessage() {}
 
 func (x *FlightpathReferencePath) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[140]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[141]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15296,7 +15401,7 @@ func (x *FlightpathReferencePath) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathReferencePath.ProtoReflect.Descriptor instead.
 func (*FlightpathReferencePath) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{140}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{141}
 }
 
 func (x *FlightpathReferencePath) GetPathId() uint32 {
@@ -15367,7 +15472,7 @@ type FlightpathReferenceInfo struct {
 
 func (x *FlightpathReferenceInfo) Reset() {
 	*x = FlightpathReferenceInfo{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[141]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[142]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15379,7 +15484,7 @@ func (x *FlightpathReferenceInfo) String() string {
 func (*FlightpathReferenceInfo) ProtoMessage() {}
 
 func (x *FlightpathReferenceInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[141]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[142]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15392,7 +15497,7 @@ func (x *FlightpathReferenceInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathReferenceInfo.ProtoReflect.Descriptor instead.
 func (*FlightpathReferenceInfo) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{141}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{142}
 }
 
 func (x *FlightpathReferenceInfo) GetFormat() uint32 {
@@ -15539,7 +15644,7 @@ type FlightpathReferenceResponse struct {
 
 func (x *FlightpathReferenceResponse) Reset() {
 	*x = FlightpathReferenceResponse{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[142]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[143]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15551,7 +15656,7 @@ func (x *FlightpathReferenceResponse) String() string {
 func (*FlightpathReferenceResponse) ProtoMessage() {}
 
 func (x *FlightpathReferenceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[142]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[143]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15564,7 +15669,7 @@ func (x *FlightpathReferenceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlightpathReferenceResponse.ProtoReflect.Descriptor instead.
 func (*FlightpathReferenceResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{142}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{143}
 }
 
 func (x *FlightpathReferenceResponse) GetReferenceOnly() bool {
@@ -15630,7 +15735,7 @@ type AreaTriggerReferenceRequest struct {
 
 func (x *AreaTriggerReferenceRequest) Reset() {
 	*x = AreaTriggerReferenceRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[143]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[144]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15642,7 +15747,7 @@ func (x *AreaTriggerReferenceRequest) String() string {
 func (*AreaTriggerReferenceRequest) ProtoMessage() {}
 
 func (x *AreaTriggerReferenceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[143]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[144]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15655,7 +15760,7 @@ func (x *AreaTriggerReferenceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AreaTriggerReferenceRequest.ProtoReflect.Descriptor instead.
 func (*AreaTriggerReferenceRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{143}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{144}
 }
 
 func (x *AreaTriggerReferenceRequest) GetSessionId() string {
@@ -15706,7 +15811,7 @@ type AreaTriggerVolume struct {
 
 func (x *AreaTriggerVolume) Reset() {
 	*x = AreaTriggerVolume{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[144]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[145]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15718,7 +15823,7 @@ func (x *AreaTriggerVolume) String() string {
 func (*AreaTriggerVolume) ProtoMessage() {}
 
 func (x *AreaTriggerVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[144]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[145]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15731,7 +15836,7 @@ func (x *AreaTriggerVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AreaTriggerVolume.ProtoReflect.Descriptor instead.
 func (*AreaTriggerVolume) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{144}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{145}
 }
 
 func (x *AreaTriggerVolume) GetTriggerId() uint32 {
@@ -15831,7 +15936,7 @@ type AreaTriggerReferences struct {
 
 func (x *AreaTriggerReferences) Reset() {
 	*x = AreaTriggerReferences{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[145]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[146]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15843,7 +15948,7 @@ func (x *AreaTriggerReferences) String() string {
 func (*AreaTriggerReferences) ProtoMessage() {}
 
 func (x *AreaTriggerReferences) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[145]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[146]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15856,7 +15961,7 @@ func (x *AreaTriggerReferences) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AreaTriggerReferences.ProtoReflect.Descriptor instead.
 func (*AreaTriggerReferences) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{145}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{146}
 }
 
 func (x *AreaTriggerReferences) GetSessionId() string {
@@ -15910,7 +16015,7 @@ type NotifyAreaTriggerRequest struct {
 
 func (x *NotifyAreaTriggerRequest) Reset() {
 	*x = NotifyAreaTriggerRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[146]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[147]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15922,7 +16027,7 @@ func (x *NotifyAreaTriggerRequest) String() string {
 func (*NotifyAreaTriggerRequest) ProtoMessage() {}
 
 func (x *NotifyAreaTriggerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[146]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[147]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15935,7 +16040,7 @@ func (x *NotifyAreaTriggerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NotifyAreaTriggerRequest.ProtoReflect.Descriptor instead.
 func (*NotifyAreaTriggerRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{146}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{147}
 }
 
 func (x *NotifyAreaTriggerRequest) GetSessionId() string {
@@ -16022,7 +16127,7 @@ type AreaTriggerOperation struct {
 
 func (x *AreaTriggerOperation) Reset() {
 	*x = AreaTriggerOperation{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[147]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[148]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16034,7 +16139,7 @@ func (x *AreaTriggerOperation) String() string {
 func (*AreaTriggerOperation) ProtoMessage() {}
 
 func (x *AreaTriggerOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[147]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[148]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16047,7 +16152,7 @@ func (x *AreaTriggerOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AreaTriggerOperation.ProtoReflect.Descriptor instead.
 func (*AreaTriggerOperation) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{147}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{148}
 }
 
 func (x *AreaTriggerOperation) GetRevision() uint64 {
@@ -16185,7 +16290,7 @@ type UseGameObjectRequest struct {
 
 func (x *UseGameObjectRequest) Reset() {
 	*x = UseGameObjectRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[148]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[149]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16197,7 +16302,7 @@ func (x *UseGameObjectRequest) String() string {
 func (*UseGameObjectRequest) ProtoMessage() {}
 
 func (x *UseGameObjectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[148]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[149]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16210,7 +16315,7 @@ func (x *UseGameObjectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UseGameObjectRequest.ProtoReflect.Descriptor instead.
 func (*UseGameObjectRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{148}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{149}
 }
 
 func (x *UseGameObjectRequest) GetSessionId() string {
@@ -16256,7 +16361,7 @@ type UseGameObjectResponse struct {
 
 func (x *UseGameObjectResponse) Reset() {
 	*x = UseGameObjectResponse{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[149]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[150]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16268,7 +16373,7 @@ func (x *UseGameObjectResponse) String() string {
 func (*UseGameObjectResponse) ProtoMessage() {}
 
 func (x *UseGameObjectResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[149]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[150]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16281,7 +16386,7 @@ func (x *UseGameObjectResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UseGameObjectResponse.ProtoReflect.Descriptor instead.
 func (*UseGameObjectResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{149}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{150}
 }
 
 func (x *UseGameObjectResponse) GetRequestId() string {
@@ -16337,7 +16442,7 @@ type PressAreaTriggerRequest struct {
 
 func (x *PressAreaTriggerRequest) Reset() {
 	*x = PressAreaTriggerRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[150]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[151]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16349,7 +16454,7 @@ func (x *PressAreaTriggerRequest) String() string {
 func (*PressAreaTriggerRequest) ProtoMessage() {}
 
 func (x *PressAreaTriggerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[150]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[151]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16362,7 +16467,7 @@ func (x *PressAreaTriggerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PressAreaTriggerRequest.ProtoReflect.Descriptor instead.
 func (*PressAreaTriggerRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{150}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{151}
 }
 
 func (x *PressAreaTriggerRequest) GetSessionId() string {
@@ -16408,7 +16513,7 @@ type PressAreaTriggerResponse struct {
 
 func (x *PressAreaTriggerResponse) Reset() {
 	*x = PressAreaTriggerResponse{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[151]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[152]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16420,7 +16525,7 @@ func (x *PressAreaTriggerResponse) String() string {
 func (*PressAreaTriggerResponse) ProtoMessage() {}
 
 func (x *PressAreaTriggerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[151]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[152]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16433,7 +16538,7 @@ func (x *PressAreaTriggerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PressAreaTriggerResponse.ProtoReflect.Descriptor instead.
 func (*PressAreaTriggerResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{151}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{152}
 }
 
 func (x *PressAreaTriggerResponse) GetRequestId() string {
@@ -16489,7 +16594,7 @@ type MovementPoint struct {
 
 func (x *MovementPoint) Reset() {
 	*x = MovementPoint{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[152]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[153]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16501,7 +16606,7 @@ func (x *MovementPoint) String() string {
 func (*MovementPoint) ProtoMessage() {}
 
 func (x *MovementPoint) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[152]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[153]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16514,7 +16619,7 @@ func (x *MovementPoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MovementPoint.ProtoReflect.Descriptor instead.
 func (*MovementPoint) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{152}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{153}
 }
 
 func (x *MovementPoint) GetX() float32 {
@@ -16575,7 +16680,7 @@ type MovementPointsRequest struct {
 
 func (x *MovementPointsRequest) Reset() {
 	*x = MovementPointsRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[153]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[154]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16587,7 +16692,7 @@ func (x *MovementPointsRequest) String() string {
 func (*MovementPointsRequest) ProtoMessage() {}
 
 func (x *MovementPointsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[153]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[154]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16600,7 +16705,7 @@ func (x *MovementPointsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MovementPointsRequest.ProtoReflect.Descriptor instead.
 func (*MovementPointsRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{153}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{154}
 }
 
 func (x *MovementPointsRequest) GetSessionId() string {
@@ -16658,7 +16763,7 @@ type MovementPointsState struct {
 
 func (x *MovementPointsState) Reset() {
 	*x = MovementPointsState{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[154]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[155]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16670,7 +16775,7 @@ func (x *MovementPointsState) String() string {
 func (*MovementPointsState) ProtoMessage() {}
 
 func (x *MovementPointsState) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[154]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[155]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16683,7 +16788,7 @@ func (x *MovementPointsState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MovementPointsState.ProtoReflect.Descriptor instead.
 func (*MovementPointsState) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{154}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{155}
 }
 
 func (x *MovementPointsState) GetRevision() uint64 {
@@ -16739,7 +16844,7 @@ type MovementPointsStepRequest struct {
 
 func (x *MovementPointsStepRequest) Reset() {
 	*x = MovementPointsStepRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[155]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[156]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16751,7 +16856,7 @@ func (x *MovementPointsStepRequest) String() string {
 func (*MovementPointsStepRequest) ProtoMessage() {}
 
 func (x *MovementPointsStepRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[155]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[156]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16764,7 +16869,7 @@ func (x *MovementPointsStepRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MovementPointsStepRequest.ProtoReflect.Descriptor instead.
 func (*MovementPointsStepRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{155}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{156}
 }
 
 func (x *MovementPointsStepRequest) GetSessionId() string {
@@ -16842,7 +16947,7 @@ type UseSummoningObjectRequest struct {
 
 func (x *UseSummoningObjectRequest) Reset() {
 	*x = UseSummoningObjectRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[156]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[157]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16854,7 +16959,7 @@ func (x *UseSummoningObjectRequest) String() string {
 func (*UseSummoningObjectRequest) ProtoMessage() {}
 
 func (x *UseSummoningObjectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[156]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[157]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16867,7 +16972,7 @@ func (x *UseSummoningObjectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UseSummoningObjectRequest.ProtoReflect.Descriptor instead.
 func (*UseSummoningObjectRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{156}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{157}
 }
 
 func (x *UseSummoningObjectRequest) GetSessionId() string {
@@ -16944,7 +17049,7 @@ type SummoningObjectUse struct {
 
 func (x *SummoningObjectUse) Reset() {
 	*x = SummoningObjectUse{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[157]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[158]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16956,7 +17061,7 @@ func (x *SummoningObjectUse) String() string {
 func (*SummoningObjectUse) ProtoMessage() {}
 
 func (x *SummoningObjectUse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[157]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[158]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16969,7 +17074,7 @@ func (x *SummoningObjectUse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SummoningObjectUse.ProtoReflect.Descriptor instead.
 func (*SummoningObjectUse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{157}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{158}
 }
 
 func (x *SummoningObjectUse) GetRequest() *UseSummoningObjectRequest {
@@ -17010,7 +17115,7 @@ type SummonOffer struct {
 
 func (x *SummonOffer) Reset() {
 	*x = SummonOffer{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[158]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[159]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17022,7 +17127,7 @@ func (x *SummonOffer) String() string {
 func (*SummonOffer) ProtoMessage() {}
 
 func (x *SummonOffer) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[158]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[159]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17035,7 +17140,7 @@ func (x *SummonOffer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SummonOffer.ProtoReflect.Descriptor instead.
 func (*SummonOffer) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{158}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{159}
 }
 
 func (x *SummonOffer) GetSequence() uint64 {
@@ -17115,7 +17220,7 @@ type SummoningObservation struct {
 
 func (x *SummoningObservation) Reset() {
 	*x = SummoningObservation{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[159]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[160]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17127,7 +17232,7 @@ func (x *SummoningObservation) String() string {
 func (*SummoningObservation) ProtoMessage() {}
 
 func (x *SummoningObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[159]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[160]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17140,7 +17245,7 @@ func (x *SummoningObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SummoningObservation.ProtoReflect.Descriptor instead.
 func (*SummoningObservation) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{159}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{160}
 }
 
 func (x *SummoningObservation) GetSessionId() string {
@@ -17202,7 +17307,7 @@ type RespondToSummonRequest struct {
 
 func (x *RespondToSummonRequest) Reset() {
 	*x = RespondToSummonRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[160]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[161]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17214,7 +17319,7 @@ func (x *RespondToSummonRequest) String() string {
 func (*RespondToSummonRequest) ProtoMessage() {}
 
 func (x *RespondToSummonRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[160]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[161]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17227,7 +17332,7 @@ func (x *RespondToSummonRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RespondToSummonRequest.ProtoReflect.Descriptor instead.
 func (*RespondToSummonRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{160}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{161}
 }
 
 func (x *RespondToSummonRequest) GetSessionId() string {
@@ -17290,7 +17395,7 @@ type FollowMountGuard struct {
 
 func (x *FollowMountGuard) Reset() {
 	*x = FollowMountGuard{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[161]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[162]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17302,7 +17407,7 @@ func (x *FollowMountGuard) String() string {
 func (*FollowMountGuard) ProtoMessage() {}
 
 func (x *FollowMountGuard) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[161]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[162]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17315,7 +17420,7 @@ func (x *FollowMountGuard) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowMountGuard.ProtoReflect.Descriptor instead.
 func (*FollowMountGuard) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{161}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{162}
 }
 
 func (x *FollowMountGuard) GetOwnerGuid() uint64 {
@@ -17352,7 +17457,7 @@ type DismountGroundRequest struct {
 
 func (x *DismountGroundRequest) Reset() {
 	*x = DismountGroundRequest{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[162]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[163]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17364,7 +17469,7 @@ func (x *DismountGroundRequest) String() string {
 func (*DismountGroundRequest) ProtoMessage() {}
 
 func (x *DismountGroundRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[162]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[163]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17377,7 +17482,7 @@ func (x *DismountGroundRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DismountGroundRequest.ProtoReflect.Descriptor instead.
 func (*DismountGroundRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{162}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{163}
 }
 
 func (x *DismountGroundRequest) GetSessionId() string {
@@ -17437,7 +17542,7 @@ type FollowMountObservation struct {
 
 func (x *FollowMountObservation) Reset() {
 	*x = FollowMountObservation{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[163]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[164]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17449,7 +17554,7 @@ func (x *FollowMountObservation) String() string {
 func (*FollowMountObservation) ProtoMessage() {}
 
 func (x *FollowMountObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[163]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[164]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17462,7 +17567,7 @@ func (x *FollowMountObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowMountObservation.ProtoReflect.Descriptor instead.
 func (*FollowMountObservation) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{163}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{164}
 }
 
 func (x *FollowMountObservation) GetSelfMounted() bool {
@@ -17577,7 +17682,7 @@ type MeleeWithdrawal struct {
 
 func (x *MeleeWithdrawal) Reset() {
 	*x = MeleeWithdrawal{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[164]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[165]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17589,7 +17694,7 @@ func (x *MeleeWithdrawal) String() string {
 func (*MeleeWithdrawal) ProtoMessage() {}
 
 func (x *MeleeWithdrawal) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[164]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[165]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17602,7 +17707,7 @@ func (x *MeleeWithdrawal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MeleeWithdrawal.ProtoReflect.Descriptor instead.
 func (*MeleeWithdrawal) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{164}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{165}
 }
 
 func (x *MeleeWithdrawal) GetStart() *MeleeOperation {
@@ -17652,7 +17757,7 @@ type RouteLegPoint struct {
 
 func (x *RouteLegPoint) Reset() {
 	*x = RouteLegPoint{}
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[165]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[166]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17664,7 +17769,7 @@ func (x *RouteLegPoint) String() string {
 func (*RouteLegPoint) ProtoMessage() {}
 
 func (x *RouteLegPoint) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_actions_actions_proto_msgTypes[165]
+	mi := &file_modules_buddy_actions_actions_proto_msgTypes[166]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17677,7 +17782,7 @@ func (x *RouteLegPoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteLegPoint.ProtoReflect.Descriptor instead.
 func (*RouteLegPoint) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{165}
+	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{166}
 }
 
 func (x *RouteLegPoint) GetX() float32 {
@@ -18879,7 +18984,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x05group\x18\x01 \x01(\v2\x1d.warcraftbuddy.party.v1.GroupR\x05group\x12J\n" +
 	"\fraid_targets\x18\x02 \x01(\v2'.warcraftbuddy.party.v1.RaidTargetStateR\vraidTargets\x12\x1a\n" +
 	"\brevision\x18\x03 \x01(\x04R\brevision\x12G\n" +
-	"\bmessages\x18\x04 \x03(\v2+.warcraftbuddy.actions.v1.PartyAddonMessageR\bmessages\"\xd1\f\n" +
+	"\bmessages\x18\x04 \x03(\v2+.warcraftbuddy.actions.v1.PartyAddonMessageR\bmessages\"\xed\r\n" +
 	"\x0fEncounterPlayer\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x18\n" +
 	"\apresent\x18\x02 \x01(\bR\apresent\x12\x1b\n" +
@@ -18934,11 +19039,22 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x14selected_target_guid\x18* \x01(\x04H\x03R\x12selectedTargetGuid\x88\x01\x01\x12\x1a\n" +
 	"\bswimming\x18+ \x01(\bR\bswimming\x12B\n" +
 	"\x1edetected_range_aura_base_yards\x18, \x01(\x05R\x1adetectedRangeAuraBaseYards\x12:\n" +
-	"\x19written_position_revision\x18- \x01(\x04R\x17writtenPositionRevisionB\t\n" +
+	"\x19written_position_revision\x18- \x01(\x04R\x17writtenPositionRevision\x12J\n" +
+	"\acasting\x18. \x01(\v2+.warcraftbuddy.actions.v1.EncounterSelfCastH\x04R\acasting\x88\x01\x01\x12-\n" +
+	"\x10gcd_remaining_ms\x18/ \x01(\rH\x05R\x0egcdRemainingMs\x88\x01\x01B\t\n" +
 	"\a_map_idB\b\n" +
 	"\x06_aliveB\x13\n" +
 	"\x11_ground_run_speedB\x17\n" +
-	"\x15_selected_target_guid\"\x82\x02\n" +
+	"\x15_selected_target_guidB\n" +
+	"\n" +
+	"\b_castingB\x13\n" +
+	"\x11_gcd_remaining_ms\"\x88\x01\n" +
+	"\x11EncounterSelfCast\x12\x19\n" +
+	"\bspell_id\x18\x01 \x01(\rR\aspellId\x12&\n" +
+	"\fremaining_ms\x18\x02 \x01(\rH\x00R\vremainingMs\x88\x01\x01\x12\x1f\n" +
+	"\vtarget_guid\x18\x03 \x01(\x04R\n" +
+	"targetGuidB\x0f\n" +
+	"\r_remaining_ms\"\x82\x02\n" +
 	"\x19EncounterCreatureTemplate\x12\x14\n" +
 	"\x05entry\x18\x01 \x01(\rR\x05entry\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n" +
@@ -19060,7 +19176,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x13EncounterEngagement\x12\x1f\n" +
 	"\vvictim_guid\x18\x01 \x01(\x04R\n" +
 	"victimGuid\x12\x15\n" +
-	"\x06age_ms\x18\x02 \x01(\x04R\x05ageMs\"\xd7\v\n" +
+	"\x06age_ms\x18\x02 \x01(\x04R\x05ageMs\"\xaa\f\n" +
 	"\x0eEncounterSpell\x12\x14\n" +
 	"\x05known\x18\x01 \x01(\bR\x05known\x12\x14\n" +
 	"\x05ready\x18\x02 \x01(\bR\x05ready\x12\x1e\n" +
@@ -19106,7 +19222,9 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"family_set\x18\" \x01(\rR\tfamilySet\x12!\n" +
 	"\ffamily_flags\x18# \x03(\rR\vfamilyFlags\x12P\n" +
 	"\faura_effects\x18$ \x03(\v2-.warcraftbuddy.actions.v1.EncounterAuraEffectR\vauraEffects\x12;\n" +
-	"\x1aground_mount_speed_percent\x18% \x01(\rR\x17groundMountSpeedPercent\"m\n" +
+	"\x1aground_mount_speed_percent\x18% \x01(\rR\x17groundMountSpeedPercent\x127\n" +
+	"\x15cooldown_remaining_ms\x18& \x01(\rH\x00R\x13cooldownRemainingMs\x88\x01\x01B\x18\n" +
+	"\x16_cooldown_remaining_ms\"m\n" +
 	"\x13EncounterAuraEffect\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\rR\x04kind\x12\f\n" +
 	"\x01a\x18\x02 \x01(\rR\x01a\x12\f\n" +
@@ -19807,7 +19925,7 @@ func file_modules_buddy_actions_actions_proto_rawDescGZIP() []byte {
 	return file_modules_buddy_actions_actions_proto_rawDescData
 }
 
-var file_modules_buddy_actions_actions_proto_msgTypes = make([]protoimpl.MessageInfo, 174)
+var file_modules_buddy_actions_actions_proto_msgTypes = make([]protoimpl.MessageInfo, 175)
 var file_modules_buddy_actions_actions_proto_goTypes = []any{
 	(*SpellCastTargets)(nil),               // 0: warcraftbuddy.actions.v1.SpellCastTargets
 	(*SpellCastLocation)(nil),              // 1: warcraftbuddy.actions.v1.SpellCastLocation
@@ -19908,113 +20026,114 @@ var file_modules_buddy_actions_actions_proto_goTypes = []any{
 	(*PortalCatchupRequest)(nil),           // 96: warcraftbuddy.actions.v1.PortalCatchupRequest
 	(*EncounterParty)(nil),                 // 97: warcraftbuddy.actions.v1.EncounterParty
 	(*EncounterPlayer)(nil),                // 98: warcraftbuddy.actions.v1.EncounterPlayer
-	(*EncounterCreatureTemplate)(nil),      // 99: warcraftbuddy.actions.v1.EncounterCreatureTemplate
-	(*EncounterCreature)(nil),              // 100: warcraftbuddy.actions.v1.EncounterCreature
-	(*EncounterFlightmaster)(nil),          // 101: warcraftbuddy.actions.v1.EncounterFlightmaster
-	(*FlightmasterTarget)(nil),             // 102: warcraftbuddy.actions.v1.FlightmasterTarget
-	(*EncounterAttackObservation)(nil),     // 103: warcraftbuddy.actions.v1.EncounterAttackObservation
-	(*EncounterEngagement)(nil),            // 104: warcraftbuddy.actions.v1.EncounterEngagement
-	(*EncounterSpell)(nil),                 // 105: warcraftbuddy.actions.v1.EncounterSpell
-	(*EncounterAuraEffect)(nil),            // 106: warcraftbuddy.actions.v1.EncounterAuraEffect
-	(*EncounterPeriodicDamage)(nil),        // 107: warcraftbuddy.actions.v1.EncounterPeriodicDamage
-	(*ApproachTargetRequest)(nil),          // 108: warcraftbuddy.actions.v1.ApproachTargetRequest
-	(*TargetMovementState)(nil),            // 109: warcraftbuddy.actions.v1.TargetMovementState
-	(*EncounterSupport)(nil),               // 110: warcraftbuddy.actions.v1.EncounterSupport
-	(*ControlRecoveryObservation)(nil),     // 111: warcraftbuddy.actions.v1.ControlRecoveryObservation
-	(*EquippedUseItem)(nil),                // 112: warcraftbuddy.actions.v1.EquippedUseItem
-	(*BreakControlRequest)(nil),            // 113: warcraftbuddy.actions.v1.BreakControlRequest
-	(*ResurrectionOption)(nil),             // 114: warcraftbuddy.actions.v1.ResurrectionOption
-	(*InterruptOption)(nil),                // 115: warcraftbuddy.actions.v1.InterruptOption
-	(*InterruptCastRequest)(nil),           // 116: warcraftbuddy.actions.v1.InterruptCastRequest
-	(*CastBuffRequest)(nil),                // 117: warcraftbuddy.actions.v1.CastBuffRequest
-	(*CastCleanseRequest)(nil),             // 118: warcraftbuddy.actions.v1.CastCleanseRequest
-	(*EncounterControlCapability)(nil),     // 119: warcraftbuddy.actions.v1.EncounterControlCapability
-	(*ActionBarButton)(nil),                // 120: warcraftbuddy.actions.v1.ActionBarButton
-	(*ActionBarWrite)(nil),                 // 121: warcraftbuddy.actions.v1.ActionBarWrite
-	(*ActionBarRequest)(nil),               // 122: warcraftbuddy.actions.v1.ActionBarRequest
-	(*SetActionButtonsRequest)(nil),        // 123: warcraftbuddy.actions.v1.SetActionButtonsRequest
-	(*ActionBarState)(nil),                 // 124: warcraftbuddy.actions.v1.ActionBarState
-	(*ResurrectOnceRequest)(nil),           // 125: warcraftbuddy.actions.v1.ResurrectOnceRequest
-	(*AcceptResurrectionRequest)(nil),      // 126: warcraftbuddy.actions.v1.AcceptResurrectionRequest
-	(*PickLockRequest)(nil),                // 127: warcraftbuddy.actions.v1.PickLockRequest
-	(*PolicyDecisionFailure)(nil),          // 128: warcraftbuddy.actions.v1.PolicyDecisionFailure
-	(*FlightpathQueryRequest)(nil),         // 129: warcraftbuddy.actions.v1.FlightpathQueryRequest
-	(*FlightpathOperation)(nil),            // 130: warcraftbuddy.actions.v1.FlightpathOperation
-	(*FlightpathObservationResponse)(nil),  // 131: warcraftbuddy.actions.v1.FlightpathObservationResponse
-	(*FlightpathActivationRequest)(nil),    // 132: warcraftbuddy.actions.v1.FlightpathActivationRequest
-	(*FlightpathActivationOperation)(nil),  // 133: warcraftbuddy.actions.v1.FlightpathActivationOperation
-	(*FlightpathCurrentSegment)(nil),       // 134: warcraftbuddy.actions.v1.FlightpathCurrentSegment
-	(*AdoptFlightpathTransferRequest)(nil), // 135: warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest
-	(*FlightpathTransferAttempt)(nil),      // 136: warcraftbuddy.actions.v1.FlightpathTransferAttempt
-	(*SettleFlightpathRequest)(nil),        // 137: warcraftbuddy.actions.v1.SettleFlightpathRequest
-	(*FlightpathReferenceRequest)(nil),     // 138: warcraftbuddy.actions.v1.FlightpathReferenceRequest
-	(*FlightpathReferenceNode)(nil),        // 139: warcraftbuddy.actions.v1.FlightpathReferenceNode
-	(*FlightpathReferencePath)(nil),        // 140: warcraftbuddy.actions.v1.FlightpathReferencePath
-	(*FlightpathReferenceInfo)(nil),        // 141: warcraftbuddy.actions.v1.FlightpathReferenceInfo
-	(*FlightpathReferenceResponse)(nil),    // 142: warcraftbuddy.actions.v1.FlightpathReferenceResponse
-	(*AreaTriggerReferenceRequest)(nil),    // 143: warcraftbuddy.actions.v1.AreaTriggerReferenceRequest
-	(*AreaTriggerVolume)(nil),              // 144: warcraftbuddy.actions.v1.AreaTriggerVolume
-	(*AreaTriggerReferences)(nil),          // 145: warcraftbuddy.actions.v1.AreaTriggerReferences
-	(*NotifyAreaTriggerRequest)(nil),       // 146: warcraftbuddy.actions.v1.NotifyAreaTriggerRequest
-	(*AreaTriggerOperation)(nil),           // 147: warcraftbuddy.actions.v1.AreaTriggerOperation
-	(*UseGameObjectRequest)(nil),           // 148: warcraftbuddy.actions.v1.UseGameObjectRequest
-	(*UseGameObjectResponse)(nil),          // 149: warcraftbuddy.actions.v1.UseGameObjectResponse
-	(*PressAreaTriggerRequest)(nil),        // 150: warcraftbuddy.actions.v1.PressAreaTriggerRequest
-	(*PressAreaTriggerResponse)(nil),       // 151: warcraftbuddy.actions.v1.PressAreaTriggerResponse
-	(*MovementPoint)(nil),                  // 152: warcraftbuddy.actions.v1.MovementPoint
-	(*MovementPointsRequest)(nil),          // 153: warcraftbuddy.actions.v1.MovementPointsRequest
-	(*MovementPointsState)(nil),            // 154: warcraftbuddy.actions.v1.MovementPointsState
-	(*MovementPointsStepRequest)(nil),      // 155: warcraftbuddy.actions.v1.MovementPointsStepRequest
-	(*UseSummoningObjectRequest)(nil),      // 156: warcraftbuddy.actions.v1.UseSummoningObjectRequest
-	(*SummoningObjectUse)(nil),             // 157: warcraftbuddy.actions.v1.SummoningObjectUse
-	(*SummonOffer)(nil),                    // 158: warcraftbuddy.actions.v1.SummonOffer
-	(*SummoningObservation)(nil),           // 159: warcraftbuddy.actions.v1.SummoningObservation
-	(*RespondToSummonRequest)(nil),         // 160: warcraftbuddy.actions.v1.RespondToSummonRequest
-	(*FollowMountGuard)(nil),               // 161: warcraftbuddy.actions.v1.FollowMountGuard
-	(*DismountGroundRequest)(nil),          // 162: warcraftbuddy.actions.v1.DismountGroundRequest
-	(*FollowMountObservation)(nil),         // 163: warcraftbuddy.actions.v1.FollowMountObservation
-	(*MeleeWithdrawal)(nil),                // 164: warcraftbuddy.actions.v1.MeleeWithdrawal
-	(*RouteLegPoint)(nil),                  // 165: warcraftbuddy.actions.v1.RouteLegPoint
-	nil,                                    // 166: warcraftbuddy.actions.v1.EncounterObservationResponse.PlayersEntry
-	nil,                                    // 167: warcraftbuddy.actions.v1.EncounterObservationResponse.TargetsEntry
-	nil,                                    // 168: warcraftbuddy.actions.v1.EncounterObservationResponse.EngagementEntry
-	nil,                                    // 169: warcraftbuddy.actions.v1.EncounterObservationResponse.SpellsEntry
-	nil,                                    // 170: warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntry
-	nil,                                    // 171: warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntry
-	nil,                                    // 172: warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntry
-	nil,                                    // 173: warcraftbuddy.actions.v1.MovementPointsRequest.CreatureClearancesEntry
-	(*api.SpellGroundEffect)(nil),          // 174: warcraftbuddy.world.v1.SpellGroundEffect
-	(*api.GameObjectState)(nil),            // 175: warcraftbuddy.world.v1.GameObjectState
-	(*api.PassengerMovementFacts)(nil),     // 176: warcraftbuddy.world.v1.PassengerMovementFacts
-	(*api1.Group)(nil),                     // 177: warcraftbuddy.party.v1.Group
-	(*api1.RaidTargetState)(nil),           // 178: warcraftbuddy.party.v1.RaidTargetState
-	(*api.CreatureTrajectory)(nil),         // 179: warcraftbuddy.world.v1.CreatureTrajectory
-	(*api.CreatureCast)(nil),               // 180: warcraftbuddy.world.v1.CreatureCast
-	(*api.VisibleCreatureAuras)(nil),       // 181: warcraftbuddy.world.v1.VisibleCreatureAuras
-	(*v1.TransportScope)(nil),              // 182: agentwow.module.v1.TransportScope
-	(*emptypb.Empty)(nil),                  // 183: google.protobuf.Empty
-	(*v1.WorldPacket)(nil),                 // 184: agentwow.module.v1.WorldPacket
+	(*EncounterSelfCast)(nil),              // 99: warcraftbuddy.actions.v1.EncounterSelfCast
+	(*EncounterCreatureTemplate)(nil),      // 100: warcraftbuddy.actions.v1.EncounterCreatureTemplate
+	(*EncounterCreature)(nil),              // 101: warcraftbuddy.actions.v1.EncounterCreature
+	(*EncounterFlightmaster)(nil),          // 102: warcraftbuddy.actions.v1.EncounterFlightmaster
+	(*FlightmasterTarget)(nil),             // 103: warcraftbuddy.actions.v1.FlightmasterTarget
+	(*EncounterAttackObservation)(nil),     // 104: warcraftbuddy.actions.v1.EncounterAttackObservation
+	(*EncounterEngagement)(nil),            // 105: warcraftbuddy.actions.v1.EncounterEngagement
+	(*EncounterSpell)(nil),                 // 106: warcraftbuddy.actions.v1.EncounterSpell
+	(*EncounterAuraEffect)(nil),            // 107: warcraftbuddy.actions.v1.EncounterAuraEffect
+	(*EncounterPeriodicDamage)(nil),        // 108: warcraftbuddy.actions.v1.EncounterPeriodicDamage
+	(*ApproachTargetRequest)(nil),          // 109: warcraftbuddy.actions.v1.ApproachTargetRequest
+	(*TargetMovementState)(nil),            // 110: warcraftbuddy.actions.v1.TargetMovementState
+	(*EncounterSupport)(nil),               // 111: warcraftbuddy.actions.v1.EncounterSupport
+	(*ControlRecoveryObservation)(nil),     // 112: warcraftbuddy.actions.v1.ControlRecoveryObservation
+	(*EquippedUseItem)(nil),                // 113: warcraftbuddy.actions.v1.EquippedUseItem
+	(*BreakControlRequest)(nil),            // 114: warcraftbuddy.actions.v1.BreakControlRequest
+	(*ResurrectionOption)(nil),             // 115: warcraftbuddy.actions.v1.ResurrectionOption
+	(*InterruptOption)(nil),                // 116: warcraftbuddy.actions.v1.InterruptOption
+	(*InterruptCastRequest)(nil),           // 117: warcraftbuddy.actions.v1.InterruptCastRequest
+	(*CastBuffRequest)(nil),                // 118: warcraftbuddy.actions.v1.CastBuffRequest
+	(*CastCleanseRequest)(nil),             // 119: warcraftbuddy.actions.v1.CastCleanseRequest
+	(*EncounterControlCapability)(nil),     // 120: warcraftbuddy.actions.v1.EncounterControlCapability
+	(*ActionBarButton)(nil),                // 121: warcraftbuddy.actions.v1.ActionBarButton
+	(*ActionBarWrite)(nil),                 // 122: warcraftbuddy.actions.v1.ActionBarWrite
+	(*ActionBarRequest)(nil),               // 123: warcraftbuddy.actions.v1.ActionBarRequest
+	(*SetActionButtonsRequest)(nil),        // 124: warcraftbuddy.actions.v1.SetActionButtonsRequest
+	(*ActionBarState)(nil),                 // 125: warcraftbuddy.actions.v1.ActionBarState
+	(*ResurrectOnceRequest)(nil),           // 126: warcraftbuddy.actions.v1.ResurrectOnceRequest
+	(*AcceptResurrectionRequest)(nil),      // 127: warcraftbuddy.actions.v1.AcceptResurrectionRequest
+	(*PickLockRequest)(nil),                // 128: warcraftbuddy.actions.v1.PickLockRequest
+	(*PolicyDecisionFailure)(nil),          // 129: warcraftbuddy.actions.v1.PolicyDecisionFailure
+	(*FlightpathQueryRequest)(nil),         // 130: warcraftbuddy.actions.v1.FlightpathQueryRequest
+	(*FlightpathOperation)(nil),            // 131: warcraftbuddy.actions.v1.FlightpathOperation
+	(*FlightpathObservationResponse)(nil),  // 132: warcraftbuddy.actions.v1.FlightpathObservationResponse
+	(*FlightpathActivationRequest)(nil),    // 133: warcraftbuddy.actions.v1.FlightpathActivationRequest
+	(*FlightpathActivationOperation)(nil),  // 134: warcraftbuddy.actions.v1.FlightpathActivationOperation
+	(*FlightpathCurrentSegment)(nil),       // 135: warcraftbuddy.actions.v1.FlightpathCurrentSegment
+	(*AdoptFlightpathTransferRequest)(nil), // 136: warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest
+	(*FlightpathTransferAttempt)(nil),      // 137: warcraftbuddy.actions.v1.FlightpathTransferAttempt
+	(*SettleFlightpathRequest)(nil),        // 138: warcraftbuddy.actions.v1.SettleFlightpathRequest
+	(*FlightpathReferenceRequest)(nil),     // 139: warcraftbuddy.actions.v1.FlightpathReferenceRequest
+	(*FlightpathReferenceNode)(nil),        // 140: warcraftbuddy.actions.v1.FlightpathReferenceNode
+	(*FlightpathReferencePath)(nil),        // 141: warcraftbuddy.actions.v1.FlightpathReferencePath
+	(*FlightpathReferenceInfo)(nil),        // 142: warcraftbuddy.actions.v1.FlightpathReferenceInfo
+	(*FlightpathReferenceResponse)(nil),    // 143: warcraftbuddy.actions.v1.FlightpathReferenceResponse
+	(*AreaTriggerReferenceRequest)(nil),    // 144: warcraftbuddy.actions.v1.AreaTriggerReferenceRequest
+	(*AreaTriggerVolume)(nil),              // 145: warcraftbuddy.actions.v1.AreaTriggerVolume
+	(*AreaTriggerReferences)(nil),          // 146: warcraftbuddy.actions.v1.AreaTriggerReferences
+	(*NotifyAreaTriggerRequest)(nil),       // 147: warcraftbuddy.actions.v1.NotifyAreaTriggerRequest
+	(*AreaTriggerOperation)(nil),           // 148: warcraftbuddy.actions.v1.AreaTriggerOperation
+	(*UseGameObjectRequest)(nil),           // 149: warcraftbuddy.actions.v1.UseGameObjectRequest
+	(*UseGameObjectResponse)(nil),          // 150: warcraftbuddy.actions.v1.UseGameObjectResponse
+	(*PressAreaTriggerRequest)(nil),        // 151: warcraftbuddy.actions.v1.PressAreaTriggerRequest
+	(*PressAreaTriggerResponse)(nil),       // 152: warcraftbuddy.actions.v1.PressAreaTriggerResponse
+	(*MovementPoint)(nil),                  // 153: warcraftbuddy.actions.v1.MovementPoint
+	(*MovementPointsRequest)(nil),          // 154: warcraftbuddy.actions.v1.MovementPointsRequest
+	(*MovementPointsState)(nil),            // 155: warcraftbuddy.actions.v1.MovementPointsState
+	(*MovementPointsStepRequest)(nil),      // 156: warcraftbuddy.actions.v1.MovementPointsStepRequest
+	(*UseSummoningObjectRequest)(nil),      // 157: warcraftbuddy.actions.v1.UseSummoningObjectRequest
+	(*SummoningObjectUse)(nil),             // 158: warcraftbuddy.actions.v1.SummoningObjectUse
+	(*SummonOffer)(nil),                    // 159: warcraftbuddy.actions.v1.SummonOffer
+	(*SummoningObservation)(nil),           // 160: warcraftbuddy.actions.v1.SummoningObservation
+	(*RespondToSummonRequest)(nil),         // 161: warcraftbuddy.actions.v1.RespondToSummonRequest
+	(*FollowMountGuard)(nil),               // 162: warcraftbuddy.actions.v1.FollowMountGuard
+	(*DismountGroundRequest)(nil),          // 163: warcraftbuddy.actions.v1.DismountGroundRequest
+	(*FollowMountObservation)(nil),         // 164: warcraftbuddy.actions.v1.FollowMountObservation
+	(*MeleeWithdrawal)(nil),                // 165: warcraftbuddy.actions.v1.MeleeWithdrawal
+	(*RouteLegPoint)(nil),                  // 166: warcraftbuddy.actions.v1.RouteLegPoint
+	nil,                                    // 167: warcraftbuddy.actions.v1.EncounterObservationResponse.PlayersEntry
+	nil,                                    // 168: warcraftbuddy.actions.v1.EncounterObservationResponse.TargetsEntry
+	nil,                                    // 169: warcraftbuddy.actions.v1.EncounterObservationResponse.EngagementEntry
+	nil,                                    // 170: warcraftbuddy.actions.v1.EncounterObservationResponse.SpellsEntry
+	nil,                                    // 171: warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntry
+	nil,                                    // 172: warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntry
+	nil,                                    // 173: warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntry
+	nil,                                    // 174: warcraftbuddy.actions.v1.MovementPointsRequest.CreatureClearancesEntry
+	(*api.SpellGroundEffect)(nil),          // 175: warcraftbuddy.world.v1.SpellGroundEffect
+	(*api.GameObjectState)(nil),            // 176: warcraftbuddy.world.v1.GameObjectState
+	(*api.PassengerMovementFacts)(nil),     // 177: warcraftbuddy.world.v1.PassengerMovementFacts
+	(*api1.Group)(nil),                     // 178: warcraftbuddy.party.v1.Group
+	(*api1.RaidTargetState)(nil),           // 179: warcraftbuddy.party.v1.RaidTargetState
+	(*api.CreatureTrajectory)(nil),         // 180: warcraftbuddy.world.v1.CreatureTrajectory
+	(*api.CreatureCast)(nil),               // 181: warcraftbuddy.world.v1.CreatureCast
+	(*api.VisibleCreatureAuras)(nil),       // 182: warcraftbuddy.world.v1.VisibleCreatureAuras
+	(*v1.TransportScope)(nil),              // 183: agentwow.module.v1.TransportScope
+	(*emptypb.Empty)(nil),                  // 184: google.protobuf.Empty
+	(*v1.WorldPacket)(nil),                 // 185: agentwow.module.v1.WorldPacket
 }
 var file_modules_buddy_actions_actions_proto_depIdxs = []int32{
 	1,   // 0: warcraftbuddy.actions.v1.SpellCastTargets.source:type_name -> warcraftbuddy.actions.v1.SpellCastLocation
 	1,   // 1: warcraftbuddy.actions.v1.SpellCastTargets.destination:type_name -> warcraftbuddy.actions.v1.SpellCastLocation
 	0,   // 2: warcraftbuddy.actions.v1.CastSpellRequest.targets:type_name -> warcraftbuddy.actions.v1.SpellCastTargets
 	2,   // 3: warcraftbuddy.actions.v1.CastSpellRequest.trajectory:type_name -> warcraftbuddy.actions.v1.SpellCastTrajectory
-	161, // 4: warcraftbuddy.actions.v1.CastSpellRequest.follow_mount:type_name -> warcraftbuddy.actions.v1.FollowMountGuard
+	162, // 4: warcraftbuddy.actions.v1.CastSpellRequest.follow_mount:type_name -> warcraftbuddy.actions.v1.FollowMountGuard
 	6,   // 5: warcraftbuddy.actions.v1.TalentSpec.talents:type_name -> warcraftbuddy.actions.v1.TalentRank
 	7,   // 6: warcraftbuddy.actions.v1.TalentStateResponse.specs:type_name -> warcraftbuddy.actions.v1.TalentSpec
 	9,   // 7: warcraftbuddy.actions.v1.TalentStateResponse.operation:type_name -> warcraftbuddy.actions.v1.TalentOperation
-	161, // 8: warcraftbuddy.actions.v1.MovementOwnerRequest.follow_mount:type_name -> warcraftbuddy.actions.v1.FollowMountGuard
+	162, // 8: warcraftbuddy.actions.v1.MovementOwnerRequest.follow_mount:type_name -> warcraftbuddy.actions.v1.FollowMountGuard
 	62,  // 9: warcraftbuddy.actions.v1.MovementOwnerLease.state:type_name -> warcraftbuddy.actions.v1.State
-	102, // 10: warcraftbuddy.actions.v1.TravelToRequest.flightmaster:type_name -> warcraftbuddy.actions.v1.FlightmasterTarget
+	103, // 10: warcraftbuddy.actions.v1.TravelToRequest.flightmaster:type_name -> warcraftbuddy.actions.v1.FlightmasterTarget
 	28,  // 11: warcraftbuddy.actions.v1.RouteLeg.start:type_name -> warcraftbuddy.actions.v1.ClientPosition
 	28,  // 12: warcraftbuddy.actions.v1.RouteLeg.endpoint:type_name -> warcraftbuddy.actions.v1.ClientPosition
-	165, // 13: warcraftbuddy.actions.v1.RouteLeg.planned_points:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
-	165, // 14: warcraftbuddy.actions.v1.GroundLayersRequest.points:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
-	165, // 15: warcraftbuddy.actions.v1.GroundLayerColumn.point:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
+	166, // 13: warcraftbuddy.actions.v1.RouteLeg.planned_points:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
+	166, // 14: warcraftbuddy.actions.v1.GroundLayersRequest.points:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
+	166, // 15: warcraftbuddy.actions.v1.GroundLayerColumn.point:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
 	39,  // 16: warcraftbuddy.actions.v1.GroundLayersResponse.columns:type_name -> warcraftbuddy.actions.v1.GroundLayerColumn
-	165, // 17: warcraftbuddy.actions.v1.SightPair.from:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
-	165, // 18: warcraftbuddy.actions.v1.SightPair.to:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
+	166, // 17: warcraftbuddy.actions.v1.SightPair.from:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
+	166, // 18: warcraftbuddy.actions.v1.SightPair.to:type_name -> warcraftbuddy.actions.v1.RouteLegPoint
 	41,  // 19: warcraftbuddy.actions.v1.LineOfSightRequest.pairs:type_name -> warcraftbuddy.actions.v1.SightPair
 	41,  // 20: warcraftbuddy.actions.v1.SightResult.pair:type_name -> warcraftbuddy.actions.v1.SightPair
 	43,  // 21: warcraftbuddy.actions.v1.LineOfSightResponse.results:type_name -> warcraftbuddy.actions.v1.SightResult
@@ -20023,7 +20142,7 @@ var file_modules_buddy_actions_actions_proto_depIdxs = []int32{
 	28,  // 24: warcraftbuddy.actions.v1.RecoveryState.graveyard_location:type_name -> warcraftbuddy.actions.v1.ClientPosition
 	49,  // 25: warcraftbuddy.actions.v1.RecoveryState.own_corpse:type_name -> warcraftbuddy.actions.v1.RecoveryCorpse
 	48,  // 26: warcraftbuddy.actions.v1.RecoveryState.resurrection_offer:type_name -> warcraftbuddy.actions.v1.ResurrectionOffer
-	144, // 27: warcraftbuddy.actions.v1.RecoveryState.corpse_entrances:type_name -> warcraftbuddy.actions.v1.AreaTriggerVolume
+	145, // 27: warcraftbuddy.actions.v1.RecoveryState.corpse_entrances:type_name -> warcraftbuddy.actions.v1.AreaTriggerVolume
 	28,  // 28: warcraftbuddy.actions.v1.RecoveryCorpse.position:type_name -> warcraftbuddy.actions.v1.ClientPosition
 	54,  // 29: warcraftbuddy.actions.v1.KnownSpell.mechanics:type_name -> warcraftbuddy.actions.v1.SpellMechanics
 	55,  // 30: warcraftbuddy.actions.v1.SpellMechanics.reagents:type_name -> warcraftbuddy.actions.v1.SpellReagent
@@ -20041,13 +20160,13 @@ var file_modules_buddy_actions_actions_proto_depIdxs = []int32{
 	64,  // 42: warcraftbuddy.actions.v1.State.protected_targets:type_name -> warcraftbuddy.actions.v1.ProtectedTarget
 	65,  // 43: warcraftbuddy.actions.v1.State.crowd_control:type_name -> warcraftbuddy.actions.v1.CrowdControlState
 	73,  // 44: warcraftbuddy.actions.v1.State.last_melee_operation:type_name -> warcraftbuddy.actions.v1.MeleeOperation
-	109, // 45: warcraftbuddy.actions.v1.State.target_movement:type_name -> warcraftbuddy.actions.v1.TargetMovementState
+	110, // 45: warcraftbuddy.actions.v1.State.target_movement:type_name -> warcraftbuddy.actions.v1.TargetMovementState
 	90,  // 46: warcraftbuddy.actions.v1.State.body_movement:type_name -> warcraftbuddy.actions.v1.BodyMovementState
 	14,  // 47: warcraftbuddy.actions.v1.State.movement_owner:type_name -> warcraftbuddy.actions.v1.MovementOwnerState
 	63,  // 48: warcraftbuddy.actions.v1.State.last_transport_failure:type_name -> warcraftbuddy.actions.v1.TransportFailure
-	128, // 49: warcraftbuddy.actions.v1.State.last_follow_policy_failure:type_name -> warcraftbuddy.actions.v1.PolicyDecisionFailure
-	154, // 50: warcraftbuddy.actions.v1.State.movement_points:type_name -> warcraftbuddy.actions.v1.MovementPointsState
-	164, // 51: warcraftbuddy.actions.v1.State.last_melee_withdrawal:type_name -> warcraftbuddy.actions.v1.MeleeWithdrawal
+	129, // 49: warcraftbuddy.actions.v1.State.last_follow_policy_failure:type_name -> warcraftbuddy.actions.v1.PolicyDecisionFailure
+	155, // 50: warcraftbuddy.actions.v1.State.movement_points:type_name -> warcraftbuddy.actions.v1.MovementPointsState
+	165, // 51: warcraftbuddy.actions.v1.State.last_melee_withdrawal:type_name -> warcraftbuddy.actions.v1.MeleeWithdrawal
 	57,  // 52: warcraftbuddy.actions.v1.State.spell_presses:type_name -> warcraftbuddy.actions.v1.SpellOperation
 	73,  // 53: warcraftbuddy.actions.v1.State.melee_presses:type_name -> warcraftbuddy.actions.v1.MeleeOperation
 	76,  // 54: warcraftbuddy.actions.v1.HealingOptionsResponse.caster:type_name -> warcraftbuddy.actions.v1.HealingCaster
@@ -20058,25 +20177,25 @@ var file_modules_buddy_actions_actions_proto_depIdxs = []int32{
 	80,  // 59: warcraftbuddy.actions.v1.SelfManaObservationResponse.threat:type_name -> warcraftbuddy.actions.v1.SelfManaThreat
 	81,  // 60: warcraftbuddy.actions.v1.SelfManaObservationResponse.spells:type_name -> warcraftbuddy.actions.v1.SelfManaSpell
 	97,  // 61: warcraftbuddy.actions.v1.EncounterObservationResponse.party:type_name -> warcraftbuddy.actions.v1.EncounterParty
-	166, // 62: warcraftbuddy.actions.v1.EncounterObservationResponse.players:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.PlayersEntry
-	167, // 63: warcraftbuddy.actions.v1.EncounterObservationResponse.targets:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.TargetsEntry
-	168, // 64: warcraftbuddy.actions.v1.EncounterObservationResponse.engagement:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.EngagementEntry
+	167, // 62: warcraftbuddy.actions.v1.EncounterObservationResponse.players:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.PlayersEntry
+	168, // 63: warcraftbuddy.actions.v1.EncounterObservationResponse.targets:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.TargetsEntry
+	169, // 64: warcraftbuddy.actions.v1.EncounterObservationResponse.engagement:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.EngagementEntry
 	64,  // 65: warcraftbuddy.actions.v1.EncounterObservationResponse.protected_auras:type_name -> warcraftbuddy.actions.v1.ProtectedTarget
-	169, // 66: warcraftbuddy.actions.v1.EncounterObservationResponse.spells:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.SpellsEntry
-	119, // 67: warcraftbuddy.actions.v1.EncounterObservationResponse.control_capabilities:type_name -> warcraftbuddy.actions.v1.EncounterControlCapability
+	170, // 66: warcraftbuddy.actions.v1.EncounterObservationResponse.spells:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.SpellsEntry
+	120, // 67: warcraftbuddy.actions.v1.EncounterObservationResponse.control_capabilities:type_name -> warcraftbuddy.actions.v1.EncounterControlCapability
 	77,  // 68: warcraftbuddy.actions.v1.EncounterObservationResponse.healing:type_name -> warcraftbuddy.actions.v1.HealingOptionsResponse
-	109, // 69: warcraftbuddy.actions.v1.EncounterObservationResponse.target_movement:type_name -> warcraftbuddy.actions.v1.TargetMovementState
-	110, // 70: warcraftbuddy.actions.v1.EncounterObservationResponse.support:type_name -> warcraftbuddy.actions.v1.EncounterSupport
+	110, // 69: warcraftbuddy.actions.v1.EncounterObservationResponse.target_movement:type_name -> warcraftbuddy.actions.v1.TargetMovementState
+	111, // 70: warcraftbuddy.actions.v1.EncounterObservationResponse.support:type_name -> warcraftbuddy.actions.v1.EncounterSupport
 	92,  // 71: warcraftbuddy.actions.v1.EncounterObservationResponse.navigation:type_name -> warcraftbuddy.actions.v1.NavigationObservation
 	63,  // 72: warcraftbuddy.actions.v1.EncounterObservationResponse.last_transport_failure:type_name -> warcraftbuddy.actions.v1.TransportFailure
 	47,  // 73: warcraftbuddy.actions.v1.EncounterObservationResponse.recovery:type_name -> warcraftbuddy.actions.v1.RecoveryState
 	32,  // 74: warcraftbuddy.actions.v1.EncounterObservationResponse.interaction:type_name -> warcraftbuddy.actions.v1.InteractionObservation
-	174, // 75: warcraftbuddy.actions.v1.EncounterObservationResponse.ground_effects:type_name -> warcraftbuddy.world.v1.SpellGroundEffect
-	159, // 76: warcraftbuddy.actions.v1.EncounterObservationResponse.summoning:type_name -> warcraftbuddy.actions.v1.SummoningObservation
-	175, // 77: warcraftbuddy.actions.v1.EncounterObservationResponse.summoning_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	131, // 78: warcraftbuddy.actions.v1.EncounterObservationResponse.flightpath:type_name -> warcraftbuddy.actions.v1.FlightpathObservationResponse
-	170, // 79: warcraftbuddy.actions.v1.EncounterObservationResponse.creature_templates:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntry
-	171, // 80: warcraftbuddy.actions.v1.EncounterObservationResponse.hostile_players:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntry
+	175, // 75: warcraftbuddy.actions.v1.EncounterObservationResponse.ground_effects:type_name -> warcraftbuddy.world.v1.SpellGroundEffect
+	160, // 76: warcraftbuddy.actions.v1.EncounterObservationResponse.summoning:type_name -> warcraftbuddy.actions.v1.SummoningObservation
+	176, // 77: warcraftbuddy.actions.v1.EncounterObservationResponse.summoning_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	132, // 78: warcraftbuddy.actions.v1.EncounterObservationResponse.flightpath:type_name -> warcraftbuddy.actions.v1.FlightpathObservationResponse
+	171, // 79: warcraftbuddy.actions.v1.EncounterObservationResponse.creature_templates:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntry
+	172, // 80: warcraftbuddy.actions.v1.EncounterObservationResponse.hostile_players:type_name -> warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntry
 	84,  // 81: warcraftbuddy.actions.v1.EncounterObservationResponse.pet:type_name -> warcraftbuddy.actions.v1.PetObservation
 	85,  // 82: warcraftbuddy.actions.v1.PetObservation.spells:type_name -> warcraftbuddy.actions.v1.PetSpell
 	86,  // 83: warcraftbuddy.actions.v1.PetObservation.last_cast_failure:type_name -> warcraftbuddy.actions.v1.PetCastFailure
@@ -20085,237 +20204,238 @@ var file_modules_buddy_actions_actions_proto_depIdxs = []int32{
 	14,  // 86: warcraftbuddy.actions.v1.NavigationObservation.movement_owner:type_name -> warcraftbuddy.actions.v1.MovementOwnerState
 	98,  // 87: warcraftbuddy.actions.v1.NavigationObservation.follow_owner:type_name -> warcraftbuddy.actions.v1.EncounterPlayer
 	95,  // 88: warcraftbuddy.actions.v1.NavigationObservation.portal:type_name -> warcraftbuddy.actions.v1.PortalFollowObservation
-	154, // 89: warcraftbuddy.actions.v1.NavigationObservation.movement_points:type_name -> warcraftbuddy.actions.v1.MovementPointsState
-	163, // 90: warcraftbuddy.actions.v1.NavigationObservation.ground_mount:type_name -> warcraftbuddy.actions.v1.FollowMountObservation
+	155, // 89: warcraftbuddy.actions.v1.NavigationObservation.movement_points:type_name -> warcraftbuddy.actions.v1.MovementPointsState
+	164, // 90: warcraftbuddy.actions.v1.NavigationObservation.ground_mount:type_name -> warcraftbuddy.actions.v1.FollowMountObservation
 	93,  // 91: warcraftbuddy.actions.v1.NavigationObservation.moving_surface:type_name -> warcraftbuddy.actions.v1.MovingSurfaceObservation
-	176, // 92: warcraftbuddy.actions.v1.MovingSurfaceObservation.self:type_name -> warcraftbuddy.world.v1.PassengerMovementFacts
-	176, // 93: warcraftbuddy.actions.v1.MovingSurfaceObservation.owner:type_name -> warcraftbuddy.world.v1.PassengerMovementFacts
-	175, // 94: warcraftbuddy.actions.v1.MovingSurfaceObservation.transports:type_name -> warcraftbuddy.world.v1.GameObjectState
+	177, // 92: warcraftbuddy.actions.v1.MovingSurfaceObservation.self:type_name -> warcraftbuddy.world.v1.PassengerMovementFacts
+	177, // 93: warcraftbuddy.actions.v1.MovingSurfaceObservation.owner:type_name -> warcraftbuddy.world.v1.PassengerMovementFacts
+	176, // 94: warcraftbuddy.actions.v1.MovingSurfaceObservation.transports:type_name -> warcraftbuddy.world.v1.GameObjectState
 	94,  // 95: warcraftbuddy.actions.v1.PortalFollowObservation.ground:type_name -> warcraftbuddy.actions.v1.PortalPoint
 	28,  // 96: warcraftbuddy.actions.v1.PortalFollowObservation.start:type_name -> warcraftbuddy.actions.v1.ClientPosition
 	28,  // 97: warcraftbuddy.actions.v1.PortalCatchupRequest.start:type_name -> warcraftbuddy.actions.v1.ClientPosition
 	94,  // 98: warcraftbuddy.actions.v1.PortalCatchupRequest.candidates:type_name -> warcraftbuddy.actions.v1.PortalPoint
-	177, // 99: warcraftbuddy.actions.v1.EncounterParty.group:type_name -> warcraftbuddy.party.v1.Group
-	178, // 100: warcraftbuddy.actions.v1.EncounterParty.raid_targets:type_name -> warcraftbuddy.party.v1.RaidTargetState
+	178, // 99: warcraftbuddy.actions.v1.EncounterParty.group:type_name -> warcraftbuddy.party.v1.Group
+	179, // 100: warcraftbuddy.actions.v1.EncounterParty.raid_targets:type_name -> warcraftbuddy.party.v1.RaidTargetState
 	19,  // 101: warcraftbuddy.actions.v1.EncounterParty.messages:type_name -> warcraftbuddy.actions.v1.PartyAddonMessage
-	179, // 102: warcraftbuddy.actions.v1.EncounterCreature.trajectory:type_name -> warcraftbuddy.world.v1.CreatureTrajectory
-	103, // 103: warcraftbuddy.actions.v1.EncounterCreature.attack_observation:type_name -> warcraftbuddy.actions.v1.EncounterAttackObservation
-	101, // 104: warcraftbuddy.actions.v1.EncounterCreature.flightmaster:type_name -> warcraftbuddy.actions.v1.EncounterFlightmaster
-	180, // 105: warcraftbuddy.actions.v1.EncounterCreature.active_cast:type_name -> warcraftbuddy.world.v1.CreatureCast
-	181, // 106: warcraftbuddy.actions.v1.EncounterCreature.visible_auras:type_name -> warcraftbuddy.world.v1.VisibleCreatureAuras
-	107, // 107: warcraftbuddy.actions.v1.EncounterSpell.periodic_damage:type_name -> warcraftbuddy.actions.v1.EncounterPeriodicDamage
-	106, // 108: warcraftbuddy.actions.v1.EncounterSpell.aura_effects:type_name -> warcraftbuddy.actions.v1.EncounterAuraEffect
-	114, // 109: warcraftbuddy.actions.v1.EncounterSupport.resurrections:type_name -> warcraftbuddy.actions.v1.ResurrectionOption
-	115, // 110: warcraftbuddy.actions.v1.EncounterSupport.interrupts:type_name -> warcraftbuddy.actions.v1.InterruptOption
-	59,  // 111: warcraftbuddy.actions.v1.EncounterSupport.player_auras:type_name -> warcraftbuddy.actions.v1.PlayerAuras
-	172, // 112: warcraftbuddy.actions.v1.EncounterSupport.aura_spells:type_name -> warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntry
-	111, // 113: warcraftbuddy.actions.v1.EncounterSupport.control_recovery:type_name -> warcraftbuddy.actions.v1.ControlRecoveryObservation
-	112, // 114: warcraftbuddy.actions.v1.EncounterSupport.equipped_use_items:type_name -> warcraftbuddy.actions.v1.EquippedUseItem
-	58,  // 115: warcraftbuddy.actions.v1.ControlRecoveryObservation.fear_auras:type_name -> warcraftbuddy.actions.v1.ObservedAura
-	120, // 116: warcraftbuddy.actions.v1.SetActionButtonsRequest.buttons:type_name -> warcraftbuddy.actions.v1.ActionBarButton
-	120, // 117: warcraftbuddy.actions.v1.ActionBarState.buttons:type_name -> warcraftbuddy.actions.v1.ActionBarButton
-	121, // 118: warcraftbuddy.actions.v1.ActionBarState.writes:type_name -> warcraftbuddy.actions.v1.ActionBarWrite
-	102, // 119: warcraftbuddy.actions.v1.FlightpathQueryRequest.opportunity:type_name -> warcraftbuddy.actions.v1.FlightmasterTarget
-	182, // 120: warcraftbuddy.actions.v1.FlightpathOperation.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	130, // 121: warcraftbuddy.actions.v1.FlightpathObservationResponse.operation:type_name -> warcraftbuddy.actions.v1.FlightpathOperation
-	133, // 122: warcraftbuddy.actions.v1.FlightpathObservationResponse.activation:type_name -> warcraftbuddy.actions.v1.FlightpathActivationOperation
-	130, // 123: warcraftbuddy.actions.v1.FlightpathObservationResponse.activation_menu:type_name -> warcraftbuddy.actions.v1.FlightpathOperation
-	136, // 124: warcraftbuddy.actions.v1.FlightpathObservationResponse.transfer_attempt:type_name -> warcraftbuddy.actions.v1.FlightpathTransferAttempt
-	130, // 125: warcraftbuddy.actions.v1.FlightpathObservationResponse.superseded_queries:type_name -> warcraftbuddy.actions.v1.FlightpathOperation
-	133, // 126: warcraftbuddy.actions.v1.FlightpathObservationResponse.superseded_activations:type_name -> warcraftbuddy.actions.v1.FlightpathActivationOperation
-	182, // 127: warcraftbuddy.actions.v1.FlightpathActivationOperation.acceptance_scope:type_name -> agentwow.module.v1.TransportScope
-	134, // 128: warcraftbuddy.actions.v1.FlightpathActivationOperation.current_segment:type_name -> warcraftbuddy.actions.v1.FlightpathCurrentSegment
-	182, // 129: warcraftbuddy.actions.v1.FlightpathCurrentSegment.source_scope:type_name -> agentwow.module.v1.TransportScope
-	182, // 130: warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	135, // 131: warcraftbuddy.actions.v1.FlightpathTransferAttempt.request:type_name -> warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest
-	182, // 132: warcraftbuddy.actions.v1.SettleFlightpathRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	139, // 133: warcraftbuddy.actions.v1.FlightpathReferenceResponse.node:type_name -> warcraftbuddy.actions.v1.FlightpathReferenceNode
-	140, // 134: warcraftbuddy.actions.v1.FlightpathReferenceResponse.outgoing_paths:type_name -> warcraftbuddy.actions.v1.FlightpathReferencePath
-	141, // 135: warcraftbuddy.actions.v1.FlightpathReferenceResponse.info:type_name -> warcraftbuddy.actions.v1.FlightpathReferenceInfo
-	144, // 136: warcraftbuddy.actions.v1.AreaTriggerReferences.volumes:type_name -> warcraftbuddy.actions.v1.AreaTriggerVolume
-	182, // 137: warcraftbuddy.actions.v1.AreaTriggerOperation.source_scope:type_name -> agentwow.module.v1.TransportScope
-	152, // 138: warcraftbuddy.actions.v1.MovementPointsRequest.points:type_name -> warcraftbuddy.actions.v1.MovementPoint
-	173, // 139: warcraftbuddy.actions.v1.MovementPointsRequest.creature_clearances:type_name -> warcraftbuddy.actions.v1.MovementPointsRequest.CreatureClearancesEntry
-	108, // 140: warcraftbuddy.actions.v1.MovementPointsStepRequest.target_constraints:type_name -> warcraftbuddy.actions.v1.ApproachTargetRequest
-	156, // 141: warcraftbuddy.actions.v1.SummoningObjectUse.request:type_name -> warcraftbuddy.actions.v1.UseSummoningObjectRequest
-	157, // 142: warcraftbuddy.actions.v1.SummoningObservation.last_use:type_name -> warcraftbuddy.actions.v1.SummoningObjectUse
-	158, // 143: warcraftbuddy.actions.v1.SummoningObservation.offer:type_name -> warcraftbuddy.actions.v1.SummonOffer
-	161, // 144: warcraftbuddy.actions.v1.DismountGroundRequest.follow_mount:type_name -> warcraftbuddy.actions.v1.FollowMountGuard
-	73,  // 145: warcraftbuddy.actions.v1.MeleeWithdrawal.start:type_name -> warcraftbuddy.actions.v1.MeleeOperation
-	98,  // 146: warcraftbuddy.actions.v1.EncounterObservationResponse.PlayersEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterPlayer
-	100, // 147: warcraftbuddy.actions.v1.EncounterObservationResponse.TargetsEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterCreature
-	104, // 148: warcraftbuddy.actions.v1.EncounterObservationResponse.EngagementEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterEngagement
-	105, // 149: warcraftbuddy.actions.v1.EncounterObservationResponse.SpellsEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterSpell
-	99,  // 150: warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterCreatureTemplate
-	98,  // 151: warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterPlayer
-	105, // 152: warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterSpell
-	150, // 153: warcraftbuddy.actions.v1.BuddyActions.PressAreaTrigger:input_type -> warcraftbuddy.actions.v1.PressAreaTriggerRequest
-	148, // 154: warcraftbuddy.actions.v1.BuddyActions.UseGameObject:input_type -> warcraftbuddy.actions.v1.UseGameObjectRequest
-	143, // 155: warcraftbuddy.actions.v1.BuddyActions.AreaTriggerReference:input_type -> warcraftbuddy.actions.v1.AreaTriggerReferenceRequest
-	146, // 156: warcraftbuddy.actions.v1.BuddyActions.NotifyAreaTrigger:input_type -> warcraftbuddy.actions.v1.NotifyAreaTriggerRequest
-	183, // 157: warcraftbuddy.actions.v1.BuddyActions.AreaTriggerObservation:input_type -> google.protobuf.Empty
-	8,   // 158: warcraftbuddy.actions.v1.BuddyActions.TalentState:input_type -> warcraftbuddy.actions.v1.TalentStateRequest
-	11,  // 159: warcraftbuddy.actions.v1.BuddyActions.LearnTalent:input_type -> warcraftbuddy.actions.v1.LearnTalentRequest
-	3,   // 160: warcraftbuddy.actions.v1.BuddyActions.CastSpell:input_type -> warcraftbuddy.actions.v1.CastSpellRequest
-	162, // 161: warcraftbuddy.actions.v1.BuddyActions.DismountGround:input_type -> warcraftbuddy.actions.v1.DismountGroundRequest
-	4,   // 162: warcraftbuddy.actions.v1.BuddyActions.CancelSpell:input_type -> warcraftbuddy.actions.v1.CancelSpellRequest
-	138, // 163: warcraftbuddy.actions.v1.BuddyActions.FlightpathReference:input_type -> warcraftbuddy.actions.v1.FlightpathReferenceRequest
-	183, // 164: warcraftbuddy.actions.v1.BuddyActions.FlightpathObservation:input_type -> google.protobuf.Empty
-	129, // 165: warcraftbuddy.actions.v1.BuddyActions.QueryFlightpath:input_type -> warcraftbuddy.actions.v1.FlightpathQueryRequest
-	132, // 166: warcraftbuddy.actions.v1.BuddyActions.ActivateFlightpath:input_type -> warcraftbuddy.actions.v1.FlightpathActivationRequest
-	137, // 167: warcraftbuddy.actions.v1.BuddyActions.SettleFlightpath:input_type -> warcraftbuddy.actions.v1.SettleFlightpathRequest
-	135, // 168: warcraftbuddy.actions.v1.BuddyActions.AdoptFlightpathTransfer:input_type -> warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest
-	20,  // 169: warcraftbuddy.actions.v1.BuddyActions.SelectTarget:input_type -> warcraftbuddy.actions.v1.SelectTargetRequest
-	16,  // 170: warcraftbuddy.actions.v1.BuddyActions.SetRaidMark:input_type -> warcraftbuddy.actions.v1.SetRaidMarkRequest
-	17,  // 171: warcraftbuddy.actions.v1.BuddyActions.SendPartyMessage:input_type -> warcraftbuddy.actions.v1.SendPartyMessageRequest
-	87,  // 172: warcraftbuddy.actions.v1.BuddyActions.PetAction:input_type -> warcraftbuddy.actions.v1.PetActionRequest
-	108, // 173: warcraftbuddy.actions.v1.BuddyActions.ApproachTarget:input_type -> warcraftbuddy.actions.v1.ApproachTargetRequest
-	89,  // 174: warcraftbuddy.actions.v1.BuddyActions.MoveBody:input_type -> warcraftbuddy.actions.v1.BodyMovementRequest
-	116, // 175: warcraftbuddy.actions.v1.BuddyActions.InterruptCast:input_type -> warcraftbuddy.actions.v1.InterruptCastRequest
-	113, // 176: warcraftbuddy.actions.v1.BuddyActions.BreakControl:input_type -> warcraftbuddy.actions.v1.BreakControlRequest
-	155, // 177: warcraftbuddy.actions.v1.BuddyActions.StepMovementPoints:input_type -> warcraftbuddy.actions.v1.MovementPointsStepRequest
-	153, // 178: warcraftbuddy.actions.v1.BuddyActions.SetMovementPoints:input_type -> warcraftbuddy.actions.v1.MovementPointsRequest
-	91,  // 179: warcraftbuddy.actions.v1.BuddyActions.SetFollowFormation:input_type -> warcraftbuddy.actions.v1.FollowFormationRequest
-	96,  // 180: warcraftbuddy.actions.v1.BuddyActions.SetPortalCatchup:input_type -> warcraftbuddy.actions.v1.PortalCatchupRequest
-	5,   // 181: warcraftbuddy.actions.v1.BuddyActions.Follow:input_type -> warcraftbuddy.actions.v1.ToggleRequest
-	5,   // 182: warcraftbuddy.actions.v1.BuddyActions.Assist:input_type -> warcraftbuddy.actions.v1.ToggleRequest
-	22,  // 183: warcraftbuddy.actions.v1.BuddyActions.EngageNPC:input_type -> warcraftbuddy.actions.v1.EngageNPCRequest
-	183, // 184: warcraftbuddy.actions.v1.BuddyActions.HealOnce:input_type -> google.protobuf.Empty
-	183, // 185: warcraftbuddy.actions.v1.BuddyActions.Status:input_type -> google.protobuf.Empty
-	5,   // 186: warcraftbuddy.actions.v1.BuddyActions.Buffs:input_type -> warcraftbuddy.actions.v1.ToggleRequest
-	183, // 187: warcraftbuddy.actions.v1.BuddyActions.SpellToolkit:input_type -> google.protobuf.Empty
-	24,  // 188: warcraftbuddy.actions.v1.BuddyActions.ReloadBehavior:input_type -> warcraftbuddy.actions.v1.BehaviorReloadRequest
-	183, // 189: warcraftbuddy.actions.v1.BuddyActions.Behavior:input_type -> google.protobuf.Empty
-	12,  // 190: warcraftbuddy.actions.v1.BuddyActions.AcquireMovement:input_type -> warcraftbuddy.actions.v1.MovementOwnerRequest
-	13,  // 191: warcraftbuddy.actions.v1.BuddyActions.ReleaseMovement:input_type -> warcraftbuddy.actions.v1.MovementOwnerRelease
-	29,  // 192: warcraftbuddy.actions.v1.BuddyActions.AcquireInteraction:input_type -> warcraftbuddy.actions.v1.InteractionRequest
-	30,  // 193: warcraftbuddy.actions.v1.BuddyActions.AcquireIdleInteraction:input_type -> warcraftbuddy.actions.v1.IdleInteractionRequest
-	31,  // 194: warcraftbuddy.actions.v1.BuddyActions.ReleaseInteraction:input_type -> warcraftbuddy.actions.v1.InteractionRelease
-	33,  // 195: warcraftbuddy.actions.v1.BuddyActions.ApproachLoot:input_type -> warcraftbuddy.actions.v1.ApproachLootRequest
-	34,  // 196: warcraftbuddy.actions.v1.BuddyActions.ApproachQuest:input_type -> warcraftbuddy.actions.v1.ApproachQuestRequest
-	34,  // 197: warcraftbuddy.actions.v1.BuddyActions.TravelQuest:input_type -> warcraftbuddy.actions.v1.ApproachQuestRequest
-	34,  // 198: warcraftbuddy.actions.v1.BuddyActions.TravelTrainer:input_type -> warcraftbuddy.actions.v1.ApproachQuestRequest
-	34,  // 199: warcraftbuddy.actions.v1.BuddyActions.TravelVendor:input_type -> warcraftbuddy.actions.v1.ApproachQuestRequest
-	35,  // 200: warcraftbuddy.actions.v1.BuddyActions.TravelTo:input_type -> warcraftbuddy.actions.v1.TravelToRequest
-	36,  // 201: warcraftbuddy.actions.v1.BuddyActions.PlanRouteLeg:input_type -> warcraftbuddy.actions.v1.PlanRouteLegRequest
-	38,  // 202: warcraftbuddy.actions.v1.BuddyActions.GroundLayers:input_type -> warcraftbuddy.actions.v1.GroundLayersRequest
-	42,  // 203: warcraftbuddy.actions.v1.BuddyActions.LineOfSight:input_type -> warcraftbuddy.actions.v1.LineOfSightRequest
-	45,  // 204: warcraftbuddy.actions.v1.BuddyActions.ExitCrypt:input_type -> warcraftbuddy.actions.v1.ExitCryptRequest
-	5,   // 205: warcraftbuddy.actions.v1.BuddyActions.Practice:input_type -> warcraftbuddy.actions.v1.ToggleRequest
-	26,  // 206: warcraftbuddy.actions.v1.BuddyActions.FargodeepEncounter:input_type -> warcraftbuddy.actions.v1.FargodeepEncounterRequest
-	5,   // 207: warcraftbuddy.actions.v1.BuddyActions.Recovery:input_type -> warcraftbuddy.actions.v1.ToggleRequest
-	52,  // 208: warcraftbuddy.actions.v1.BuddyActions.ReleaseSpirit:input_type -> warcraftbuddy.actions.v1.DeathActionRequest
-	52,  // 209: warcraftbuddy.actions.v1.BuddyActions.QueryCorpse:input_type -> warcraftbuddy.actions.v1.DeathActionRequest
-	50,  // 210: warcraftbuddy.actions.v1.BuddyActions.ApproachCorpse:input_type -> warcraftbuddy.actions.v1.CorpseApproachRequest
-	51,  // 211: warcraftbuddy.actions.v1.BuddyActions.ReclaimCorpse:input_type -> warcraftbuddy.actions.v1.ReclaimCorpseRequest
-	184, // 212: warcraftbuddy.actions.v1.BuddyActions.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	183, // 213: warcraftbuddy.actions.v1.BuddyActions.BeforeLogout:input_type -> google.protobuf.Empty
-	125, // 214: warcraftbuddy.actions.v1.BuddyActions.ResurrectOnce:input_type -> warcraftbuddy.actions.v1.ResurrectOnceRequest
-	122, // 215: warcraftbuddy.actions.v1.BuddyActions.ActionBar:input_type -> warcraftbuddy.actions.v1.ActionBarRequest
-	123, // 216: warcraftbuddy.actions.v1.BuddyActions.SetActionButtons:input_type -> warcraftbuddy.actions.v1.SetActionButtonsRequest
-	126, // 217: warcraftbuddy.actions.v1.BuddyActions.AcceptResurrection:input_type -> warcraftbuddy.actions.v1.AcceptResurrectionRequest
-	127, // 218: warcraftbuddy.actions.v1.BuddyActions.PickLock:input_type -> warcraftbuddy.actions.v1.PickLockRequest
-	68,  // 219: warcraftbuddy.actions.v1.BuddyActions.CreateItem:input_type -> warcraftbuddy.actions.v1.CreateItemRequest
-	66,  // 220: warcraftbuddy.actions.v1.BuddyActions.Polymorph:input_type -> warcraftbuddy.actions.v1.PolymorphRequest
-	67,  // 221: warcraftbuddy.actions.v1.BuddyActions.Sap:input_type -> warcraftbuddy.actions.v1.SapRequest
-	69,  // 222: warcraftbuddy.actions.v1.BuddyActions.CastSelf:input_type -> warcraftbuddy.actions.v1.CastSelfRequest
-	183, // 223: warcraftbuddy.actions.v1.BuddyActions.HealingOptions:input_type -> google.protobuf.Empty
-	183, // 224: warcraftbuddy.actions.v1.BuddyActions.EncounterObservation:input_type -> google.protobuf.Empty
-	70,  // 225: warcraftbuddy.actions.v1.BuddyActions.CastHeal:input_type -> warcraftbuddy.actions.v1.CastHealRequest
-	71,  // 226: warcraftbuddy.actions.v1.BuddyActions.CastOffense:input_type -> warcraftbuddy.actions.v1.CastOffenseRequest
-	118, // 227: warcraftbuddy.actions.v1.BuddyActions.CastCleanse:input_type -> warcraftbuddy.actions.v1.CastCleanseRequest
-	117, // 228: warcraftbuddy.actions.v1.BuddyActions.CastBuff:input_type -> warcraftbuddy.actions.v1.CastBuffRequest
-	72,  // 229: warcraftbuddy.actions.v1.BuddyActions.Melee:input_type -> warcraftbuddy.actions.v1.MeleeRequest
-	183, // 230: warcraftbuddy.actions.v1.BuddyActions.SelfManaObservation:input_type -> google.protobuf.Empty
-	183, // 231: warcraftbuddy.actions.v1.BuddyActions.ObserveSummoning:input_type -> google.protobuf.Empty
-	156, // 232: warcraftbuddy.actions.v1.BuddyActions.UseSummoningObject:input_type -> warcraftbuddy.actions.v1.UseSummoningObjectRequest
-	160, // 233: warcraftbuddy.actions.v1.BuddyActions.RespondToSummon:input_type -> warcraftbuddy.actions.v1.RespondToSummonRequest
-	151, // 234: warcraftbuddy.actions.v1.BuddyActions.PressAreaTrigger:output_type -> warcraftbuddy.actions.v1.PressAreaTriggerResponse
-	149, // 235: warcraftbuddy.actions.v1.BuddyActions.UseGameObject:output_type -> warcraftbuddy.actions.v1.UseGameObjectResponse
-	145, // 236: warcraftbuddy.actions.v1.BuddyActions.AreaTriggerReference:output_type -> warcraftbuddy.actions.v1.AreaTriggerReferences
-	147, // 237: warcraftbuddy.actions.v1.BuddyActions.NotifyAreaTrigger:output_type -> warcraftbuddy.actions.v1.AreaTriggerOperation
-	147, // 238: warcraftbuddy.actions.v1.BuddyActions.AreaTriggerObservation:output_type -> warcraftbuddy.actions.v1.AreaTriggerOperation
-	10,  // 239: warcraftbuddy.actions.v1.BuddyActions.TalentState:output_type -> warcraftbuddy.actions.v1.TalentStateResponse
-	10,  // 240: warcraftbuddy.actions.v1.BuddyActions.LearnTalent:output_type -> warcraftbuddy.actions.v1.TalentStateResponse
-	62,  // 241: warcraftbuddy.actions.v1.BuddyActions.CastSpell:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 242: warcraftbuddy.actions.v1.BuddyActions.DismountGround:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 243: warcraftbuddy.actions.v1.BuddyActions.CancelSpell:output_type -> warcraftbuddy.actions.v1.State
-	142, // 244: warcraftbuddy.actions.v1.BuddyActions.FlightpathReference:output_type -> warcraftbuddy.actions.v1.FlightpathReferenceResponse
-	131, // 245: warcraftbuddy.actions.v1.BuddyActions.FlightpathObservation:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
-	131, // 246: warcraftbuddy.actions.v1.BuddyActions.QueryFlightpath:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
-	131, // 247: warcraftbuddy.actions.v1.BuddyActions.ActivateFlightpath:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
-	131, // 248: warcraftbuddy.actions.v1.BuddyActions.SettleFlightpath:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
-	131, // 249: warcraftbuddy.actions.v1.BuddyActions.AdoptFlightpathTransfer:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
-	21,  // 250: warcraftbuddy.actions.v1.BuddyActions.SelectTarget:output_type -> warcraftbuddy.actions.v1.SelectTargetResponse
-	18,  // 251: warcraftbuddy.actions.v1.BuddyActions.SetRaidMark:output_type -> warcraftbuddy.actions.v1.PartySignalResponse
-	18,  // 252: warcraftbuddy.actions.v1.BuddyActions.SendPartyMessage:output_type -> warcraftbuddy.actions.v1.PartySignalResponse
-	88,  // 253: warcraftbuddy.actions.v1.BuddyActions.PetAction:output_type -> warcraftbuddy.actions.v1.PetActionResponse
-	62,  // 254: warcraftbuddy.actions.v1.BuddyActions.ApproachTarget:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 255: warcraftbuddy.actions.v1.BuddyActions.MoveBody:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 256: warcraftbuddy.actions.v1.BuddyActions.InterruptCast:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 257: warcraftbuddy.actions.v1.BuddyActions.BreakControl:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 258: warcraftbuddy.actions.v1.BuddyActions.StepMovementPoints:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 259: warcraftbuddy.actions.v1.BuddyActions.SetMovementPoints:output_type -> warcraftbuddy.actions.v1.State
-	183, // 260: warcraftbuddy.actions.v1.BuddyActions.SetFollowFormation:output_type -> google.protobuf.Empty
-	183, // 261: warcraftbuddy.actions.v1.BuddyActions.SetPortalCatchup:output_type -> google.protobuf.Empty
-	62,  // 262: warcraftbuddy.actions.v1.BuddyActions.Follow:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 263: warcraftbuddy.actions.v1.BuddyActions.Assist:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 264: warcraftbuddy.actions.v1.BuddyActions.EngageNPC:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 265: warcraftbuddy.actions.v1.BuddyActions.HealOnce:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 266: warcraftbuddy.actions.v1.BuddyActions.Status:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 267: warcraftbuddy.actions.v1.BuddyActions.Buffs:output_type -> warcraftbuddy.actions.v1.State
-	61,  // 268: warcraftbuddy.actions.v1.BuddyActions.SpellToolkit:output_type -> warcraftbuddy.actions.v1.SpellToolkitState
-	25,  // 269: warcraftbuddy.actions.v1.BuddyActions.ReloadBehavior:output_type -> warcraftbuddy.actions.v1.BehaviorStatus
-	25,  // 270: warcraftbuddy.actions.v1.BuddyActions.Behavior:output_type -> warcraftbuddy.actions.v1.BehaviorStatus
-	15,  // 271: warcraftbuddy.actions.v1.BuddyActions.AcquireMovement:output_type -> warcraftbuddy.actions.v1.MovementOwnerLease
-	62,  // 272: warcraftbuddy.actions.v1.BuddyActions.ReleaseMovement:output_type -> warcraftbuddy.actions.v1.State
-	46,  // 273: warcraftbuddy.actions.v1.BuddyActions.AcquireInteraction:output_type -> warcraftbuddy.actions.v1.InteractionLease
-	46,  // 274: warcraftbuddy.actions.v1.BuddyActions.AcquireIdleInteraction:output_type -> warcraftbuddy.actions.v1.InteractionLease
-	62,  // 275: warcraftbuddy.actions.v1.BuddyActions.ReleaseInteraction:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 276: warcraftbuddy.actions.v1.BuddyActions.ApproachLoot:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 277: warcraftbuddy.actions.v1.BuddyActions.ApproachQuest:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 278: warcraftbuddy.actions.v1.BuddyActions.TravelQuest:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 279: warcraftbuddy.actions.v1.BuddyActions.TravelTrainer:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 280: warcraftbuddy.actions.v1.BuddyActions.TravelVendor:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 281: warcraftbuddy.actions.v1.BuddyActions.TravelTo:output_type -> warcraftbuddy.actions.v1.State
-	37,  // 282: warcraftbuddy.actions.v1.BuddyActions.PlanRouteLeg:output_type -> warcraftbuddy.actions.v1.RouteLeg
-	40,  // 283: warcraftbuddy.actions.v1.BuddyActions.GroundLayers:output_type -> warcraftbuddy.actions.v1.GroundLayersResponse
-	44,  // 284: warcraftbuddy.actions.v1.BuddyActions.LineOfSight:output_type -> warcraftbuddy.actions.v1.LineOfSightResponse
-	62,  // 285: warcraftbuddy.actions.v1.BuddyActions.ExitCrypt:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 286: warcraftbuddy.actions.v1.BuddyActions.Practice:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 287: warcraftbuddy.actions.v1.BuddyActions.FargodeepEncounter:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 288: warcraftbuddy.actions.v1.BuddyActions.Recovery:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 289: warcraftbuddy.actions.v1.BuddyActions.ReleaseSpirit:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 290: warcraftbuddy.actions.v1.BuddyActions.QueryCorpse:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 291: warcraftbuddy.actions.v1.BuddyActions.ApproachCorpse:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 292: warcraftbuddy.actions.v1.BuddyActions.ReclaimCorpse:output_type -> warcraftbuddy.actions.v1.State
-	183, // 293: warcraftbuddy.actions.v1.BuddyActions.OnPacket:output_type -> google.protobuf.Empty
-	183, // 294: warcraftbuddy.actions.v1.BuddyActions.BeforeLogout:output_type -> google.protobuf.Empty
-	62,  // 295: warcraftbuddy.actions.v1.BuddyActions.ResurrectOnce:output_type -> warcraftbuddy.actions.v1.State
-	124, // 296: warcraftbuddy.actions.v1.BuddyActions.ActionBar:output_type -> warcraftbuddy.actions.v1.ActionBarState
-	124, // 297: warcraftbuddy.actions.v1.BuddyActions.SetActionButtons:output_type -> warcraftbuddy.actions.v1.ActionBarState
-	62,  // 298: warcraftbuddy.actions.v1.BuddyActions.AcceptResurrection:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 299: warcraftbuddy.actions.v1.BuddyActions.PickLock:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 300: warcraftbuddy.actions.v1.BuddyActions.CreateItem:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 301: warcraftbuddy.actions.v1.BuddyActions.Polymorph:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 302: warcraftbuddy.actions.v1.BuddyActions.Sap:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 303: warcraftbuddy.actions.v1.BuddyActions.CastSelf:output_type -> warcraftbuddy.actions.v1.State
-	77,  // 304: warcraftbuddy.actions.v1.BuddyActions.HealingOptions:output_type -> warcraftbuddy.actions.v1.HealingOptionsResponse
-	83,  // 305: warcraftbuddy.actions.v1.BuddyActions.EncounterObservation:output_type -> warcraftbuddy.actions.v1.EncounterObservationResponse
-	62,  // 306: warcraftbuddy.actions.v1.BuddyActions.CastHeal:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 307: warcraftbuddy.actions.v1.BuddyActions.CastOffense:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 308: warcraftbuddy.actions.v1.BuddyActions.CastCleanse:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 309: warcraftbuddy.actions.v1.BuddyActions.CastBuff:output_type -> warcraftbuddy.actions.v1.State
-	62,  // 310: warcraftbuddy.actions.v1.BuddyActions.Melee:output_type -> warcraftbuddy.actions.v1.State
-	82,  // 311: warcraftbuddy.actions.v1.BuddyActions.SelfManaObservation:output_type -> warcraftbuddy.actions.v1.SelfManaObservationResponse
-	159, // 312: warcraftbuddy.actions.v1.BuddyActions.ObserveSummoning:output_type -> warcraftbuddy.actions.v1.SummoningObservation
-	159, // 313: warcraftbuddy.actions.v1.BuddyActions.UseSummoningObject:output_type -> warcraftbuddy.actions.v1.SummoningObservation
-	159, // 314: warcraftbuddy.actions.v1.BuddyActions.RespondToSummon:output_type -> warcraftbuddy.actions.v1.SummoningObservation
-	234, // [234:315] is the sub-list for method output_type
-	153, // [153:234] is the sub-list for method input_type
-	153, // [153:153] is the sub-list for extension type_name
-	153, // [153:153] is the sub-list for extension extendee
-	0,   // [0:153] is the sub-list for field type_name
+	99,  // 102: warcraftbuddy.actions.v1.EncounterPlayer.casting:type_name -> warcraftbuddy.actions.v1.EncounterSelfCast
+	180, // 103: warcraftbuddy.actions.v1.EncounterCreature.trajectory:type_name -> warcraftbuddy.world.v1.CreatureTrajectory
+	104, // 104: warcraftbuddy.actions.v1.EncounterCreature.attack_observation:type_name -> warcraftbuddy.actions.v1.EncounterAttackObservation
+	102, // 105: warcraftbuddy.actions.v1.EncounterCreature.flightmaster:type_name -> warcraftbuddy.actions.v1.EncounterFlightmaster
+	181, // 106: warcraftbuddy.actions.v1.EncounterCreature.active_cast:type_name -> warcraftbuddy.world.v1.CreatureCast
+	182, // 107: warcraftbuddy.actions.v1.EncounterCreature.visible_auras:type_name -> warcraftbuddy.world.v1.VisibleCreatureAuras
+	108, // 108: warcraftbuddy.actions.v1.EncounterSpell.periodic_damage:type_name -> warcraftbuddy.actions.v1.EncounterPeriodicDamage
+	107, // 109: warcraftbuddy.actions.v1.EncounterSpell.aura_effects:type_name -> warcraftbuddy.actions.v1.EncounterAuraEffect
+	115, // 110: warcraftbuddy.actions.v1.EncounterSupport.resurrections:type_name -> warcraftbuddy.actions.v1.ResurrectionOption
+	116, // 111: warcraftbuddy.actions.v1.EncounterSupport.interrupts:type_name -> warcraftbuddy.actions.v1.InterruptOption
+	59,  // 112: warcraftbuddy.actions.v1.EncounterSupport.player_auras:type_name -> warcraftbuddy.actions.v1.PlayerAuras
+	173, // 113: warcraftbuddy.actions.v1.EncounterSupport.aura_spells:type_name -> warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntry
+	112, // 114: warcraftbuddy.actions.v1.EncounterSupport.control_recovery:type_name -> warcraftbuddy.actions.v1.ControlRecoveryObservation
+	113, // 115: warcraftbuddy.actions.v1.EncounterSupport.equipped_use_items:type_name -> warcraftbuddy.actions.v1.EquippedUseItem
+	58,  // 116: warcraftbuddy.actions.v1.ControlRecoveryObservation.fear_auras:type_name -> warcraftbuddy.actions.v1.ObservedAura
+	121, // 117: warcraftbuddy.actions.v1.SetActionButtonsRequest.buttons:type_name -> warcraftbuddy.actions.v1.ActionBarButton
+	121, // 118: warcraftbuddy.actions.v1.ActionBarState.buttons:type_name -> warcraftbuddy.actions.v1.ActionBarButton
+	122, // 119: warcraftbuddy.actions.v1.ActionBarState.writes:type_name -> warcraftbuddy.actions.v1.ActionBarWrite
+	103, // 120: warcraftbuddy.actions.v1.FlightpathQueryRequest.opportunity:type_name -> warcraftbuddy.actions.v1.FlightmasterTarget
+	183, // 121: warcraftbuddy.actions.v1.FlightpathOperation.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	131, // 122: warcraftbuddy.actions.v1.FlightpathObservationResponse.operation:type_name -> warcraftbuddy.actions.v1.FlightpathOperation
+	134, // 123: warcraftbuddy.actions.v1.FlightpathObservationResponse.activation:type_name -> warcraftbuddy.actions.v1.FlightpathActivationOperation
+	131, // 124: warcraftbuddy.actions.v1.FlightpathObservationResponse.activation_menu:type_name -> warcraftbuddy.actions.v1.FlightpathOperation
+	137, // 125: warcraftbuddy.actions.v1.FlightpathObservationResponse.transfer_attempt:type_name -> warcraftbuddy.actions.v1.FlightpathTransferAttempt
+	131, // 126: warcraftbuddy.actions.v1.FlightpathObservationResponse.superseded_queries:type_name -> warcraftbuddy.actions.v1.FlightpathOperation
+	134, // 127: warcraftbuddy.actions.v1.FlightpathObservationResponse.superseded_activations:type_name -> warcraftbuddy.actions.v1.FlightpathActivationOperation
+	183, // 128: warcraftbuddy.actions.v1.FlightpathActivationOperation.acceptance_scope:type_name -> agentwow.module.v1.TransportScope
+	135, // 129: warcraftbuddy.actions.v1.FlightpathActivationOperation.current_segment:type_name -> warcraftbuddy.actions.v1.FlightpathCurrentSegment
+	183, // 130: warcraftbuddy.actions.v1.FlightpathCurrentSegment.source_scope:type_name -> agentwow.module.v1.TransportScope
+	183, // 131: warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	136, // 132: warcraftbuddy.actions.v1.FlightpathTransferAttempt.request:type_name -> warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest
+	183, // 133: warcraftbuddy.actions.v1.SettleFlightpathRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	140, // 134: warcraftbuddy.actions.v1.FlightpathReferenceResponse.node:type_name -> warcraftbuddy.actions.v1.FlightpathReferenceNode
+	141, // 135: warcraftbuddy.actions.v1.FlightpathReferenceResponse.outgoing_paths:type_name -> warcraftbuddy.actions.v1.FlightpathReferencePath
+	142, // 136: warcraftbuddy.actions.v1.FlightpathReferenceResponse.info:type_name -> warcraftbuddy.actions.v1.FlightpathReferenceInfo
+	145, // 137: warcraftbuddy.actions.v1.AreaTriggerReferences.volumes:type_name -> warcraftbuddy.actions.v1.AreaTriggerVolume
+	183, // 138: warcraftbuddy.actions.v1.AreaTriggerOperation.source_scope:type_name -> agentwow.module.v1.TransportScope
+	153, // 139: warcraftbuddy.actions.v1.MovementPointsRequest.points:type_name -> warcraftbuddy.actions.v1.MovementPoint
+	174, // 140: warcraftbuddy.actions.v1.MovementPointsRequest.creature_clearances:type_name -> warcraftbuddy.actions.v1.MovementPointsRequest.CreatureClearancesEntry
+	109, // 141: warcraftbuddy.actions.v1.MovementPointsStepRequest.target_constraints:type_name -> warcraftbuddy.actions.v1.ApproachTargetRequest
+	157, // 142: warcraftbuddy.actions.v1.SummoningObjectUse.request:type_name -> warcraftbuddy.actions.v1.UseSummoningObjectRequest
+	158, // 143: warcraftbuddy.actions.v1.SummoningObservation.last_use:type_name -> warcraftbuddy.actions.v1.SummoningObjectUse
+	159, // 144: warcraftbuddy.actions.v1.SummoningObservation.offer:type_name -> warcraftbuddy.actions.v1.SummonOffer
+	162, // 145: warcraftbuddy.actions.v1.DismountGroundRequest.follow_mount:type_name -> warcraftbuddy.actions.v1.FollowMountGuard
+	73,  // 146: warcraftbuddy.actions.v1.MeleeWithdrawal.start:type_name -> warcraftbuddy.actions.v1.MeleeOperation
+	98,  // 147: warcraftbuddy.actions.v1.EncounterObservationResponse.PlayersEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterPlayer
+	101, // 148: warcraftbuddy.actions.v1.EncounterObservationResponse.TargetsEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterCreature
+	105, // 149: warcraftbuddy.actions.v1.EncounterObservationResponse.EngagementEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterEngagement
+	106, // 150: warcraftbuddy.actions.v1.EncounterObservationResponse.SpellsEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterSpell
+	100, // 151: warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterCreatureTemplate
+	98,  // 152: warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterPlayer
+	106, // 153: warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntry.value:type_name -> warcraftbuddy.actions.v1.EncounterSpell
+	151, // 154: warcraftbuddy.actions.v1.BuddyActions.PressAreaTrigger:input_type -> warcraftbuddy.actions.v1.PressAreaTriggerRequest
+	149, // 155: warcraftbuddy.actions.v1.BuddyActions.UseGameObject:input_type -> warcraftbuddy.actions.v1.UseGameObjectRequest
+	144, // 156: warcraftbuddy.actions.v1.BuddyActions.AreaTriggerReference:input_type -> warcraftbuddy.actions.v1.AreaTriggerReferenceRequest
+	147, // 157: warcraftbuddy.actions.v1.BuddyActions.NotifyAreaTrigger:input_type -> warcraftbuddy.actions.v1.NotifyAreaTriggerRequest
+	184, // 158: warcraftbuddy.actions.v1.BuddyActions.AreaTriggerObservation:input_type -> google.protobuf.Empty
+	8,   // 159: warcraftbuddy.actions.v1.BuddyActions.TalentState:input_type -> warcraftbuddy.actions.v1.TalentStateRequest
+	11,  // 160: warcraftbuddy.actions.v1.BuddyActions.LearnTalent:input_type -> warcraftbuddy.actions.v1.LearnTalentRequest
+	3,   // 161: warcraftbuddy.actions.v1.BuddyActions.CastSpell:input_type -> warcraftbuddy.actions.v1.CastSpellRequest
+	163, // 162: warcraftbuddy.actions.v1.BuddyActions.DismountGround:input_type -> warcraftbuddy.actions.v1.DismountGroundRequest
+	4,   // 163: warcraftbuddy.actions.v1.BuddyActions.CancelSpell:input_type -> warcraftbuddy.actions.v1.CancelSpellRequest
+	139, // 164: warcraftbuddy.actions.v1.BuddyActions.FlightpathReference:input_type -> warcraftbuddy.actions.v1.FlightpathReferenceRequest
+	184, // 165: warcraftbuddy.actions.v1.BuddyActions.FlightpathObservation:input_type -> google.protobuf.Empty
+	130, // 166: warcraftbuddy.actions.v1.BuddyActions.QueryFlightpath:input_type -> warcraftbuddy.actions.v1.FlightpathQueryRequest
+	133, // 167: warcraftbuddy.actions.v1.BuddyActions.ActivateFlightpath:input_type -> warcraftbuddy.actions.v1.FlightpathActivationRequest
+	138, // 168: warcraftbuddy.actions.v1.BuddyActions.SettleFlightpath:input_type -> warcraftbuddy.actions.v1.SettleFlightpathRequest
+	136, // 169: warcraftbuddy.actions.v1.BuddyActions.AdoptFlightpathTransfer:input_type -> warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest
+	20,  // 170: warcraftbuddy.actions.v1.BuddyActions.SelectTarget:input_type -> warcraftbuddy.actions.v1.SelectTargetRequest
+	16,  // 171: warcraftbuddy.actions.v1.BuddyActions.SetRaidMark:input_type -> warcraftbuddy.actions.v1.SetRaidMarkRequest
+	17,  // 172: warcraftbuddy.actions.v1.BuddyActions.SendPartyMessage:input_type -> warcraftbuddy.actions.v1.SendPartyMessageRequest
+	87,  // 173: warcraftbuddy.actions.v1.BuddyActions.PetAction:input_type -> warcraftbuddy.actions.v1.PetActionRequest
+	109, // 174: warcraftbuddy.actions.v1.BuddyActions.ApproachTarget:input_type -> warcraftbuddy.actions.v1.ApproachTargetRequest
+	89,  // 175: warcraftbuddy.actions.v1.BuddyActions.MoveBody:input_type -> warcraftbuddy.actions.v1.BodyMovementRequest
+	117, // 176: warcraftbuddy.actions.v1.BuddyActions.InterruptCast:input_type -> warcraftbuddy.actions.v1.InterruptCastRequest
+	114, // 177: warcraftbuddy.actions.v1.BuddyActions.BreakControl:input_type -> warcraftbuddy.actions.v1.BreakControlRequest
+	156, // 178: warcraftbuddy.actions.v1.BuddyActions.StepMovementPoints:input_type -> warcraftbuddy.actions.v1.MovementPointsStepRequest
+	154, // 179: warcraftbuddy.actions.v1.BuddyActions.SetMovementPoints:input_type -> warcraftbuddy.actions.v1.MovementPointsRequest
+	91,  // 180: warcraftbuddy.actions.v1.BuddyActions.SetFollowFormation:input_type -> warcraftbuddy.actions.v1.FollowFormationRequest
+	96,  // 181: warcraftbuddy.actions.v1.BuddyActions.SetPortalCatchup:input_type -> warcraftbuddy.actions.v1.PortalCatchupRequest
+	5,   // 182: warcraftbuddy.actions.v1.BuddyActions.Follow:input_type -> warcraftbuddy.actions.v1.ToggleRequest
+	5,   // 183: warcraftbuddy.actions.v1.BuddyActions.Assist:input_type -> warcraftbuddy.actions.v1.ToggleRequest
+	22,  // 184: warcraftbuddy.actions.v1.BuddyActions.EngageNPC:input_type -> warcraftbuddy.actions.v1.EngageNPCRequest
+	184, // 185: warcraftbuddy.actions.v1.BuddyActions.HealOnce:input_type -> google.protobuf.Empty
+	184, // 186: warcraftbuddy.actions.v1.BuddyActions.Status:input_type -> google.protobuf.Empty
+	5,   // 187: warcraftbuddy.actions.v1.BuddyActions.Buffs:input_type -> warcraftbuddy.actions.v1.ToggleRequest
+	184, // 188: warcraftbuddy.actions.v1.BuddyActions.SpellToolkit:input_type -> google.protobuf.Empty
+	24,  // 189: warcraftbuddy.actions.v1.BuddyActions.ReloadBehavior:input_type -> warcraftbuddy.actions.v1.BehaviorReloadRequest
+	184, // 190: warcraftbuddy.actions.v1.BuddyActions.Behavior:input_type -> google.protobuf.Empty
+	12,  // 191: warcraftbuddy.actions.v1.BuddyActions.AcquireMovement:input_type -> warcraftbuddy.actions.v1.MovementOwnerRequest
+	13,  // 192: warcraftbuddy.actions.v1.BuddyActions.ReleaseMovement:input_type -> warcraftbuddy.actions.v1.MovementOwnerRelease
+	29,  // 193: warcraftbuddy.actions.v1.BuddyActions.AcquireInteraction:input_type -> warcraftbuddy.actions.v1.InteractionRequest
+	30,  // 194: warcraftbuddy.actions.v1.BuddyActions.AcquireIdleInteraction:input_type -> warcraftbuddy.actions.v1.IdleInteractionRequest
+	31,  // 195: warcraftbuddy.actions.v1.BuddyActions.ReleaseInteraction:input_type -> warcraftbuddy.actions.v1.InteractionRelease
+	33,  // 196: warcraftbuddy.actions.v1.BuddyActions.ApproachLoot:input_type -> warcraftbuddy.actions.v1.ApproachLootRequest
+	34,  // 197: warcraftbuddy.actions.v1.BuddyActions.ApproachQuest:input_type -> warcraftbuddy.actions.v1.ApproachQuestRequest
+	34,  // 198: warcraftbuddy.actions.v1.BuddyActions.TravelQuest:input_type -> warcraftbuddy.actions.v1.ApproachQuestRequest
+	34,  // 199: warcraftbuddy.actions.v1.BuddyActions.TravelTrainer:input_type -> warcraftbuddy.actions.v1.ApproachQuestRequest
+	34,  // 200: warcraftbuddy.actions.v1.BuddyActions.TravelVendor:input_type -> warcraftbuddy.actions.v1.ApproachQuestRequest
+	35,  // 201: warcraftbuddy.actions.v1.BuddyActions.TravelTo:input_type -> warcraftbuddy.actions.v1.TravelToRequest
+	36,  // 202: warcraftbuddy.actions.v1.BuddyActions.PlanRouteLeg:input_type -> warcraftbuddy.actions.v1.PlanRouteLegRequest
+	38,  // 203: warcraftbuddy.actions.v1.BuddyActions.GroundLayers:input_type -> warcraftbuddy.actions.v1.GroundLayersRequest
+	42,  // 204: warcraftbuddy.actions.v1.BuddyActions.LineOfSight:input_type -> warcraftbuddy.actions.v1.LineOfSightRequest
+	45,  // 205: warcraftbuddy.actions.v1.BuddyActions.ExitCrypt:input_type -> warcraftbuddy.actions.v1.ExitCryptRequest
+	5,   // 206: warcraftbuddy.actions.v1.BuddyActions.Practice:input_type -> warcraftbuddy.actions.v1.ToggleRequest
+	26,  // 207: warcraftbuddy.actions.v1.BuddyActions.FargodeepEncounter:input_type -> warcraftbuddy.actions.v1.FargodeepEncounterRequest
+	5,   // 208: warcraftbuddy.actions.v1.BuddyActions.Recovery:input_type -> warcraftbuddy.actions.v1.ToggleRequest
+	52,  // 209: warcraftbuddy.actions.v1.BuddyActions.ReleaseSpirit:input_type -> warcraftbuddy.actions.v1.DeathActionRequest
+	52,  // 210: warcraftbuddy.actions.v1.BuddyActions.QueryCorpse:input_type -> warcraftbuddy.actions.v1.DeathActionRequest
+	50,  // 211: warcraftbuddy.actions.v1.BuddyActions.ApproachCorpse:input_type -> warcraftbuddy.actions.v1.CorpseApproachRequest
+	51,  // 212: warcraftbuddy.actions.v1.BuddyActions.ReclaimCorpse:input_type -> warcraftbuddy.actions.v1.ReclaimCorpseRequest
+	185, // 213: warcraftbuddy.actions.v1.BuddyActions.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	184, // 214: warcraftbuddy.actions.v1.BuddyActions.BeforeLogout:input_type -> google.protobuf.Empty
+	126, // 215: warcraftbuddy.actions.v1.BuddyActions.ResurrectOnce:input_type -> warcraftbuddy.actions.v1.ResurrectOnceRequest
+	123, // 216: warcraftbuddy.actions.v1.BuddyActions.ActionBar:input_type -> warcraftbuddy.actions.v1.ActionBarRequest
+	124, // 217: warcraftbuddy.actions.v1.BuddyActions.SetActionButtons:input_type -> warcraftbuddy.actions.v1.SetActionButtonsRequest
+	127, // 218: warcraftbuddy.actions.v1.BuddyActions.AcceptResurrection:input_type -> warcraftbuddy.actions.v1.AcceptResurrectionRequest
+	128, // 219: warcraftbuddy.actions.v1.BuddyActions.PickLock:input_type -> warcraftbuddy.actions.v1.PickLockRequest
+	68,  // 220: warcraftbuddy.actions.v1.BuddyActions.CreateItem:input_type -> warcraftbuddy.actions.v1.CreateItemRequest
+	66,  // 221: warcraftbuddy.actions.v1.BuddyActions.Polymorph:input_type -> warcraftbuddy.actions.v1.PolymorphRequest
+	67,  // 222: warcraftbuddy.actions.v1.BuddyActions.Sap:input_type -> warcraftbuddy.actions.v1.SapRequest
+	69,  // 223: warcraftbuddy.actions.v1.BuddyActions.CastSelf:input_type -> warcraftbuddy.actions.v1.CastSelfRequest
+	184, // 224: warcraftbuddy.actions.v1.BuddyActions.HealingOptions:input_type -> google.protobuf.Empty
+	184, // 225: warcraftbuddy.actions.v1.BuddyActions.EncounterObservation:input_type -> google.protobuf.Empty
+	70,  // 226: warcraftbuddy.actions.v1.BuddyActions.CastHeal:input_type -> warcraftbuddy.actions.v1.CastHealRequest
+	71,  // 227: warcraftbuddy.actions.v1.BuddyActions.CastOffense:input_type -> warcraftbuddy.actions.v1.CastOffenseRequest
+	119, // 228: warcraftbuddy.actions.v1.BuddyActions.CastCleanse:input_type -> warcraftbuddy.actions.v1.CastCleanseRequest
+	118, // 229: warcraftbuddy.actions.v1.BuddyActions.CastBuff:input_type -> warcraftbuddy.actions.v1.CastBuffRequest
+	72,  // 230: warcraftbuddy.actions.v1.BuddyActions.Melee:input_type -> warcraftbuddy.actions.v1.MeleeRequest
+	184, // 231: warcraftbuddy.actions.v1.BuddyActions.SelfManaObservation:input_type -> google.protobuf.Empty
+	184, // 232: warcraftbuddy.actions.v1.BuddyActions.ObserveSummoning:input_type -> google.protobuf.Empty
+	157, // 233: warcraftbuddy.actions.v1.BuddyActions.UseSummoningObject:input_type -> warcraftbuddy.actions.v1.UseSummoningObjectRequest
+	161, // 234: warcraftbuddy.actions.v1.BuddyActions.RespondToSummon:input_type -> warcraftbuddy.actions.v1.RespondToSummonRequest
+	152, // 235: warcraftbuddy.actions.v1.BuddyActions.PressAreaTrigger:output_type -> warcraftbuddy.actions.v1.PressAreaTriggerResponse
+	150, // 236: warcraftbuddy.actions.v1.BuddyActions.UseGameObject:output_type -> warcraftbuddy.actions.v1.UseGameObjectResponse
+	146, // 237: warcraftbuddy.actions.v1.BuddyActions.AreaTriggerReference:output_type -> warcraftbuddy.actions.v1.AreaTriggerReferences
+	148, // 238: warcraftbuddy.actions.v1.BuddyActions.NotifyAreaTrigger:output_type -> warcraftbuddy.actions.v1.AreaTriggerOperation
+	148, // 239: warcraftbuddy.actions.v1.BuddyActions.AreaTriggerObservation:output_type -> warcraftbuddy.actions.v1.AreaTriggerOperation
+	10,  // 240: warcraftbuddy.actions.v1.BuddyActions.TalentState:output_type -> warcraftbuddy.actions.v1.TalentStateResponse
+	10,  // 241: warcraftbuddy.actions.v1.BuddyActions.LearnTalent:output_type -> warcraftbuddy.actions.v1.TalentStateResponse
+	62,  // 242: warcraftbuddy.actions.v1.BuddyActions.CastSpell:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 243: warcraftbuddy.actions.v1.BuddyActions.DismountGround:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 244: warcraftbuddy.actions.v1.BuddyActions.CancelSpell:output_type -> warcraftbuddy.actions.v1.State
+	143, // 245: warcraftbuddy.actions.v1.BuddyActions.FlightpathReference:output_type -> warcraftbuddy.actions.v1.FlightpathReferenceResponse
+	132, // 246: warcraftbuddy.actions.v1.BuddyActions.FlightpathObservation:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
+	132, // 247: warcraftbuddy.actions.v1.BuddyActions.QueryFlightpath:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
+	132, // 248: warcraftbuddy.actions.v1.BuddyActions.ActivateFlightpath:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
+	132, // 249: warcraftbuddy.actions.v1.BuddyActions.SettleFlightpath:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
+	132, // 250: warcraftbuddy.actions.v1.BuddyActions.AdoptFlightpathTransfer:output_type -> warcraftbuddy.actions.v1.FlightpathObservationResponse
+	21,  // 251: warcraftbuddy.actions.v1.BuddyActions.SelectTarget:output_type -> warcraftbuddy.actions.v1.SelectTargetResponse
+	18,  // 252: warcraftbuddy.actions.v1.BuddyActions.SetRaidMark:output_type -> warcraftbuddy.actions.v1.PartySignalResponse
+	18,  // 253: warcraftbuddy.actions.v1.BuddyActions.SendPartyMessage:output_type -> warcraftbuddy.actions.v1.PartySignalResponse
+	88,  // 254: warcraftbuddy.actions.v1.BuddyActions.PetAction:output_type -> warcraftbuddy.actions.v1.PetActionResponse
+	62,  // 255: warcraftbuddy.actions.v1.BuddyActions.ApproachTarget:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 256: warcraftbuddy.actions.v1.BuddyActions.MoveBody:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 257: warcraftbuddy.actions.v1.BuddyActions.InterruptCast:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 258: warcraftbuddy.actions.v1.BuddyActions.BreakControl:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 259: warcraftbuddy.actions.v1.BuddyActions.StepMovementPoints:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 260: warcraftbuddy.actions.v1.BuddyActions.SetMovementPoints:output_type -> warcraftbuddy.actions.v1.State
+	184, // 261: warcraftbuddy.actions.v1.BuddyActions.SetFollowFormation:output_type -> google.protobuf.Empty
+	184, // 262: warcraftbuddy.actions.v1.BuddyActions.SetPortalCatchup:output_type -> google.protobuf.Empty
+	62,  // 263: warcraftbuddy.actions.v1.BuddyActions.Follow:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 264: warcraftbuddy.actions.v1.BuddyActions.Assist:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 265: warcraftbuddy.actions.v1.BuddyActions.EngageNPC:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 266: warcraftbuddy.actions.v1.BuddyActions.HealOnce:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 267: warcraftbuddy.actions.v1.BuddyActions.Status:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 268: warcraftbuddy.actions.v1.BuddyActions.Buffs:output_type -> warcraftbuddy.actions.v1.State
+	61,  // 269: warcraftbuddy.actions.v1.BuddyActions.SpellToolkit:output_type -> warcraftbuddy.actions.v1.SpellToolkitState
+	25,  // 270: warcraftbuddy.actions.v1.BuddyActions.ReloadBehavior:output_type -> warcraftbuddy.actions.v1.BehaviorStatus
+	25,  // 271: warcraftbuddy.actions.v1.BuddyActions.Behavior:output_type -> warcraftbuddy.actions.v1.BehaviorStatus
+	15,  // 272: warcraftbuddy.actions.v1.BuddyActions.AcquireMovement:output_type -> warcraftbuddy.actions.v1.MovementOwnerLease
+	62,  // 273: warcraftbuddy.actions.v1.BuddyActions.ReleaseMovement:output_type -> warcraftbuddy.actions.v1.State
+	46,  // 274: warcraftbuddy.actions.v1.BuddyActions.AcquireInteraction:output_type -> warcraftbuddy.actions.v1.InteractionLease
+	46,  // 275: warcraftbuddy.actions.v1.BuddyActions.AcquireIdleInteraction:output_type -> warcraftbuddy.actions.v1.InteractionLease
+	62,  // 276: warcraftbuddy.actions.v1.BuddyActions.ReleaseInteraction:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 277: warcraftbuddy.actions.v1.BuddyActions.ApproachLoot:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 278: warcraftbuddy.actions.v1.BuddyActions.ApproachQuest:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 279: warcraftbuddy.actions.v1.BuddyActions.TravelQuest:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 280: warcraftbuddy.actions.v1.BuddyActions.TravelTrainer:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 281: warcraftbuddy.actions.v1.BuddyActions.TravelVendor:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 282: warcraftbuddy.actions.v1.BuddyActions.TravelTo:output_type -> warcraftbuddy.actions.v1.State
+	37,  // 283: warcraftbuddy.actions.v1.BuddyActions.PlanRouteLeg:output_type -> warcraftbuddy.actions.v1.RouteLeg
+	40,  // 284: warcraftbuddy.actions.v1.BuddyActions.GroundLayers:output_type -> warcraftbuddy.actions.v1.GroundLayersResponse
+	44,  // 285: warcraftbuddy.actions.v1.BuddyActions.LineOfSight:output_type -> warcraftbuddy.actions.v1.LineOfSightResponse
+	62,  // 286: warcraftbuddy.actions.v1.BuddyActions.ExitCrypt:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 287: warcraftbuddy.actions.v1.BuddyActions.Practice:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 288: warcraftbuddy.actions.v1.BuddyActions.FargodeepEncounter:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 289: warcraftbuddy.actions.v1.BuddyActions.Recovery:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 290: warcraftbuddy.actions.v1.BuddyActions.ReleaseSpirit:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 291: warcraftbuddy.actions.v1.BuddyActions.QueryCorpse:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 292: warcraftbuddy.actions.v1.BuddyActions.ApproachCorpse:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 293: warcraftbuddy.actions.v1.BuddyActions.ReclaimCorpse:output_type -> warcraftbuddy.actions.v1.State
+	184, // 294: warcraftbuddy.actions.v1.BuddyActions.OnPacket:output_type -> google.protobuf.Empty
+	184, // 295: warcraftbuddy.actions.v1.BuddyActions.BeforeLogout:output_type -> google.protobuf.Empty
+	62,  // 296: warcraftbuddy.actions.v1.BuddyActions.ResurrectOnce:output_type -> warcraftbuddy.actions.v1.State
+	125, // 297: warcraftbuddy.actions.v1.BuddyActions.ActionBar:output_type -> warcraftbuddy.actions.v1.ActionBarState
+	125, // 298: warcraftbuddy.actions.v1.BuddyActions.SetActionButtons:output_type -> warcraftbuddy.actions.v1.ActionBarState
+	62,  // 299: warcraftbuddy.actions.v1.BuddyActions.AcceptResurrection:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 300: warcraftbuddy.actions.v1.BuddyActions.PickLock:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 301: warcraftbuddy.actions.v1.BuddyActions.CreateItem:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 302: warcraftbuddy.actions.v1.BuddyActions.Polymorph:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 303: warcraftbuddy.actions.v1.BuddyActions.Sap:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 304: warcraftbuddy.actions.v1.BuddyActions.CastSelf:output_type -> warcraftbuddy.actions.v1.State
+	77,  // 305: warcraftbuddy.actions.v1.BuddyActions.HealingOptions:output_type -> warcraftbuddy.actions.v1.HealingOptionsResponse
+	83,  // 306: warcraftbuddy.actions.v1.BuddyActions.EncounterObservation:output_type -> warcraftbuddy.actions.v1.EncounterObservationResponse
+	62,  // 307: warcraftbuddy.actions.v1.BuddyActions.CastHeal:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 308: warcraftbuddy.actions.v1.BuddyActions.CastOffense:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 309: warcraftbuddy.actions.v1.BuddyActions.CastCleanse:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 310: warcraftbuddy.actions.v1.BuddyActions.CastBuff:output_type -> warcraftbuddy.actions.v1.State
+	62,  // 311: warcraftbuddy.actions.v1.BuddyActions.Melee:output_type -> warcraftbuddy.actions.v1.State
+	82,  // 312: warcraftbuddy.actions.v1.BuddyActions.SelfManaObservation:output_type -> warcraftbuddy.actions.v1.SelfManaObservationResponse
+	160, // 313: warcraftbuddy.actions.v1.BuddyActions.ObserveSummoning:output_type -> warcraftbuddy.actions.v1.SummoningObservation
+	160, // 314: warcraftbuddy.actions.v1.BuddyActions.UseSummoningObject:output_type -> warcraftbuddy.actions.v1.SummoningObservation
+	160, // 315: warcraftbuddy.actions.v1.BuddyActions.RespondToSummon:output_type -> warcraftbuddy.actions.v1.SummoningObservation
+	235, // [235:316] is the sub-list for method output_type
+	154, // [154:235] is the sub-list for method input_type
+	154, // [154:154] is the sub-list for extension type_name
+	154, // [154:154] is the sub-list for extension extendee
+	0,   // [0:154] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_actions_actions_proto_init() }
@@ -20335,16 +20455,18 @@ func file_modules_buddy_actions_actions_proto_init() {
 	file_modules_buddy_actions_actions_proto_msgTypes[98].OneofWrappers = []any{}
 	file_modules_buddy_actions_actions_proto_msgTypes[99].OneofWrappers = []any{}
 	file_modules_buddy_actions_actions_proto_msgTypes[100].OneofWrappers = []any{}
-	file_modules_buddy_actions_actions_proto_msgTypes[158].OneofWrappers = []any{}
-	file_modules_buddy_actions_actions_proto_msgTypes[160].OneofWrappers = []any{}
-	file_modules_buddy_actions_actions_proto_msgTypes[163].OneofWrappers = []any{}
+	file_modules_buddy_actions_actions_proto_msgTypes[101].OneofWrappers = []any{}
+	file_modules_buddy_actions_actions_proto_msgTypes[106].OneofWrappers = []any{}
+	file_modules_buddy_actions_actions_proto_msgTypes[159].OneofWrappers = []any{}
+	file_modules_buddy_actions_actions_proto_msgTypes[161].OneofWrappers = []any{}
+	file_modules_buddy_actions_actions_proto_msgTypes[164].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_actions_actions_proto_rawDesc), len(file_modules_buddy_actions_actions_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   174,
+			NumMessages:   175,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

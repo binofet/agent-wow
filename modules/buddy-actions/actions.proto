@@ -1206,6 +1206,29 @@ message EncounterPlayer {
   // Actions' monotonic counter for the actual scoped client-written pose.
   // Does not replace/refresh the separate raw World position_revision.
   uint64 written_position_revision = 45;
+  // The body's own running cast or channel, from server cast observation
+  // (SMSG_SPELL_START/GO/FAILURE and the observed channel spell). Absent
+  // when the body is not casting/channeling or before any server evidence.
+  // Observation only: Lua owns every press decision; these facts never gate,
+  // delay, refuse or coalesce a press.
+  optional EncounterSelfCast casting = 46;
+  // Milliseconds until the body's global cooldown ends; 0 when the body is
+  // not on one. Derived from server-evidenced cast starts/launches plus the
+  // spell catalog's GcdMs; absent until the first such evidence this session.
+  // Observation only.
+  optional uint32 gcd_remaining_ms = 47;
+}
+// The body's own cast or channel while the server evidences one running.
+// Read-only facts for Lua; they never gate, delay, refuse or coalesce a
+// press in this layer or any other.
+message EncounterSelfCast {
+  uint32 spell_id = 1;
+  // Server-evidenced remaining cast time in milliseconds, never negative.
+  // Absent when the server reported no remaining time (a channel seen in
+  // the unit-field observation).
+  optional uint32 remaining_ms = 2;
+  // Target the server attributed to the cast; 0 when none was observed.
+  uint64 target_guid = 3;
 }
 // Static tooltip facts from SMSG_CREATURE_QUERY_RESPONSE, never a sighting or a level.
 message EncounterCreatureTemplate {
@@ -1358,6 +1381,12 @@ message EncounterSpell {
   repeated uint32 family_flags = 35;
   repeated EncounterAuraEffect aura_effects = 36;
   uint32 ground_mount_speed_percent = 37;
+  // Remaining milliseconds of this spell's own cooldown deadline as the
+  // harness holds it (login spellbook cooldowns, cast-GO mirrors, or a
+  // control-break reservation); 0 once the deadline has passed. Absent when
+  // no deadline is held. Category cooldowns stay folded into ready/available.
+  // Observation only.
+  optional uint32 cooldown_remaining_ms = 38;
 }
 // Raw catalog effect facts, without class-specific preference or ranking.
 message EncounterAuraEffect {

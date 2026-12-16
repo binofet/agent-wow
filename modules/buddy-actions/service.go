@@ -142,24 +142,30 @@ type Service struct {
 	capabilityRevision                         uint64
 	spellReady                                 map[uint32]time.Time
 	spellCooldownBaselineKnown                 bool
-	weaponCombo                                comboObservation
-	categoryReady                              map[uint32]time.Time
-	serverSpellReady, serverCategoryReady      map[uint32]time.Time
-	supportOp                                  *supportAttempt
-	meleeOp                                    *meleeAttempt
-	meleePresses                               []*meleeAttempt
-	meleePressAmbiguousResults                 uint64
-	openMeleeWithdrawals                       map[uint64]*actionsv1.MeleeWithdrawal
-	encounterSwing                             encounterMeleeSwing
-	meleeAcknowledgedVisit                     uint64
-	hostResurrectionOwned, hostInterruptOwned  bool
-	resurrectionBindings                       map[uint64]bool
-	corpsePatientVisit                         uint64
-	queriedCorpsePatients                      map[uint64]uint64
-	resurrectionOffer                          *resurrectionOffer
-	resurrectionOfferSequence                  uint64
-	behavior                                   *behavior.Runtime
-	behaviorRejection                          string
+	// The body's own cast/GCD observation, server-evidenced only. Read-only
+	// facts for Lua; nothing here gates a press (see own_cast_observation.go).
+	ownCast                                   observedOwnCast
+	ownLaunch                                 observedOwnLaunch
+	ownGCDUntil                               time.Time
+	ownGCDObserved                            bool
+	weaponCombo                               comboObservation
+	categoryReady                             map[uint32]time.Time
+	serverSpellReady, serverCategoryReady     map[uint32]time.Time
+	supportOp                                 *supportAttempt
+	meleeOp                                   *meleeAttempt
+	meleePresses                              []*meleeAttempt
+	meleePressAmbiguousResults                uint64
+	openMeleeWithdrawals                      map[uint64]*actionsv1.MeleeWithdrawal
+	encounterSwing                            encounterMeleeSwing
+	meleeAcknowledgedVisit                    uint64
+	hostResurrectionOwned, hostInterruptOwned bool
+	resurrectionBindings                      map[uint64]bool
+	corpsePatientVisit                        uint64
+	queriedCorpsePatients                     map[uint64]uint64
+	resurrectionOffer                         *resurrectionOffer
+	resurrectionOfferSequence                 uint64
+	behavior                                  *behavior.Runtime
+	behaviorRejection                         string
 
 	improvedSinister1, improvedSinister2 bool
 	autoTarget                           uint64
@@ -1897,6 +1903,10 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 			s.observeOwnSpellGoCooldownLocked(p, spell)
 		}
 	}
+	// Own-cast and global-cooldown facts for Lua, decoded from the same
+	// server packets before any handler consumes them. Observation only:
+	// this never consults or changes a press, cast or movement decision.
+	s.observeOwnCastPacketLocked(packet.Opcode, p)
 	if handled, err := s.castPressPacketLocked(packet.Opcode, p); handled {
 		if err != nil {
 			s.state.MalformedPackets++

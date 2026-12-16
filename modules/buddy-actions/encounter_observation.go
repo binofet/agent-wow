@@ -36,6 +36,9 @@ func (s *Service) observeEncounterVisitLocked(op uint32, payload []byte) {
 			s.portalGoal = portalCatchupGoal{}
 			s.encounterVisit.bound = false
 			s.navigationGoalKnown = false
+			// Leaving the world ends the evidence behind it: the body's own
+			// cast and global-cooldown facts do not survive the boundary.
+			s.ownCastResetLocked()
 		}
 	case opcode.SMSGLoginVerifyWorld, opcode.SMSGNewWorld:
 		if !validEncounterWorldEntry(payload) {
@@ -50,6 +53,8 @@ func (s *Service) observeEncounterVisitLocked(op uint32, payload []byte) {
 		s.encounterVisit.bound = true
 		s.navigationGoalKnown = false
 		s.state.BodyMovement = nil
+		// A new world entry carries no cast or GCD evidence from before it.
+		s.ownCastResetLocked()
 		if op == opcode.SMSGLoginVerifyWorld {
 			s.targetProtection.reset()
 		}
@@ -288,6 +293,17 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 				!s.swimming && !s.clientControlLost && !s.clientControlRestoring && observedRunSpeed(p) > 0 {
 				view.GroundRunSpeed = proto.Float32(p.RunSpeed)
 			}
+			// The body's own cast and global cooldown are read-only facts
+			// for Lua. An observed death clears them: a dead body is not
+			// casting and its cooldown facts do not survive the death.
+			if !(p.AliveKnown && !p.Alive) {
+				if casting := s.ownCastObservationLocked(p, s.now()); casting != nil {
+					view.Casting = casting
+				}
+				if remaining, known := s.ownGCDRemainingLocked(s.now()); known {
+					view.GcdRemainingMs = proto.Uint32(remaining)
+				}
+			}
 		}
 		out.Players[encounterGUID(guid)] = view
 	}
@@ -479,6 +495,16 @@ func (s *Service) encounterSpells(w *worldv1.SnapshotResponse, online map[uint64
 	polyReady, sapReady := false, false
 	for id, spell := range contracts {
 		view := encounterSpellMechanics(spell, self)
+		// The spell's own cooldown deadline as the harness holds it, counting
+		// down to a real observed zero. Category cooldowns stay folded into
+		// ready/available. Observation only; Lua owns every press decision.
+		if until, held := s.spellReady[id]; held {
+			remaining := until.Sub(s.now()).Milliseconds()
+			if remaining < 0 {
+				remaining = 0
+			}
+			view.CooldownRemainingMs = proto.Uint32(uint32(remaining))
+		}
 		view.GroundMountSpeedPercent = s.spellCatalogLocked().GroundMountSpeed(id)
 		view.SelfAuraKnown, view.SelfAuraActive = s.encounterSelfAura(spell.Family)
 		switch spell.Capability().Kind {

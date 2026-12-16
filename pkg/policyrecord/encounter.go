@@ -258,6 +258,15 @@ func (e *Encounter) Observe(tick uint64, tMs int64, raw map[string]any) (*Observ
 		if present(selfRow, "selectedTargetGuid") {
 			o.Self.Target = e.lookup(guidOf(selfRow["selectedTargetGuid"]))
 		}
+		// The body's own cast and global cooldown, carried exactly as the
+		// tick's observation reported them. Absent stays absent (nil): a
+		// recorded zero is a real observed zero, never an invented one.
+		if cast := obj(selfRow["casting"]); cast != nil {
+			if spell, ok := num(cast["spellId"]); ok && spell != 0 {
+				o.Self.Casting = &Cast{Spell: uint32(spell), RemainingMs: u32p(cast, "remainingMs", true), Target: e.lookup(guidOf(cast["targetGuid"]))}
+			}
+		}
+		o.Self.GCDMs = u32p(selfRow, "gcdRemainingMs", true)
 	}
 	support := obj(raw["support"])
 	if recovery := obj(support["controlRecovery"]); flag(recovery, "fleeingKnown") {
@@ -406,6 +415,9 @@ func (e *Encounter) Observe(tick uint64, tMs int64, raw map[string]any) (*Observ
 		row := rows[id]
 		slot, _ := e.Spells.Lookup(id)
 		s := Spell{Slot: slot, ID: id, Ready: boolp(row, "ready", true), Available: boolp(row, "available", true)}
+		// The spell's own cooldown deadline as the tick observed it, carried
+		// exactly. Absent stays absent; a recorded zero is real.
+		s.RemainingMs = u32p(row, "cooldownRemainingMs", true)
 		if flag(row, "metadataKnown") {
 			s.Cost = u64p(row, "cost", true)
 			if pt, ok := num(row["powerType"]); ok {
