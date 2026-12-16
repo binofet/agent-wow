@@ -185,7 +185,7 @@ func TestLeaderPlanPullsAPatrolWhereItStandsAfterAFailedAmbush(t *testing.T) {
 	// The plan's watchdog ends the ambush child at once: a failed pull, not
 	// an owner cancel.
 	host, err := behavior.NewSession(context.Background(), fallbackSession,
-		strings.Replace(rangedRouteSource(t, ""), "ambush_child_ms=300000", "ambush_child_ms=0", 1))
+		strings.Replace(rangedRouteSource(t, ""), "ambush_child_ms=50000", "ambush_child_ms=0", 1))
 	if err != nil {
 		t.Fatal(err)
 	}

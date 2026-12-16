@@ -1925,7 +1925,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3430,7 +3430,11 @@ local function plan_child_watchdog(plan,frame)
     local now=frame.clock and frame.clock.monotonicMs
     if not plan or not plan.child or plan.childKind~="ranged_pull" or not number(now) then return end
     plan.childSince=plan.childSince and plan.childSince.id==plan.child and plan.childSince or {id=plan.child,at=now}
-    -- An ambush child waits for its patrol to come round: a longer bound.
+    -- An ambush child waits for its patrol to come round. Joel, 15 Dec: "As
+    -- soon as combat ends you start a timer. If it hits 60 seconds and you
+    -- aren't attacking the next thing, you fucked up." DMW 21:41-21:55: two
+    -- ambushes waited until the plan froze. After ambush_child_ms the ambush
+    -- counts as failed and the next attempt shoots the patrol where it stands.
     local limit=(plan.current or {}).ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
     if not plan.childTimedOut and now-plan.childSince.at>=limit then
         plan.childTimedOut=true
