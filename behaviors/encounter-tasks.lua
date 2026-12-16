@@ -857,6 +857,17 @@ local function ambush_unready(obs)
         end
     end
 end
+-- Any observed party member dead or in combat (every member, not the first).
+local function party_down_or_fighting(obs)
+    local group=(obs.party or {}).group or {}
+    local members=group.known==true and group.inGroup==true and group.members or {{guid=obs.selfGuid}}
+    for _,m in ipairs(members) do
+        local p=(obs.players or {})[m.guid]
+        if p and p.present==true and (m.guid==obs.selfGuid or p.mapKnown~=true or p.mapId==obs.mapId) then
+            if p.aliveKnown==true and p.alive~=true or p.combatKnown==true and p.inCombat==true then return m.guid end
+        end
+    end
+end
 local function ambush_wait(task,obs,in_combat)
     local a=task.ambush
     if in_combat then finish(task,"combat_before_ambush");return end
@@ -2123,12 +2134,23 @@ end
 -- or combat end, restarted by the plan's own shot, stopped while the party
 -- fights. Every wait ends idle_reserve_ms before the budget so the next action
 -- still lands inside it.
+-- Grommash, review of 900: the clock is kept in state, keyed by visit and
+-- map, and runs whether a plan exists or not, so a rebuilt plan does not
+-- restart the 30 s rest cap or the 60 s budget. plan.idleSince mirrors it.
 local function plan_idle_clock(obs,frame,in_combat)
     local plan=state.plan
     local now=frame.clock and frame.clock.monotonicMs
-    if not plan or not number(now) then return end
-    if in_combat or party_fighting(obs) then plan.idleSince=nil;return end
-    if not number(plan.idleSince) then plan.idleSince=now end
+    if not number(now) then return end
+    if in_combat or party_fighting(obs) then
+        state.idle=nil
+        if plan then plan.idleSince=nil end
+        return
+    end
+    local k=state.idle
+    if type(k)~="table" or k.visitId~=obs.visitId or k.mapId~=obs.mapId or not number(k.since) then
+        state.idle={visitId=obs.visitId,mapId=obs.mapId,since=now};k=state.idle
+    end
+    if plan then plan.idleSince=k.since end
 end
 local function idle_left_ms(now)
     local plan=state.plan;local T=M.plan_tuning
@@ -2770,6 +2792,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 next_signal(plan,"end","send_party_message",{body="abort|"..cur.pullId})
             elseif go or in_combat then
                 cur.shotAt=now;plan.stage="fight";if state.plan then state.plan.idleSince=now end
+                if type(state.idle)=="table" then state.idle.since=now end
             else
                 cur.index=cur.index+1;plan.stage="pull"
             end
@@ -3105,7 +3128,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         -- holds the pull only for rest_cap_ms after combat ends; then the
         -- plan pulls anyway, preferring the target with the fewest pack
         -- mates (plan.restShort, see choose_target).
-        if who and why=="not_rested" and number(now) and number(plan.idleSince) and now-plan.idleSince>=(T.rest_cap_ms or 30000) then
+        -- Grommash, review of 900: ambush_unready names only the first unready
+        -- member. The cap applies only when no observed member is dead or in
+        -- combat: a death keeps death recovery and the healer's resurrection
+        -- ahead of any pull, whoever else is low.
+        if who and why=="not_rested" and party_down_or_fighting(obs) then
+            plan.restShort=nil
+        elseif who and why=="not_rested" and number(now) and number(plan.idleSince) and now-plan.idleSince>=(T.rest_cap_ms or 30000) then
             if not plan.restShort then plan_note(plan,{event="rest_cap_pull",guid=who}) end
             plan.restShort=true;who=nil;why=nil
         elseif not who then plan.restShort=nil end
