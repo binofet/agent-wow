@@ -3893,7 +3893,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     plan.child=nil
                 end
                 if p and bp and flat(p,bp)>(number(plan.stopYards) and plan.stopYards or 5)+T.home_yards+3 then
-                    plan_note(plan,{event="boss_walk_fell_short",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5)})
+                    plan_note(plan,{event="boss_walk_fell_short",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5),retargeted=cur.walkRetargeted or nil})
                     return finish_with("boss_unreachable","abort")
                 end
             end
