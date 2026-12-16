@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-Ì5
+¢6
 modules/buddy-mail/mail.protowarcraftbuddy.mail.v1api/module/v1/session.protogoogle/protobuf/empty.proto"0
 ListRequest!
 mailbox_guid (RmailboxGuid"Ž
@@ -170,7 +170,7 @@ request_id (	R	requestId#
 list_revision (RlistRevision!
 mailbox_guid (RmailboxGuid
 mail_id (RmailId'
-expected_copper (RexpectedCopper"“
+expected_copper (RexpectedCopper"¾
 TakeMoneyReceipt
 
 request_id (	R	requestId
@@ -190,7 +190,8 @@ request_id (	R	requestId
 reason (	Rreason
 
 reconciled (R
-reconciled"æ
+reconciled)
+prior_unresolved (	RpriorUnresolved"æ
 TakeItemRequest
 
 session_id (	R	sessionId
@@ -202,7 +203,7 @@ request_id (	R	requestId#
 attachment_index (RattachmentIndex"
 item_guid_low (RitemGuidLow%
 expected_count (RexpectedCount>
-expected_inventory_revision	 (RexpectedInventoryRevision"Ž
+expected_inventory_revision	 (RexpectedInventoryRevision"¹
 TakeItemReceipt
 
 request_id (	R	requestId
@@ -222,7 +223,8 @@ request_id (	R	requestId
 reason (	Rreason
 
 reconciled (R
-reconciled"ñ	
+reconciled)
+prior_unresolved (	RpriorUnresolved"ñ	
 State
 
 session_id (	R	sessionId

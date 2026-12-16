@@ -229,10 +229,14 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 			return out, nil
 		}
 	}
+	// AGENTS.md 6 Dec: Go never refuses a new Lua press because an earlier one is
+	// pending or UNKNOWN. A new request id for the same mail is always admitted;
+	// the earlier uncertain receipt keeps its own identity and is reported to Lua
+	// via PriorUnresolved on the new receipt so nothing is conflated or guessed.
+	var priorUnresolved []string
 	for _, prior := range s.state.TakeMoneyReceipts {
 		if prior.MailId == r.MailId && !prior.Reconciled && (prior.Status == mailv1.ClaimStatus_CLAIM_UNCONFIRMED || prior.Status == mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED) {
-			s.mu.Unlock()
-			return nil, status.Error(codes.FailedPrecondition, "prior take of this mail is unconfirmed")
+			priorUnresolved = append(priorUnresolved, prior.RequestId)
 		}
 	}
 	if len(s.state.TakeMoneyReceipts) >= takeReceiptLimit {
@@ -280,6 +284,7 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 		ObservedCopper:         w.SelfCopper,
 		ObservedCopperRevision: w.SelfCopperRevision,
 		Reason:                 "take_money_waiting_for_server_and_wallet",
+		PriorUnresolved:        priorUnresolved,
 	}
 	s.state.TakeMoneyReceipts = append(s.state.TakeMoneyReceipts, receipt)
 	s.state.LastTakeMoney = receipt
@@ -354,10 +359,13 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 			return out, nil
 		}
 	}
+	// AGENTS.md 6 Dec: a new request id is a new deliberate press and is never
+	// refused because an earlier take of the same attachment is unconfirmed. The
+	// earlier uncertain receipt keeps its own identity; report it via PriorUnresolved.
+	var priorUnresolved []string
 	for _, prior := range s.state.TakeItemReceipts {
 		if prior.MailId == r.MailId && prior.AttachmentIndex == r.AttachmentIndex && prior.ItemGuidLow == r.ItemGuidLow && !prior.Reconciled && (prior.Status == mailv1.ClaimStatus_CLAIM_UNCONFIRMED || prior.Status == mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED) {
-			s.mu.Unlock()
-			return nil, status.Error(codes.FailedPrecondition, "prior take of this attachment is unconfirmed")
+			priorUnresolved = append(priorUnresolved, prior.RequestId)
 		}
 	}
 	if len(s.state.TakeItemReceipts) >= takeReceiptLimit {
@@ -405,6 +413,7 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 		BaselineInventoryRevision: w.InventoryRevision,
 		ObservedInventoryRevision: w.InventoryRevision,
 		Reason:                    "take_item_waiting_for_server_and_inventory",
+		PriorUnresolved:           priorUnresolved,
 	}
 	s.state.TakeItemReceipts = append(s.state.TakeItemReceipts, receipt)
 	s.state.LastTakeItem = receipt

@@ -125,6 +125,13 @@ message TakeMoneyReceipt {
   // gone (the take landed) or still listed (it did not). Reconciled receipts no
   // longer block a new, deliberately different take of the same mail.
   bool reconciled = 15;
+  // Request ids of earlier takes of this same mail that were still uncertain
+  // (unconfirmed / write-unconfirmed, not reconciled) when this take was made.
+  // Go never refuses a new take because an earlier one is unconfirmed (AGENTS.md
+  // 6 Dec): the new take is transmitted with its own request id and its own
+  // receipt, and reports the earlier unresolved ids here so Lua sees them and
+  // never has to guess which press a server result belongs to.
+  repeated string prior_unresolved = 16;
 }
 // General attachment take: any attachment of any listed mail, not just Party bags.
 message TakeItemRequest {
@@ -157,6 +164,10 @@ message TakeItemReceipt {
   // mail is gone (the take landed) or still listed (it did not). Reconciled
   // receipts no longer block a new, deliberately different take.
   bool reconciled = 15;
+  // Request ids of earlier takes of this same attachment that were still
+  // uncertain when this take was made; a new take is never refused because an
+  // earlier one is unconfirmed (AGENTS.md 6 Dec). See TakeMoneyReceipt.
+  repeated string prior_unresolved = 16;
 }
 message State {
   string session_id = 1;

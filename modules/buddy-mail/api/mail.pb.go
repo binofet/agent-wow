@@ -1053,9 +1053,16 @@ type TakeMoneyReceipt struct {
 	// Set when a fresh mail list reconciles this uncertain outcome: the mail is
 	// gone (the take landed) or still listed (it did not). Reconciled receipts no
 	// longer block a new, deliberately different take of the same mail.
-	Reconciled    bool `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Reconciled bool `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
+	// Request ids of earlier takes of this same mail that were still uncertain
+	// (unconfirmed / write-unconfirmed, not reconciled) when this take was made.
+	// Go never refuses a new take because an earlier one is unconfirmed (AGENTS.md
+	// 6 Dec): the new take is transmitted with its own request id and its own
+	// receipt, and reports the earlier unresolved ids here so Lua sees them and
+	// never has to guess which press a server result belongs to.
+	PriorUnresolved []string `protobuf:"bytes,16,rep,name=prior_unresolved,json=priorUnresolved,proto3" json:"prior_unresolved,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *TakeMoneyReceipt) Reset() {
@@ -1193,6 +1200,13 @@ func (x *TakeMoneyReceipt) GetReconciled() bool {
 	return false
 }
 
+func (x *TakeMoneyReceipt) GetPriorUnresolved() []string {
+	if x != nil {
+		return x.PriorUnresolved
+	}
+	return nil
+}
+
 // General attachment take: any attachment of any listed mail, not just Party bags.
 type TakeItemRequest struct {
 	state                     protoimpl.MessageState `protogen:"open.v1"`
@@ -1321,9 +1335,13 @@ type TakeItemReceipt struct {
 	// Set when a fresh mail list reconciles this uncertain outcome: the attachment
 	// mail is gone (the take landed) or still listed (it did not). Reconciled
 	// receipts no longer block a new, deliberately different take.
-	Reconciled    bool `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Reconciled bool `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
+	// Request ids of earlier takes of this same attachment that were still
+	// uncertain when this take was made; a new take is never refused because an
+	// earlier one is unconfirmed (AGENTS.md 6 Dec). See TakeMoneyReceipt.
+	PriorUnresolved []string `protobuf:"bytes,16,rep,name=prior_unresolved,json=priorUnresolved,proto3" json:"prior_unresolved,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *TakeItemReceipt) Reset() {
@@ -1459,6 +1477,13 @@ func (x *TakeItemReceipt) GetReconciled() bool {
 		return x.Reconciled
 	}
 	return false
+}
+
+func (x *TakeItemReceipt) GetPriorUnresolved() []string {
+	if x != nil {
+		return x.PriorUnresolved
+	}
+	return nil
 }
 
 type State struct {
@@ -1786,7 +1811,7 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\rlist_revision\x18\x03 \x01(\x04R\flistRevision\x12!\n" +
 	"\fmailbox_guid\x18\x04 \x01(\x04R\vmailboxGuid\x12\x17\n" +
 	"\amail_id\x18\x05 \x01(\rR\x06mailId\x12'\n" +
-	"\x0fexpected_copper\x18\x06 \x01(\rR\x0eexpectedCopper\"\x93\x05\n" +
+	"\x0fexpected_copper\x18\x06 \x01(\rR\x0eexpectedCopper\"\xbe\x05\n" +
 	"\x10TakeMoneyReceipt\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x17\n" +
@@ -1806,7 +1831,8 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\x06reason\x18\x0e \x01(\tR\x06reason\x12\x1e\n" +
 	"\n" +
 	"reconciled\x18\x0f \x01(\bR\n" +
-	"reconciled\"\xe6\x02\n" +
+	"reconciled\x12)\n" +
+	"\x10prior_unresolved\x18\x10 \x03(\tR\x0fpriorUnresolved\"\xe6\x02\n" +
 	"\x0fTakeItemRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
@@ -1818,7 +1844,7 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\x10attachment_index\x18\x06 \x01(\rR\x0fattachmentIndex\x12\"\n" +
 	"\ritem_guid_low\x18\a \x01(\rR\vitemGuidLow\x12%\n" +
 	"\x0eexpected_count\x18\b \x01(\rR\rexpectedCount\x12>\n" +
-	"\x1bexpected_inventory_revision\x18\t \x01(\x04R\x19expectedInventoryRevision\"\x8e\x05\n" +
+	"\x1bexpected_inventory_revision\x18\t \x01(\x04R\x19expectedInventoryRevision\"\xb9\x05\n" +
 	"\x0fTakeItemReceipt\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x17\n" +
@@ -1838,7 +1864,8 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\x06reason\x18\x0e \x01(\tR\x06reason\x12\x1e\n" +
 	"\n" +
 	"reconciled\x18\x0f \x01(\bR\n" +
-	"reconciled\"\xf1\t\n" +
+	"reconciled\x12)\n" +
+	"\x10prior_unresolved\x18\x10 \x03(\tR\x0fpriorUnresolved\"\xf1\t\n" +
 	"\x05State\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +

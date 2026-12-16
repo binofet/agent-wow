@@ -186,14 +186,6 @@ func TestTakeMoneyNoReplayAfterUnknown(t *testing.T) {
 	if len(f.sends) != 2 {
 		t.Fatalf("replayed write: sends=%d", len(f.sends))
 	}
-	// A different request id for the same mail is blocked while unconfirmed.
-	req2 := takeMoneyRequest(v, "r2", m.MailId, m.Money)
-	if _, err := s.TakeMoney(context.Background(), req2); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("unknown not blocked: %v", err)
-	}
-	if len(f.sends) != 2 {
-		t.Fatalf("blocked take wrote: sends=%d", len(f.sends))
-	}
 	// A different mail is independent and not blocked by this mail's unknown.
 	f.list = buildMailList(
 		buildMailRow(77, 0, 0, 10000, 0, 61, 0, "Training stipend", nil),
@@ -203,6 +195,55 @@ func TestTakeMoneyNoReplayAfterUnknown(t *testing.T) {
 	reqOther := takeMoneyRequest(vo, "r-other", mo.MailId, mo.Money)
 	if _, err := s.TakeMoney(context.Background(), reqOther); err != nil {
 		t.Fatalf("independent mail blocked: %v", err)
+	}
+}
+
+// TestTakeMoneyTwoRequestsSameMailDistinctReceipts is the regression test for the
+// AGENTS.md 6 Dec rule: Go must not refuse, drop or postpone a new Lua press because
+// an earlier press is pending or UNKNOWN. Two takes of the same mail with different
+// request ids: the first is left unconfirmed, the second is still written and gets its
+// own receipt, and both receipts stay distinct. The second receipt reports the first
+// via PriorUnresolved so Lua never has to guess which press a server result belongs to.
+func TestTakeMoneyTwoRequestsSameMailDistinctReceipts(t *testing.T) {
+	s, f := rig(t)
+	f.ack, f.walletDelta = false, 0
+	m, v := listedMail(t, s, 77)
+	req1 := takeMoneyRequest(v, "first", m.MailId, m.Money)
+	st1, err := s.TakeMoney(context.Background(), req1)
+	if err != nil || st1.LastTakeMoney.Status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED {
+		t.Fatalf("first take: st=%+v err=%v", st1, err)
+	}
+	// The second take carries a new request id for the same mail. It must be admitted
+	// and written even though the first is still unconfirmed.
+	req2 := takeMoneyRequest(v, "second", m.MailId, m.Money)
+	st2, err := s.TakeMoney(context.Background(), req2)
+	if err != nil {
+		t.Fatalf("second take refused past an unconfirmed first: %v", err)
+	}
+	if st2.LastTakeMoney == nil || st2.LastTakeMoney.RequestId != "second" {
+		t.Fatalf("second take did not get its own receipt: %+v", st2.LastTakeMoney)
+	}
+	if !st2.LastTakeMoney.TransportWritten {
+		t.Fatalf("second take was not written: %+v", st2.LastTakeMoney)
+	}
+	if len(st2.LastTakeMoney.PriorUnresolved) != 1 || st2.LastTakeMoney.PriorUnresolved[0] != "first" {
+		t.Fatalf("second receipt did not report the prior unresolved: %+v", st2.LastTakeMoney.PriorUnresolved)
+	}
+	// Both receipts stay distinct: the first is untouched and still unconfirmed.
+	var first, second *mailv1.TakeMoneyReceipt
+	for _, r := range st2.TakeMoneyReceipts {
+		switch r.RequestId {
+		case "first":
+			first = r
+		case "second":
+			second = r
+		}
+	}
+	if first == nil || first.Status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED || first.Reconciled {
+		t.Fatalf("first receipt lost or altered: %+v", first)
+	}
+	if second == nil || second.RequestId != "second" || second.Status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED {
+		t.Fatalf("second receipt missing or altered: %+v", second)
 	}
 }
 
