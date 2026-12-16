@@ -1,0 +1,58 @@
+package world
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/agent-wow/agent-wow/pkg/behavior"
+)
+
+// Joel, 15 Dec: companions never stop, and looting is optional. DMW 16 Dec
+// 00:35: the tank's approach to a corpse 11 yd away was re-sent every tick
+// for three minutes while his body never moved, and the clear plan waited
+// behind it. A corpse the approach brings no closer within approachGiveUpMs
+// is given up; one being approached normally is not.
+func TestCorpseLootGivesUpAnApproachThatMakesNoProgress(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "behaviors", "corpse-loot.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := "local loot=(function()\n" + string(raw) + "\nend)()\n" + `
+local function observe(seq,x)
+  loot.on_event({kind="corpse_loot_observation",sequence=seq,value={sessionId="s",selfGuid="6",
+    self={present=true,aliveKnown=true,alive=true,unitFlagsKnown=true,unitFlags=0,mapKnown=true,mapId=429},
+    actions={position={known=true,mapKnown=true,mapId=429,x=x,y=0,z=0,revision=tostring(seq)}},
+    inventoryKnown=true,generalFreeSlots=10,inventoryRevision="1",
+    corpses={{guid="c1",present=true,mapKnown=true,mapId=429,aliveKnown=true,alive=false,healthKnown=true,health=0,
+      dynamicFlags=1,positionKnown=true,x=11,y=0,z=0,positionRevision="1"}}}})
+end
+local function step(seq,now)
+  return loot.decide({session_id="s",pending={},clock={monotonicMs=now},
+    input={observationSequence=tostring(seq),observationSequences={corpse_loot=tostring(seq)}}},
+    {selfGuid="6",visitId="1",players={},targets={}},true,false)
+end
+return {on_event=function() end,export_state=function() return {version=1,data={}} end,import_state=function() return true end,decide=function(f)
+  local seq,now,phases=0,1000,{}
+  local function tick(x,dt) seq=seq+1;now=now+dt;observe(seq,x);local o=step(seq,now);phases[#phases+1]=o.phase;return o end
+  -- Progressing: the body closes 1 yd every 3 s; never given up.
+  local x=0
+  for _=1,6 do local o=tick(x,3000);if o.phase=="corpse_given_up_no_progress" then return {ok=false,why="gave up while progressing"} end;x=x+1 end
+  -- Stuck: same distance for 10 s and more.
+  local o
+  for _=1,6 do o=tick(x,2500) end
+  if o.phase~="corpse_given_up_no_progress" and o.phase~="no_eligible_corpse" then return {ok=false,why="still "..tostring(o.phase)} end
+  o=tick(x,500)
+  return {ok=o.phase=="no_eligible_corpse" and o.action==nil,why=o.phase}
+end}`
+	host, err := behavior.NewSession(context.Background(), "corpse-loot-test", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	d, err := host.Decide(context.Background(), map[string]any{})
+	if err != nil || d.Output["ok"] != true {
+		t.Fatalf("output %v, error %v", d.Output, err)
+	}
+}

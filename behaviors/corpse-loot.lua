@@ -2,7 +2,8 @@
 -- Exact packet/effect settlement is native; corpse and bound-container windows
 -- share this policy. Native gathering executes only a caller-selected recipe.
 local M={tuning={searchRange=12,maxHeight=1.5,openRange=3.75,responseTimeoutMs=2000,windowTimeoutMs=12000,
- reserveQuestSlots=1,resumeMinFreeSlots=1,gatherSearchRange=12,gatherOpenRange=4.5,gatherPreferNearest=true}}
+ reserveQuestSlots=1,resumeMinFreeSlots=1,gatherSearchRange=12,gatherOpenRange=4.5,gatherPreferNearest=true,
+ approachGiveUpMs=10000,approachProgressYards=1}}
 local state={seen={},paused={},sequence=0}
 local observed
 local function id(value)return type(value)=="string" and value~="" and value~="0" end
@@ -361,6 +362,18 @@ function M.decide(frame,encounter,quiet,urgent)
  end
  if not chosen then out.phase="no_eligible_corpse";return out end
  out.corpseGuid=chosen.guid;out.phase="approach_corpse"
+ -- Looting is optional (Joel: companions never stop). DMW 16 Dec 00:35: an
+ -- approach to a corpse 11 yd away was re-sent every tick for three minutes
+ -- while the body never moved, and the clear plan waited behind it. A corpse
+ -- the approach brings no closer within approachGiveUpMs is given up.
+ local now=frame.clock and tonumber(frame.clock.monotonicMs)
+ local ap=state.approach
+ if not ap or ap.guid~=chosen.guid or not ap.since or ap.best-best>=M.tuning.approachProgressYards then
+  ap={guid=chosen.guid,since=now,best=best};state.approach=ap
+ elseif now and ap.since and now-ap.since>=M.tuning.approachGiveUpMs then
+  state.seen[chosen.guid]=true;state.approach=nil
+  return {phase="corpse_given_up_no_progress",corpseGuid=chosen.guid}
+ end
  if best>M.tuning.openRange or a.moving then
   out.action={capability="approach_target",sessionId=o.sessionId,selfGuid=o.selfGuid,targetGuid=chosen.guid,
    visitId=encounter.visitId,rangeYards=M.tuning.openRange,requireLos=false,observationSequence=frame.input.observationSequence}
