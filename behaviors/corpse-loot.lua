@@ -2,8 +2,22 @@
 -- Exact packet/effect settlement is native; corpse and bound-container windows
 -- share this policy. Native gathering executes only a caller-selected recipe.
 local M={tuning={searchRange=12,maxHeight=1.5,openRange=3.75,responseTimeoutMs=2000,windowTimeoutMs=12000,
- reserveQuestSlots=1,resumeMinFreeSlots=1,gatherSearchRange=12,gatherOpenRange=4.5,gatherPreferNearest=true}}
+ reserveQuestSlots=1,resumeMinFreeSlots=1,gatherSearchRange=12,gatherOpenRange=4.5,gatherPreferNearest=true,
+ approachGiveUpMs=10000,approachProgressYards=1,bodyRefusalPauseMs=5000}}
 local state={seen={},paused={},sequence=0}
+-- Refusals about the body itself, exactly as buddy-actions writes them
+-- (target_movement.go ApproachTarget admission, movement_points.go). The
+-- runtime reports them as phase admission_rejected with grpc_message set to
+-- the status message (policy_spell.go policyDispatchError). Every corpse
+-- would be refused alike; the policy sandbox has no string library, so the
+-- whole message is matched.
+local BODY_REFUSALS={}
+for _,m in ipairs({"current connected body required","current observed visit and its Lua writer required",
+ "current authenticated body, map and visit required"}) do BODY_REFUSALS[m]=true end
+for _,r in ipairs({"client_control_lost","client_control_restoring","own_position_changed_while_moving",
+ "earlier_motion_unconfirmed","unsupported_movement_state","self_defense_character_unknown_or_dead","player_identity_mismatch"}) do
+ BODY_REFUSALS["current controllable own ground position required: "..r]=true
+end
 local observed
 local function id(value)return type(value)=="string" and value~="" and value~="0" end
 local function finite(value)local n=tonumber(value);return n and n==n and n-n==0 and n end
@@ -180,6 +194,23 @@ function M.on_event(event)
     if tostring(observed.inventoryRevision or "0")~=tostring(revision or "0") then state.seen[g]=nil;state.paused[g]=nil end
    end
   end
+ elseif event.receipt and event.receipt.payload and event.receipt.payload.capability=="approach_target" then
+  -- DMW 16 Dec 00:34: after a realm control effect every corpse approach came
+  -- back not sent (client_control_lost, then "current authenticated body, map
+  -- and visit required") and was pressed again forever. A refused approach to
+  -- the corpse being approached is a failed attempt: give that corpse up.
+  -- A refusal about the body itself (control lost; current body, map and
+  -- visit required) would refuse every corpse alike: pause looting briefly
+  -- instead of giving each corpse up in turn.
+  local p,outcome=event.receipt.payload,event.receipt.outcome
+  if outcome=="not_dispatched" or outcome=="failed" then
+   if p.phase=="admission_rejected" and BODY_REFUSALS[p.grpc_message] then
+    -- Not the corpse's fault: pause, and keep the corpse for afterwards.
+    state.pauseRequested=true;state.approach=nil
+   elseif state.approach and id(p.target_guid) and p.target_guid==state.approach.guid then
+    state.seen[p.target_guid]=true;state.approach=nil
+   end
+  end
  elseif event.receipt and event.receipt.payload and event.receipt.payload.capability=="loot_open" then
   local p=event.receipt.payload
   if p.opening_transport_attempted and id(p.corpse_guid) then state.seen[p.corpse_guid]=true end
@@ -347,6 +378,13 @@ function M.decide(frame,encounter,quiet,urgent)
   end
   return out
  end
+ local now0=frame.clock and tonumber(frame.clock.monotonicMs)
+ if state.pauseRequested then
+  state.pauseRequested=nil;state.approach=nil
+  state.pausedUntil=now0 and now0+M.tuning.bodyRefusalPauseMs or nil
+ end
+ if state.pausedUntil and now0 and now0<state.pausedUntil then return {phase="loot_paused_body_refused"} end
+ state.pausedUntil=nil
  local retired={};for _,g in ipairs(o.retiredSources or {}) do retired[g]=true end
  local gathering=gather_choice(frame,o,encounter)
  if gathering then return gathering end
@@ -361,6 +399,22 @@ function M.decide(frame,encounter,quiet,urgent)
  end
  if not chosen then out.phase="no_eligible_corpse";return out end
  out.corpseGuid=chosen.guid;out.phase="approach_corpse"
+ -- Looting is optional (Joel: companions never stop). DMW 16 Dec 00:35: an
+ -- approach to a corpse 11 yd away was re-sent every tick for three minutes
+ -- while the body never moved, and the clear plan waited behind it. A corpse
+ -- the approach brings no closer within approachGiveUpMs is given up.
+ local now=frame.clock and tonumber(frame.clock.monotonicMs)
+ local ap=state.approach
+ if not ap or ap.guid~=chosen.guid or not ap.since or ap.best-best>=M.tuning.approachProgressYards then
+  ap={guid=chosen.guid,since=now,best=best};state.approach=ap
+ elseif now and ap.since and now-ap.since>=M.tuning.approachGiveUpMs then
+  -- Fall through to the next choice in the same call, and never report the
+  -- given-up corpse as corpseGuid (callers hold the plan for any corpseGuid).
+  state.seen[chosen.guid]=true;state.approach=nil
+  local nextOut=M.decide(frame,encounter,quiet,urgent)
+  nextOut.givenUpGuid=chosen.guid
+  return nextOut
+ end
  if best>M.tuning.openRange or a.moving then
   out.action={capability="approach_target",sessionId=o.sessionId,selfGuid=o.selfGuid,targetGuid=chosen.guid,
    visitId=encounter.visitId,rangeYards=M.tuning.openRange,requireLos=false,observationSequence=frame.input.observationSequence}
