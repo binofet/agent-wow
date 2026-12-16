@@ -341,6 +341,68 @@ message GroundLayersRequest {
   // At most 32 points; each column is searched within 60 yd of its z.
   repeated RouteLegPoint points = 4;
 }
+// Read-only random walkable navmesh points around the body's own observed
+// position, polygon-connected to its own ground polygon and on its own floor
+// level. Geometry only: a point never proves a route, safety, line of sight or
+// movement authority. The policy chooses whether and where to step; a new seed
+// gives new directions. Fewer points than requested, including none, is a
+// valid observation.
+message WalkablePointsRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 map_id = 3;
+  // Horizontal distance band from the body, 0 <= min <= max <= 60 yd.
+  float min_radius = 4;
+  float max_radius = 5;
+  // A point is on this floor when its height is within this many yards of the
+  // body's ground polygon floor; (0, 10]. Zero uses 3 yd.
+  float floor_band = 6;
+  // 1..16; zero uses 4.
+  uint32 count = 7;
+  uint64 seed = 8;
+}
+message WalkablePointsResponse {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 map_id = 3;
+  // Actual World observation visit; zero remains unknown for direct readers.
+  uint64 visit_id = 4;
+  // The observed body position the sample was drawn around.
+  RouteLegPoint start = 5;
+  repeated RouteLegPoint points = 6;
+}
+// Read-only: for each requested point, the horizontally nearest walkable
+// navmesh point whose floor lies within floor_band yd of the requested z. It
+// answers "where is the ground on this floor near the point I asked for", e.g.
+// after "no nearby ground polygon". It never approves or replans anything.
+message NearestWalkableRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 map_id = 3;
+  // At most 32 points.
+  repeated RouteLegPoint points = 4;
+  // Horizontal search radius (0, 60] yd; zero uses 8.
+  float radius = 5;
+  // (0, 10] yd; zero uses 3.
+  float floor_band = 6;
+}
+message NearestWalkableColumn {
+  // The requested point, unchanged.
+  RouteLegPoint point = 1;
+  // Unset when no walkable floor was found in the searched box.
+  RouteLegPoint nearest = 2;
+  // Horizontal distance from point to nearest.
+  float distance = 3;
+  // Set when this column could not be searched; nearest is then unknown.
+  string error = 4;
+}
+message NearestWalkableResponse {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 map_id = 3;
+  uint64 visit_id = 4;
+  repeated NearestWalkableColumn columns = 5;
+}
 message GroundLayerColumn {
   // The requested point, unchanged.
   RouteLegPoint point = 1;
@@ -758,6 +820,29 @@ message State {
   repeated MeleeOperation melee_presses = 132;
   bool melee_presses_truncated = 133;
   uint64 melee_press_ambiguous_results = 134;
+  // The latest refused movement call (set_movement_points, move_body or
+  // approach_target), so a watcher outside the encounter host can see a body
+  // that stays refused. Unset until a refusal. Times are milliseconds on this
+  // process's monotonic clock.
+  MovementRefusal last_movement_refusal = 135;
+  // The latest accepted movement call on the same clock; 0 before any.
+  uint64 last_movement_accepted_monotonic_ms = 136;
+}
+
+// One refusal, repeated: count and last_seen advance while the method, code,
+// reason and binding stay the same; a different refusal starts a new record.
+message MovementRefusal {
+  string method = 1;
+  string code = 2;
+  string reason = 3;
+  // For set_movement_points, the binding that failed (body_mismatch,
+  // visit_unbound, visit_mismatch ..., no_encounter_claim,
+  // encounter_lease_inactive ..., encounter_claim_visit_mismatch or
+  // encounter_host_untrusted); empty otherwise.
+  string binding = 4;
+  uint64 first_seen_monotonic_ms = 5;
+  uint64 last_seen_monotonic_ms = 6;
+  uint64 count = 7;
 }
 // A failed attempted packet write is uncertainty, not a behavior cancellation.
 // Sequence identifies the attempted write; it does not confirm server receipt.
@@ -1396,6 +1481,15 @@ message TargetMovementState {
   float min_range_yards = 8;
   repeated uint64 clearance_target_guids = 9;
   float clearance_yards = 10;
+  // Set only with phase creature_clearance_route_unavailable or
+  // rear_route_blocked_by_creature_clearance: goal_inside_clearance when every
+  // goal tried lies in sight inside a creature clearance, otherwise
+  // route_through_clearance (each planned route enters one in sight and no
+  // corridor around it was found).
+  string clearance_block = 11;
+  // The creatures (from movement points' creature clearances) whose regions
+  // refused those routes, in the order Go evaluated them.
+  repeated uint64 clearance_blocking_guids = 12;
 }
 message EncounterSupport {
   bool caster_in_combat = 1;
@@ -1904,6 +1998,8 @@ service BuddyActions {
   rpc TravelTo(TravelToRequest) returns (State);
   rpc PlanRouteLeg(PlanRouteLegRequest) returns (RouteLeg);
   rpc GroundLayers(GroundLayersRequest) returns (GroundLayersResponse);
+  rpc WalkablePoints(WalkablePointsRequest) returns (WalkablePointsResponse);
+  rpc NearestWalkable(NearestWalkableRequest) returns (NearestWalkableResponse);
   rpc LineOfSight(LineOfSightRequest) returns (LineOfSightResponse);
   rpc ExitCrypt(ExitCryptRequest) returns (State);
   rpc Practice(ToggleRequest) returns (State);
