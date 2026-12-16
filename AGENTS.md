@@ -29,11 +29,12 @@ It does not require a GM command or server-internal access.
 - An autonomous companion must never enter a stop or idle state. A failed plan, refused route, unreachable target, timed-out pull or uncertain action is an observation that leads to the next action, never a terminal state.
 - Escalate in order, all within the 60-second time-between-pulls budget:
   1. Try the next candidate target, point or route, remembering the refused ones.
-  2. Take a random walkable step away from the failure, then replan.
+  2. Take a random walkable step away from the failure, staying inside the cleared area or the plan's permissible positions and outside danger zones around untouched packs, then replan.
   3. Run self-diagnostics: check the authenticated body, spellbook, movement owner, pending actions and position progress, and repair every known edge case.
   4. If it still cannot be self-righted, log out and back in through the managed launcher, then resume the same goal.
-- Time between pulls: when combat ends, a timer starts. If 60 seconds pass without attacking the next enemy, that is a failure to detect and correct automatically. A reliable check must exist for it.
+- Time between pulls, for clear and encounter runs: when combat ends, a timer starts. If 60 seconds pass without attacking the next enemy, that is a failure to detect and correct automatically, whatever the mana, movement or other reason. A reliable check must exist for it.
 - The only legitimate stops are an explicit human stop, logout or pause; death, which hands off to resurrection; and the instance or goal actually being complete.
+- An owner-commanded wait or hold task, such as waiting for Joel's pull, is a human instruction. It is bounded by the owner's pull, cancellation or deadline, keeps healing and defense running, and is exempt from the escalation above.
 - Review every change for new stop states: a give-up branch, an ended plan that never retires, or a wait without a bound or a next action is a bug.
 
 ## Go harness and Lua behavior
