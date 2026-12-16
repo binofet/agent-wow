@@ -1795,7 +1795,10 @@ local function floor_step(task,obs,sequence,frame,can_act)
             state.poseRelogs,task.relogCounted=R,true
         end
     elseif task.floorStage=="walkable" then
-        a={capability="walkable_points",sessionId=obs.sessionId,selfGuid=obs.selfGuid,mapId=obs.mapId,
+        -- DMW 16 Dec: without visitId the host refuses the read ("current
+        -- canonical session body and observed visit required"), so the
+        -- never-stop step rung and the pose walkable rung never stepped.
+        a={capability="walkable_points",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,mapId=obs.mapId,
            minRadius=2,maxRadius=task.walkRadius,count=8,seed=tostring(math.floor(number(state.poseSerial) and state.poseSerial or 0))}
         view.floorOp={capability="walkable_points",from=p}
     elseif task.floorStage=="survey" then
