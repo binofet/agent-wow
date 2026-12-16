@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
@@ -50,6 +51,13 @@ func routePoints(corners ...[3]float64) ([]any, float64) {
 // position, then the navmesh route leg along corners, as the runtime does.
 func settleAdvanceRoute(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, d behavior.Decision, corners ...[3]float64) map[string]any {
 	t.Helper()
+	return settleAdvanceRouteLeg(t, p, o, d, true, corners...)
+}
+
+// settleAdvanceRouteLeg is settleAdvanceRoute with the leg's goalReached:
+// false is a partial corridor, cut short of the goal by the leg length.
+func settleAdvanceRouteLeg(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, d behavior.Decision, goalReached bool, corners ...[3]float64) map[string]any {
+	t.Helper()
 	a, _ := d.Output["action"].(map[string]any)
 	if a == nil || a["capability"] != "instance_entry_status" || a["expectedGroupGuid"] != nil {
 		t.Fatalf("want a position read without a group binding: %+v", d.Output)
@@ -77,13 +85,17 @@ func settleAdvanceRoute(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Encoun
 		t.Fatal(err)
 	}
 	pts, length := routePoints(corners...)
+	guidance := "complete_corridor"
+	if !goalReached {
+		guidance = "partial_corridor"
+	}
 	last := pts[len(pts)-1].(map[string]any)
 	end := map[string]any{"known": true, "mapKnown": true, "mapId": start["mapId"], "x": last["x"], "y": last["y"], "z": last["z"]}
 	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
 		Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "plan_route_leg", "policy_request_id": d.Output["actionRequestId"],
 			"result": map[string]any{"sessionId": a["sessionId"], "selfGuid": a["selfGuid"], "mapId": start["mapId"], "visitId": a["visitId"],
-				"start": start, "endpoint": end, "pathLength": length, "pointCount": float64(len(pts)), "goalReached": true,
-				"serverPositionRevision": "12", "plannedPoints": pts, "guidanceStatus": "complete_corridor"}}}}); err != nil {
+				"start": start, "endpoint": end, "pathLength": length, "pointCount": float64(len(pts)), "goalReached": goalReached,
+				"serverPositionRevision": "12", "plannedPoints": pts, "guidanceStatus": guidance}}}}); err != nil {
 		t.Fatal(err)
 	}
 	return planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
@@ -347,5 +359,86 @@ func TestLeaderPlanStopsAnAdvanceWhenANewHostileBlocksTheRestOfTheWalk(t *testin
 	s := fmt.Sprint(out)
 	if !strings.Contains(s, "advance_blocked_mid_walk") {
 		t.Fatalf("want the walk stopped for the new hostile: %s", s)
+	}
+}
+
+// Khadgar, review of 901: the walk is one route leg (at most 180 yd). A ramp
+// beyond the leg is reached by chaining: an advance toward another floor cut
+// short by the leg keeps its target, and the next advance goes on from the
+// new anchor. The party, 168 yd behind, is given the walk time before the
+// plan treats a member as a straggler.
+func TestLeaderPlanChainsAnAdvanceTowardAFloorBeyondOneLeg(t *testing.T) {
+	host, err := behavior.NewSession(context.Background(), fallbackSession,
+		strings.Replace(rangedRouteSource(t, ""), "straggler_ms=45000", "straggler_ms=1", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Z = 300, -15 // the ramp lies past the first 180 yd leg
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	plan := settleAdvanceRouteLeg(t, p, o, p.decide(observeSparseEncounter(t, p, o)), false, [3]float64{10, 10, 10}, [3]float64{178, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || to["x"].(float64) < 170 {
+		t.Fatalf("want the advance to the end of the leg: %+v", plan)
+	}
+	child, _ := plan["child"].(string)
+	if child == "" {
+		child = "adv-a3"
+	}
+	o.Players["4"].X, o.Players["4"].PositionRevision = float32(to["x"].(float64)), 12
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": child})
+	// The healer is still walking the 168 yd behind.
+	o.Players["3"].X = 60
+	chained, reverted := false, false
+	for i := 0; i < 8; i++ {
+		time.Sleep(2 * time.Millisecond)
+		out := p.decide(observeSparseEncounter(t, p, o)).Output
+		pl := planOf(t, out)
+		if planHistoryHas(pl, "straggler_revert", "") {
+			reverted = true
+		}
+		for _, h := range pl["history"].([]any) {
+			if e, _ := h.(map[string]any); e["event"] == "anchor_advanced" && e["chained"] == true {
+				chained = true
+			}
+		}
+	}
+	if !chained || reverted {
+		t.Fatalf("want a chained advance and the party given time to arrive: chained %v reverted %v", chained, reverted)
+	}
+	// Once everyone is there, the plan advances again toward the same target.
+	o.Players["3"].X = float32(to["x"].(float64)) + 2
+	again := false
+	for i := 0; i < 8 && !again; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+			again = true
+		}
+	}
+	if !again {
+		t.Fatal("want the chain to go on toward the other floor")
+	}
+}
+
+// Khadgar, review of 901: the DMW floors (28.6 / -3.6 / -23.3), the target two
+// floors down. One advance leaves the anchor's floor and ends at or below the
+// middle floor.
+func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["4"].Z, o.Players["3"].Z = 28.6, 28.6
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Z = 172, -23.3
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 2})
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)),
+		[3]float64{10, 10, 28.6}, [3]float64{60, 10, 28.6}, [3]float64{100, 10, -3.6}, [3]float64{130, 10, -3.6}, [3]float64{160, 10, -23.3}, [3]float64{170, 10, -23.3})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if plan["phase"] != "advancing_anchor" || to == nil || to["z"].(float64) > -2.6 {
+		t.Fatalf("want an advance down to the middle floor or below: %+v", plan)
 	}
 }

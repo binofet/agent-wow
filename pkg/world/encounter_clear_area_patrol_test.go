@@ -194,3 +194,24 @@ func TestClearAreaStartsAPatrollingBossStepFirst(t *testing.T) {
 		t.Fatalf("want the patrolling boss's step before the trash: %+v", plan)
 	}
 }
+
+// Khadgar, DMW 16 Dec 03:24: three ambushes on an Ironbark 153 yd from the
+// anchor each timed out. A patrol whose path passes the anchor but which is
+// observed farther than patrol_ambush_max_yards away now is not ambushed.
+func TestClearAreaDoesNotAmbushAPatrolFarAway(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	c := addPatrol(o, 30, 70)
+	o.Players["4"].X = -60
+	walkPatrol(t, p, o, c, 30, patrolLoop()...)
+	// Seen last 150 yd out (the same patroller, far along a longer loop).
+	c.X, c.Y = 10, 160
+	c.PositionRevision++
+	o.Players["4"].X = 10
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if planHistoryHas(plan, "patrol_ambush_planned", "") {
+		t.Fatalf("ambushed a patrol 150 yd away: %+v", plan)
+	}
+}
