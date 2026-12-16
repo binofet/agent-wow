@@ -53,11 +53,13 @@ func TestClearAreaPastTheIdleBudgetInterceptsAPatrol(t *testing.T) {
 	if walk == nil {
 		t.Fatalf("want the tank to walk out to intercept the patrol: %v", outs)
 	}
-	// The patrol's loop runs along x=30; its nearest point to the anchor
-	// (10,10) is (30,10). The walk goes there.
-	to := fmt.Sprint(walk)
-	if !strings.Contains(to, "x:30") {
-		t.Fatalf("want the walk to the patrol's path nearest the anchor: %v", walk)
+	// No server path to predict: the walk goes straight at the patrol and
+	// stops inside reach of it (10,160).
+	dest, _ := walk["destination"].(map[string]any)
+	x, _ := dest["x"].(float64)
+	y, _ := dest["y"].(float64)
+	if d := (x-10)*(x-10) + (y-160)*(y-160); d > 27*27 {
+		t.Fatalf("want the walk to stop inside reach of the patrol: %v", walk)
 	}
 }
 
@@ -221,5 +223,46 @@ func TestNeverStopInterceptAimsAheadOfThePatrol(t *testing.T) {
 	// From (10,10) at 7 yd/s the tank meets it about 14 s on, near (30,102).
 	if y, _ := dest["y"].(float64); y < 95 || y > 110 {
 		t.Fatalf("want the walk aimed ahead of the patrol on its path (y about 102): %v", walk)
+	}
+}
+
+// DMW 16 Dec 10:55 (live): the patrol stood paused at a waypoint (no server
+// path to predict), so every intercept walk went to the same nearest path
+// point and the patrol never came. With no path, the tank walks straight at
+// the patrol and stops inside reach.
+func TestNeverStopInterceptWalksAtAPausedPatrol(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	src = strings.Replace(src, "patrol_evade_yards=20,", "patrol_evade_yards=false,", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	walkPatrol(t, p, o, c, 30, patrolLoop()...)
+	c.X, c.Y = 30, 90 // paused at the far end of its loop: 81 yd away.
+	c.PositionRevision++
+	c.Trajectory = nil
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 10, "maxAdvances": 0})
+	var walk map[string]any
+	for i := 0; i < 12 && walk == nil; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "go_to" {
+			walk = task
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	dest, _ := walk["destination"].(map[string]any)
+	x, _ := dest["x"].(float64)
+	y, _ := dest["y"].(float64)
+	// 22 yd short of (30,90) on the line from (10,10).
+	if d := (x-30)*(x-30) + (y-90)*(y-90); d < 18*18 || d > 26*26 || y < 50 {
+		t.Fatalf("want the walk to stop just inside reach of the paused patrol: %v", walk)
 	}
 }

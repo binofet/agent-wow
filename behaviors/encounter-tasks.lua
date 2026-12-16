@@ -3493,7 +3493,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                             if m and ok(m) and flat(p,m)/speed<=lead then aim=m;break end
                         end
                     end
+                    -- No server path to predict (a patrol paused at a waypoint):
+                    -- walk straight at it, stopping inside reach, if that
+                    -- spot is safe.
+                    if not aim and p and q then
+                        local d=flat(p,q);local r=(plan.meetYards or 27)-5
+                        if d>r then
+                            local f=(d-r)/d;local m={x=p.x+(q.x-p.x)*f,y=p.y+(q.y-p.y)*f,z=q.z}
+                            if ok(m) then aim=m end
+                        end
+                    end
                     aim=aim or plan.meet
+                    -- Already standing there: wait for the patrol, no walk.
+                    if p and flat(p,aim)<3 then return wait("waiting_for_patrol_at_intercept") end
                     plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="boss_walk"
                     M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=aim.x,y=aim.y,z=aim.z,arrivalDistance=2}})
                     if not state.next or state.next.id~=plan.child then
