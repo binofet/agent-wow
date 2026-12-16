@@ -304,3 +304,50 @@ func TestClearAreaBodyPullEndsWhenItsTargetStaysUnseen(t *testing.T) {
 		t.Fatalf("want the unseen body pull ended: %+v", plan["history"])
 	}
 }
+
+// Grommash on 857 (and DMW 15 Dec 19:02): walking out after a moving patrol
+// is what a patrol catches. A target with an observed patrol track is not
+// body pulled for a body_pull_reasons reason; it is skipped. Its path stays
+// beyond patrol_ambush_yards of the anchor, so no ambush is planned either.
+func TestClearAreaDoesNotBodyPullAnObservedPatrol(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.FactionTemplateHostileToSelf = proto.Bool(true)
+	boss.LevelKnown, boss.Level = true, proto.Uint32(60)
+	// Observed walking a path 45-60 yd from the anchor at (10,10), samples
+	// patrol_sample_yards (4) apart.
+	for _, x := range []float32{55, 60, 65, 70, 65, 60, 55} {
+		boss.X, boss.Y = x, 10
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	boss.X, boss.Y = 55, 10
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	var plan map[string]any
+	for i := 0; i < 8; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a != nil && a["capability"] == "ground_layers":
+			settleSurvey(t, p, d, anchorFloor)
+		case a != nil && a["capability"] == "line_of_sight":
+			settleSight(t, p, d, func(int) bool { return true })
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if pl, _ := task["plan"].(map[string]any); pl != nil {
+			plan = pl
+		} else if pl, _ := d.Output["plan"].(map[string]any); pl != nil {
+			plan = pl
+		}
+		if planHistoryHas(plan, "target_skipped", "") || planHistoryHas(plan, "boss_step_started", "") {
+			break
+		}
+	}
+	if planHistoryHas(plan, "patrol_ambush_planned", "") {
+		t.Fatalf("fixture error: the patrol path reached the anchor: %+v", plan["history"])
+	}
+	if planHistoryHas(plan, "boss_step_started", "") || !planHistoryHas(plan, "target_skipped", "no_sight_firing_point") {
+		t.Fatalf("want the patrol skipped, not body pulled: %+v", plan["history"])
+	}
+}
