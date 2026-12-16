@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -660,4 +661,26 @@ func TestMovementPointObservedSphereStepDoesNotStopAt572(t *testing.T) {
 	if pointClearance(s.pos, s.currentMovementPointsLocked()) < 0 {
 		t.Fatal("bounded input stopped before size clearance", s.pos)
 	}
+}
+
+// DMW 2026-12-16 02:13:54-02:22: the same refusal text hid which binding
+// failed for nine minutes. Each refusal now names its binding.
+func TestMovementPointsRefusalNamesTheFailedBinding(t *testing.T) {
+	s, _, _, ctx, advance := targetMovementFixture(t)
+	r := &actionsv1.MovementPointsRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, MapId: s.encounterVisit.mapID, VisitId: 1, Points: []*actionsv1.MovementPoint{{X: 2, RadiusYards: 5, ExpiresAtUnixMs: uint64(s.now().Add(20 * time.Second).UnixMilli())}}}
+	refusal := func(want string) {
+		t.Helper()
+		_, err := s.SetMovementPoints(ctx, r)
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), want) {
+			t.Fatalf("refusal %v, want it to name %q", err, want)
+		}
+	}
+	r.VisitId = 2
+	refusal("visit_mismatch request=2/")
+	r.VisitId = 1
+	r.SelfGuid++
+	refusal("body_mismatch")
+	r.SelfGuid--
+	advance(2 * time.Second) // past the 1 s encounter lease, with no renewal
+	refusal("encounter_lease_inactive")
 }

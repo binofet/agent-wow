@@ -2,7 +2,9 @@ package buddyactions
 
 import (
 	"context"
+	"fmt"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -54,7 +56,9 @@ func (s *Service) SetMovementPoints(ctx context.Context, r *actionsv1.MovementPo
 	}
 	// Clearing data grants no movement; source reload may occur after its lease expires.
 	if s.closed || hasInput && !s.hasPolicyEncounterAccessLocked(ctx) || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || r.MapId != s.encounterVisit.mapID {
-		return nil, status.Error(codes.FailedPrecondition, "current authenticated body, map and visit required")
+		// Name the failed binding: the same text alone hid a 9-minute wedge
+		// (DMW 2026-12-16 02:13:54, tank guid 91).
+		return nil, status.Error(codes.FailedPrecondition, "current authenticated body, map and visit required: "+s.movementPointsRefusalLocked(ctx, r, hasInput))
 	}
 	w, err := s.readWorldSnapshot(ctx)
 	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || w.GetSelf().GetMapId() != r.MapId || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || hasInput && !s.hasPolicyEncounterAccessLocked(ctx) {
@@ -521,4 +525,24 @@ func (s *Service) StepMovementPoints(ctx context.Context, r *actionsv1.MovementP
 	})
 	s.mu.Unlock()
 	return s.MoveBody(ctx, &actionsv1.BodyMovementRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, VisitId: r.VisitId, SequenceId: r.SequenceId, BearingRadians: float32(bearing), DurationMs: uint32(duration)})
+}
+
+func (s *Service) movementPointsRefusalLocked(ctx context.Context, r *actionsv1.MovementPointsRequest, hasInput bool) string {
+	switch {
+	case s.closed:
+		return "service_closed"
+	case r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID:
+		return "body_mismatch"
+	case !s.encounterVisit.bound:
+		return "visit_unbound"
+	case r.VisitId != s.encounterVisit.revision || r.MapId != s.encounterVisit.mapID:
+		return fmt.Sprintf("visit_mismatch request=%d/%d current=%d/%d", r.VisitId, r.MapId, s.encounterVisit.revision, s.encounterVisit.mapID)
+	case hasInput && modcb.IncomingPolicyEncounterVisit(ctx) == 0:
+		return "no_encounter_claim"
+	case hasInput && !s.hostEncounterActiveLocked():
+		return fmt.Sprintf("encounter_lease_inactive host_visit=%d expired=%v", s.hostEncounterVisit, !s.now().Before(s.hostEncounterUntil))
+	case hasInput && modcb.IncomingPolicyEncounterVisit(ctx) != s.hostEncounterVisit:
+		return "encounter_claim_visit_mismatch"
+	}
+	return "encounter_host_untrusted"
 }
