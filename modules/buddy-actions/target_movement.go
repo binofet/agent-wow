@@ -82,6 +82,12 @@ func (s *Service) approachBodyUnavailableLocked(w *worldv1.SnapshotResponse, sto
 // behind are caller inputs, not a second Go combat/CC policy. Autoswing is
 // deliberately preserved: closing on a runner must not cancel its attack.
 func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTargetRequest) (*actionsv1.State, error) {
+	out, err := s.approachTarget(ctx, r)
+	s.noteMovementCall("approach_target", err)
+	return out, err
+}
+
+func (s *Service) approachTarget(ctx context.Context, r *actionsv1.ApproachTargetRequest) (*actionsv1.State, error) {
 	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetTargetGuid() == 0 || r.GetVisitId() == 0 ||
 		!validTargetBandRequest(r) || math.IsNaN(float64(r.RangeYards)) || math.IsInf(float64(r.RangeYards), 0) || !r.Stop && r.RangeYards <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "current session, body, visit, exact target and finite positive range required")

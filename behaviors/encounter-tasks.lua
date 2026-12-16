@@ -575,6 +575,41 @@ local function patrol_observe(o)
     b.seen=seen
 end
 -- The observed patrol whose danger zone covers q, if any: guid, row, sample.
+-- A recorded patroller walks a route. DMW 15 Dec 21:45: 12 of 16 recorded
+-- "patrols" near the library were random-movement wanderers whose observed
+-- positions spanned only 15-19 yd; their danger zones and avoid rules held a
+-- real patrol's ambush for minutes. A row is a patrol only once its walked
+-- samples span patrol_min_span_yards; a wanderer keeps its ordinary aggro
+-- range as a standing creature.
+-- A row observed moving: enough for safety zones (patrol_hit, patrol_due_at).
+-- A slow real patrol early in observation is still a danger (Grommash's
+-- review of 869): its observed points and route ahead stay zones.
+local function patrol_moving(row)
+    return type(row)=="table" and type(row.samples)=="table" and #row.samples>=(M.plan_tuning.patrol_min_samples or 3)
+end
+-- A recorded patroller (classification: ambush target, avoid list, summary,
+-- boss handling). Cached per row until its samples or route change.
+local function is_patrol(row)
+    local T=M.plan_tuning
+    if not patrol_moving(row) then return false end
+    local r=type(row.route)=="table" and row.route
+    local key=#row.samples..":"..(r and type(r.samples)=="table" and #r.samples or 0)..":"..tostring(r and r.packets or 0)..":"..tostring(T.patrol_min_span_yards)
+    if row.isPatrolKey==key then return row.isPatrol==true end
+    row.isPatrolKey=key;row.isPatrol=false
+    local need=T.patrol_min_span_yards or 35
+    -- Walked samples, plus the server's route ahead once two or more distinct
+    -- move packets named it (patrol_observe, where recorded).
+    local s={}
+    for _,q in ipairs(row.samples) do s[#s+1]=q end
+    local r=type(row.route)=="table" and row.route
+    if r and type(r.samples)=="table" and (tonumber(r.packets) or 0)>=(T.patrol_route_min_packets or 2) then
+        for _,q in ipairs(r.samples) do s[#s+1]=q end
+    end
+    for i=1,#s do for j=i+1,#s do
+        if (s[i].x-s[j].x)^2+(s[i].y-s[j].y)^2>=need*need then row.isPatrol=true;return true end
+    end end
+    return false
+end
 -- level is the observer's level (aggro range is level relative).
 local function patrol_hit(obs,q,level)
     local b=state.patrols
@@ -583,7 +618,7 @@ local function patrol_hit(obs,q,level)
     for g,row in pairs(b.creatures) do
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
-        if not dead and type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) then
+        if not dead and patrol_moving(row) then
             local l=number(row.level) and row.level or level
             local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
             for _,s in ipairs(row.samples) do
@@ -601,7 +636,7 @@ local function patrol_summary(obs)
     if type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
     for g,row in pairs(b.creatures) do
         local n=type(row)=="table" and type(row.samples)=="table" and #row.samples or 0
-        if n>=(M.plan_tuning.patrol_min_samples or 3) then out[#out+1]={guid=g,entry=row.entry,samples=n} end
+        if is_patrol(row) then out[#out+1]={guid=g,entry=row.entry,samples=n} end
     end
     if #out>0 then return out end
 end
@@ -1945,7 +1980,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,
+    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -2259,7 +2294,7 @@ function patrol_ambush(plan,obs,target)
     local T=M.plan_tuning;local b=state.patrols
     local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures
     local row=book and book[target]
-    if type(row)~="table" or type(row.samples)~="table" or #row.samples<(T.patrol_min_samples or 3) then return end
+    if not is_patrol(row) then return end
     -- The path must pass within range more than once: a single close sample
     -- can be the creature chasing someone, not its route. DMW 15 Dec 07:14:
     -- a wanderer 60-71 yd out with one 35 yd sample held four plans in an
@@ -2282,8 +2317,7 @@ function patrol_ambush(plan,obs,target)
     local by=walked>0 and routed>0 and "both" or walked>0 and "walked" or "server_route"
     local avoid={}
     for g,other in pairs(book) do
-        if g~=target and #avoid<8 and type(other)=="table" and type(other.samples)=="table" and
-           #other.samples>=(T.patrol_min_samples or 3) then avoid[#avoid+1]=g end
+        if g~=target and #avoid<8 and is_patrol(other) then avoid[#avoid+1]=g end
     end
     -- Joel, DMW 15 Dec 19:45: wait where the patrol's loop comes into shot
     -- range and fire as it walks toward you. The trigger was 40 yd with a
@@ -2547,7 +2581,7 @@ local function patrol_due_at(obs,q,level,skip)
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
         local engaged=type(npc)=="table" and npc.engaged==true
-        if not (type(skip)=="table" and skip[g] or g==skip) and not dead and not engaged and type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) then
+        if not (type(skip)=="table" and skip[g] or g==skip) and not dead and not engaged and patrol_moving(row) then
             local l=number(row.level) and row.level or level
             local reach=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+(T.body_pull_patrol_path_yards or 20)
             local crosses
@@ -2589,7 +2623,7 @@ local function boss_step_for(plan,obs,g,why)
         local row=type(b)=="table" and b.visitId==obs.visitId and type(b.creatures)=="table" and b.creatures[g]
         -- Except the patrol that kept another body pull waiting
         -- (plan.pullFirst): no shot reaches it, so the tank goes to it.
-        if type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) and g~=plan.pullFirst then return end
+        if is_patrol(row) and g~=plan.pullFirst then return end
         return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards,returnHome=true}
     end
 end
@@ -2602,7 +2636,7 @@ local function patrol_boss_near(plan,obs)
     for g,row in pairs(b.creatures) do
         local close=false
         local samples=type(row)=="table" and type(row.samples)=="table" and row.samples or {}
-        if #samples<(M.plan_tuning.patrol_min_samples or 3) then samples={} end
+        if not is_patrol(row) then samples={} end
         for _,s in ipairs(samples) do if number(reach) and dist3(s,plan.anchor)<=reach then close=true end end
         local npc=(obs.targets or {})[g]
         if close and alive(npc) and position(npc,obs.mapId) then
