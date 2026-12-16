@@ -1,10 +1,12 @@
 package world
 
 import (
+	"fmt"
 	"os"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -46,12 +48,57 @@ func healClearanceRun(t *testing.T, packLevel uint32) (map[string]any, *fallback
 	return p.decide(observeSparseEncounter(t, p, obs)).Output, p, obs
 }
 
+// healReadStep settles the heal_reach read the decision carries: per-point
+// floor heights (ground_layers) or sight results (line_of_sight).
+func healReadStep(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, floor func(i int) []any, sight func(i int) bool) {
+	t.Helper()
+	a, _ := d.Output["action"].(map[string]any)
+	switch {
+	case a != nil && a["capability"] == "ground_layers":
+		pts, _ := a["points"].([]any)
+		cols := make([]any, len(pts))
+		for i, raw := range pts {
+			cols[i] = map[string]any{"point": raw, "heights": floor(i)}
+		}
+		settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"columns": cols})
+	case a != nil && a["capability"] == "line_of_sight":
+		pairs, _ := a["pairs"].([]any)
+		rows := make([]any, len(pairs))
+		for i := range pairs {
+			rows[i] = map[string]any{"clear": sight(i)}
+		}
+		settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"results": rows})
+	default:
+		t.Fatalf("want a heal_reach read: %+v", d.Output)
+	}
+}
+
+func onFloor(int) []any { return []any{float64(10)} }
+
+// fallbackOf decides once and returns the healer's fallback report.
+func fallbackOf(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) (map[string]any, behavior.Decision) {
+	t.Helper()
+	d := p.decide(observeSparseEncounter(t, p, obs))
+	f, _ := d.Output["healFallback"].(map[string]any)
+	return f, d
+}
+
+// The spot is validated (floor at the patient's height, sight to him)
+// before the walk; the walk goes to the nearest validated point in reach
+// and outside the pack's clearance.
 func TestRefusedHealApproachWalksToAClearSpotAtReach(t *testing.T) {
 	out, p, obs := healClearanceRun(t, 60) // a 20 yd clearance
-	f, _ := out["healFallback"].(map[string]any)
+	if f, _ := out["healFallback"].(map[string]any); f == nil || f["reason"] != "validating_reach_points" {
+		t.Fatalf("want the ring points validated first: %+v", out["healFallback"])
+	}
+	_, d := fallbackOf(t, p, obs)
+	healReadStep(t, p, d, onFloor, nil)
+	_, d = fallbackOf(t, p, obs)
+	healReadStep(t, p, d, nil, func(int) bool { return true })
+	f, _ := fallbackOf(t, p, obs)
 	to, _ := f["to"].(map[string]any)
 	if f == nil || f["reason"] != "walk_to_clear_reach" || to == nil {
-		t.Fatalf("want a walk to a clear spot at reach: %+v", out["healFallback"])
+		t.Fatalf("want a walk to a validated spot: %+v", f)
 	}
 	x, _ := to["x"].(float64)
 	y, _ := to["y"].(float64)
@@ -61,14 +108,59 @@ func TestRefusedHealApproachWalksToAClearSpotAtReach(t *testing.T) {
 	if dp := (x-72)*(x-72) + (y-10)*(y-10); dp < 20*20 {
 		t.Fatalf("want the spot outside the pack's clearance: %v", to)
 	}
-	task, _ := p.decide(observeSparseEncounter(t, p, obs)).Output["task"].(map[string]any)
-	if id, _ := task["id"].(string); task == nil || task["kind"] != "go_to" || len(id) < 11 || id[:11] != "heal-reach-" {
-		t.Fatalf("want the walk to the clear spot running: %+v", task)
+	// One walk at a time: no new walk while it runs.
+	f2, _ := fallbackOf(t, p, obs)
+	if f2["id"] != f["id"] {
+		t.Fatalf("want the running walk kept, not re-sent: %+v then %+v", f, f2)
 	}
 }
 
+// Grommash, review of 932: the best point's walk ending without the heal
+// (refused, short, cancelled) excludes that point; the next validated one is
+// taken, and a point without floor or sight is never walked to.
+func TestRefusedHealSpotTakesTheNextValidatedPoint(t *testing.T) {
+	_, p, obs := healClearanceRun(t, 60)
+	_, d := fallbackOf(t, p, obs)
+	healReadStep(t, p, d, onFloor, nil)
+	_, d = fallbackOf(t, p, obs)
+	// The nearest candidate has no sight to the tank (a pillar).
+	healReadStep(t, p, d, nil, func(i int) bool { return i != 0 })
+	first, _ := fallbackOf(t, p, obs)
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": first["id"]})
+	var next map[string]any
+	for i := 0; i < 4 && (next == nil || next["id"] == first["id"]); i++ {
+		next, _ = fallbackOf(t, p, obs)
+	}
+	if next == nil || next["reason"] != "walk_to_clear_reach" || next["id"] == first["id"] || fmt.Sprint(next["to"]) == fmt.Sprint(first["to"]) {
+		t.Fatalf("want the next validated point after the first walk ended: %+v then %+v", first, next)
+	}
+}
+
+// Every candidate fails validation: the healer holds and reports it, and
+// sends no further read or walk while the tank stays put.
 func TestRefusedHealApproachHoldsWithNoClearSpot(t *testing.T) {
-	out, _, _ := healClearanceRun(t, 80) // a 40 yd clearance covers the whole reach ring
+	_, p, obs := healClearanceRun(t, 60)
+	_, d := fallbackOf(t, p, obs)
+	healReadStep(t, p, d, onFloor, nil)
+	_, d = fallbackOf(t, p, obs)
+	healReadStep(t, p, d, nil, func(int) bool { return false })
+	for i := 0; i < 3; i++ {
+		f, d := fallbackOf(t, p, obs)
+		if f == nil || f["reason"] != "no_clear_reach_hold" {
+			t.Fatalf("want the hold reported with no clear spot: %+v", f)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "ground_layers" || a["capability"] == "line_of_sight") {
+			t.Fatalf("want no further read: %+v", a)
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil && task["kind"] == "go_to" {
+			t.Fatalf("want no walk: %+v", task)
+		}
+	}
+}
+
+// A pack clearance over the whole reach ring: hold at once, no read.
+func TestRefusedHealApproachHoldsWhenEveryPointIsInAClearance(t *testing.T) {
+	out, _, _ := healClearanceRun(t, 80) // a 40 yd clearance covers the ring
 	if f, _ := out["healFallback"].(map[string]any); f == nil || f["reason"] != "no_clear_reach_hold" {
 		t.Fatalf("want the hold reported with no clear spot: %+v", out["healFallback"])
 	}

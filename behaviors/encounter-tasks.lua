@@ -11,7 +11,8 @@ local function destination_task(kind) return kind=="enter_instance" or kind=="go
 function M.supports(kind)
     return kind=="wait_here" or kind=="wait_for_pull" or destination_task(kind) or kind=="rally_to" or
         kind=="party_summon" or kind=="pull_back" or kind=="ranged_pull" or kind=="use_owned_key" or
-        kind=="party_pull" or kind=="clear_area" or kind=="cancel_plan" or kind=="regain_floor" or kind=="boss_pull"
+        kind=="party_pull" or kind=="clear_area" or kind=="cancel_plan" or kind=="regain_floor" or kind=="boss_pull" or
+        kind=="heal_reach"
 end
 local function number(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function id(s) return type(s)=="string" and #s>0 and #s<=80 end
@@ -193,6 +194,20 @@ local function request(v)
     if not id(v.id) or v.ownerGuid~=nil and not guid(v.ownerGuid) or
        v.responseYards~=nil and (not number(v.responseYards) or v.responseYards<=0) or
        v.deadlineMonotonicMs~=nil and (not number(v.deadlineMonotonicMs) or v.deadlineMonotonicMs<0) then return end
+    if v.task=="heal_reach" then
+        -- Grommash, review of 932: a healer's spot at spell reach of a tank
+        -- standing in a pack's clearance is validated before any walk:
+        -- floor at the patient's height under it, then sight to him.
+        if not state.observed or not guid(v.patientGuid) or type(v.points)~="table" or #v.points<1 or #v.points>16 or
+           type(v.patient)~="table" or not number(v.patient.x) or not number(v.patient.y) or not number(v.patient.z) then return end
+        local pts={}
+        for _,q in ipairs(v.points) do
+            if type(q)~="table" or not number(q.x) or not number(q.y) or not number(q.z) then return end
+            pts[#pts+1]={x=q.x,y=q.y,z=q.z}
+        end
+        return {id=v.id,kind=v.task,healStage="floor",patientGuid=v.patientGuid,
+            patient={x=v.patient.x,y=v.patient.y,z=v.patient.z},points=pts}
+    end
     if v.task=="regain_floor" then
         if not state.observed then return end
         if v.toward~=nil then
@@ -343,6 +358,50 @@ local function floor_event(task,event)
     elseif p.transport_written==true and not p.grpc_status then
         task.floorStage="observe";task.floorStepFrom=op
     else finish(task,"floor_step_not_written") end
+end
+
+-- heal_reach: two reads, then the validated points (nearest first as given).
+M.tuning.heal_reach_floor_yards=3
+local function heal_reach_event(task,event)
+    local op=task and task.healPending;local r=event.receipt
+    if not op or not r then return end
+    local p=r.payload or {}
+    if p.policy_request_id~=op.id or p.capability~=op.capability then return end
+    task.healPending=nil
+    if r.outcome~="confirmed" then finish(task,"heal_reach_"..op.capability.."_"..tostring(r.outcome));return end
+    local res=type(p.result)=="table" and p.result or {}
+    if op.capability=="ground_layers" then
+        local cols=res.columns
+        if type(cols)~="table" or #cols~=#task.points then finish(task,"heal_reach_floor_unreadable");return end
+        local kept,band={},M.tuning.heal_reach_floor_yards
+        for i,col in ipairs(cols) do
+            local best
+            local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
+            for _,h in ipairs(ok and col.heights or {}) do
+                if number(h) and math.abs(h-task.patient.z)<=band and (not best or math.abs(h-task.patient.z)<math.abs(best-task.patient.z)) then best=h end
+            end
+            if best then local q=task.points[i];kept[#kept+1]={x=q.x,y=q.y,z=best} end
+        end
+        if #kept==0 then task.valid={};finish(task,"no_floor_point");return end
+        task.points=kept;task.healStage="sight"
+    else
+        local rows=res.results
+        if type(rows)~="table" or #rows~=#task.points then finish(task,"heal_reach_sight_unreadable");return end
+        local kept={}
+        for i,row in ipairs(rows) do if type(row)=="table" and row.clear==true then kept[#kept+1]=task.points[i] end end
+        task.valid=kept
+        finish(task,#kept>0 and "validated" or "no_sight_point")
+    end
+end
+-- A task's state for a caller that started it: "running", or its end reason
+-- and final status.
+function M.outcome(tid)
+    if state.current and state.current.id==tid or state.next and state.next.id==tid then return "running" end
+    local last=state.last
+    if type(last)=="table" and last.id==tid then return last.reason or last.phase,last end
+    local r=state.retired[tid]
+    if type(r)=="table" then return r.reason end
+    return r
 end
 
 -- Explicit owned-key use shares the existing task slot and action ledger.
@@ -924,6 +983,7 @@ function M.on_event(event)
     end
     if task and task.kind=="use_owned_key" then key_event(task,event) end
     if task and task.kind=="regain_floor" then floor_event(task,event) end
+    if task and task.kind=="heal_reach" then heal_reach_event(task,event) end
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
     if task and destination_task(task.kind) and instance_entry then instance_entry.on_event(task,event) end
     if task and task.kind=="ranged_pull" then ranged_read_event(task,event) end
@@ -1660,6 +1720,32 @@ local function pull_step(task,obs,frame,sequence,can_act)
     return waiting("arming_one_pull_cast")
 end
 
+local function heal_reach_step(task,obs,can_act)
+    task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or obs.sessionId,task.selfGuid or obs.selfGuid,task.visitId or obs.visitId,task.mapId or obs.mapId
+    local view={task=task,status=status(task,"heal_reach_"..task.healStage)}
+    if task.sessionId~=obs.sessionId or task.selfGuid~=obs.selfGuid or task.visitId~=obs.visitId or task.mapId~=obs.mapId then
+        finish(task,"body_or_visit_changed")
+    end
+    if task.healPending and not task.finishing then return view end
+    if task.finishing then
+        pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,points=task.valid})
+        return {status=state.last}
+    end
+    if not can_act then return view end
+    if task.healStage=="floor" then
+        view.action={capability="ground_layers",sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId,points=task.points}
+    else
+        local PT=M.plan_tuning or {}
+        local list={}
+        for _,q in ipairs(task.points) do
+            list[#list+1]={from={x=q.x,y=q.y,z=q.z+(PT.eye_yards or 1.7)},
+                to={x=task.patient.x,y=task.patient.y,z=task.patient.z+(PT.target_sight_yards or 1.5)}}
+        end
+        view.action={capability="line_of_sight",sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId,pairs=list}
+    end
+    view.healOp={capability=view.action.capability}
+    return view
+end
 local function floor_step(task,obs,sequence,frame,can_act)
     local bound=task.requested or obs
     task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
@@ -1897,6 +1983,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     end
     if task.kind=="use_owned_key" then return key_step(task,obs,frame,can_act) end
     if task.kind=="regain_floor" then return floor_step(task,obs,sequence,frame,can_act) end
+    if task.kind=="heal_reach" then return heal_reach_step(task,obs,can_act) end
     local players=obs.players or {}
     local self=players[obs.selfGuid]
     local bound=task.sessionId and task or task.requested
@@ -2355,8 +2442,13 @@ local function way_clear(obs,from,to,skip,radius)
     local danger={}
     for g,o in pairs(obs.targets or {}) do
         local op=not (skip and skip[g]) and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
-        local rg=number(cl[g]) and cl[g] or r
-        if radius then rg=math.max(radius,number(cl[g]) and cl[g] or 0) end
+        -- AzerothCore measures aggro between bounding edges: the centre
+        -- distance that pulls is the clearance plus about a body radius
+        -- (Grommash, review of 932). Only this check adds it; the routes
+        -- keep their own clearance.
+        local edge=number(cl[g]) and cl[g]+(T.way_edge_yards or 1.5)
+        local rg=edge or r
+        if radius then rg=math.max(radius,edge or 0) end
         if op then danger[#danger+1]={g=g,p=op,r2=math.min(rg*rg,(op.x-from.x)^2+(op.y-from.y)^2-1)} end
     end
     local d=flat(from,to);local step=T.way_step_yards or 3
@@ -4633,6 +4725,12 @@ function M.commit(view,chosen)
         task.floorPending=op
         return op.id
     end
+    if view and view.task and view.task.kind=="heal_reach" and view.healOp and chosen and chosen==view.action then
+        local task=view.task;task.healSerial=(task.healSerial or 0)+1
+        local op=view.healOp;op.id="heal:"..task.id..":"..task.healSerial
+        task.healPending=op
+        return op.id
+    end
     if view and view.task and view.task.kind=="use_owned_key" and chosen and chosen==view.action then
         local task=view.task;task.keySerial=(task.keySerial or 0)+1
         local request="key_"..task.id.."_"..task.keySerial
@@ -4852,7 +4950,9 @@ function M.import_state(checkpoint)
         local floor=type(task)=="table" and task.kind=="regain_floor" and id(task.id) and
             (task.floorStage=="survey" or task.floorStage=="step" or task.floorStage=="observe" or
              task.floorStage=="witness" or task.floorStage=="walkable" and number(task.walkRadius) or task.floorStage=="relog" and type(task.relogReason)=="string") and number(task.floorSteps)
-        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not ranged and not summon and not key and not floor and (not instance_entry or not instance_entry.validate(task))) or
+        local heal=type(task)=="table" and task.kind=="heal_reach" and id(task.id) and guid(task.patientGuid) and
+            type(task.points)=="table" and type(task.patient)=="table" and (task.healStage=="floor" or task.healStage=="sight")
+        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not ranged and not summon and not key and not floor and not heal and (not instance_entry or not instance_entry.validate(task))) or
            task.pausedForEncounter~=nil and type(task.pausedForEncounter)~="boolean" or
            task.assist~=nil and (task.kind~="wait_here" or type(task.assist)~="boolean") or
            task.holdId~=nil and (task.kind~="go_to" or not id(task.holdId) or task.holdId==task.id) or
