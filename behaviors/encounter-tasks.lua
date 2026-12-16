@@ -572,13 +572,16 @@ local function party_signal(o)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid
         end
-    elseif f[1]=="goto" and #f>=6 and f[3]==o.selfGuid and number(tonumber(f[4] or "")) and number(tonumber(f[5] or "")) and number(tonumber(f[6] or "")) then
+    elseif f[1]=="goto" and #f>=7 and f[3]==o.selfGuid and number(tonumber(f[4] or "")) and number(tonumber(f[5] or "")) and number(tonumber(f[6] or "")) then
         -- Khadgar, DMW 16 Dec 14:18: a follower whose following stalled
         -- (ready with a goal, no movement) stayed behind when the tank
         -- advanced. The leader names it and the anchor; it walks there with
         -- an ordinary go_to. A refused or short walk is answered once by a
         -- party-safe self relog (see goto_outcome).
         if busy then state.signalIgnored={id=sid,reason="owner_task_active"};return end
+        -- Grommash, review of 941: the anchor is on the leader's map; a
+        -- member elsewhere would walk to those coordinates on its own map.
+        if tonumber(f[7])~=o.mapId then state.signalIgnored={id=sid,reason="map_mismatch"};return end
         state.signalGoto={id=sid,at=tonumber(state.clockMs)}
         return {task="go_to",id=sid,mapId=o.mapId,x=tonumber(f[4]),y=tonumber(f[5]),z=tonumber(f[6]),arrivalDistance=3}
     elseif f[1]=="done" or f[1]=="abort" then
@@ -937,8 +940,13 @@ function M.on_event(event)
             local r=type(ret)=="table" and ret.reason or ret
             if not (cur and cur.id==sg.id or nx and nx.id==sg.id) and (ret~=nil or number(sg.at) and number(state.clockMs) and state.clockMs-sg.at>5000) then
                 sg.done=true;sg.reason=r
-                if r~="destination_observed" and r~="destination_at_client_estimate" and r~="canceled" and r~="superseded" and relog_party_safe(o) and not state.current and not state.next then
-                    sg.relog=true
+                local gap=number(state.ladderRelogAt) and number(state.clockMs) and state.clockMs>=state.ladderRelogAt and
+                    state.clockMs-state.ladderRelogAt<(M.plan_tuning.ladder_relog_gap_ms or 600000)
+                if gap then sg.relogDeferred="relog_gap" end
+                -- At most one relog per ladder_relog_gap_ms, shared with the
+                -- never-stop ladder: repeated nudges never chain relogs.
+                if r~="destination_observed" and r~="destination_at_client_estimate" and r~="canceled" and r~="superseded" and not gap and relog_party_safe(o) and not state.current and not state.next then
+                    sg.relog=true;state.ladderRelogAt=state.clockMs
                     M.on_event({kind="command",value={task="regain_floor",id=sg.id..".relog",relog="leader_goto_"..tostring(r or "ended")}})
                 end
             end
@@ -4112,7 +4120,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         -- advanced. After straggler_nudge_ms the leader names the straggler
         -- (never the owner) and the anchor: it walks there itself, or
         -- relogs. Once per straggler per anchor.
-        if who and why=="away_from_anchor" and number(now) and who~=guid((obs.navigation or {}).ownerGuid) then
+        local wp=who and (obs.players or {})[who]
+        local onMap=type(wp)=="table" and wp.mapKnown==true and wp.mapId==obs.mapId
+        if who and why=="away_from_anchor" and onMap and number(now) and who~=guid((obs.navigation or {}).ownerGuid) then
             plan.nudgeSince=type(plan.nudgeSince)=="table" and plan.nudgeSince.guid==who and plan.nudgeSince or {guid=who,at=now}
             plan.nudged=type(plan.nudged)=="table" and plan.nudged or {}
             local prior=plan.nudged[who]
@@ -4128,7 +4138,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local function r1(v) return math.floor(v*10+.5)/10 end
                 plan_note(plan,{event="straggler_nudged",guid=who,to=plan.anchor,count=plan.nudged[who].count})
                 next_signal(plan,"gather","send_party_message",{body="goto|"..plan.id.."-n"..plan.serial.."|"..who.."|"..
-                    tostring(r1(plan.anchor.x)).."|"..tostring(r1(plan.anchor.y)).."|"..tostring(r1(plan.anchor.z))})
+                    tostring(r1(plan.anchor.x)).."|"..tostring(r1(plan.anchor.y)).."|"..tostring(r1(plan.anchor.z)).."|"..tostring(obs.mapId)})
                 return plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         elseif not who then plan.nudgeSince=nil end
