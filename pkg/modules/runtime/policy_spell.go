@@ -34,6 +34,9 @@ type policySpellRegistry struct {
 	mu      sync.Mutex
 	active  map[string]*policySpell
 	pending []*behavior.ActionReceipt
+	// Movement dispatches that returned UNKNOWN, awaiting observed evidence
+	// that the body's motion settled (movement_settlement.go).
+	unsettled map[string]*unsettledMovement
 }
 
 type policySpell struct {
@@ -80,13 +83,15 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		return p.resolveOwnedItemObject(action, capability)
 	case "query_creature_template":
 		return p.resolveCreatureTemplateQuery(action)
+	case SelfRelogCapability:
+		return p.resolveSelfRelog(action)
 	case "set_raid_mark", "send_party_message":
 		return p.resolvePartySignal(action, capability)
 	case "pet_action":
 		return p.resolvePetAction(action)
 	case "select_target", "use_summoning_object", "respond_to_summon":
 		return p.resolveSummoning(action, capability)
-	case "area_trigger_reference", "area_trigger_observation", "notify_area_trigger", "instance_entry_status", "plan_route_leg", "ground_layers", "line_of_sight", "travel_to", "query_flightpath":
+	case "area_trigger_reference", "area_trigger_observation", "notify_area_trigger", "instance_entry_status", "plan_route_leg", "ground_layers", "walkable_points", "nearest_walkable", "line_of_sight", "travel_to", "query_flightpath":
 		return p.resolveInstanceEntry(action, capability)
 	}
 	if capability == "cast_spell" || capability == "cancel_spell" || capability == "dismount_ground" {

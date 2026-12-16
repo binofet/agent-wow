@@ -2,9 +2,12 @@ package world
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -154,6 +157,129 @@ func TestRangedPullAmbushRejectsMalformedRequests(t *testing.T) {
 			"ambush": ambush})
 		if task, _ := p.decide(observeSparseEncounter(t, p, o)).Output["task"].(map[string]any); task != nil && task["id"] == "ambush" && task["phase"] != "rejected" {
 			t.Fatal("accepted malformed ambush", ambush, task)
+		}
+	}
+}
+
+// Joel, DMW 15 Dec 19:50: "You should know the exact velocity of the patrol
+// ... and the time it takes to draw and fire, so start the spell so it goes
+// off exactly when you want to hit the target." With the patroller's server
+// path observed, the closing ambush judges where it will be when the shot
+// lands (cast time + lead), not where it stands now.
+func TestRangedPullAmbushTimesTheShotFromThePatrolsPath(t *testing.T) {
+	setup := func(fromX float32, toX float64) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+		p, o := newRangedRoutePolicy(t, "local encounter_intent={role='tank'}\n"), pullBackObservation()
+		self := o.Players["4"]
+		self.ClassKnown, self.ClassId = true, 1
+		self.PositionRevision = 11
+		self.GroundRunSpeed = proto.Float32(7)
+		o.Navigation.BodyMovementSupported, o.Navigation.CreatureClearancesSupported = true, true
+		o.Spells["355"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, MaxRange: 30, CastTimeMs: 1000}
+		patrol := o.Targets[fallbackGUID(fallbackNPC)]
+		patrol.X, patrol.PositionAgeMs = fromX, proto.Uint64(100)
+		// A 30 yd straight walk at 3 yd/s that has just started.
+		patrol.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 10000, AgeMs: 0, DestinationKnown: true,
+			DestinationX: float32(toX), DestinationY: 10, DestinationZ: 10, LinearPathKnown: true,
+			LinearPath: []*worldv1.CreatureTrajectoryPoint{{X: fromX, Y: 10, Z: 10}, {X: float32(toX), Y: 10, Z: 10}}}
+		p.decide(observeSparseEncounter(t, p, o))
+		waitTaskCommand(t, p, map[string]any{"task": "ranged_pull", "id": "ambush", "targetGuid": fallbackGUID(fallbackNPC), "spellId": 355,
+			"anchor":      map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": 0, "positionRevision": "11", "x": 10, "y": 10, "z": 10},
+			"firingPoint": map[string]any{"x": 14, "y": 10, "z": 10},
+			"ambush":      map[string]any{"triggerYards": 25, "closing": true}})
+		return p, o
+	}
+	// 27 yd out now (beyond 25), walking in at 3 yd/s: 1.4 s later it is at
+	// about 23 yd, inside the trigger. The shot is pressed now, on one reading.
+	p, o := setup(41, 11)
+	d := pullAction(t, p, o, "movement_owner")
+	a := d.Output["task"].(map[string]any)["ambush"].(map[string]any)
+	// Predicted for the walk to the firing point plus the cast: inside the
+	// 25 yd trigger, though it reads 27 yd now.
+	if pr, _ := a["predicted"].(float64); a["fired"] != true || a["distance"] != float64(27) || pr > 25 || a["positionSource"] != "observed" {
+		t.Fatalf("want the shot timed to land inside range: %+v", a)
+	}
+	// DMW 15 Dec 20:19: the observed reading is 9 s old (patrol positions
+	// arrive per path segment), but the path says where it is: still shot.
+	p, o = setup(41, 11)
+	o.Targets[fallbackGUID(fallbackNPC)].PositionAgeMs = proto.Uint64(9000)
+	o.Targets[fallbackGUID(fallbackNPC)].Trajectory.AgeMs = 0
+	d = pullAction(t, p, o, "movement_owner")
+	if a := d.Output["task"].(map[string]any)["ambush"].(map[string]any); a["fired"] != true ||
+		a["positionSource"] != "path_estimate" || a["positionAgeMs"] != float64(0) {
+		t.Fatalf("a stale reading on a known path did not fire as a marked path estimate: %+v", a)
+	}
+	// Bounded: a path whose end is long past (a missed move packet) is not an
+	// estimate; the ambush waits for a position.
+	p, o = setup(41, 11)
+	o.Targets[fallbackGUID(fallbackNPC)].PositionAgeMs = proto.Uint64(20000)
+	o.Targets[fallbackGUID(fallbackNPC)].Trajectory.AgeMs = 13000
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if task, _ := out["task"].(map[string]any); task["phase"] != "waiting_for_patrol_position" || out["action"] != nil {
+		t.Fatalf("estimated far past the path's end: %+v", out["task"])
+	}
+	// A cyclic spline is not estimated either.
+	p, o = setup(41, 11)
+	o.Targets[fallbackGUID(fallbackNPC)].PositionAgeMs = proto.Uint64(9000)
+	o.Targets[fallbackGUID(fallbackNPC)].Trajectory.Cyclic = true
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if task, _ := out["task"].(map[string]any); task["phase"] != "waiting_for_patrol_position" || out["action"] != nil {
+		t.Fatalf("estimated along a cyclic spline: %+v", out["task"])
+	}
+	// 20 yd out (inside 25) but walking away: never shot.
+	p, o = setup(34, 64)
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if task, _ := out["task"].(map[string]any); !strings.HasPrefix(fmt.Sprint(task["phase"]), "waiting_for_patrol_") || out["action"] != nil {
+		t.Fatalf("shot a patroller walking away: task=%+v action=%+v", out["task"], out["action"])
+	}
+}
+
+// DMW 15 Dec 20:55: Ironbark 2408 was seen only on the far side of its loop
+// (1 of 14 samples within 40 yd), so it was never ambushed and its standing
+// pull failed. The server's move packet names the waypoints it is walking:
+// they join its observed path, and its approach is ambushed.
+func TestLeaderPlanAmbushesAPatrolWhoseServerPathComesNear(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	// Seen only 58-70 yd out, walking south toward the anchor at (10,10).
+	path := []*worldv1.CreatureTrajectoryPoint{}
+	for y := float32(68); y >= 28; y -= 4 {
+		path = append(path, &worldv1.CreatureTrajectoryPoint{X: 10, Y: y, Z: 10})
+	}
+	observe := func(packets int) {
+		for i, y := range []float32{80, 74, 68} {
+			walker.X, walker.Y, walker.Z = 10, y, 10
+			walker.PositionRevision++
+			// Each packet names its own leg: distinct durations.
+			walker.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: uint32(14000 + 1000*(i%packets)), DestinationKnown: true,
+				DestinationX: 10, DestinationY: 28, DestinationZ: 10, LinearPathKnown: true, LinearPath: path}
+			p.decide(observeSparseEncounter(t, p, o))
+		}
+	}
+	// One move packet alone is a random-move spline, not a route.
+	observe(1)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv0", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	for i := 0; i < 4; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if strings.Contains(fmt.Sprint(d.Output), "patrol_ambush_planned") {
+			t.Fatal("one packet qualified the ambush", d.Output)
+		}
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "adv0"})
+	p.decide(observeSparseEncounter(t, p, o))
+	observe(2)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
+	d := p.decide(observeSparseEncounter(t, p, o))
+	out := fmt.Sprint(d.Output)
+	for _, want := range []string{"passesWalked:0", "qualifiedBy:server_route"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in %s", want, out)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -27,22 +28,14 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
 	// Observed walking a path 37 yd north of the anchor, just outside its
 	// danger band, then away.
-	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+	for _, q := range [][2]float32{{10, 85}, {10, 72}, {10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
 		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
 	}
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
-	d := p.decide(observeSparseEncounter(t, p, o))
-	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 80, 10}, [3]float64{110, 80, 10})
-	if plan["advanceTo"] != nil {
-		t.Fatalf("advanced across the observed patrol path: %+v", plan)
-	}
-	if plan["frontierPull"] != fallbackGUID(patrol) || plan["phase"] != "pulling_frontier_blocker" {
-		t.Fatalf("want the patrol whose path blocks the advance chosen for a pull: %+v", plan)
-	}
-	// Its path passes within range of the anchor: ambush it there, with no
-	// firing points planned against where it happens to stand.
+	// Joel, DMW 15 Dec: patrols first. The patrol whose loop comes into shot
+	// range is ambushed before any advance is planned across its path.
 	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
 }
 
@@ -72,8 +65,11 @@ func expectPatrolAmbush(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Encoun
 	if child == nil || child["targetGuid"] != patrol {
 		t.Fatalf("want a ranged pull of the patrol: %+v", d.Output["task"])
 	}
-	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["triggerYards"] != float64(40) {
-		t.Fatalf("want the patrol ambushed from the anchor: %+v", child)
+	// Joel, DMW 15 Dec: fire when the patrol walks into shot range toward
+	// you. The 30 yd Shoot (minus a 3 yd margin) bounds the trigger, and only
+	// a closing patroller is shot (the old 40 yd trigger was beyond range).
+	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["triggerYards"] != float64(27) || ambush["closing"] != true {
+		t.Fatalf("want the patrol ambushed from the anchor inside shot range as it closes: %+v", child)
 	}
 	return child
 }
@@ -141,7 +137,7 @@ func TestLeaderPlanWaitsForAnUnseenBlockingPatrol(t *testing.T) {
 	walker := o.Targets[fallbackGUID(patrol)]
 	walker.FactionTemplateHostileToSelf = proto.Bool(true)
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
-	for _, y := range []float32{60, 53, 47, 53, 60} {
+	for _, y := range []float32{85, 72, 60, 53, 47, 53, 60} {
 		walker.X, walker.Y, walker.Z = 10, y, 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
@@ -173,7 +169,7 @@ func TestLeaderPlanAmbushesAnInAreaPatroller(t *testing.T) {
 	walker := o.Targets[fallbackGUID(patrol)]
 	walker.FactionTemplateHostileToSelf = proto.Bool(true)
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
-	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+	for _, q := range [][2]float32{{10, 85}, {10, 72}, {10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
 		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
@@ -203,7 +199,7 @@ func TestLeaderPlanPullsAPatrolWhereItStandsAfterAFailedAmbush(t *testing.T) {
 	walker := o.Targets[fallbackGUID(patrol)]
 	walker.FactionTemplateHostileToSelf = proto.Bool(true)
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
-	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+	for _, q := range [][2]float32{{10, 85}, {10, 72}, {10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
 		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
@@ -286,4 +282,98 @@ func TestLeaderPlanDoesNotAmbushOnOneCloseSample(t *testing.T) {
 		}
 	}
 	t.Fatal("no firing-point pull planned for the wanderer")
+}
+
+// The frontier path still guards a plan with patrols_first=false (Grommash,
+// review of 859): the advance is not planned across the observed patrol path,
+// and the patrol whose path blocks it is chosen as the frontier pull.
+func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvanceWithoutPatrolsFirst(t *testing.T) {
+	source := strings.Replace(rangedRouteSource(t, ""), "patrol_ambush_first=true,", "patrol_ambush_first=true,patrols_first=false,", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, q := range [][2]float32{{10, 85}, {10, 72}, {10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 80, 10}, [3]float64{110, 80, 10})
+	if plan["advanceTo"] != nil {
+		t.Fatalf("advanced across the observed patrol path: %+v", plan)
+	}
+	if plan["frontierPull"] != fallbackGUID(patrol) || plan["phase"] != "pulling_frontier_blocker" {
+		t.Fatalf("want the patrol whose path blocks the advance chosen for a pull: %+v", plan)
+	}
+	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
+}
+
+// DMW 15 Dec 21:45: random-movement wanderers (observed span 15-19 yd) were
+// recorded as patrols; their zones and avoid rules held a real ambush for
+// minutes. A creature whose walked positions span under
+// patrol_min_span_yards is not a patrol.
+func TestLeaderPlanDoesNotTreatAWandererAsAPatrol(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	wanderer := uint64(0xf130002c37000003)
+	addFallbackTarget(o, wanderer, 0, 1000)
+	walker := o.Targets[fallbackGUID(wanderer)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	for i := 0; i < 4; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		out := fmt.Sprint(d.Output)
+		if strings.Contains(out, "patrol_ambush_planned") || strings.Contains(out, "anchor_in_patrol_path") {
+			t.Fatal("a 15 yd wanderer was handled as a patrol", d.Output)
+		}
+	}
+}
+
+// Grommash, review of 869: a slow real patrol seen for only a few samples
+// (15 yd so far, under the 35 yd patrol span) is still a danger zone. An
+// advance across the route it is walking is not planned, though it is not
+// yet a patrol for the ambush or the avoid list.
+func TestLeaderPlanKeepsAShortObservedPatrolAsADangerZone(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, y := range []float32{70, 65, 60, 55} {
+		walker.X, walker.Y, walker.Z = 10, y, 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	delete(o.Targets, fallbackGUID(patrol))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 80, 10}, [3]float64{110, 80, 10})
+	// Its zone (aggro 20 + 3 + patrol margin 10) reaches y 22 from y 55.
+	if to, _ := plan["advanceTo"].(map[string]any); to != nil && to["y"].(float64) > 22.5 {
+		t.Fatalf("an advance was planned into a short-observed patrol's path: %v", to)
+	}
+	if out := fmt.Sprint(plan); strings.Contains(out, "patrol_ambush_planned") {
+		t.Fatalf("a 15 yd patrol was ambushed: %+v", plan)
+	}
 }

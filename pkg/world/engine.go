@@ -54,6 +54,10 @@ type engine struct {
 	impulse            *knockbackMotion
 	fall               stalledFall
 	pendingPlacement   *knockbackMotion
+	// A realm-driven self spline that may need finishing after control returns.
+	selfSpline *selfSplineRecovery
+	// The recovery's terminal STOP: a computed point, never published as an own report.
+	selfSplineReport   *selfSplineReport
 	spectatorCreatures spectatorCreatureQueries
 }
 
@@ -326,6 +330,10 @@ func (e *engine) loop(packets <-chan packet) error {
 			knockbackDue = e.impulse.next
 			knockbackRecovery = e.impulse.recoverAt
 		}
+		var selfSplineRecovery <-chan time.Time
+		if e.selfSpline != nil {
+			selfSplineRecovery = e.selfSpline.recoverAt
+		}
 		var creatureDue <-chan time.Time
 		if delay, pending := e.spectatorCreatureDelay(time.Now()); pending {
 			if creatureTimer == nil {
@@ -377,6 +385,13 @@ func (e *engine) loop(packets <-chan packet) error {
 		case <-knockbackRecovery:
 			e.beforeScopedWrite = drain
 			err := e.recoverStalledKnockback()
+			e.beforeScopedWrite = nil
+			if err != nil {
+				return err
+			}
+		case <-selfSplineRecovery:
+			e.beforeScopedWrite = drain
+			err := e.recoverStalledSelfSpline()
 			e.beforeScopedWrite = nil
 			if err != nil {
 				return err

@@ -48,6 +48,10 @@ type sessionAPI interface {
 }
 
 type Service struct {
+	lastMovementRefusal       *actionsv1.MovementRefusal
+	lastMovementAccepted      uint64
+	monotonicAnchor           time.Time
+	monotonicAnchorMs         uint64
 	castPresses               []*supportAttempt
 	castPressTokens           map[string]*supportAttempt
 	castPressRevision         uint64
@@ -174,6 +178,8 @@ type Service struct {
 	planRecoveryPath                     func(context.Context, string, uint32, position, position, float64) ([]position, error)
 	planLegPath                          func(context.Context, string, uint32, position, position) ([]position, error)
 	groundLayersAt                       func(context.Context, string, uint32, position, position) ([]float32, error)
+	walkablePointsAt                     func(context.Context, string, uint32, position, buddynav.WalkableOptions) ([]position, error)
+	nearestWalkableAt                    func(context.Context, string, uint32, position, position, float32, float32) (position, bool, error)
 	sightBetween                         func(context.Context, string, uint32, position, position) (bool, error)
 	planColdridgePath                    func(context.Context, string, position, position) ([]position, error)
 	planColdridge182Path                 func(context.Context, string, position, position) ([]position, error)
@@ -227,7 +233,7 @@ type Service struct {
 }
 
 func NewService(session sessionAPI, selfGUID uint64, sessionID ...string) *Service {
-	s := &Service{session: session, selfGUID: selfGUID, ownerGUID: ownerGUID, now: time.Now, state: actionsv1.State{Reason: "disabled", Limitation: limitation}, weaponQueries: make(map[uint32]bool), weapons: make(map[uint32]weaponProof), approachDelay: waitApproach, planPath: planNavigation, planMapPath: planMapNavigation, planRecoveryPath: planRecoveryNavigation, planLegPath: planLegNavigation, groundLayersAt: groundLayersNavigation, sightBetween: staticSightNavigation, planColdridgePath: planColdridgeNavigation, planColdridge182Path: planColdridge182Navigation}
+	s := &Service{session: session, selfGUID: selfGUID, ownerGUID: ownerGUID, now: time.Now, state: actionsv1.State{Reason: "disabled", Limitation: limitation}, weaponQueries: make(map[uint32]bool), weapons: make(map[uint32]weaponProof), approachDelay: waitApproach, planPath: planNavigation, planMapPath: planMapNavigation, planRecoveryPath: planRecoveryNavigation, planLegPath: planLegNavigation, groundLayersAt: groundLayersNavigation, walkablePointsAt: walkablePointsNavigation, nearestWalkableAt: nearestWalkableNavigation, sightBetween: staticSightNavigation, planColdridgePath: planColdridgeNavigation, planColdridge182Path: planColdridge182Navigation}
 	if len(sessionID) == 1 && len(sessionID[0]) <= 128 {
 		s.sessionID = sessionID[0]
 	}
@@ -263,6 +269,7 @@ func (s *Service) stateLocked() *actionsv1.State {
 	s.buffTimeoutLocked()
 	out := proto.Clone(&s.state).(*actionsv1.State)
 	out.SessionId, out.SelfGuid = s.sessionID, s.selfGUID
+	s.movementRefusalStateLocked(out)
 	if s.formation.lastFailure != nil {
 		out.LastFollowPolicyFailure = proto.Clone(s.formation.lastFailure).(*actionsv1.PolicyDecisionFailure)
 	}
@@ -2032,7 +2039,14 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		if err != nil {
 			malformed = true
 		} else {
-			s.applySpellbookLocked(known)
+			// A login spellbook always lists spells. A zero-spell packet is
+			// AzerothCore's cooldown-only notice (spell_pvp_trinket_wotf_shared_cd,
+			// sent to Horde on Will of the Forsaken / PvP trinket), not a
+			// spellbook: applying it erased the tank's whole spellbook mid-pull
+			// (DMW 2026-12-16 02:13:54) and left it unable to move until relog.
+			if len(known) > 0 {
+				s.applySpellbookLocked(known)
+			}
 			s.observeInitialCooldownsLocked(p)
 		}
 	case opcode.SMSGLearnedSpell, opcode.SMSGRemovedSpell, opcode.SMSGSupercededSpell:
