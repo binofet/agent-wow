@@ -157,8 +157,9 @@ func TestFearSplineFinishesAtEndpointAndAnswersHeldOrders(t *testing.T) {
 		t.Fatal("spline still owns the body")
 	}
 	if r := c.e.ownMovementReport; r.GetOpcode() != opcode.MSGMoveStop {
-		t.Fatal("terminal STOP is not the body's own movement report")
+		t.Fatal("terminal STOP is not the engine's own ACK source")
 	}
+	checkRecoveredPoseNotObserved(t, c, "self_spline_recovery_endpoint", fearEnd)
 	op, body := rootOrder(opcode.SMSGForceMoveUnroot, 43)
 	knockbackToWorld(t, c, op, body)
 	if len(conn.frames) != count+3 || conn.opcodes[len(conn.opcodes)-1] != opcode.CMSGForceMoveUnrootAck {
@@ -182,6 +183,30 @@ func TestFearSplineFinishesAtEndpointAndAnswersHeldOrders(t *testing.T) {
 	self := w.GetSelf()
 	if !self.GetPositionKnown() || !self.GetPositionInferred() || self.GetX() != fearEnd[0] || self.GetY() != fearEnd[1] {
 		t.Fatal("World does not report the inferred endpoint", self.GetPositionKnown(), self.GetPositionInferred(), self.GetX(), self.GetY())
+	}
+	// Still a computed point after the UNROOT and speed ACKs.
+	checkRecoveredPoseNotObserved(t, c, "self_spline_recovery_endpoint", fearEnd)
+}
+
+// The recovery's STOP is a computed point the realm has not echoed. Modules
+// never read it as an own movement report (which go_to settlement and range
+// checks treat as the body's written pose), World keeps the position inferred
+// until a realm frame arrives, and movement health names its own source.
+func checkRecoveredPoseNotObserved(t *testing.T, c *bodyContinuitySession, source string, point [3]float32) {
+	t.Helper()
+	c.e.publishTransportScope()
+	if r := c.e.s.OwnMovementReport(); r != nil {
+		t.Fatal("recovery STOP published as an observed own movement report", r.GetOpcode())
+	}
+	if got := c.e.writtenFrameSource(c.e.lastWrittenPose.packet); got != source {
+		t.Fatal("recovery STOP frame source", got, "want", source)
+	}
+	w, err := c.w.Snapshot(context.Background(), &worldv1.SnapshotRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if self := w.GetSelf(); self.GetPositionKnown() && !self.GetPositionInferred() && self.GetX() == point[0] && self.GetY() == point[1] {
+		t.Fatal("World reports the recovery point as a received position", self.GetX(), self.GetY())
 	}
 }
 
@@ -276,11 +301,31 @@ func TestFearSplineUnmeasuredFallsBackToHeaderStart(t *testing.T) {
 	if !ok || stop.X != start[0] || stop.Y != start[1] || stop.Z != start[2] || stop.Flags != 0 {
 		t.Fatal("fallback left the realm's proven start point", stop)
 	}
+	checkRecoveredPoseNotObserved(t, c, "self_spline_recovery_start", start)
+}
+
+// A flying, parabolic, animated or transport spline has no resting ground
+// point: a ground STOP anywhere on it could leave the body mid-air or off the
+// transport. The recovery is never armed, whatever the control history.
+func TestFearSplineNonGroundSplineNeverRecovers(t *testing.T) {
+	for _, flags := range []uint32{0x2000, 0x800, 0x200000, 0x02000000} {
+		c, conn, pos := rateTestSession(t, false)
+		knockbackToWorld(t, c, opcode.SMSGClientControlUpdate, controlUpdate(0))
+		knockbackToWorld(t, c, opcode.SMSGMonsterMove, selfMonsterMove(99, [3]float32{pos.X, pos.Y, pos.Z}, 7, 0, flags, 20, fearEnd))
+		if !c.e.transport.scope.GetSplineActive() || c.e.selfSpline != nil {
+			t.Fatalf("flags %#x: non-ground spline armed a recovery", flags)
+		}
+		knockbackToWorld(t, c, opcode.SMSGClientControlUpdate, controlUpdate(1))
+		before := len(conn.frames)
+		if err := c.e.recoverStalledSelfSpline(); err != nil || len(conn.frames) != before {
+			t.Fatalf("flags %#x: recovery wrote %v %v", flags, err, conn.opcodes[before:])
+		}
+	}
 }
 
 func TestFearSplineHeaderParsesLinearAndCatmullRomEndpoints(t *testing.T) {
 	start := [3]float32{10, 20, 30}
-	_, end, facing, facingKnown, d, dk, ek := parseSelfSplineHeader(selfMonsterMove(99, start, 1, 0, 0x1000, 900, [3]float32{11, 21, 30}, [3]float32{14, 20, 30}))
+	_, end, facing, facingKnown, d, dk, ek, _, _ := parseSelfSplineHeader(selfMonsterMove(99, start, 1, 0, 0x1000, 900, [3]float32{11, 21, 30}, [3]float32{14, 20, 30}))
 	if !dk || d != 900 || !ek || end != [3]float32{14, 20, 30} || !facingKnown {
 		t.Fatal("linear tail", end, d, dk, ek)
 	}
@@ -297,13 +342,13 @@ func TestFearSplineHeaderParsesLinearAndCatmullRomEndpoints(t *testing.T) {
 	for _, v := range []float32{12, 20, 30, 12, 25, 30} {
 		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(v))
 	}
-	_, end, facing, facingKnown, d, dk, ek = parseSelfSplineHeader(b)
+	_, end, facing, facingKnown, d, dk, ek, _, _ = parseSelfSplineHeader(b)
 	if !dk || d != 700 || !ek || end != [3]float32{12, 25, 30} || !facingKnown || math.Abs(float64(facing)-math.Pi/2) > 1e-6 {
 		t.Fatal("catmullrom tail", end, facing, d, dk, ek)
 	}
 	// A flying (airborne) path has no resting ground endpoint.
 	b = selfMonsterMove(99, start, 1, 0, 0x2000, 700)
-	if _, _, _, _, _, _, ek = parseSelfSplineHeader(append(b[:len(b)-4], 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)); ek {
+	if _, _, _, _, _, _, ek, _, _ = parseSelfSplineHeader(append(b[:len(b)-4], 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)); ek {
 		t.Fatal("flying spline endpoint treated as ground")
 	}
 }

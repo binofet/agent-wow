@@ -54,7 +54,9 @@ type engine struct {
 	impulse            *knockbackMotion
 	pendingPlacement   *knockbackMotion
 	// A realm-driven self spline that may need finishing after control returns.
-	selfSpline         *selfSplineRecovery
+	selfSpline *selfSplineRecovery
+	// The recovery's terminal STOP: a computed point, never published as an own report.
+	selfSplineReport   *selfSplineReport
 	spectatorCreatures spectatorCreatureQueries
 }
 

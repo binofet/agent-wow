@@ -28,7 +28,8 @@ const (
 	// After the advertised duration; covers ordinary socket latency.
 	selfSplineArrivalGrace = 750 * time.Millisecond
 	// Without a parsed duration the spline's own end is unknown. Fear and
-	// confuse legs are far shorter than this bound.
+	// confuse legs are far shorter than this bound. Lua sees the stalled
+	// body (waiting for position after control loss) for up to this long.
 	selfSplineUnmeasuredRecovery = 6 * time.Second
 	// ROOT/UNROOT orders held while the spline owns the body.
 	selfSplineHeldRootLimit = 8
@@ -70,7 +71,11 @@ type selfSplineRecovery struct {
 // (MovementPacketBuilder::WriteMonsterMove). The transport scope already
 // validated the GUID, start point and kind. Any tail the parser cannot fully
 // validate leaves the duration or endpoint unmeasured; it never guesses one.
-func parseSelfSplineHeader(body []byte) (start, end [3]float32, facing float32, facingKnown bool, duration uint32, durationKnown, endKnown bool) {
+//
+// ground reports a fully parsed flags field with none of the non-ground or
+// unmodelled flags. Only such a spline may be recovered; its start point is
+// a fallback only when its tail (duration or nodes) is unparsed.
+func parseSelfSplineHeader(body []byte) (start, end [3]float32, facing float32, facingKnown bool, duration uint32, durationKnown, endKnown bool, flags uint32, ground bool) {
 	c := teleportCursor{body: body}
 	c.guid()
 	c.take(1)
@@ -109,11 +114,12 @@ func parseSelfSplineHeader(body []byte) (start, end [3]float32, facing float32, 
 			return
 		}
 	}
-	flags := c.u32()
+	flags = c.u32()
 	if c.bad || flags&0x381ff != 0 {
 		facingKnown = false
 		return
 	}
+	ground = flags&selfSplineUnsafeEndpointFlags == 0
 	if flags&0x200000 != 0 {
 		c.take(1)
 		c.u32()
@@ -161,7 +167,7 @@ func parseSelfSplineHeader(body []byte) (start, end [3]float32, facing float32, 
 	if !c.complete() {
 		return
 	}
-	endKnown = flags&selfSplineUnsafeEndpointFlags == 0
+	endKnown = ground
 	if !facingKnown && endKnown {
 		if dx, dy := end[0]-prior[0], end[1]-prior[1]; dx != 0 || dy != 0 {
 			facing, facingKnown = float32(math.Atan2(float64(dy), float64(dx))), true
@@ -184,7 +190,15 @@ func (e *engine) observeSelfSpline(op uint16, body []byte, received time.Time) {
 	if received.IsZero() {
 		received = time.Now()
 	}
-	start, end, facing, facingKnown, duration, durationKnown, endKnown := parseSelfSplineHeader(body)
+	start, end, facing, facingKnown, duration, durationKnown, endKnown, flags, ground := parseSelfSplineHeader(body)
+	if !ground {
+		// Flying, parabolic, cyclic, animated, frozen, transport enter/exit
+		// or unparsed flags: a ground STOP at any point of it could leave the
+		// body mid-air or off a transport. Keep today's behaviour.
+		e.selfSpline = nil
+		e.s.logger.Info("self spline recovery not armed for a non-ground or unparsed spline", "spline_flags", flags, "spline_id", scope.SplineId)
+		return
+	}
 	r := &selfSplineRecovery{visit: scope.VisitRevision, splineRevision: scope.SplineRevision, sourceRevision: scope.SplineSourceRevision,
 		splineID: scope.SplineId, at: received, due: selfSplineUnmeasuredRecovery, point: start, facing: facing, facingKnown: facingKnown,
 		controlLost: e.selfControlDisabled || old != nil && old.controlLost && old.visit == scope.VisitRevision}
@@ -320,8 +334,12 @@ func (e *engine) recoverStalledSelfSpline() error {
 	if err := e.flushMovementRates(); err != nil {
 		return err
 	}
-	for _, h := range r.held {
+	for n, h := range r.held {
 		if !sameTransferVisit(h.scope, e.transport.scope) {
+			for _, dropped := range r.held[n:] {
+				e.s.logger.Warn("held realm root order dropped unanswered across a visit change",
+					"order", opcode.WorldName(uint32(dropped.op)), "counter", rootOrderCounter(dropped.body))
+			}
 			break
 		}
 		if err := e.answerRootOrder(h.op, h.body, h.scope); err != nil {
@@ -346,6 +364,9 @@ func (e *engine) reserveSelfSplineRecovery(r *selfSplineRecovery, requested *mod
 func (e *engine) holdSelfSplineRoot(op uint16, body []byte, incoming *modv1.TransportScope) bool {
 	r := e.selfSpline
 	if r == nil || incoming == nil || !e.selfSplineCurrent(r) || len(r.held) >= selfSplineHeldRootLimit {
+		// Dropped unanswered, as before this recovery existed; leave evidence.
+		e.s.logger.Warn("realm root order dropped unanswered while a server spline owns the body",
+			"order", opcode.WorldName(uint32(op)), "counter", rootOrderCounter(body), "held", r != nil && len(r.held) >= selfSplineHeldRootLimit)
 		return false
 	}
 	r.held = append(r.held, heldRootOrder{op: op, body: append([]byte(nil), body...), scope: cloneTransportScope(incoming)})
@@ -374,4 +395,42 @@ func (e *engine) answerRootOrder(op uint16, body []byte, incomingControl *modv1.
 	e.rootControlWritten(op, incomingControl, info)
 	e.canFlyRootWritten(incomingControl, info)
 	return nil
+}
+
+// rootOrderCounter is the realm's u32 order counter after the packed mover,
+// for diagnostics only; 0 when the order is malformed.
+func rootOrderCounter(body []byte) uint32 {
+	_, n := movementinfo.CanonicalMover(body)
+	if n == 0 || len(body) < n+4 {
+		return 0
+	}
+	return uint32(body[n]) | uint32(body[n+1])<<8 | uint32(body[n+2])<<16 | uint32(body[n+3])<<24
+}
+
+// selfSplineReport marks the recovery's terminal STOP. It stays the engine's
+// own source for the held ACKs, but it is a computed point the realm has not
+// echoed: modules never receive it as an own movement report, and movement
+// health names it apart from ordinary written frames.
+type selfSplineReport struct {
+	packet   *modv1.WorldPacket
+	measured bool
+}
+
+// publishedOwnMovementReport is the own movement report modules may read.
+func (e *engine) publishedOwnMovementReport() *modv1.WorldPacket {
+	if r := e.selfSplineReport; r != nil && r.packet != nil && r.packet == e.ownMovementReport {
+		return nil
+	}
+	return e.ownMovementReport
+}
+
+// writtenFrameSource names a written own frame for movement health.
+func (e *engine) writtenFrameSource(p *modv1.WorldPacket) string {
+	if r := e.selfSplineReport; r != nil && p != nil && r.packet == p {
+		if r.measured {
+			return "self_spline_recovery_endpoint"
+		}
+		return "self_spline_recovery_start"
+	}
+	return "written"
 }

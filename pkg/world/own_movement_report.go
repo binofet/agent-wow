@@ -46,6 +46,9 @@ func (e *engine) retainOwnMovementReport(ctx context.Context, op uint32, body []
 		return
 	}
 	e.ownMovementReport = &modv1.WorldPacket{Opcode: op, Payload: append([]byte(nil), body...), TransportScope: cloneTransportScope(scope)}
+	if r, recovered := ctx.Value(selfSplineKey{}).(*selfSplineRecovery); recovered {
+		e.selfSplineReport = &selfSplineReport{packet: e.ownMovementReport, measured: r.measured}
+	}
 }
 
 // OwnMovementReport is an exact known written client packet, not an observed
