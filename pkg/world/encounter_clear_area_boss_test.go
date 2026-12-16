@@ -2,6 +2,7 @@ package world
 
 import (
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -217,10 +218,14 @@ func TestClearAreaBodyPullBringsThePullHome(t *testing.T) {
 // DMW entrance 15 Dec (iteration 3b): every firing point's shot drew no GO,
 // the target was skipped and the plan ended with it alive. A target no shot
 // reaches is body pulled instead (patrol-timed, brought home).
-func TestClearAreaBodyPullsATargetNoFiringPointReached(t *testing.T) {
-	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "clear1", "markIcon": 0})
-	o.Players["3"].X = 12
+func failEveryFiringPoint(t *testing.T, request map[string]any, before func(*fallbackPolicyTest, *actionsv1.EncounterObservationResponse)) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse, map[string]any) {
+	t.Helper()
+	p, o := startLeaderPlan(t, request)
 	o.Targets[fallbackGUID(fallbackNPC)].Entry = 4242
+	if before != nil {
+		before(p, o) // the party is not gathered yet: no signal is pressed
+	}
+	o.Players["3"].X = 12
 	var out map[string]any
 	var d behavior.Decision
 	for i := 0; i < 12; i++ {
@@ -258,15 +263,44 @@ func TestClearAreaBodyPullsATargetNoFiringPointReached(t *testing.T) {
 		if pl, _ := task["plan"].(map[string]any); pl != nil {
 			plan = pl
 		}
-		if planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") {
+		if planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") || planHistoryHas(plan, "target_skipped", "no_firing_point_worked") {
 			break
 		}
 	}
+	return p, o, plan
+}
+
+func TestClearAreaBodyPullsATargetNoFiringPointReached(t *testing.T) {
+	_, _, plan := failEveryFiringPoint(t, map[string]any{"task": "clear_area", "id": "clear1", "markIcon": 0}, nil)
 	if !planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") || planHistoryHas(plan, "target_skipped", "no_firing_point_worked") {
 		t.Fatalf("want a body pull, not a skip: %+v", plan["history"])
 	}
 	step, _ := plan["boss"].(map[string]any)
 	if step == nil || step["kind"] != "boss_pull" {
 		t.Fatalf("want the body pull step: %+v", plan)
+	}
+}
+
+// DMW 15 Dec 19:02: the body pull step waited on an unseen patrol for 5
+// minutes. A child step whose target stays unseen ends after bossUnseenMs.
+func TestClearAreaBodyPullEndsWhenItsTargetStaysUnseen(t *testing.T) {
+	p, o, plan := failEveryFiringPoint(t, map[string]any{"task": "clear_area", "id": "clear1", "markIcon": 0, "bossUnseenMs": 1}, nil)
+	if !planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") {
+		t.Fatalf("want the body pull step: %+v", plan["history"])
+	}
+	o.Targets[fallbackGUID(fallbackNPC)].Present = false
+	for i := 0; i < 20 && !planHistoryHas(plan, "boss_step_ended", "boss_not_observed"); i++ {
+		time.Sleep(2 * time.Millisecond)
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if pl, _ := task["plan"].(map[string]any); pl != nil {
+			plan = pl
+		}
+	}
+	if !planHistoryHas(plan, "boss_step_ended", "boss_not_observed") {
+		t.Fatalf("want the unseen body pull ended: %+v", plan["history"])
 	}
 }
