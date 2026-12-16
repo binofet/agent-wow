@@ -160,7 +160,12 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		}
 		return nil
 	}
-	if voluntaryTaxiBodyFrame(op) {
+	jumpTail := voluntaryTaxiBodyFrame(op) || op == opcode.MSGMoveStop
+	jumpTail = jumpTail && e.ownJumpTail(op, body)
+	if jumpTail {
+		ctx = withOwnJumpTail(ctx)
+	}
+	if voluntaryTaxiBodyFrame(op) && !jumpTail {
 		// A latch released by ack_latch.go no longer refuses the body's own
 		// frames: one of them is what finally answers the queued order.
 		if len(e.waterWalk.pending) != 0 && !e.latches.waterWalk.released {
