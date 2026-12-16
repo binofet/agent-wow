@@ -3267,7 +3267,7 @@ local function next_signal(plan,stage,capability,fields,extra)
     for k,v in pairs(extra or {}) do plan.pendingSignal[k]=v end
 end
 -- One decision for the plan while no ordinary task owns the slot.
-local plan_step
+local plan_step,fallback_anchor
 -- Push a boss step as this clear_area's child plan; plan_step awaits it and
 -- pops its result. The child keeps the parent's body, visit and anchor binding.
 local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_act)
@@ -3404,11 +3404,63 @@ local function never_stop(plan,obs,now,can_act)
     end
     L.at=now
 end
+-- A known-safe anchor to go back to (see anchor_back_to_fight), other than the
+-- current one and not blocked: the latest fight anchor, the nearest reached
+-- anchor (explore memory), or the arrival point.
+function fallback_anchor(plan,obs)
+    local T=M.plan_tuning
+    local function ok(q)
+        if type(q)~="table" or not number(q.x) or not number(q.y) or not number(q.z) then return false end
+        if plan.anchor and near(q,plan.anchor,T.gather_yards) then return false end
+        for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
+        for _,b in ipairs(state.blockedAnchors or {}) do
+            if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards then return false end
+        end
+        return true
+    end
+    local list=type(state.fightAnchors)=="table" and state.fightAnchors or {}
+    for i=#list,1,-1 do
+        local q=list[i]
+        if type(q)=="table" and q.mapId==plan.mapId and ok(q) then return q,"fight" end
+    end
+    local m=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored or nil
+    if m and type(m.points)=="table" and plan.anchor then
+        local best,bd
+        for _,q in ipairs(m.points) do
+            if ok(q) then
+                local d=flat(q,plan.anchor)
+                if not bd or d<bd then best,bd=q,d end
+            end
+        end
+        if best then return best,"reached" end
+    end
+    if m and ok(m.arrival) then return m.arrival,"arrival" end
+end
 function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
     local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
+    if in_combat or party_fighting(obs) then
+        -- Remember where the party fights (an anchor with pulls that worked),
+        -- across plans: an area whose targets all prove unreachable sends the
+        -- plan back to one of these (anchor_back_to_fight). Keyed to the map,
+        -- like explore memory: a relog starts a new visitId in the same
+        -- instance, and the task state (this list with it) is exported.
+        if plan.anchor and plan.mapId then
+            local list=type(state.fightAnchors)=="table" and state.fightAnchors or {}
+            local kept={}
+            for _,q in ipairs(list) do
+                if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and q.mapId==plan.mapId and
+                   not near(q,plan.anchor,T.home_yards*2) then kept[#kept+1]=q end
+            end
+            kept[#kept+1]={mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+            while #kept>(T.fight_anchor_memory or 6) do
+                local k2={};for i=2,#kept do k2[#k2+1]=kept[i] end;kept=k2
+            end
+            state.fightAnchors=kept
+        end
+    end
     -- A boss step runs as this plan's child (push/await/pop): step it while it
     -- lasts, then read its own result and resume clearing.
     -- Khadgar, DMW 16 Dec 11:55-12:04 and 12:07-12:16: a body pull's step
@@ -4217,6 +4269,33 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local pboss=patrol_boss_near(plan,obs)
         if pboss then return push_boss_step(plan,obs,pboss,"patrol_path",frame,sequence,in_combat,can_act) end
         local target,reason=choose_target(plan,obs)
+        -- Khadgar, DMW 16 Dec 13:33: after a regroup the party stood beside a
+        -- ledge step; every pack near it proved unreachable (shot routes
+        -- 150 yd around, walks off the ground mesh) and was skipped, and no
+        -- fight came for 50 minutes. With hostiles still observed but every
+        -- one skipped, the plan goes back to the latest other anchor where
+        -- the party fought, once per plan, and judges its targets afresh.
+        if not target and reason=="no_observed_target_in_area" and not plan.anchorBack then
+            local skippedAlive=0
+            for g in pairs(plan.skipped or {}) do
+                if alive((obs.targets or {})[g]) then skippedAlive=skippedAlive+1 end
+            end
+            -- Khadgar: with no fight recorded yet, the known-safe anchors in
+            -- order: the latest fight anchor, then the nearest anchor the
+            -- party already reached on this map (explore memory), then the
+            -- instance arrival point.
+            local back,source
+            if skippedAlive>0 then back,source=fallback_anchor(plan,obs) end
+            if back then
+                plan_note(plan,{event="anchor_back_to_fight",source=source,from=plan.anchor,to={x=back.x,y=back.y,z=back.z},skipped=skippedAlive})
+                plan.blockedAnchors=plan.blockedAnchors or {}
+                plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                plan.anchorBack=true
+                plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.advancedToward=nil
+                plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={}
+                return wait("returning_to_fight_anchor")
+            end
+        end
         local pw=plan.patrolWait
         if not target and pw and number(now) and now-pw.at<T.patrol_wait_retry_ms then return wait("waiting_for_blocking_patrol") end
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
