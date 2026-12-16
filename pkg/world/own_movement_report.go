@@ -47,7 +47,7 @@ func (e *engine) retainOwnMovementReport(ctx context.Context, op uint32, body []
 	}
 	e.ownMovementReport = &modv1.WorldPacket{Opcode: op, Payload: append([]byte(nil), body...), TransportScope: cloneTransportScope(scope)}
 	if r, recovered := ctx.Value(selfSplineKey{}).(*selfSplineRecovery); recovered {
-		e.selfSplineReport = &selfSplineReport{packet: e.ownMovementReport, measured: r.measured}
+		e.selfSplineReport = &selfSplineReport{packet: e.ownMovementReport, measured: r.measured, stopped: r.stopped}
 	}
 }
 
