@@ -3,6 +3,7 @@
 local M = {tuning={rooted_owner_aura_types={[26]=true},lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
 local return_step_settled
 local state = {retired={}}
+local explore_observe
 local plan_owns_child,owner_end_chain
 local instance_entry = encounter_instance_entry
 local summoning = encounter_party_summon
@@ -641,6 +642,38 @@ local function patrol_summary(obs)
     if #out>0 then return out end
 end
 
+-- Explore memory is keyed to the map, not the visit: a relog starts a new
+-- visitId inside the same instance (DMW 16 Dec 05:48). It is cleared when the
+-- body is observed on another map. The first position witnessed on the map
+-- after being elsewhere is the arrival point: the entrance's area trigger is
+-- behind it, and exploring must not walk the party back out (Grommash's
+-- review of 915).
+function explore_observe(o)
+    if not number(o.mapId) then return end
+    local m=state.explored
+    if type(m)~="table" or m.mapId~=o.mapId then
+        local cameFrom=type(m)=="table" and m.mapId or nil
+        m={mapId=o.mapId,points={}}
+        m.fromOtherMap=cameFrom~=nil
+        state.explored=m
+    end
+    if m.fromOtherMap and not m.arrival then
+        local me=(o.players or {})[o.selfGuid]
+        local p=alive(me) and me.positionInferred~=true and position(me,o.mapId)
+        -- An instance's entry point faces into it (the teleport's target
+        -- orientation): the entrance trigger is behind.
+        -- A zero orientation arrives omitted (as for frozenMoving above).
+        local face=number(me.orientation) and me.orientation or 0
+        if p then m.arrival={x=p.x,y=p.y,z=p.z,fx=math.cos(face),fy=math.sin(face)} end
+    end
+end
+-- Within explore_entry_yards of the arrival point and behind its facing: the
+-- entrance side, where an explore walk could leave the instance.
+local function entrance_side(arrival,q)
+    if type(arrival)~="table" or not number(arrival.fx) then return false end
+    local dx,dy=q.x-arrival.x,q.y-arrival.y
+    return dx*dx+dy*dy<(M.plan_tuning.explore_entry_yards or 30)^2 and dx*arrival.fx+dy*arrival.fy<0
+end
 function M.on_event(event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
@@ -654,6 +687,7 @@ function M.on_event(event)
         local face=number(me and me.orientation) and me.orientation or 0
         state.observed.frozenMoving=mp and {x=mp.x+math.cos(face),y=mp.y+math.sin(face),z=mp.z} or nil
         patrol_observe(o)
+        explore_observe(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
     end
@@ -1960,7 +1994,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,gather_walk_yps=5,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,home_progress_yards=2,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,timeout_skip_ms=120000,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,gather_walk_yps=5,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,home_progress_yards=2,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,timeout_skip_ms=120000,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2245,8 +2279,9 @@ local function remember_anchor(plan,q)
     plan.anchors=list
     -- Every anchor reached on this visit, across plans: where the party has
     -- already been, for exploring when nothing is observed.
-    local seen=type(state.explored)=="table" and state.explored.visitId==plan.visitId and state.explored.mapId==plan.mapId and state.explored or
-        {visitId=plan.visitId,mapId=plan.mapId,points={}}
+    local seen=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored or
+        {mapId=plan.mapId,points={}}
+    seen.points=type(seen.points)=="table" and seen.points or {}
     seen.points[#seen.points+1]={x=q.x,y=q.y,z=q.z}
     if #seen.points>64 then local kept={};for i=#seen.points-63,#seen.points do kept[#kept+1]=seen.points[i] end;seen.points=kept end
     state.explored=seen
@@ -2259,8 +2294,10 @@ local function explore_goal(plan,obs)
     local T=M.plan_tuning;local a=plan.anchor
     if not a or (plan.explores or 0)>=(T.explore_max or 12) then return end
     local been={{x=a.x,y=a.y}}
-    local seen=type(state.explored)=="table" and state.explored.visitId==plan.visitId and state.explored.mapId==plan.mapId and state.explored.points or {}
+    local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored or {}
+    local seen=type(mem.points)=="table" and mem.points or {}
     for _,q in ipairs(seen) do been[#been+1]=q end
+    local arrival=type(mem.arrival)=="table" and mem.arrival or nil
     for _,q in ipairs(plan.anchors or {}) do been[#been+1]=q end
     local best,score
     for k=0,(T.explore_directions or 12)-1 do
@@ -2268,9 +2305,15 @@ local function explore_goal(plan,obs)
         local q={x=a.x+math.cos(ang)*(T.explore_yards or 60),y=a.y+math.sin(ang)*(T.explore_yards or 60),z=a.z}
         local tried=false
         for _,t in ipairs(plan.exploreTried or {}) do if flat(t,q)<10 then tried=true;break end end
+        -- Never toward the entrance: no goal within explore_entry_yards of
+        -- the arrival point.
+        if arrival and entrance_side(arrival,q) then tried=true end
         if not tried then
             local d
             for _,b in ipairs(been) do local e=flat(b,q);if not d or e<d then d=e end end
+            -- Ties (all 12 directions from the entry anchor) go away from
+            -- the arrival point.
+            if arrival and number(arrival.fx) then d=d+.01*((q.x-arrival.x)*arrival.fx+(q.y-arrival.y)*arrival.fy) end
             if not score or d>score then best,score=q,d end
         end
     end
@@ -2463,6 +2506,14 @@ local function advance_along_route(plan,obs,points,otherFloor)
         -- Never across, or into, an observed patrol's path.
         local pg=i>1 and patrol_hit(obs,q,level)
         if pg then stop="patrol_path";blocker=pg;break end
+        -- An explore walk stops before unwalked ground near the arrival point
+        -- (the entrance's area trigger is there).
+        local mem=plan.current and plan.current.explore and type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
+        if i>1 and mem and entrance_side(mem.arrival,q) then
+            local walkedHere=flat(q,plan.anchor)<=T.home_yards
+            for _,b in ipairs(mem.points or {}) do if flat(b,q)<=T.home_yards then walkedHere=true end end
+            if not walkedHere then stop="entrance";break end
+        end
         local blocked=false
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         for _,b in ipairs(state.blockedAnchors or {}) do
@@ -3336,7 +3387,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- exploreTried, never in frontierSkipped (that turned on the
             -- walk back to a known anchor, and the plan ping-ponged between
             -- two anchors, DMW 16 Dec 05:04-05:07).
-            if plan.explores and toward=="explore:"..plan.explores then plan.advanceToward=nil end
+            if plan.explores and toward=="explore:"..plan.explores then plan.advanceToward=nil;plan.current.explore=true end
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end

@@ -510,3 +510,80 @@ func TestLeaderPlanRefusedExploreIsNotASkippedCreature(t *testing.T) {
 		}
 	}
 }
+
+// Grommash, review of 915: from the entry anchor all twelve explore
+// directions tie, and the first (+x) could walk the party into the entrance's
+// area trigger. The arrival point faces into the instance; the entrance is
+// behind it. Here the party arrives facing -x: the explore goes -x.
+func TestLeaderPlanExploresAwayFromTheEntrance(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	self := o.Players["4"]
+	self.Orientation = math.Pi
+	inside := o.GetMapId()
+	o.MapId = proto.Uint32(inside + 1) // outside: another map
+	o.VisitId++
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.MapId = proto.Uint32(inside) // the first witnessed pose inside is the arrival
+	o.VisitId++
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	var goal map[string]any
+	for _, h := range plan["history"].([]any) {
+		if e := h.(map[string]any); e["event"] == "explore" {
+			goal, _ = e["goal"].(map[string]any)
+		}
+	}
+	if goal == nil || goal["x"].(float64) >= float64(self.X) {
+		t.Fatalf("want the explore ahead of the arrival facing (-x), away from the entrance: %+v", plan["history"])
+	}
+}
+
+// Grommash, review of 915: a relog starts a new visitId in the same instance.
+// The explore memory, arrival point included, is the map's and survives it.
+func TestLeaderPlanExploreMemorySurvivesANewVisit(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	inside := o.GetMapId()
+	o.MapId = proto.Uint32(inside + 1)
+	o.VisitId++
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.MapId = proto.Uint32(inside)
+	o.VisitId++
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	arrival := func() string {
+		st, err := p.host.State(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := fmt.Sprint(st.Checkpoint)
+		if i := strings.Index(s, "arrival:"); i >= 0 {
+			return s[i : i+40]
+		}
+		return ""
+	}
+	before := arrival()
+	if before == "" {
+		st, _ := p.host.State(context.Background())
+		s := fmt.Sprint(st.Checkpoint)
+		if i := strings.Index(s, "explored"); i >= 0 {
+			s = s[i:]
+		}
+		t.Fatalf("fixture: want an arrival point recorded: %.300s", s)
+	}
+	o.VisitId++
+	o.Players["4"].X += 20
+	p.decide(observeSparseEncounter(t, p, o))
+	if after := arrival(); after != before {
+		t.Fatalf("a new visit reset the explore memory: %q -> %q", before, after)
+	}
+}
