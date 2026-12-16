@@ -2555,6 +2555,19 @@ local function boss_tries(obs)
     if type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.tries)~="table" then
         b={visitId=obs.visitId,mapId=obs.mapId,tries={}};state.bossTries=b
     end
+    -- Progress elsewhere gives every spent boss step one more try, so a boss
+    -- is never skipped for good (Grommash, 889): each creature observed alive
+    -- and later observed dead decays the counts by one.
+    if type(b.seenAlive)~="table" then b.seenAlive={} end
+    for g,npc in pairs(obs.targets or {}) do
+        if type(npc)=="table" and npc.present==true and npc.aliveKnown==true then
+            if npc.alive~=false then b.seenAlive[g]=true
+            elseif b.seenAlive[g] then
+                b.seenAlive[g]=nil
+                for k,n in pairs(b.tries) do if number(n) and n>0 then b.tries[k]=n-1 end end
+            end
+        end
+    end
     return b.tries
 end
 local function boss_step_for(plan,obs,g,why)
@@ -3562,6 +3575,8 @@ local function patrol_evade(obs,frame,in_combat,can_act)
     state.evaded={id=id,patrolGuid=g,to={x=best.x,y=best.y,z=best.z}}
 end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    -- Seen-alive and seen-dead creatures for the boss step decay, every step.
+    if guid(obs.visitId) and number(obs.mapId) and state.bossTries then boss_tries(obs) end
     plan_child_watchdog(plan_top(state.plan),frame)
     plan_child_defend(plan_top(state.plan),obs)
     patrol_evade(obs,frame,in_combat,can_act)
