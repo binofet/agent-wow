@@ -2902,7 +2902,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     -- that never leaves the 80 yd window held this wait for
                     -- minutes. After patrol_pass_wait_ms the patrol itself is
                     -- pulled first instead (the parent's pullFirst).
-                    if plan.patrolDue~=due or not plan.patrolDueSince then plan.patrolDueSince=now end
+                    -- DMW 16 Dec 01:33: with several patrols due, which one
+                    -- patrol_due_at names first changes between ticks; the
+                    -- wait is timed from its start, not per patrol.
+                    if not plan.patrolDueSince then plan.patrolDueSince=now end
                     plan.patrolDue=due
                     if number(now) and number(plan.patrolDueSince) and now-plan.patrolDueSince>=(T.patrol_pass_wait_ms or 30000) then
                         plan_end(plan,"patrol_never_passes");return
