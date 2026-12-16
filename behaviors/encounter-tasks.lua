@@ -2185,7 +2185,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,release_order_ms=60000,release_unseen_ms=120000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,release_order_ms=60000,release_unseen_ms=120000,rez_check_ms=30000,rez_check_area_yards=30,way_step_yards=3,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2228,6 +2228,32 @@ M.boss_steps={
     [11489]={mapId=429,stopYards=29}, -- Dire Maul West: Tendris Warpwood
 }
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
+-- Grommash, reviews of 928/929/930: one danger check for every walk the
+-- plan sends a body on. The straight way from..to, sampled every
+-- way_step_yards, stays outside radius (aggro_base+aggro_margin by default)
+-- of every unengaged hostile at its current position, other patrols
+-- included, except those in skip. A body already standing inside a radius
+-- may walk on, but never closer to that creature than where it starts.
+-- Returns true, or false and the blocker.
+local function way_clear(obs,from,to,skip,radius)
+    local T=M.plan_tuning
+    local r=radius or (T.aggro_base or 20)+(T.aggro_margin or 3)
+    local danger={}
+    for g,o in pairs(obs.targets or {}) do
+        local op=not (skip and skip[g]) and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
+        if op then danger[#danger+1]={g=g,p=op,r2=math.min(r*r,(op.x-from.x)^2+(op.y-from.y)^2-1)} end
+    end
+    local d=flat(from,to);local step=T.way_step_yards or 3
+    local n=math.max(1,math.ceil(d/step))
+    for k=0,n do
+        local f=k/n
+        local q={x=from.x+(to.x-from.x)*f,y=from.y+(to.y-from.y)*f,z=from.z+(to.z-from.z)*f}
+        for _,a in ipairs(danger) do
+            if (a.p.x-q.x)^2+(a.p.y-q.y)^2<a.r2 and math.abs(a.p.z-q.z)<=10 then return false,a.g end
+        end
+    end
+    return true
+end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
 local function floor_radius(p,r,z)
@@ -3589,6 +3615,23 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local rel,look=release_due(plan,obs,now)
         if look and can_act and not plan.child then
             state.rezChecked[look.guid]=now
+            -- Grommash, review of 930: the look walks only inside the cleared
+            -- area (near an anchor the party reached) and only on a way clear
+            -- of every unengaged pack; otherwise it counts as checked unwalked.
+            local p=position(self,obs.mapId)
+            local inside=false
+            for _,a in ipairs(plan.anchors or {plan.anchor}) do
+                if flat(a,look)<=(T.rez_check_area_yards or 30) and math.abs(a.z-look.z)<=10 then inside=true;break end
+            end
+            local clear,blocker=false,nil
+            if p and inside then clear,blocker=way_clear(obs,p,look) end
+            if not (p and inside and clear) then
+                plan_note(plan,{event="rezzer_check_skipped",rezzerGuid=look.guid,blockerGuid=blocker,
+                    reason=not p and "own_position_unknown" or not inside and "outside_cleared_area" or "way_blocked"})
+                look=nil
+            end
+        end
+        if look and can_act and not plan.child then
             plan.serial=plan.serial+1;plan.child=plan.id.."-k"..plan.serial;plan.childKind="rez_check"
             M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=look.x,y=look.y,z=look.z,arrivalDistance=2}})
             if state.next and state.next.id==plan.child then
@@ -4050,6 +4093,19 @@ end
 -- plan then fights what came or tries its next firing point.
 local function plan_child_watchdog(plan,frame,obs)
     local now=frame.clock and frame.clock.monotonicMs
+    -- Grommash, review of 930: the look for an unseen resurrector is bounded
+    -- by rez_check_ms. It is cancelled there and counts as checked (the
+    -- resurrector was marked checked when the walk started).
+    if plan and plan.child and plan.childKind=="rez_check" and number(now) then
+        plan.rezSince=plan.rezSince and plan.rezSince.id==plan.child and plan.rezSince or {id=plan.child,at=now}
+        if now-plan.rezSince.at>=(M.plan_tuning.rez_check_ms or 30000) then
+            local child=plan.child
+            plan_note(plan,{event="rezzer_check_timed_out",child=child})
+            plan.child=nil;plan.childKind=nil
+            M.on_event({kind="command",value={task="cancel_task",id=child}})
+            return
+        end
+    end
     -- DMW 16 Dec 03:21-03:32: an ended plan's walk home whose body input was
     -- refused every time never finished, and the plan sat at stage "end" for
     -- 11 minutes (the driver waits for no plan). A walk home is bounded by
@@ -4133,7 +4189,7 @@ end
 -- policy can put the tank on the attackers. DMW run 4, 15 Dec 15:58: Joel
 -- kept walking home to the entrance anchor while a second pack killed the
 -- four others 40 yd behind him.
-local defend_yields={go_to=true,regain_floor=true,script_walk=true}
+local defend_yields={go_to=true,regain_floor=true,script_walk=true,rez_check=true}
 local function plan_child_defend(plan,obs)
     if not plan or not plan.child or plan.childDefended==plan.child then return end
     -- A body pull's walk out ends as soon as the pull is engaged: it returns home with it.
