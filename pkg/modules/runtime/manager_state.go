@@ -71,6 +71,7 @@ type Manager struct {
 	policyObserver                        PolicyObserver
 	policy                                *SessionPolicy
 	policySpells                          policySpellRegistry
+	unsettledSerial                       uint64 // guarded by policySpells.mu
 }
 
 // New constructs a manager. Nil arguments select no modules, the Compose runner, and discarded logs.
