@@ -653,6 +653,14 @@ function M.on_event(event)
         state.observed.frozenAgeMs=mp and tonumber(me.positionAgeMs) or nil
         local face=number(me and me.orientation) and me.orientation or 0
         state.observed.frozenMoving=mp and {x=mp.x+math.cos(face),y=mp.y+math.sin(face),z=mp.z} or nil
+        -- DMW 16 Dec 05:36-05:48: a realm-driven self spline (the Prince's
+        -- effect) settled at its destination as an inferred pose. The realm
+        -- never echoes own movement, so a body standing still stays inferred
+        -- and unwitnessed: ten clear_area orders ended anchor_not_witnessed.
+        -- One yard ahead is its re-witnessing step: the pose written from it
+        -- binds to the current revision. Not in combat.
+        local ip=alive(me) and me.positionInferred==true and me.moving~=true and me.inCombat~=true and position(me,o.mapId)
+        state.observed.inferredStill=ip and {x=ip.x+math.cos(face),y=ip.y+math.sin(face),z=ip.z} or nil
         patrol_observe(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
@@ -782,15 +790,17 @@ function M.on_event(event)
             -- ends with its own reason. Every unstick is counted in
             -- state.frozenUnsticks so the Go fault stays visible.
             if err=="anchor_not_witnessed" and v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick"
-            elseif err=="anchor_not_witnessed" and state.observed and state.observed.frozenMoving and not state.current and not state.next and
-               key_task_id(v.id) and #v.id<=26 then
-                M.on_event({kind="command",value={task="regain_floor",id=v.id..".unstk",unstick=true,toward=state.observed.frozenMoving}})
+            elseif err=="anchor_not_witnessed" and state.observed and (state.observed.frozenMoving or state.observed.inferredStill) and
+               not state.current and not state.next and key_task_id(v.id) and #v.id<=26 then
+                local frozen=state.observed.frozenMoving
+                M.on_event({kind="command",value={task="regain_floor",id=v.id..".unstk",unstick=true,toward=frozen or state.observed.inferredStill}})
                 if state.next and state.next.id==v.id..".unstk" then
                     local again={};for k,x in pairs(v) do again[k]=x end;again.unstuck=true
-                    state.next.after=again;state.inputError="unsticking_frozen_moving"
+                    state.next.after=again;state.inputError=frozen and "unsticking_frozen_moving" or "rewitnessing_inferred_pose"
                     local u=type(state.frozenUnsticks)=="table" and state.frozenUnsticks or {count=0}
                     u.count=(number(u.count) and u.count or 0)+1
-                    u.last={orderId=v.id,sequence=state.observed.sequence,positionAgeMs=state.observed.frozenAgeMs,moving=true}
+                    u.last={orderId=v.id,sequence=state.observed.sequence,positionAgeMs=state.observed.frozenAgeMs,moving=frozen and true or nil,
+                        inferred=not frozen or nil}
                     state.frozenUnsticks=u
                 end
             end
@@ -1406,7 +1416,9 @@ local function floor_step(task,obs,sequence,frame,can_act)
     -- forward+falling (0x1001) after a jump; standing still, nothing ever
     -- clears them, so "moving" with a frozen position is a stale flag, not
     -- motion. A step is the only thing that ends it.
-    if not p or self.positionInferred==true or self.moving==true and not frozen_moving(self) then
+    -- An unstick may step from an inferred pose: that step is what writes a
+    -- witnessed one (DMW 16 Dec 05:36, after the Prince's self spline).
+    if not p or self.positionInferred==true and not task.unstick or self.moving==true and not frozen_moving(self) then
         view.status=status(task,"waiting_for_stopped_body");return view
     end
     if task.floorStage=="observe" then
@@ -1455,7 +1467,7 @@ local function floor_step(task,obs,sequence,frame,can_act)
         -- body's own, nudged toward the point by at most a yard.
         if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
         -- A body stuck "moving" on stale flags may step: that step clears them.
-        a=encounter_movement.anchor_step(obs,sequence,goal,nil,{frozenMovingMs=M.tuning.frozen_moving_ms or 5000})
+        a=encounter_movement.anchor_step(obs,sequence,goal,nil,{frozenMovingMs=M.tuning.frozen_moving_ms or 5000,inferredPose=task.unstick})
         if not a then finish(task,"floor_step_unavailable");return view end
         view.floorOp={capability="move_body",from=p,sequence=sequence,clientRevision=self.writtenPositionRevision,positionRevision=self.positionRevision}
     end

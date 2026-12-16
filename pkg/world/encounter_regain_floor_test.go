@@ -358,3 +358,62 @@ func TestStartOnlyLipLegRegainsFloorLikeAPlannerRefusal(t *testing.T) {
 		t.Fatalf("want the floor survey after the start-only lip leg: %+v", d.Output)
 	}
 }
+
+// DMW 16 Dec 05:36-05:48: after the Prince kill the tank's own pose stayed
+// positionInferred (a realm-driven self spline settled at its destination)
+// while he stood still. The realm never echoes own movement, so nothing
+// re-witnessed it: ten clear_area orders ended anchor_not_witnessed until a
+// restart. One straight step writes a pose bound to the current revision,
+// which witnesses the anchor; the order is then replayed once.
+func TestClearAreaRewitnessesAnInferredStandingPose(t *testing.T) {
+	for _, tc := range []string{"step re-witnesses", "still inferred after the step"} {
+		t.Run(tc, func(t *testing.T) {
+			p, o := regainFloorPolicy(t)
+			self := o.Players["4"]
+			self.PositionInferred, self.MovementKnown, self.Moving = true, true, false
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "prince", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+			var d behavior.Decision
+			var a map[string]any
+			for tick := 0; tick < 6 && (a == nil || a["capability"] != "move_body"); tick++ {
+				d = p.decide(observeSparseEncounter(t, p, o))
+				a, _ = d.Output["action"].(map[string]any)
+				if a != nil && a["capability"] == "movement_owner" {
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				}
+			}
+			if a == nil || a["capability"] != "move_body" {
+				t.Fatalf("want one re-witnessing step: task=%+v action=%+v", d.Output["task"], d.Output["action"])
+			}
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+			self.X += 1
+			if tc == "step re-witnesses" {
+				// Actions now shows the pose it wrote against this revision.
+				self.PositionInferred, self.PositionEstimated = false, true
+			}
+			var task map[string]any
+			for tick := 0; tick < 12; tick++ {
+				d = p.decide(observeSparseEncounter(t, p, o))
+				if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" && tc != "step re-witnesses" {
+					t.Fatalf("a second step for one order: %+v", d.Output)
+				} else if a != nil && a["capability"] == "movement_owner" {
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				}
+				task, _ = d.Output["task"].(map[string]any)
+				if tc == "step re-witnesses" && task["kind"] == "clear_area" {
+					break
+				}
+			}
+			switch tc {
+			case "step re-witnesses":
+				if task["kind"] != "clear_area" || task["id"] != "prince" {
+					t.Fatalf("want the replayed clear_area running from the written pose: %+v", task)
+				}
+			default:
+				if task["phase"] != "anchor_not_witnessed_after_unstick" || task["frozenUnsticks"] != float64(1) {
+					t.Fatalf("want the replayed order ended and the step counted: %+v", task)
+				}
+			}
+		})
+	}
+}
