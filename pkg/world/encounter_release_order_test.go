@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
@@ -16,72 +17,146 @@ import (
 // release; nobody did, and every plan waited in gather for 44 minutes. The
 // leader now orders the release after release_order_ms (60 s), once per death,
 // and only while no living member can resurrect.
-func TestLeaderOrdersTheReleaseOfAMemberNobodyCanRaise(t *testing.T) {
-	run := func(t *testing.T, orderMs string, mutate ...func(o *actionsv1.EncounterObservationResponse)) (map[string]any, []string) {
-		t.Helper()
-		src := rangedRouteSource(t, "")
-		if orderMs != "" {
-			src = strings.Replace(src, "release_order_ms=60000", "release_order_ms="+orderMs, 1)
-		}
-		host, err := behavior.NewSession(context.Background(), fallbackSession, src)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(host.Close)
-		p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
-		o.Players["3"].X = 12
-		dead := o.Players["3"]
-		dead.AliveKnown, dead.Alive = true, proto.Bool(false)
-		dead.ClassKnown, dead.ClassId = true, 5 // the priest
-		for _, f := range mutate {
-			f(o)
-		}
+// releaseRun runs a clear_area whose leader sees member 3 (a priest) dead.
+// setup edits the observation and the source before the start; then for each
+// decision, between(i, o) may edit the observation. Signals settle as sent.
+func releaseRun(t *testing.T, orderMs string, decisions int, restore *behavior.SessionRestore,
+	setup func(o *actionsv1.EncounterObservationResponse), between func(i int, o *actionsv1.EncounterObservationResponse)) (*fallbackPolicyTest, map[string]any, []string) {
+	t.Helper()
+	src := rangedRouteSource(t, "")
+	if orderMs != "" {
+		src = strings.Replace(src, "release_order_ms=60000", "release_order_ms="+orderMs, 1)
+	}
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, src, behavior.SessionOptions{Restore: restore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Players["3"].X = 12
+	dead := o.Players["3"]
+	dead.AliveKnown, dead.Alive = true, proto.Bool(false)
+	dead.ClassKnown, dead.ClassId = true, 5 // the priest
+	if setup != nil {
+		setup(o)
+	}
+	if restore == nil {
 		p.decide(observeSparseEncounter(t, p, o))
 		waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "rel", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
-		var plan map[string]any
-		var bodies []string
-		for i := 0; i < 6; i++ {
-			d := p.decide(observeSparseEncounter(t, p, o))
-			if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" {
-				plan, _ = task["plan"].(map[string]any)
-			}
-			if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
-				b, _ := a["body"].(string)
+	}
+	var plan map[string]any
+	var bodies []string
+	for i := 0; i < decisions; i++ {
+		if between != nil {
+			between(i, o)
+		}
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" {
+			plan, _ = task["plan"].(map[string]any)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			if b, _ := a["body"].(string); b != "" {
 				bodies = append(bodies, b)
 			}
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
 		}
-		return plan, bodies
 	}
-	ordered := func(bodies []string) int {
-		n := 0
-		for _, b := range bodies {
-			if strings.HasPrefix(b, "release|") && strings.HasSuffix(b, "|3") {
-				n++
-			}
+	return p, plan, bodies
+}
+
+func releaseOrders(bodies []string, member string) int {
+	n := 0
+	for _, b := range bodies {
+		if strings.HasPrefix(b, "release|") && strings.HasSuffix(b, "|"+member) {
+			n++
 		}
-		return n
 	}
-	t.Run("past the wait the leader orders the release once", func(t *testing.T) {
-		plan, bodies := run(t, "0")
-		if !planHistoryHas(plan, "release_ordered", "") || ordered(bodies) == 0 {
+	return n
+}
+
+// DMW 16 Dec 06:11-06:55: the healer died with nobody alive able to
+// resurrect. By the party-healer rule she waits until the leader instructs a
+// release; nobody did, and every plan waited in gather for 44 minutes. The
+// leader now orders the release after release_order_ms (60 s), only while no
+// online member who can resurrect is known to be alive.
+func TestLeaderOrdersTheReleaseOfAMemberNobodyCanRaise(t *testing.T) {
+	t.Run("past the wait the leader orders the release", func(t *testing.T) {
+		_, plan, bodies := releaseRun(t, "0", 6, nil, nil, nil)
+		if !planHistoryHas(plan, "release_ordered", "") || releaseOrders(bodies, "3") == 0 {
 			t.Fatalf("want a release order for the dead priest: %v %+v", bodies, plan)
 		}
 	})
 	t.Run("within the wait no order", func(t *testing.T) {
-		plan, bodies := run(t, "")
-		if planHistoryHas(plan, "release_ordered", "") || ordered(bodies) != 0 {
+		_, plan, bodies := releaseRun(t, "", 6, nil, nil, nil)
+		if planHistoryHas(plan, "release_ordered", "") || releaseOrders(bodies, "3") != 0 {
 			t.Fatalf("want no release order within release_order_ms: %v", bodies)
 		}
 	})
 	t.Run("a living resurrector means no order", func(t *testing.T) {
-		plan, bodies := run(t, "0", func(o *actionsv1.EncounterObservationResponse) {
+		_, plan, bodies := releaseRun(t, "0", 6, nil, func(o *actionsv1.EncounterObservationResponse) {
 			self := o.Players["4"]
 			self.ClassKnown, self.ClassId = true, 2 // the leader is a paladin
-		})
-		if planHistoryHas(plan, "release_ordered", "") || ordered(bodies) != 0 {
+		}, nil)
+		if planHistoryHas(plan, "release_ordered", "") || releaseOrders(bodies, "3") != 0 {
 			t.Fatalf("want no release order while a living member can resurrect: %v", bodies)
 		}
 	})
+	// Grommash, review of 924: unobserved is not dead. A second priest seen
+	// alive, still online in the group but out of the leader's sight, blocks
+	// the order.
+	t.Run("an online resurrector out of sight means no order", func(t *testing.T) {
+		_, plan, bodies := releaseRun(t, "0", 6, nil, func(o *actionsv1.EncounterObservationResponse) {
+			o.Party.Group.Members = append(o.Party.Group.Members, &partyv1.Member{Guid: 5, Online: true})
+			q := proto.Clone(o.Players["4"]).(*actionsv1.EncounterPlayer)
+			q.Guid, q.X = 5, 14
+			q.AliveKnown, q.Alive = true, proto.Bool(true)
+			q.ClassKnown, q.ClassId = true, 5
+			o.Players["5"] = q
+		}, func(i int, o *actionsv1.EncounterObservationResponse) {
+			if i == 0 {
+				o.Players["5"].Present = false
+			}
+		})
+		if planHistoryHas(plan, "release_ordered", "") || releaseOrders(bodies, "3") != 0 {
+			t.Fatalf("want no release order while an online priest is out of sight: %v", bodies)
+		}
+	})
+	// Grommash, review of 924: one order that never arrives must not stall
+	// the party. While the member stays dead and unrescued the order is sent
+	// again, at most once per release_order_ms.
+	t.Run("the order is sent again while the member stays dead", func(t *testing.T) {
+		_, _, bodies := releaseRun(t, "0", 14, nil, nil, nil)
+		if releaseOrders(bodies, "3") < 2 {
+			t.Fatalf("want the release order re-sent: %v", bodies)
+		}
+		_, _, bodies = releaseRun(t, "", 14, nil, nil, nil)
+		if releaseOrders(bodies, "3") != 0 {
+			t.Fatalf("want no order within release_order_ms: %v", bodies)
+		}
+	})
+}
+
+// Grommash, review of 924: the policy clock is the client process's. After a
+// leader relog with restored state the new clock starts below the stored
+// death time; the elapsed time is kept, so the order still comes.
+func TestReleaseOrderSurvivesALeaderRelog(t *testing.T) {
+	p, _, _ := releaseRun(t, "", 2, nil, nil, nil)
+	st, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := st.Checkpoint
+	tasks := cp["data"].(map[string]any)["tasks"].(map[string]any)["data"].(map[string]any)
+	if _, ok := tasks["deadSince"].(map[string]any)["3"]; !ok {
+		t.Fatalf("fixture: no death recorded: %v", tasks["deadSince"])
+	}
+	// The earlier process ran for an hour; the member died 30 s before the relog.
+	tasks["releaseClock"] = float64(3600000)
+	tasks["deadSince"] = map[string]any{"3": float64(3570000)}
+	_, plan, bodies := releaseRun(t, "20000", 6, &behavior.SessionRestore{Checkpoint: cp, FromSessionID: "earlier"}, nil, nil)
+	if releaseOrders(bodies, "3") != 1 {
+		t.Fatalf("want the order once the restored 30 s pass the 20 s wait: %v %+v", bodies, plan)
+	}
 }
 
 // The dead body hears its own release order from the leader and hands it to

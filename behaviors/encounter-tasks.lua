@@ -2973,7 +2973,7 @@ end
 -- died with nobody alive able to resurrect; by the party-healer rule she waits
 -- for recovery until the leader instructs a release, nobody did, and every
 -- plan waited in gather for 44 min. The leader orders the release of a member
--- dead release_order_ms with no living resurrector observed, once per death.
+-- dead release_order_ms while no online resurrector is known to be alive.
 local function release_due(plan,obs,now)
     local T=M.plan_tuning
     if not number(now) or not number(T.release_order_ms) then return end
@@ -2981,24 +2981,44 @@ local function release_due(plan,obs,now)
     if group.known~=true or group.inGroup~=true or group.leaderGuid~=obs.selfGuid then return end
     local ds=type(state.deadSince)=="table" and state.deadSince or {};state.deadSince=ds
     local ro=type(state.releaseOrdered)=="table" and state.releaseOrdered or {};state.releaseOrdered=ro
+    local rz=type(state.rezzers)=="table" and state.rezzers or {};state.rezzers=rz
+    -- Grommash, review of 924: the clock is the client process's. After a
+    -- relog with restored state it starts again below the stored times; keep
+    -- the elapsed time, as death-recovery does.
+    if number(state.releaseClock) and now<state.releaseClock then
+        for g,t in pairs(ds) do if number(t) then ds[g]=now-math.max(0,state.releaseClock-t) end end
+        for g,t in pairs(ro) do if number(t) then ro[g]=now-math.max(0,state.releaseClock-t) end end
+    end
+    state.releaseClock=now
+    local online={[obs.selfGuid]=true}
+    for _,m in ipairs(group.members or {}) do if guid(m.guid) and m.guid~=obs.selfGuid then online[m.guid]=m.online==true end end
     local rescuer=false;local candidates={}
-    local guids={obs.selfGuid}
-    for _,m in ipairs(group.members or {}) do if m.guid~=obs.selfGuid then guids[#guids+1]=m.guid end end
-    for _,g in ipairs(guids) do
+    for g,on in pairs(online) do
         local q=players[g]
-        if q and q.present==true and q.aliveKnown==true then
-            if q.alive==true then
-                ds[g]=nil;ro[g]=nil
-                local c=encounter_classes and encounter_classes.for_player(q)
-                if c and c.can_resurrect==true then rescuer=true end
-            else
-                ds[g]=ds[g] or now
-                if g~=obs.selfGuid and not ro[g] and now-ds[g]>=T.release_order_ms then candidates[#candidates+1]=g end
+        -- A resurrector is remembered once its class is observed. A druid's
+        -- only resurrection is Rebirth (20 min cooldown), so it counts only
+        -- with release_druid_rescues.
+        local c=encounter_classes and encounter_classes.for_player(q)
+        if c then rz[g]=c.can_resurrect==true and (q.classId~=11 or T.release_druid_rescues==true) or nil end
+        local seen=type(q)=="table" and q.present==true and q.aliveKnown==true
+        local dead=seen and q.alive~=true
+        if seen and q.alive==true then ds[g]=nil;ro[g]=nil end
+        -- Grommash, review of 924: an online resurrector the leader does not
+        -- observe dead blocks the order; unobserved is not dead.
+        if rz[g] and on and not dead then rescuer=true end
+        if dead then
+            ds[g]=ds[g] or now
+            -- Re-sent while still dead and unrescued, at most once per
+            -- release_order_ms: a message that never arrived is not a stall.
+            if g~=obs.selfGuid and now-ds[g]>=T.release_order_ms and (not number(ro[g]) or now-ro[g]>=T.release_order_ms) then
+                candidates[#candidates+1]=g
             end
         end
     end
     if rescuer then return end
-    return candidates[1]
+    local best
+    for _,g in ipairs(candidates) do if not best or g<best then best=g end end
+    return best
 end
 local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
