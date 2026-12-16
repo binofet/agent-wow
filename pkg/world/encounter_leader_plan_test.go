@@ -407,7 +407,9 @@ return {on_event=function(e)if e.kind=='encounter_observation' then current=e.va
 decide=function(f)local v=tasks.step(current,f,'99',{},false,true);return {task=v.status}end,
 export_state=tasks.export_state,import_state=tasks.import_state}`
 	// The limit is named so a CI-widened default cannot loosen this test: its subject is the 50 ms budget.
-	h, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
+	// Under -race only, it scales with the detector's slowdown (race_on_test.go): 50 ms of wall clock
+	// under the detector on a shared runner failed at random on 16 Dec, with or without the change under test.
+	h, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: raceBudgetFactor * behavior.DefaultSessionExecutionLimit})
 	if err != nil {
 		t.Fatal(err)
 	}

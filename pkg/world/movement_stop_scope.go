@@ -21,6 +21,12 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 	if k, ok := ctx.Value(knockbackRecoveryKey{}).(*knockbackMotion); ok {
 		return e.reserveKnockbackRecovery(k, requested)
 	}
+	if r, ok := ctx.Value(selfSplineKey{}).(*selfSplineRecovery); ok {
+		if op != opcode.MSGMoveStop {
+			return modcb.PacketNotDispatchedError("stalled self spline recovery writes only its terminal STOP")
+		}
+		return e.reserveSelfSplineRecovery(r, requested)
+	}
 	if r, ok := ctx.Value(knockbackRootKey{}).(*knockbackRootControl); ok {
 		k := e.impulse
 		if k == nil || !e.knockbackRootCurrent(k, r, requested) ||
@@ -160,6 +166,11 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		}
 		return nil
 	}
+	jumpTail := voluntaryTaxiBodyFrame(op) || op == opcode.MSGMoveStop
+	jumpTail = jumpTail && e.ownJumpTail(op, body)
+	if jumpTail {
+		ctx = withOwnJumpTail(ctx)
+	}
 	if voluntaryTaxiBodyFrame(op) {
 		// A latch released by ack_latch.go no longer refuses the body's own
 		// frames: one of them is what finally answers the queued order.
@@ -169,6 +180,11 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		if len(e.canFly.pending) != 0 && !e.latches.canFly.released {
 			return modcb.PacketNotDispatchedError("realm can-fly clear requires its current body acknowledgement")
 		}
+	}
+	// A launched jump's own tail is exempt only from the rate latch and the
+	// rate input check: the rate order is answered from the landed frame.
+	// Water-walk and can-fly orders still hold it (Grommash, 860 review).
+	if voluntaryTaxiBodyFrame(op) && !jumpTail {
 		if len(e.rates.pending) != 0 && !e.latches.rate.released {
 			return modcb.PacketNotDispatchedError("realm movement rate requires its current body acknowledgement; " + e.rateAckDiagnostic())
 		}

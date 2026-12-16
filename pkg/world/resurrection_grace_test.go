@@ -89,7 +89,11 @@ end}`
 	obs["party"] = map[string]any{"group": map[string]any{"known": true, "inGroup": true, "members": []any{member}}}
 	step(30400, wait, "") // a living priest can finish combat before casting
 	member["online"] = false
-	step(30500, "release_spirit", "release_spirit")
+	step(30500, wait, "") // Joel's rule: a seen rescuer stays through going offline
+	priest := players["9"].(map[string]any)
+	priest["alive"] = false
+	step(30550, "release_spirit", "release_spirit") // observed dead ends it
+	priest["alive"] = true
 	member["online"] = true
 	recovery["releaseAttempted"] = true
 	step(30600, "waiting_for_actual_ghost", "")
