@@ -159,3 +159,27 @@ func TestSpellBookKeepsRecipesAcrossTheWotfCooldownNotice(t *testing.T) {
 		t.Fatal("cooldown notice dropped recipes", b, err)
 	}
 }
+
+// Any complete zero-spell packet keeps recipes (no cooldowns, or several);
+// an incomplete one still invalidates the baseline.
+func TestSpellBookKeepsRecipesAcrossAnyCompleteZeroSpellPacket(t *testing.T) {
+	record := append(binary.LittleEndian.AppendUint32(nil, 42292), make([]byte, 12)...)
+	for cooldowns := 0; cooldowns <= 3; cooldowns++ {
+		b := spellBook{}
+		if err := b.onPacket(opcode.SMSGInitialSpells, initialBookFixture(3275, 2538)); err != nil {
+			t.Fatal(err)
+		}
+		notice := []byte{0, 0, 0, byte(cooldowns), 0}
+		for i := 0; i < cooldowns; i++ {
+			notice = append(notice, record...)
+		}
+		if err := b.onPacket(opcode.SMSGInitialSpells, notice); err != nil || !b.known || !b.has(3275) || !b.has(2538) {
+			t.Fatal("zero-spell packet dropped recipes", cooldowns, b, err)
+		}
+		if cooldowns > 0 {
+			if err := b.onPacket(opcode.SMSGInitialSpells, notice[:len(notice)-1]); err == nil || b.known {
+				t.Fatal("incomplete zero-spell packet kept the baseline", cooldowns, b)
+			}
+		}
+	}
+}
