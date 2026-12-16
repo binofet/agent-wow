@@ -114,7 +114,7 @@ func TestWaitingBossStepEndsAtTheIdleBound(t *testing.T) {
 // tank hurt, so the party is not ready), then calls move before each
 // decision; it returns the plan text once boss_wait_cut appears or after
 // the given decisions.
-func bossWaitRun(t *testing.T, edit func(string) string, decisions int, move func(boss *actionsv1.EncounterCreature)) string {
+func bossWaitRun(t *testing.T, edit func(string) string, decisions int, move func(boss *actionsv1.EncounterCreature), idleFirst time.Duration) string {
 	t.Helper()
 	p, o := unsafeActsPolicy(t, edit), leaderPlanObservation()
 	p.decide(observeSparseEncounter(t, p, o))
@@ -130,6 +130,7 @@ func bossWaitRun(t *testing.T, edit func(string) string, decisions int, move fun
 	// The party is not ready (the tank hurt): the step waits in boss_wait.
 	self := o.Players[fallbackGUID(fallbackSelf)]
 	self.HealthKnown, self.Health, self.MaxHealth = true, 50, 100
+	time.Sleep(idleFirst)
 	var last string
 	started := false
 	for i := 0; i < decisions; i++ {
@@ -145,6 +146,9 @@ func bossWaitRun(t *testing.T, edit func(string) string, decisions int, move fun
 		last = fmt.Sprint(planOf(t, d.Output))
 		if !started && strings.Contains(last, "event:boss_step_started") {
 			started = true
+			if idleFirst > 0 && strings.Contains(last, "event:boss_wait_cut") {
+				t.Fatalf("want the step's own wait before any cut, not a cut on its first tick: %s", last[max(0, len(last)-1500):])
+			}
 		}
 		if strings.Contains(last, "event:boss_wait_cut") {
 			break
@@ -164,11 +168,11 @@ func TestBossWaitCutSparesAClosingPatrol(t *testing.T) {
 		s = strings.Replace(s, "boss_wait_idle_ms=45000,boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,boss_wait_min_ms=40,", 1)
 		return strings.Replace(s, "boss_wait_cap_ms=30000,", "boss_wait_cap_ms=600000,", 1)
 	}
-	closing := bossWaitRun(t, edit, 14, func(b *actionsv1.EncounterCreature) { b.X -= 2.5 })
+	closing := bossWaitRun(t, edit, 14, func(b *actionsv1.EncounterCreature) { b.X -= 2.5 }, 0)
 	if strings.Contains(closing, "event:boss_wait_cut") || !strings.Contains(closing, "stage:boss_wait") {
 		t.Fatalf("want the step still waiting, no cut, while the target closes on the anchor: %s", closing[max(0, len(closing)-1500):])
 	}
-	stalled := bossWaitRun(t, edit, 14, func(*actionsv1.EncounterCreature) {})
+	stalled := bossWaitRun(t, edit, 14, func(*actionsv1.EncounterCreature) {}, 0)
 	if !strings.Contains(stalled, "event:boss_wait_cut") {
 		t.Fatalf("want the cut for a target that stands still: %s", stalled[max(0, len(stalled)-1500):])
 	}
@@ -180,7 +184,7 @@ func TestBossWaitCutHasAnAbsoluteCap(t *testing.T) {
 		s = strings.Replace(s, "boss_wait_idle_ms=45000,boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,boss_wait_min_ms=40,", 1)
 		return strings.Replace(s, "boss_wait_cap_ms=30000,", "boss_wait_cap_ms=60,", 1)
 	}
-	last := bossWaitRun(t, edit, 14, func(b *actionsv1.EncounterCreature) { b.X -= 2.5 })
+	last := bossWaitRun(t, edit, 14, func(b *actionsv1.EncounterCreature) { b.X -= 2.5 }, 0)
 	if !strings.Contains(last, "event:boss_wait_cut") || !strings.Contains(last, "capped:true") {
 		t.Fatalf("want the capped cut: %s", last[max(0, len(last)-1500):])
 	}
@@ -247,5 +251,19 @@ func TestWayBlockerChainIsBounded(t *testing.T) {
 	}
 	if !strings.Contains(last, "event:way_blocker_chain_ended") || !strings.Contains(last, "way_blocker_chain") {
 		t.Fatalf("want the chain ended past its depth and the original skipped: %s", last[max(0, len(last)-2500):])
+	}
+}
+
+// DMW 16 Dec 13:09-13:12: a step started after the plan had long been idle
+// was cut on its first tick (the cap ran from the plan's idle time). The cap
+// runs from the step's own wait.
+func TestBossWaitCapRunsFromTheStepsOwnWait(t *testing.T) {
+	edit := func(s string) string {
+		s = strings.Replace(s, "boss_wait_idle_ms=45000,boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,boss_wait_min_ms=60000,", 1)
+		return strings.Replace(s, "boss_wait_cap_ms=30000,", "boss_wait_cap_ms=150,", 1)
+	}
+	last := bossWaitRun(t, edit, 30, func(*actionsv1.EncounterCreature) { time.Sleep(10 * time.Millisecond) }, 300*time.Millisecond)
+	if !strings.Contains(last, "capped:true") {
+		t.Fatalf("want the capped cut once the step itself has waited the cap: %s", last[max(0, len(last)-1500):])
 	}
 }

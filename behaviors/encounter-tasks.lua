@@ -3319,15 +3319,18 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     -- cut. Every boss_wait_progress_yards the creature it waits on (the
     -- passing patrol, else its own target) closes on the pull point
     -- (plan.near, else the anchor) restarts
-    -- the step's clock (931's progress rule); boss_wait_cap_ms past the
-    -- idle bound ends it anyway, so a looping patrol cannot hold it. The
-    -- clock restarts whenever the plan is not idle.
+    -- the step's clock (931's progress rule); boss_wait_cap_ms after the
+    -- step's own idle wait began ends it anyway, so a looping patrol cannot
+    -- hold it. DMW 16 Dec 13:09-13:12: measured from the plan's idle time,
+    -- the cap cut every step on its first tick once the plan had been idle
+    -- for minutes. The clocks restart whenever the plan is not idle.
     local sb=plan.sub
     local idleNow=sb and sb.stage=="boss_wait" and not sb.meet and not in_combat and not party_down_or_fighting(obs) and
         number(now) and number(plan.idleSince)
-    if sb and not idleNow then sb.waitSince=nil;sb.waitBest=nil end
+    if sb and not idleNow then sb.waitSince=nil;sb.waitBest=nil;sb.waitFirst=nil end
     if idleNow and now-plan.idleSince>=(T.boss_wait_idle_ms or 45000) then
         sb.waitSince=sb.waitSince or now
+        sb.waitFirst=sb.waitFirst or now
         -- The creature it waits on: the passing patrol, else its own target
         -- (a patrol target walking in toward the anchor).
         local pg=sb.phase=="waiting_for_patrol_to_pass" and sb.patrolDue or sb.bossGuid
@@ -3340,7 +3343,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 sb.waitBest=dd
             end
         end
-        local capped=now-plan.idleSince>=(T.boss_wait_idle_ms or 45000)+(T.boss_wait_cap_ms or 30000)
+        local capped=now-sb.waitFirst>=(T.boss_wait_cap_ms or 30000)
         if capped or now-sb.waitSince>=(T.boss_wait_min_ms or 10000) then
             state.bossIdleCut=type(state.bossIdleCut)=="table" and state.bossIdleCut or {}
             if sb.bossGuid then state.bossIdleCut[sb.bossGuid]=now end
