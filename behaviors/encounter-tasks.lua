@@ -533,6 +533,23 @@ local function patrol_observe(o)
                     row.entry=uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or row.entry
                     if npc.levelKnown==true and number(npc.level) then row.level=npc.level end
                     patrol_sample(row,p,T)
+                    -- DMW 15 Dec 20:55: the server's own move packet names the
+                    -- waypoints the patroller is walking: its route ahead. A patrol seen
+                    -- only on the far side of its loop otherwise looks like
+                    -- it never comes near (Ironbark 2408: 1 of 14 samples
+                    -- within 40 yd, so no ambush and a failed standing pull).
+                    if type(t)=="table" and t.known==true and t.cyclic~=true and t.linearPathKnown==true and type(t.linearPath)=="table" then
+                        for _,q in ipairs(t.linearPath) do
+                            -- On the creature's own floor only.
+                            -- Kept apart from its walked samples: they plan
+                            -- its ambush, not its danger zone.
+                            if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and
+                               math.abs(q.z-p.z)<=(T.advance_floor_yards or 6) then
+                                if type(row.route)~="table" then row.route={samples={}} end
+                                patrol_sample(row.route,{x=q.x,y=q.y,z=q.z},{patrol_sample_yards=T.patrol_sample_yards,patrol_samples=T.patrol_route_samples or 160})
+                            end
+                        end
+                    end
                 end
                 seen[g]={x=ref.x,y=ref.y,z=ref.z}
             end
@@ -1869,7 +1886,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_creatures=16,patrol_margin_yards=10,
+    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -2171,9 +2188,12 @@ function patrol_ambush(plan,obs,target)
     -- can be the creature chasing someone, not its route. DMW 15 Dec 07:14:
     -- a wanderer 60-71 yd out with one 35 yd sample held four plans in an
     -- ambush that never triggered.
+    -- Walked samples and the server's route ahead (patrol_observe) both count.
     local passes=0
-    for _,s in ipairs(row.samples) do
-        if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then passes=passes+1 end
+    for _,list in ipairs({row.samples,type(row.route)=="table" and type(row.route.samples)=="table" and row.route.samples or {}}) do
+        for _,s in ipairs(list) do
+            if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then passes=passes+1 end
+        end
     end
     if passes<(T.patrol_ambush_min_passes or 1) then return end
     local avoid={}
@@ -2202,10 +2222,13 @@ local function ambush_points(plan,obs,target,ambush)
     local row=type(b)=="table" and type(b.creatures)=="table" and b.creatures[target]
     local stand=math.max(5,(ambush and ambush.triggerYards or 27)-(T.ambush_stand_margin or 5))
     local best,bestd
-    for _,q in ipairs(type(row)=="table" and type(row.samples)=="table" and row.samples or {}) do
-        if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
-            local d=flat(q,plan.anchor)
-            if not bestd or d<bestd then best,bestd=q,d end
+    local route=type(row)=="table" and type(row.route)=="table" and type(row.route.samples)=="table" and row.route.samples or {}
+    for _,list in ipairs({type(row)=="table" and type(row.samples)=="table" and row.samples or {},route}) do
+        for _,q in ipairs(list) do
+            if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
+                local d=flat(q,plan.anchor)
+                if not bestd or d<bestd then best,bestd=q,d end
+            end
         end
     end
     if not best or bestd<=stand+1 then return {{anchor=true}} end

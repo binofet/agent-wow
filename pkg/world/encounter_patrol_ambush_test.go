@@ -232,3 +232,32 @@ func TestRangedPullAmbushTimesTheShotFromThePatrolsPath(t *testing.T) {
 		t.Fatalf("shot a patroller walking away: task=%+v action=%+v", out["task"], out["action"])
 	}
 }
+
+// DMW 15 Dec 20:55: Ironbark 2408 was seen only on the far side of its loop
+// (1 of 14 samples within 40 yd), so it was never ambushed and its standing
+// pull failed. The server's move packet names the waypoints it is walking:
+// they join its observed path, and its approach is ambushed.
+func TestLeaderPlanAmbushesAPatrolWhoseServerPathComesNear(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	// Seen only 58-70 yd out, walking south toward the anchor at (10,10).
+	path := []*worldv1.CreatureTrajectoryPoint{}
+	for y := float32(68); y >= 28; y -= 4 {
+		path = append(path, &worldv1.CreatureTrajectoryPoint{X: 10, Y: y, Z: 10})
+	}
+	for _, y := range []float32{80, 74, 68} {
+		walker.X, walker.Y, walker.Z = 10, y, 10
+		walker.PositionRevision++
+		walker.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 14000, DestinationKnown: true,
+			DestinationX: 10, DestinationY: 28, DestinationZ: 10, LinearPathKnown: true, LinearPath: path}
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
+}
