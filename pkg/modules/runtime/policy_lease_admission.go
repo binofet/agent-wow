@@ -23,9 +23,15 @@ func policyActionRequestID(decision behavior.Decision) string {
 // may have an unknown result; this is not a claim that it had no side effects.
 // Caller holds advance; no rejected ID is exposed as native write permission.
 func (p *SessionPolicy) rejectUnenteredAction(ctx context.Context, decision behavior.Decision, action map[string]any, phase string, cause error) (map[string]any, *behavior.ActionReceipt, error) {
+	// A reservation fence is a scheduling race (new ingress after the
+	// decision), not a defect in the proposal: Lua committed to it when it
+	// decided, so it always gets its factual not_dispatched receipt. Live DMW
+	// 2026-12-16 03:23:15, the fence hit go_to's travel_to, which carries no
+	// request ID; with no receipt, go_to waited for it until a restart at 03:32.
+	// Malformed or uncontracted proposals still fail closed without one.
 	requestID := policyActionRequestID(decision)
 	capability, _ := action["capability"].(string)
-	if capability != "movement_owner" && requestID == "" {
+	if capability != "movement_owner" && requestID == "" && phase != "reservation" {
 		return decision.Output, nil, cause
 	}
 	// Preserve the original typed error while naming the exact no-Send gate.
