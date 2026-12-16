@@ -165,7 +165,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 	if jumpTail {
 		ctx = withOwnJumpTail(ctx)
 	}
-	if voluntaryTaxiBodyFrame(op) && !jumpTail {
+	if voluntaryTaxiBodyFrame(op) {
 		// A latch released by ack_latch.go no longer refuses the body's own
 		// frames: one of them is what finally answers the queued order.
 		if len(e.waterWalk.pending) != 0 && !e.latches.waterWalk.released {
@@ -174,6 +174,11 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		if len(e.canFly.pending) != 0 && !e.latches.canFly.released {
 			return modcb.PacketNotDispatchedError("realm can-fly clear requires its current body acknowledgement")
 		}
+	}
+	// A launched jump's own tail is exempt only from the rate latch and the
+	// rate input check: the rate order is answered from the landed frame.
+	// Water-walk and can-fly orders still hold it (Grommash, 860 review).
+	if voluntaryTaxiBodyFrame(op) && !jumpTail {
 		if len(e.rates.pending) != 0 && !e.latches.rate.released {
 			return modcb.PacketNotDispatchedError("realm movement rate requires its current body acknowledgement; " + e.rateAckDiagnostic())
 		}

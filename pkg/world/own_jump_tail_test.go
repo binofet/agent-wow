@@ -16,7 +16,7 @@ import (
 // landed and every later order and knockback was withheld. A launched jump
 // completes; the order is then answered from the landed frame.
 func TestRealmRateOrderDoesNotHoldTheLaunchedJumpsLanding(t *testing.T) {
-	for _, tc := range []string{"lands then answers", "new input still held", "different launch still held"} {
+	for _, tc := range []string{"lands then answers", "new input still held", "different launch still held", "water-walk order still holds"} {
 		t.Run(tc, func(t *testing.T) {
 			c, conn, pos := rateTestSession(t, false)
 			ctx := modsession.WithBodyInput(modsession.WithWriteOrigin(context.Background(), modsession.WriteOrigin{MovementAttempt: strings.Repeat("b", 64)}))
@@ -40,6 +40,15 @@ func TestRealmRateOrderDoesNotHoldTheLaunchedJumpsLanding(t *testing.T) {
 				t.Fatal("airborne frame answered the order", err, conn.opcodes)
 			}
 			switch tc {
+			case "water-walk order still holds":
+				// The jump-tail exemption covers only the rate order.
+				c.e.waterWalk.pending = append(c.e.waterWalk.pending, waterWalkPending{})
+				mid := air
+				mid.Time, mid.FallTime, mid.X, mid.Z = pos.Time+260, 250, pos.X+1.75, pos.Z+1.5
+				if err := write(opcode.MSGMoveHeartbeat, mid); err == nil || !strings.Contains(err.Error(), "water-walking") {
+					t.Fatal("jump tail written past an unanswered water-walk order", err, conn.opcodes)
+				}
+				return
 			case "new input still held":
 				ground := pos
 				ground.Time, ground.Flags = pos.Time+20, 1
