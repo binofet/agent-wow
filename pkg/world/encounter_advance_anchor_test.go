@@ -94,8 +94,12 @@ func TestLeaderPlanAdvancesTheAnchorAlongTheWalkedRoute(t *testing.T) {
 	p, o, d := advancePlan(t, 110, nil)
 	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
 	to, _ := plan["advanceTo"].(map[string]any)
-	if plan["phase"] != "advancing_anchor" || to == nil || to["x"].(float64) < 48 || to["x"].(float64) > 50.01 || to["z"].(float64) != 10 {
-		t.Fatalf("want a walk 40 yd along the route: %+v", plan)
+	// DMW 15 Dec 21:38: 40 yd hops, each with a regroup, kept the party 2 min
+	// from one pull to the next through cleared ground. The walk now goes up
+	// to advance_yards (100) of route and stops only outside the nearest
+	// hostile's aggro plus clearance (x 110 - ~31.3).
+	if plan["phase"] != "advancing_anchor" || to == nil || to["x"].(float64) < 77 || to["x"].(float64) > 80 || to["z"].(float64) != 10 {
+		t.Fatalf("want a walk to just outside the target's aggro range: %+v", plan)
 	}
 }
 
