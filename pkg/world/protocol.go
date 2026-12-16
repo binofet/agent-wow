@@ -1,12 +1,10 @@
 package world
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"time"
 
-	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
@@ -28,6 +26,7 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 		return false, e.knockbackOrder(body, p.receivedAt)
 	}
 	e.observeTransportScope(op, body)
+	e.observeSelfSpline(op, body, p.receivedAt)
 	if e.s != nil {
 		var clock uint32
 		if op == opcode.SMSGLoginVerifyWorld || op == opcode.SMSGNewWorld || op == opcode.MSGMoveTeleportAck {
@@ -90,22 +89,12 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 			}
 			return false, e.writeKnockbackRoot(rootImpulse)
 		}
-		if replyOp, reply, info, valid := e.movement.acknowledgement(op, body, e.s.state.Character.GUID, e.timestamp()); valid {
-			if err := e.write(replyOp, reply); err != nil {
-				return false, err
-			}
-			e.movement.info = info
-			if op == opcode.SMSGForceMoveUnroot && incomingControl != nil {
-				// The realm applies this ACK's frame as the current body
-				// (HandleMoveRootAck -> ProcessMovementInfo). Retain the exact
-				// written UNROOT ACK as the source for speed orders held while
-				// rooted; otherwise they wait for a fresh pose that no movement
-				// write can produce until they are acknowledged.
-				e.rates.modePose = &modv1.WorldPacket{Opcode: replyOp, Payload: bytes.Clone(reply), TransportScope: e.transport.snapshot()}
-			}
-			e.rootControlWritten(op, incomingControl, info)
-			e.canFlyRootWritten(incomingControl, info)
+		if _, _, _, valid := e.movement.acknowledgement(op, body, e.s.state.Character.GUID, e.timestamp()); valid {
+			return false, e.answerRootOrder(op, body, incomingControl)
 		}
+		// No plain MovementInfo exists while a realm spline owns the body.
+		// Keep the exact order for the stalled-spline recovery to answer.
+		e.holdSelfSplineRoot(op, body, incomingControl)
 
 	case opcode.SMSGPong:
 		if len(body) != 4 {

@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 
@@ -94,8 +95,12 @@ func TestLeaderPlanAdvancesTheAnchorAlongTheWalkedRoute(t *testing.T) {
 	p, o, d := advancePlan(t, 110, nil)
 	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
 	to, _ := plan["advanceTo"].(map[string]any)
-	if plan["phase"] != "advancing_anchor" || to == nil || to["x"].(float64) < 48 || to["x"].(float64) > 50.01 || to["z"].(float64) != 10 {
-		t.Fatalf("want a walk 40 yd along the route: %+v", plan)
+	// DMW 15 Dec 21:38: 40 yd hops, each with a regroup, kept the party 2 min
+	// from one pull to the next through cleared ground. The walk now goes up
+	// to advance_yards (100) of route and stops only outside the nearest
+	// hostile's aggro plus clearance (x 110 - ~31.3).
+	if plan["phase"] != "advancing_anchor" || to == nil || to["x"].(float64) < 77 || to["x"].(float64) > 80 || to["z"].(float64) != 10 {
+		t.Fatalf("want a walk to just outside the target's aggro range: %+v", plan)
 	}
 }
 
@@ -282,5 +287,46 @@ func TestLeaderPlanAdvanceThatStaysOnThisFloorKeepsTheOtherFloorSkipped(t *testi
 		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
 			t.Fatalf("advanced toward the unreachable floor again: %+v", d.Output)
 		}
+	}
+}
+
+// Grommash's review of 868: the 100 yd advance runs ~14 s. A hostile first
+// observed during the walk, whose aggro covers a point still ahead on the
+// route, stops the walk where the body is; no further move is issued and the
+// point reached becomes the anchor.
+func TestLeaderPlanStopsAnAdvanceWhenANewHostileBlocksTheRestOfTheWalk(t *testing.T) {
+	p, o, d := advancePlan(t, 110, nil)
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if plan["phase"] != "advancing_anchor" || to == nil || to["x"].(float64) < 70 {
+		t.Fatalf("fixture: want a long advance: %+v", plan)
+	}
+	// Mid-walk: the tank is at x 40, and a hostile is now seen beside the
+	// route at x 65, 12 yd off it.
+	self := o.Players["4"]
+	self.X = 40
+	self.PositionRevision++
+	newcomer := uint64(0xf130002c37000009)
+	addFallbackTarget(o, newcomer, 0, 1000)
+	n := o.Targets[fallbackGUID(newcomer)]
+	n.X, n.Y, n.Z = 65, 22, 10
+	n.FactionTemplateHostileToSelf = proto.Bool(true)
+	n.LevelKnown, n.Level = true, proto.Uint32(60)
+	var out map[string]any
+	for i := 0; i < 6; i++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		out = d.Output
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "travel_to" {
+			if x, _ := a["x"].(float64); x > 41 {
+				t.Fatalf("a further move toward the blocked route: %+v", a)
+			}
+		}
+		if strings.Contains(fmt.Sprint(out), "advance_stopped_mid_walk") {
+			break
+		}
+	}
+	s := fmt.Sprint(out)
+	if !strings.Contains(s, "advance_blocked_mid_walk") {
+		t.Fatalf("want the walk stopped for the new hostile: %s", s)
 	}
 }
