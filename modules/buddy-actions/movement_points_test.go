@@ -716,3 +716,19 @@ func TestStatusReportsTheLastMovementRefusal(t *testing.T) {
 		t.Fatal("a different refusal or the accepted call was not reported", got, st.LastMovementAcceptedMonotonicMs)
 	}
 }
+
+// A call whose context is cancelled is not a refusal, whatever code the
+// cancel surfaces as.
+func TestCancelledMovementCallIsNotReportedAsARefusal(t *testing.T) {
+	s, _, _, ctx, _ := targetMovementFixture(t)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	s.noteMovementCall(cancelled, "set_movement_points", status.Error(codes.FailedPrecondition, "current World body and visit required"))
+	if st, _ := s.Status(ctx, nil); st.LastMovementRefusal != nil {
+		t.Fatal("cancelled call recorded as a refusal", st.LastMovementRefusal)
+	}
+	s.noteMovementCall(ctx, "set_movement_points", status.Error(codes.FailedPrecondition, "current World body and visit required"))
+	if st, _ := s.Status(ctx, nil); st.GetLastMovementRefusal().GetCount() != 1 {
+		t.Fatal("live refusal not recorded", st.LastMovementRefusal)
+	}
+}

@@ -42,7 +42,7 @@ func (s *Service) bodyIdleLeaseCurrentLocked(r *actionsv1.BodyMovementRequest, n
 // nor retries a failed route. Local physical proof does not call FindPath.
 func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest) (*actionsv1.State, error) {
 	out, err := s.moveBody(ctx, r)
-	s.noteMovementCall("move_body", err)
+	s.noteMovementCall(ctx, "move_body", err)
 	return out, err
 }
 
