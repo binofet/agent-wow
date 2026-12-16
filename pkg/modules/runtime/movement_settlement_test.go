@@ -62,13 +62,26 @@ func TestUnknownApproachSettlesFromLaterObservedMotion(t *testing.T) {
 			case "unavailable":
 				obs.Reason = "world_observation_unavailable"
 			}
+			var got *behavior.ActionReceipt
+			x.p.vm.SetIngressObserver(func(_ string, _ uint64, _ []byte, rc *behavior.ActionReceipt) {
+				if rc != nil && rc.ActionID == r.ActionID {
+					got = rc
+				}
+			})
 			x.m.settleUnknownMovement(friendlyEncounterSession, obs, read)
+			if got != nil && (got.Outcome != behavior.ActionSettledUnverified || got.Payload["phase"] != "unknown_motion_settled_by_observation" ||
+				got.Payload["transport_outcome_unknown"] != true || got.Payload["settledBy"] != mode || got.Payload["targetGuid"] != "123" || got.Payload["replayed"] != false) {
+				t.Fatal("settled receipt payload", got)
+			}
 			if err := x.p.vm.Drain(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			settled := !holdsUnknown(x.p.vm, r.ActionID)
 			if want := mode == "motion_settled" || mode == "visit_replaced"; settled != want {
 				t.Fatalf("settled=%t want %t: %v", settled, want, x.p.vm.Outstanding())
+			}
+			if settled && got == nil {
+				t.Fatal("settled without a receipt reaching Lua")
 			}
 			for _, row := range x.p.vm.Outstanding() {
 				if row.ActionID == r.ActionID && settled {
