@@ -209,7 +209,7 @@ func TestRouteLegRejectsMalformedOutputAndCancellation(t *testing.T) {
 				case "step":
 					path[50].x += 5
 				case "height":
-					path[50].z += 1.1
+					path[50].z += 1.5 // a steep lip over routeWalkLip
 				case "length":
 					end.x = from.x + 181
 					path = denseRouteLeg(from, end)
