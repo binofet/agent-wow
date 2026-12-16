@@ -38,7 +38,6 @@ local M = {tuning = {
     -- standoffHoldPoint and standoffChaseYards are goal params: standoffHoldPoint
     -- overrides the capture point as the carrier's hold spot; standoffChaseYards
     -- limits the chase on the enemy carrier (unset = any distance, 0 = off).
-    fearBreakSpells = {7744, 59752, 42292}, -- learned fear breaks, priority order: Will of the Forsaken, Every Man for Himself, PvP trinket
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
                  leave = "buddy-battleground.leave"}
@@ -67,6 +66,14 @@ local FLAG_AURAS = {[23333] = true, [23335] = true}
 -- the encounter session composes it. Nil when a host does not provide it; the
 -- battleground then keeps no shared-healing path rather than guessing.
 local healing = encounter_healing
+-- Shared class combat (Joel, 14 Dec): the same libraries the dungeon encounter
+-- session composes choose every damage press (encounter-spells.lua and the
+-- class modules), every loss-of-control break (class-registry.lua) and every
+-- buff (buffs.lua). This policy keeps only the battleground's own choices:
+-- which enemy to focus, flags, the graveyard, and where to walk.
+local classes = encounter_classes
+local class_spells = encounter_spells
+local class_buffs = encounter_buffs
 
 local function num(v, fallback)
     local n = tonumber(v)
@@ -167,24 +174,74 @@ end
 -- and lack one of ours. The encounter observation carries no per-hostile aura
 -- field; without a complete row there is no evidence, so the flat offense list
 -- is used rather than a guess.
-local function pick_offense_spell(enc, p, targetGuid, distance)
-    local dots = type(p.dotSpells) == "table" and p.dotSpells or {}
-    if #dots > 0 and complete_aura_row(enc, targetGuid) and not has_spell_aura(enc, targetGuid, dots) then
-        local dot = pick_spell(enc, dots, distance)
-        if dot then return dot end
+-- The shared encounter view of this fight. Enemy players become the targets
+-- the class libraries choose from, exactly as creatures do in a dungeon:
+-- copied observed rows, marked attackable and engaged because this policy
+-- fights every living enemy player it sees. Our own damage-over-time families
+-- on each enemy come from its observed aura row (auras we cast whose spell is
+-- one of our learned ranks); with no row there is no such evidence.
+local function own_families(enc, guid)
+    local row = aura_row_for(enc, guid)
+    local out, seen = {}, {}
+    for _, aura in ipairs(type(row) == "table" and type(row.auras) == "table" and row.auras or {}) do
+        local spell = type(enc.spells) == "table" and enc.spells[tostring(aura.spellId)]
+        if aura.casterGuid ~= nil and tostring(aura.casterGuid) == tostring(enc.selfGuid) and type(spell) == "table"
+                and number(spell.familyId) and not seen[spell.familyId] then
+            seen[spell.familyId] = true
+            out[#out + 1] = spell.familyId
+        end
     end
-    return pick_spell(enc, p.offenseSpells, distance)
+    return out
+end
+local function combat_view(enc)
+    local view = {}
+    for key, value in pairs(enc) do view[key] = value end
+    view.targets = {}
+    for guid, enemy in pairs(type(enc.hostilePlayers) == "table" and enc.hostilePlayers or {}) do
+        if living(enemy) then
+            local row = {}
+            for key, value in pairs(enemy) do row[key] = value end
+            row.guid = tostring(row.guid or guid)
+            row.attackable, row.engaged = true, true
+            row.ownDamageFamilies = own_families(enc, guid)
+            view.targets[tostring(guid)] = row
+        end
+    end
+    -- This runner is the host that asked for these presses.
+    view.hostRequested = true
+    -- A fleeing body (unit flag 0x800000) is the server holding it in a fear:
+    -- the same observation the shared loss-of-control break reads.
+    local me = type(enc.players) == "table" and enc.players[tostring(enc.selfGuid)]
+    if is_feared(me) then
+        local support = {}
+        for key, value in pairs(type(enc.support) == "table" and enc.support or {}) do support[key] = value end
+        local recovery = {}
+        for key, value in pairs(type(support.controlRecovery) == "table" and support.controlRecovery or {}) do recovery[key] = value end
+        recovery.fleeingKnown, recovery.fleeing = true, true
+        support.controlRecovery = recovery
+        view.support = support
+    end
+    return view
+end
+local function combat_frame(now)
+    return {clock = {monotonicMs = num(now, 0) * 1000}, pending = {}}
+end
+-- The shared damage press for this enemy: the class's own choice first
+-- (warlock and warrior keep their rotations in their class modules), then the
+-- shared scorer over every learned offense rank. Nil when nothing reaches.
+local function offense_press(view, guid, now, swinging)
+    local target = view.targets[tostring(guid)]
+    if not target then return nil end
+    local action = classes.choose(combat_frame(now), view, target, "0", {}, swinging == true, view.targets, nil, {},
+        function() return false end)
+    if type(action) == "table" and action.capability == "cast_spell" and number(action.spellId) then
+        return {spell = action.spellId, targets = action.targets, class = true}
+    end
+    local spell = class_spells.damage_spell(view, target)
+    if spell then return {spell = spell} end
 end
 
--- Target ranking (Grommash's peel brief, 14 Dec): an enemy whose target is our
--- flag carrier and that stands within peelYards of it peels first -- protect the
--- run home before chasing theirs (Maiev). Peel is local: only a body itself
--- within peelYards of our carrier peels, and hunters never do (they are our
--- carrier killers), so a peel far away never pulls bodies off the enemy carrier.
--- Then the enemy flag carrier (killing it returns our flag). Then an enemy healer
--- (classId in healerClasses), deliberately above any other enemy whatever its
--- distance (aggression: healers die first). Then the rest, weakest first.
-local function choose_enemy(enc, me, p, carriers, t)
+local function choose_enemy(enc, me, p, carriers, t, view, now)
     local ourCarrierGuid, ourCarrier
     for _, guid in ipairs(sorted_keys(type(enc.players) == "table" and enc.players or {})) do
         if living(enc.players[guid]) and carriers[guid] == true then
@@ -213,7 +270,7 @@ local function choose_enemy(enc, me, p, carriers, t)
             if not nearest or tier < nearest.tier or (tier == nearest.tier and distance < nearest.distance) then
                 nearest = {guid = guid, unit = enemy, distance = distance, carrier = carrier, tier = tier}
             end
-            local spell = pick_offense_spell(enc, p, guid, distance)
+            local spell = offense_press(view, guid, now)
             if spell then
                 local score = tier * 10 + (fraction(enemy) or 1)
                 if not best or score < best.score then
@@ -240,9 +297,10 @@ local function chase_spell(enc, me, p, t, d, now)
     if type(p.chaseSpells) ~= "table" or #p.chaseSpells == 0 then return end
     d.classChaseAt = d.classChaseAt or {}
     local reach = 0
-    for _, id in ipairs(type(p.offenseSpells) == "table" and p.offenseSpells or {}) do
-        local row = enc.spells[tostring(id)]
-        if row then reach = math.max(reach, num(row.maxRange, 0)) end
+    for _, row in pairs(type(enc.spells) == "table" and enc.spells or {}) do
+        if type(row) == "table" and row.known == true and row.capability == "offense" then
+            reach = math.max(reach, num(row.maxRange, 0))
+        end
     end
     local chaseAgain = num(p.chaseAgainSeconds, t.chaseAgainSeconds)
     for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
@@ -335,7 +393,7 @@ local function healing_view(enc, p, t, carriers)
 end
 
 local function healing_choose(enc, p, t, carriers, d, now)
-    if not healing or type(p.healSpells) ~= "table" or #p.healSpells == 0 then return nil end
+    if not healing or type(enc.healing) ~= "table" or type(enc.healing.spells) ~= "table" or #enc.healing.spells == 0 then return nil end
     -- PvP tuning as goal params with defaults: this match's offense-hold
     -- threshold decides when a healer holds new damage presses; dungeons keep
     -- the module default by never tuning it.
@@ -373,7 +431,7 @@ end
 -- `d` and `now` carry the frame's own bookkeeping: the bridge is a fresh Lua
 -- state every tick, so the per-target control memory has to live in frame data
 -- like d.used and d.captureAt.
-local function choose_class_action(enc, me, p, t, carriers, d, now, carrying)
+local function choose_class_action(enc, me, p, t, carriers, d, now, carrying, view)
     local selfGuid = tostring(enc.selfGuid)
 
     -- A carrier presses only its own non-stopping instants -- emergency
@@ -478,43 +536,24 @@ local function choose_class_action(enc, me, p, t, carriers, d, now, carrying)
     local chase = chase_spell(enc, me, p, t, d, now)
     if chase then return {spell = chase, guid = enc.selfGuid, phase = "chasing_enemy"} end
 
-    -- 6. Buffs: out of combat only. An ally is buffed only on positive
-    -- evidence: a complete observed aura row that lacks the buff (ranks share
-    -- a name, not an id, so auraIds lists every rank). A missing row is no
-    -- evidence either way, and a body must not stand buffing unobserved allies
-    -- instead of walking to an objective. Every press -- self included, whose
-    -- own row may be unobserved -- is bounded by a per-target, per-spell
-    -- window so one unobserved aura cannot cause a loop.
-    if me.inCombat ~= true then
-        d.classBuffAt = d.classBuffAt or {}
-        local buffAgain = num(p.buffAgainSeconds, t.buffAgainSeconds)
-        for _, entry in ipairs(type(p.buffSpells) == "table" and p.buffSpells or {}) do
-            local spell = type(entry) == "table" and entry.spell
-            local auraIds = type(entry) == "table" and entry.auraIds
-            if spell ~= nil then
-                local selfKey = selfGuid .. ":" .. tostring(spell)
-                local selfLast = d.classBuffAt[selfKey]
-                if (not selfLast or now - selfLast >= buffAgain)
-                    and not has_spell_aura(enc, selfGuid, auraIds) and pick_spell(enc, {spell}, 0) then
-                    -- A press under an exploration lease is deferred, so the
-                    -- window is only spent when the press actually goes out.
-                    if not d.lease then d.classBuffAt[selfKey] = now end
-                    return {spell = spell, guid = enc.selfGuid, phase = "buffing_self"}
-                end
-                for _, guid in ipairs(sorted_keys(enc.players)) do
-                    local ally = enc.players[guid]
-                    if living(ally) and guid ~= selfGuid and complete_aura_row(enc, guid)
-                        and not has_spell_aura(enc, guid, auraIds) then
-                        local distance = range(me, ally)
-                        local key = guid .. ":" .. tostring(spell)
-                        local last = d.classBuffAt[key]
-                        if distance and (not last or now - last >= buffAgain)
-                            and pick_spell(enc, {spell}, distance) then
-                            if not d.lease then d.classBuffAt[key] = now end
-                            return {spell = spell, guid = guid, phase = "buffing_ally"}
-                        end
-                    end
-                end
+    -- 6. Buffs: the shared buff chooser (buffs.lua) the dungeon party uses,
+    -- out of combat only. It buffs a party member only on an observed aura row
+    -- that lacks the buff. Each press -- self included, whose own row may be
+    -- unobserved -- is still bounded by a per-target, per-spell window so one
+    -- unobserved aura cannot cause a loop.
+    if me.inCombat ~= true and view then
+        local buff = class_buffs.choose(view, combat_frame(now), false)
+        if type(buff) == "table" and number(buff.spellId) and buff.needsApproach ~= true then
+            d.classBuffAt = d.classBuffAt or {}
+            local key = tostring(buff.targetGuid) .. ":" .. tostring(buff.spellId)
+            local last = d.classBuffAt[key]
+            if not last or now - last >= num(p.buffAgainSeconds, t.buffAgainSeconds) then
+                -- A press under an exploration lease is deferred, so the
+                -- window is only spent when the press actually goes out.
+                if not d.lease then d.classBuffAt[key] = now end
+                local own = tostring(buff.targetGuid) == selfGuid
+                return {spell = buff.spellId, guid = own and enc.selfGuid or buff.targetGuid,
+                        phase = own and "buffing_self" or "buffing_ally"}
             end
         end
     end
@@ -588,12 +627,6 @@ local function match(context, frame, d, enc, bg, now, p, t)
             -- from. Press a learned, ready fear-break if the observation has one;
             -- otherwise wait the fear out under an honest phase. Never fabricate a cast.
             if is_feared(me) then
-                local breaks = type(p.fearBreakSpells) == "table" and p.fearBreakSpells or t.fearBreakSpells
-                local spell = pick_spell(enc, breaks, 0)
-                if spell then
-                    return hands_free("cast", {sessionId = enc.sessionId, selfGuid = enc.selfGuid,
-                        visitId = enc.visitId, spellId = spell, targets = {mask = 2, objectGuid = enc.selfGuid}}, "feared")
-                end
                 return tasks.await(context, "feared")
             end
             return tasks.await(context, "own_position_unobserved")
@@ -686,9 +719,17 @@ local function match(context, frame, d, enc, bg, now, p, t)
     end
     d.guideAt = nil
 
-    local function cast(spell, guid, phase)
+    local function cast(spell, guid, phase, targets)
         return hands_free("cast", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, visitId = enc.visitId,
-            spellId = spell, targets = {mask = 2, objectGuid = guid}}, phase)
+            spellId = spell, targets = targets or {mask = 2, objectGuid = guid}}, phase)
+    end
+    local view = combat_view(enc)
+    -- Loss of control first, as in the dungeon session: the shared break
+    -- (class, racial, then an equipped PvP trinket) for a fear, stun, charm,
+    -- confuse or root observed on this body.
+    local breaking = classes.control_break(combat_frame(now), view)
+    if type(breaking) == "table" and breaking.capability == "cast_spell" and number(breaking.spellId) then
+        return cast(breaking.spellId, enc.selfGuid, is_feared(me) and "feared" or "breaking_control")
     end
     local carriers = flag_carriers(enc)
     local carrying = carriers[selfGuid] == true
@@ -748,31 +789,32 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- combat or not (live 13 Dec: carriers stood still in every brawl).
     local nearest
     if not carrying then
-        local heal = choose_class_action(enc, me, p, t, carriers, d, now)
+        local heal = choose_class_action(enc, me, p, t, carriers, d, now, false, view)
         if heal then return cast(heal.spell, heal.guid, heal.phase) end
         local enemy
-        enemy, nearest = choose_enemy(enc, me, p, carriers, t)
+        enemy, nearest = choose_enemy(enc, me, p, carriers, t, view, now)
         -- A melee body starts its auto-attack before spending abilities.
         local swinging = melee_state(context, d, now, p)
         -- A healer holds new damage presses while a patient is under this
         -- match's offense-hold threshold or losing health fast -- healing.lua's
         -- triage over the observation healing_choose just consumed.
-        local hold = healing and type(p.healSpells) == "table" and #p.healSpells > 0
-            and healing.offense_hold(num(now, 0) * 1000) or nil
+        local hold = healing and type(enc.healing) == "table" and type(enc.healing.spells) == "table"
+            and #enc.healing.spells > 0 and healing.offense_hold(num(now, 0) * 1000) or nil
         -- A melee body starts its swing first. Once it has pressed the start
         -- and the realm has not confirmed it, it uses its abilities on an enemy
         -- in melee reach anyway: the ability itself starts the swing, and waiting
         -- for the confirmation left it idle beside the enemy (live 14 Dec).
         local pressedStart = d.meleeAt ~= nil and enemy ~= nil and enemy.distance <= num(p.meleeYards, 4)
         if enemy and not flagNear and not hold and (p.melee ~= true or swinging or pressedStart) then
-            return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy")
+            return cast(enemy.spell.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy",
+                enemy.spell.targets)
         end
     end
     -- A carrier keeps walking home, but presses its own non-stopping instants
     -- on the way -- emergency self-defense and mobility (Joel's aggressive
     -- lean, 14 Dec). In combat or not; the walk resumes on the next tick.
     if carrying then
-        local act = choose_class_action(enc, me, p, t, carriers, d, now, true)
+        local act = choose_class_action(enc, me, p, t, carriers, d, now, true, view)
         if act then return cast(act.spell, act.guid, act.phase) end
     end
 

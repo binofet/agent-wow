@@ -169,13 +169,16 @@ class MatchEndpoint(Endpoint):
         super().__init__()
         self.players, self.hostile, self.auras, self.recovery = {'97': body(97)}, {}, [], {}
         self.objects, self.creatures, self.fail = {}, [], ''
-        self.spells = {'133': dict(known=True, ready=True, maxRange=30.), '2050': dict(known=True, ready=True, maxRange=40.)}
+        self.spells = {'133': dict(known=True, ready=True, maxRange=30., capability='offense'),
+                       '2050': dict(known=True, ready=True, maxRange=40., capability='heal')}
         self.set_slot('IN_PROGRESS')
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-actions.encounter_observation':
             out = dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=489, players=copy.deepcopy(self.players),
-                       spells=self.spells, support=dict(playerAuras=copy.deepcopy(self.auras)), recovery=dict(self.recovery))
+                       spells=self.spells, support=dict(playerAuras=copy.deepcopy(self.auras), auraSpells=copy.deepcopy(self.aura_spells)),
+                       recovery=dict(self.recovery), spellbookKnown=True)
+            if self.party is not None: out['party'] = copy.deepcopy(self.party)
             if self.hostile: out['hostilePlayers'] = copy.deepcopy(self.hostile)
             if self.healing_enabled: out['healing'] = self.healing_view()
             return out
@@ -208,6 +211,8 @@ class MatchEndpoint(Endpoint):
         return dict(transportWritten=True)
 
     refuse_walk = False
+    party = None
+    aura_spells = {}
     short_walk = False
     swinging = False
     victim = '0'
@@ -265,7 +270,7 @@ class BattlegroundMatchTests(unittest.TestCase):
                                 select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer', 'worldStates']),
                         enc=dict(method='buddy-actions.encounter_observation', params={},
                                  select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers', 'spells',
-                                         'support.playerAuras', 'recovery', 'healing']),
+                                         'support', 'recovery', 'healing', 'party', 'spellbookKnown']),
                         act=dict(method='buddy-actions.status', params={},
                                  select=['autoAttacking', 'autoAttackRequested', 'autoAttackTargetGuid', 'lastMeleeOperation']),
                         enemyFlagStand=world(gameObjectEntry=179831), enemyFlagDropped=world(gameObjectEntry=179786),
@@ -341,9 +346,12 @@ class BattlegroundMatchTests(unittest.TestCase):
     def test_a_feared_body_presses_a_learned_ready_fear_break(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
         self.rpc.players['97'].update(unitFlags=0x800000, unitFlagsKnown=True, positionKnown=False)
-        self.rpc.spells['7744'] = dict(known=True, ready=True, maxRange=30.)
+        # The shared loss-of-control break (class-registry.lua): Will of the
+        # Forsaken is the Forsaken racial, found by its learned family.
+        self.rpc.players['97'].update(raceKnown=True, raceId=5)
+        self.rpc.spells['7744'] = dict(known=True, ready=True, available=True, metadataKnown=True, familyId=7744, rank=1)
         runner = self.runner()
-        self.tick(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'feared')
         self.assertEqual(self.rpc.did('cast_spell')[0]['spellId'], 7744)
 
     def test_a_feared_body_without_a_fear_break_awaits_feared_and_presses_nothing(self):
@@ -646,7 +654,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.hostile = {'201': body(201, x=2.)}
         self.rpc.players['97']['inCombat'] = True
         self.rpc.melee_unanswered = True
-        self.rpc.spells = {'133': dict(known=True, ready=True, maxRange=5.)}
+        self.rpc.spells = {'133': dict(known=True, ready=True, maxRange=5., capability='offense')}
         runner = self.runner(melee=True, meleeYards=4)
         phases = [self.tick(runner)['phase'] for _ in range(4)]
         self.assertEqual(len(self.rpc.did('melee')), 1)        # the swing is still pressed first
@@ -733,78 +741,77 @@ class BattlegroundMatchTests(unittest.TestCase):
         cast = self.rpc.did('cast_spell')[0]
         self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (600, '98'))
 
-    def test_out_of_combat_buff_goes_to_the_ally_missing_it_only(self):
-        # Rule 6: self and the ally at 99 already carry the buff; 98 has a
-        # complete observed row that lacks it.
-        self.rpc.players['98'] = body(98, x=10.)
-        self.rpc.players['99'] = body(99, x=12.)
-        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244)]),
-                          dict(targetGuid='98', complete=True, auras=[]),
-                          dict(targetGuid='99', complete=True, auras=[dict(slot=1, spellId=1244)])]
-        self.rpc.spells['1244'] = dict(known=True, ready=True, maxRange=40.)
-        runner = self.runner(buffSpells=[dict(spell=1244, auraIds=[1243, 1244])])
-        self.assertEqual(self.tick(runner)['phase'], 'buffing_ally')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '98')
-        self.tick(runner)
-        for press in self.rpc.did('cast_spell'):
-            self.assertNotEqual(press['targets']['objectGuid'], '99')
-        # In combat the same goal stops buffing entirely.
-        self.rpc.players['97']['inCombat'] = True
-        before = len(self.rpc.did('cast_spell'))
-        self.assertNotIn('buff', self.tick(runner)['phase'])
-        self.assertEqual(len(self.rpc.did('cast_spell')), before)
+    def buff_fight(self):
+        # A party of three on the battleground map; the buff is a learned ally
+        # rank the shared chooser (buffs.lua) finds by its observed mechanics.
+        for guid, x in (('97', 0.), ('98', 10.), ('99', 12.)):
+            self.rpc.players[guid] = body(int(guid), x=x, mapKnown=True, mapId=489, combatKnown=True, inCombat=False,
+                                          powerKnown=True, powerType=0, power=1000, maxPower=1000)
+        self.rpc.party = dict(group=dict(known=True, inGroup=True, members=[dict(guid='98', online=True), dict(guid='99', online=True)]))
+        self.rpc.spells['1244'] = dict(known=True, ready=True, available=True, capability='buff', metadataKnown=True, familyId=1243,
+                                       rank=1, level=1, cost=50, powerType=0, targetRule='ally', maxRange=30.)
+        self.rpc.aura_spells = {'1244': dict(metadataKnown=True, familyId=1243, rank=1)}
+        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244, positive=True)]),
+                          dict(targetGuid='99', complete=True, auras=[dict(slot=1, spellId=1244, positive=True)])]
 
-    def test_buff_requires_a_complete_observed_row_and_waits_out_the_window(self):
-        # Khadgar's review of rule 6: an ally whose auras this body does not
-        # observe is not buffed -- the body must not stand buffing instead of
-        # walking -- and an ally with a complete row lacking the buff is buffed
-        # once, not again inside buffAgainSeconds.
-        self.rpc.players['98'] = body(98, x=10.)   # no aura row at all
-        self.rpc.players['99'] = body(99, x=12.)   # complete row, lacks the buff
-        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244)]),
-                          dict(targetGuid='99', complete=True, auras=[])]
-        self.rpc.spells['1244'] = dict(known=True, ready=True, maxRange=40.)
-        runner = self.runner(buffSpells=[dict(spell=1244, auraIds=[1243, 1244])])
-        # 98 sorts before 99: the first press going to 99 proves the rowless
-        # ally was skipped, not merely outsorted.
+    def test_out_of_combat_the_shared_buff_chooser_buffs_the_member_missing_it(self):
+        self.buff_fight()
+        runner = self.runner()
         self.assertEqual(self.tick(runner)['phase'], 'buffing_ally')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '99')
-        # Inside the window: no re-press on the same target and spell.
+        self.assertEqual((self.rpc.did('cast_spell')[0]['spellId'], self.rpc.did('cast_spell')[0]['targets']['objectGuid']), (1244, '98'))
+        # The aura is still unobserved: the per-target window, not the
+        # observation, bounds the loop, and the buffed members are left alone.
         self.tick(runner)
         self.assertEqual(len(self.rpc.did('cast_spell')), 1)
-        # Past the window the press goes out again: the aura still has not been
-        # observed, so the window -- not the observation -- bounds the loop.
         self.assertEqual(self.tick(runner, seconds=30)['phase'], 'buffing_ally')
-        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
         for press in self.rpc.did('cast_spell'):
-            self.assertEqual(press['targets']['objectGuid'], '99')
+            self.assertEqual(press['targets']['objectGuid'], '98')
 
-    def test_dot_is_preferred_only_when_the_targets_auras_are_observed_complete(self):
-        # Rule 6: a complete observed aura row without our dot takes the dot
-        # first; with no row at all there is no evidence and the flat offense
-        # list is used rather than a guess.
+    def test_in_combat_the_shared_buff_chooser_buffs_no_one(self):
+        self.buff_fight()
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner()
+        self.assertNotIn('buff', self.tick(runner)['phase'])
+        self.assertEqual(self.rpc.did('cast_spell'), [])
+
+    def test_the_shared_scorer_opens_with_a_dot_and_does_not_reapply_our_own(self):
+        # encounter-spells.lua scores every learned offense rank: the damage
+        # over time outscores the slow nuke until our own copy is observed on
+        # the enemy, and then it is not pressed again.
         self.rpc.hostile = {'201': body(201, x=15.)}
-        self.rpc.spells['348'] = dict(known=True, ready=True, maxRange=30.)
-        self.rpc.auras = [dict(targetGuid='201', complete=True, auras=[])]
-        runner = self.runner(dotSpells=[348])
+        self.rpc.spells['133'] = dict(known=True, ready=True, capability='offense', metadataKnown=True, familyId=133,
+                                      maxRange=30., cost=10, powerType=0, castTimeMs=2500, directDamage=100)
+        self.rpc.spells['348'] = dict(known=True, ready=True, capability='offense', metadataKnown=True, familyId=348,
+                                      maxRange=30., cost=10, powerType=0, castTimeMs=1500, directDamage=0,
+                                      periodicDamage=[dict(periodMs=3000, damagePerTick=60)])
+        runner = self.runner()
         self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
         self.assertEqual(self.rpc.did('cast_spell')[0]['spellId'], 348)
-        # No aura row for the next target: the offense spell, never a guessed dot.
-        self.rpc.hostile = {'202': body(202, x=15.)}
-        self.rpc.auras = []
+        self.rpc.auras = [dict(targetGuid='201', complete=True, auras=[dict(slot=1, spellId=348, casterGuid='97')])]
         self.tick(runner)
         self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
-        # A complete row that already carries the dot: no re-application.
-        self.rpc.auras = [dict(targetGuid='202', complete=True, auras=[dict(slot=1, spellId=348)])]
-        self.tick(runner)
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
+
+    def test_every_class_module_fights_an_enemy_player_through_the_shared_path(self):
+        # Each class body, warlock and warrior included (their modules keep
+        # their own rotations), presses a damage spell at an enemy player.
+        for class_id, power_type in ((1, 1), (2, 0), (3, 0), (4, 3), (5, 0), (7, 0), (8, 0), (9, 0), (11, 0)):
+            with self.subTest(class_id=class_id):
+                self.setUp()
+                self.rpc.players['97'].update(classKnown=True, classId=class_id, powerKnown=True, powerType=power_type,
+                                              power=1000, maxPower=1000, combatKnown=True, inCombat=True, mapKnown=True, mapId=489)
+                self.rpc.hostile = {'201': body(201, x=15.)}
+                self.rpc.spells['133'] = dict(known=True, ready=True, available=True, capability='offense', metadataKnown=True,
+                                              familyId=133, maxRange=30., cost=10, powerType=power_type, castTimeMs=2500, directDamage=100)
+                runner = self.runner()
+                self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+                self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
 
     def test_chase_spell_closes_on_an_enemy_beyond_offense_reach(self):
         # Grommash's match-7 ask: the rogue's Sprint closes on an enemy no
         # offense spell can reach but chaseYards still covers, and never again
         # within chaseAgainSeconds of the last press on that target.
         self.rpc.hostile = {'201': body(201, x=10.)}
-        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=5.)  # melee-only offense
+        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=5., capability='offense')  # melee-only offense
         self.rpc.spells['2983'] = dict(known=True, ready=True, maxRange=40.)
         runner = self.runner(chaseSpells=[2983])
         self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
@@ -821,7 +828,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
         self.assertEqual(len(self.rpc.did('cast_spell')), 2)
         # An enemy inside offense reach is attacked, not chased.
-        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=30.)
+        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=30., capability='offense')
         before = len(self.rpc.did('cast_spell'))
         self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
         self.assertEqual(len(self.rpc.did('cast_spell')), before + 1)
@@ -835,7 +842,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23333)])]
         self.rpc.spells['2565'] = dict(known=True, ready=True, maxRange=40.)
         self.rpc.spells['2983'] = dict(known=True, ready=True, maxRange=40.)
-        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=5.)  # offense reach below the chaser
+        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=5., capability='offense')  # offense reach below the chaser
         self.rpc.hostile = {'201': body(201, x=10.)}
         runner = self.runner(emergencySpells=[2565], chaseSpells=[2983],
                              capturePoint=dict(x=500., y=0., z=0.))
