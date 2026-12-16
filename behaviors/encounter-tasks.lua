@@ -58,6 +58,16 @@ local function frozen_moving(self)
     local age=type(self)=="table" and self.moving==true and tonumber(self.positionAgeMs)
     return age and age>=(M.tuning.frozen_moving_ms or 5000) or false
 end
+-- Grommash, review of 922 (the 04:21 lesson): a relog only with the self
+-- and every observed member alive and out of combat, and no recovery.
+local function relog_party_safe(o)
+    local me=(o.players or {})[o.selfGuid]
+    if not alive(me) or me.inCombat==true or (o.recovery or {}).active==true then return false end
+    for _,q in pairs(o.players or {}) do
+        if type(q)=="table" and q.present==true and (q.aliveKnown~=true or q.alive~=true or q.combatKnown~=true or q.inCombat==true) then return false end
+    end
+    return true
+end
 local function witness_anchor(o,sequence)
     local self=(o.players or {})[o.selfGuid];local nav=o.navigation or {}
     local p=position(self,o.mapId)
@@ -682,8 +692,29 @@ end
 -- +270 degrees; a random walkable point inside the cleared area; a fault
 -- report and a self relog, after which the restored policy resumes the
 -- order. Past half the 60 s budget it goes straight to the report and relog.
-M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8}
+-- A relog needs a safe party (relog_party_safe), at least 120 s since the
+-- last one, and fewer than 3 without a witnessed pose; otherwise the ladder
+-- keeps cycling the step and walkable rungs and reports why.
+M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8,relog_min_interval_ms=120000,max_relogs=3}
 local pose_rungs={"witness","step","step","step","step","walkable","relog"}
+local function relog_blocked(ob)
+    if ob.partySafe~=true then return "relog_deferred_party_unsafe" end
+    local R=state.poseRelogs
+    if type(R)=="table" and R.selfGuid==ob.selfGuid then
+        if (number(R.count) and R.count or 0)>=M.pose_ladder_tuning.max_relogs then return "relog_limit_reached" end
+        if number(R.lastMs) and number(state.clockMs) and state.clockMs-R.lastMs<M.pose_ladder_tuning.relog_min_interval_ms then
+            return "relog_deferred_interval"
+        end
+    end
+end
+local function pose_fault(ob,stuck,v,L,elapsed)
+    local f=type(state.poseFault)=="table" and state.poseFault or {count=0}
+    f.count=(number(f.count) and f.count or 0)+1
+    f.last={orderId=v.id,sequence=ob.sequence,positionRevision=stuck.positionRevision,positionAgeMs=stuck.positionAgeMs,
+        inferred=stuck.inferred,moving=stuck.moving,rungsTried=L.rung,elapsedMs=elapsed}
+    state.poseFault=f
+    return f
+end
 pose_escalate=function(v)
     local ob=state.observed;local stuck=ob and ob.stuckPose
     -- An order that arrives while the proactive witness press is in flight
@@ -710,6 +741,17 @@ pose_escalate=function(v)
     if rung>#pose_rungs then rung=1 end
     if elapsed and elapsed>=budget/2 and L.rung<#pose_rungs then rung=#pose_rungs end
     local kind=pose_rungs[rung]
+    if kind=="relog" then
+        local why=relog_blocked(ob)
+        if why then
+            -- Keep cycling the step and walkable rungs; report why.
+            local f=pose_fault(ob,stuck,v,L,elapsed)
+            f.last.relog=why
+            if why=="relog_limit_reached" then f.relogsExhausted=true end
+            L.deferred=(number(L.deferred) and L.deferred or 0)+1
+            rung=(L.deferred-1)%(#pose_rungs-1)+1;kind=pose_rungs[rung]
+        end
+    end
     state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
     local cmd={task="regain_floor",id=v.id..".u"..state.poseSerial,unstick=true}
     if kind=="witness" then
@@ -722,11 +764,7 @@ pose_escalate=function(v)
         local r=number(v.areaYards) and math.min(v.areaYards,M.pose_ladder_tuning.walkable_radius) or M.pose_ladder_tuning.walkable_radius
         cmd.walkable={radius=math.max(r,3)}
     else
-        local f=type(state.poseFault)=="table" and state.poseFault or {count=0}
-        f.count=(number(f.count) and f.count or 0)+1
-        f.last={orderId=v.id,sequence=ob.sequence,positionRevision=stuck.positionRevision,positionAgeMs=stuck.positionAgeMs,
-            inferred=stuck.inferred,moving=stuck.moving,rungsTried=L.rung,elapsedMs=elapsed}
-        state.poseFault=f
+        pose_fault(ob,stuck,v,L,elapsed)
         cmd.relog="own pose never witnessed: "..(stuck.inferred and "inferred" or "frozen moving").." revision "..tostring(stuck.positionRevision)
     end
     M.on_event({kind="command",value=cmd})
@@ -793,10 +831,12 @@ function M.on_event(event)
             state.witnessTry={revision=wr,sessionId=o.sessionId,sequence=seq}
             M.on_event({kind="command",value={task="regain_floor",id=wid,witness=true}})
         end
-        -- A witnessed pose ends the never-stop ladder for this body.
+        state.observed.partySafe=relog_party_safe(o) or nil
+        -- A witnessed pose ends the never-stop ladder and its relog count.
         if state.observed.anchor and type(state.poseLadder)=="table" then
             state.poseRecovered={rung=state.poseLadder.rung,orderId=state.poseLadder.orderId,sequence=event.sequence};state.poseLadder=nil
         end
+        if state.observed.anchor then state.poseRelogs=nil end
         -- After a self relog the restored policy resumes the order once.
         if type(state.poseResume)=="table" and o.sessionId and not state.current and not state.next and not state.plan then
             local again=state.poseResume;state.poseResume=nil
@@ -1518,6 +1558,9 @@ local function floor_step(task,obs,sequence,frame,can_act)
     local bound=task.requested or obs
     task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
     local view={task=task,hold=true,stationary=true,status=status(task,task.floorUnknown and "floor_outcome_unknown" or "regaining_floor_"..task.floorStage)}
+    if task.unstick and type(state.poseFault)=="table" then
+        view.status.poseFault,view.status.relogsExhausted=state.poseFault.last,state.poseFault.relogsExhausted
+    end
     local self=(obs.players or {})[obs.selfGuid]
     if task.sessionId~=obs.sessionId or task.selfGuid~=obs.selfGuid or task.visitId~=obs.visitId or task.mapId~=obs.mapId then
         finish(task,"body_or_visit_changed")
@@ -1591,8 +1634,16 @@ local function floor_step(task,obs,sequence,frame,can_act)
         if not a then finish(task,"witness_unavailable");return view end
         view.floorOp={capability="move_body",witness=true}
     elseif task.floorStage=="relog" then
+        local why=relog_blocked({partySafe=relog_party_safe(obs) or nil,selfGuid=obs.selfGuid})
+        if why then finish(task,why);return view end
         a={capability="self_relog",sessionId=obs.sessionId,selfGuid=obs.selfGuid,reason=task.relogReason}
         view.floorOp={capability="self_relog"}
+        -- Counted when pressed (the press settles in a VM the relog ends).
+        if not task.relogCounted then
+            local R=type(state.poseRelogs)=="table" and state.poseRelogs.selfGuid==obs.selfGuid and state.poseRelogs or {selfGuid=obs.selfGuid,count=0}
+            R.count,R.lastMs=(number(R.count) and R.count or 0)+1,state.clockMs
+            state.poseRelogs,task.relogCounted=R,true
+        end
     elseif task.floorStage=="walkable" then
         a={capability="walkable_points",sessionId=obs.sessionId,selfGuid=obs.selfGuid,mapId=obs.mapId,
            minRadius=2,maxRadius=task.walkRadius,count=8,seed=tostring(math.floor(number(state.poseSerial) and state.poseSerial or 0))}
@@ -1679,7 +1730,10 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         -- The frozen-moving unstick count rides on the idle status too.
         if type(st)=="table" and type(state.frozenUnsticks)=="table" then
             local c={};for k,x in pairs(st) do c[k]=x end;c.frozenUnsticks=state.frozenUnsticks.count
-            if type(state.poseFault)=="table" then c.poseFault=state.poseFault.last;c.poseFaults=state.poseFault.count end
+            if type(state.poseFault)=="table" then
+                c.poseFault=state.poseFault.last;c.poseFaults=state.poseFault.count;c.relogsExhausted=state.poseFault.relogsExhausted
+            end
+            if type(state.poseRelogs)=="table" then c.poseRelogs=state.poseRelogs.count end
             st=c
         end
         return {status=st}
