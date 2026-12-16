@@ -21,6 +21,9 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 	if k, ok := ctx.Value(knockbackRecoveryKey{}).(*knockbackMotion); ok {
 		return e.reserveKnockbackRecovery(k, requested)
 	}
+	if source, ok := ctx.Value(stalledFallKey{}).(*modv1.WorldPacket); ok {
+		return e.reserveStalledFall(source, requested)
+	}
 	if r, ok := ctx.Value(selfSplineKey{}).(*selfSplineRecovery); ok {
 		if op != opcode.MSGMoveStop {
 			return modcb.PacketNotDispatchedError("stalled self spline recovery writes only its terminal STOP")
