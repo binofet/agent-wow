@@ -525,3 +525,77 @@ func TestClearAreaPatrolWaitCapSurvivesAlternatingPatrols(t *testing.T) {
 		t.Fatalf("want the wait capped although the due patrol alternates (waited %d ticks): %+v", waited, plan["history"])
 	}
 }
+
+func TestClearAreaBossScriptAttemptsSpanPlans(t *testing.T) {
+	p, o, _ := illyannaClear(t) // attempt 1, plan "clear"
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "clear"})
+	p.decide(observeSparseEncounter(t, p, o))
+	step := func() map[string]any {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "ground_layers":
+				settleSurvey(t, p, d, anchorFloor)
+			case "line_of_sight":
+				settleSight(t, p, d, func(int) bool { return true })
+			}
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		plan, _ := task["plan"].(map[string]any)
+		return plan
+	}
+	started := func(id string) bool {
+		waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": id, "spellId": 3018, "settleMs": 0})
+		ok := false
+		for i := 0; i < 12 && !ok; i++ {
+			plan := step()
+			if plan != nil && plan["id"] == id {
+				s, _ := plan["boss"].(map[string]any)
+				ok = s != nil && s["kind"] == "boss_script"
+			}
+		}
+		waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": id})
+		for i := 0; i < 20 && step() != nil; i++ {
+		}
+		return ok
+	}
+	if !started("clear2") {
+		t.Fatal("want the second attempt in a second plan")
+	}
+	if started("clear3") {
+		t.Fatal("want no third start of the boss script in the same visit")
+	}
+	// Grommash, 889: progress elsewhere gives it one more try, so a boss is
+	// never skipped for good. Another creature, seen alive, is seen dead.
+	other := addPatrol(o, 140, 140)
+	other.MapId = proto.Uint32(429)
+	other.Z = 28.6
+	if started("clear4") {
+		t.Fatal("want no retry before any progress")
+	}
+	other.Alive = proto.Bool(false)
+	if !started("clear5") {
+		t.Fatal("want one more try after a kill elsewhere")
+	}
+	if started("clear6") {
+		t.Fatal("want only one more try per kill")
+	}
+}
+
+func TestClearAreaExcludedBossScriptIsNotStarted(t *testing.T) {
+	p, o := newFallbackPolicyTest(t, ""), leaderPlanObservation()
+	o.MapId = proto.Uint32(429)
+	for _, pl := range o.Players {
+		pl.MapId = proto.Uint32(429)
+		pl.X, pl.Y, pl.Z = 90, 500, 28.6
+	}
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.MapId, boss.Entry = proto.Uint32(429), 11488
+	boss.X, boss.Y, boss.Z = 80, 530, 28.6
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "excludeEntries": []any{11488}})
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if step, _ := plan["boss"].(map[string]any); step != nil {
+		t.Fatalf("want no boss step for an excluded entry: %+v", plan)
+	}
+}
