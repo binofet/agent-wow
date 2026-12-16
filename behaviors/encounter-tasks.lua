@@ -527,6 +527,13 @@ local function party_signal(o)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid
         end
+    elseif f[1]=="release" and #f>=3 and f[3]==o.selfGuid then
+        -- The leader orders this dead body's release (see release_due). The
+        -- death policy honours a release instruction from the party leader.
+        if encounter_death_recovery and encounter_death_recovery.on_event then
+            encounter_death_recovery.on_event({kind="release_spirit_request",value={requestedBy=leader}})
+        end
+        state.releaseHeard={id=sid,from=leader}
     elseif f[1]=="done" or f[1]=="abort" then
         if state.signalControl==sid and encounter_commands then
             encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
@@ -2178,7 +2185,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,release_order_ms=60000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2962,6 +2969,37 @@ function plan_status(plan)
         patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
 end
+-- Joel, 15 Dec: companions never stop. DMW 16 Dec 06:11-06:55: the healer
+-- died with nobody alive able to resurrect; by the party-healer rule she waits
+-- for recovery until the leader instructs a release, nobody did, and every
+-- plan waited in gather for 44 min. The leader orders the release of a member
+-- dead release_order_ms with no living resurrector observed, once per death.
+local function release_due(plan,obs,now)
+    local T=M.plan_tuning
+    if not number(now) or not number(T.release_order_ms) then return end
+    local players=obs.players or {};local group=(obs.party or {}).group or {}
+    if group.known~=true or group.inGroup~=true or group.leaderGuid~=obs.selfGuid then return end
+    local ds=type(state.deadSince)=="table" and state.deadSince or {};state.deadSince=ds
+    local ro=type(state.releaseOrdered)=="table" and state.releaseOrdered or {};state.releaseOrdered=ro
+    local rescuer=false;local candidates={}
+    local guids={obs.selfGuid}
+    for _,m in ipairs(group.members or {}) do if m.guid~=obs.selfGuid then guids[#guids+1]=m.guid end end
+    for _,g in ipairs(guids) do
+        local q=players[g]
+        if q and q.present==true and q.aliveKnown==true then
+            if q.alive==true then
+                ds[g]=nil;ro[g]=nil
+                local c=encounter_classes and encounter_classes.for_player(q)
+                if c and c.can_resurrect==true then rescuer=true end
+            else
+                ds[g]=ds[g] or now
+                if g~=obs.selfGuid and not ro[g] and now-ds[g]>=T.release_order_ms then candidates[#candidates+1]=g end
+            end
+        end
+    end
+    if rescuer then return end
+    return candidates[1]
+end
 local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
     for k,v in pairs(extra or {}) do plan.pendingSignal[k]=v end
@@ -3505,6 +3543,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         if who=="party_unknown" then return wait("party_unknown") end
+        local rel=release_due(plan,obs,now)
+        if rel and can_act then
+            state.releaseOrdered[rel]=now
+            plan_note(plan,{event="release_ordered",patientGuid=rel})
+            next_signal(plan,"gather","send_party_message",{body="release|"..plan.id.."|"..rel})
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
         -- A dead member whose healer cannot reach the corpse: every pull
         -- waits for that member, so the named blocker is pulled first. Only
         -- when nobody else is dead, fighting or away; the blocker must be
