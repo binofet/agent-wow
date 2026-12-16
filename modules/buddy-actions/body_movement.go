@@ -63,7 +63,8 @@ func (s *Service) moveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetVisitId() == 0 || r.GetSequenceId() == 0 ||
 		len(r.GetIdleToken()) > 128 ||
 		math.IsNaN(float64(r.BearingRadians)) || math.IsInf(float64(r.BearingRadians), 0) || math.Abs(float64(r.BearingRadians)) > math.Pi+.001 ||
-		!r.Jump && (r.DurationMs == 0 || r.DurationMs > maxBodyInputMs) {
+		!r.WitnessPose && !r.Jump && (r.DurationMs == 0 || r.DurationMs > maxBodyInputMs) ||
+		r.WitnessPose && (r.Jump || r.DurationMs != 0 || r.BearingRadians != 0 || r.Landing != "" || r.IdleToken != "") {
 		return nil, status.Error(codes.InvalidArgument, "current body, visit, sequence and bounded relative input required")
 	}
 	r = proto.Clone(r).(*actionsv1.BodyMovementRequest)
@@ -98,6 +99,9 @@ func (s *Service) moveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 	}
 	if old := s.state.BodyMovement; old != nil && old.SequenceId == r.SequenceId && old.VisitId == r.VisitId {
 		return s.stateLocked(), nil
+	}
+	if r.WitnessPose {
+		return s.witnessPoseLocked(ctx, r, w, passenger), nil
 	}
 	speed := pace.run
 	if backpedal {
@@ -616,4 +620,54 @@ func bodyMovementPacket(guid uint64, clock uint32, p position, passive uint32, e
 		}
 	}
 	return packet
+}
+
+// witnessPoseLocked writes one zero-distance heartbeat at the body's current
+// pose. The realm never echoes own movement, so an own pose it left inferred
+// (a settled self spline) is witnessed only by a pose this client wrote
+// against the same position revision. Lua presses it; the outcome is factual:
+// witness_pose_written, or witness_pose_refused with the reason.
+//
+// AzerothCore adopts a plain heartbeat's position with no correction
+// (HandleMoverRelocation -> UpdatePosition) and silently drops client
+// movement while the player's own move spline is not finalized. So the press
+// writes only a pose the realm itself supplied: a received or already written
+// pose, or an inferred one that is a finished realm spline's own end point.
+// A dead-reckoned or acknowledged estimate (knockback_ack), an active realm
+// spline, and a transport passenger are refused.
+func (s *Service) witnessPoseLocked(ctx context.Context, r *actionsv1.BodyMovementRequest, w *worldv1.SnapshotResponse, passenger bool) *actionsv1.State {
+	view := &actionsv1.BodyMovementState{SequenceId: r.SequenceId, VisitId: r.VisitId, Phase: "witness_pose_refused"}
+	s.state.BodyMovement = view
+	self := w.GetSelf()
+	source := self.GetPositionInference()
+	switch {
+	case passenger || self.GetMovementFlags()&0x200 != 0:
+		view.Detail = "body_on_transport"
+	case self.GetMovementFlags()&0xff != 0 || s.state.Moving:
+		view.Detail = "body_moving"
+	case w.GetSelfMotionAuthority().GetTransportScope().GetSplineActive():
+		view.Detail = "realm_spline_active"
+	case self.GetPositionInferred() && source != "realm_spline_destination" && source != "realm_taxi_destination":
+		view.Detail = "pose_not_realm_supplied"
+		if source != "" {
+			view.Detail += ":" + source
+		}
+	}
+	if view.Detail != "" {
+		return s.stateLocked()
+	}
+	s.state.Reason = ""
+	if !s.movementLocked(ctx, opcode.MSGMoveHeartbeat, s.pos, false) {
+		view.Detail = s.state.Reason
+		if s.state.MotionUnconfirmed {
+			view.Phase = "witness_pose_unconfirmed_no_retry"
+		}
+		if view.Detail == "" {
+			view.Detail = "movement_not_written"
+		}
+		return s.stateLocked()
+	}
+	view.Phase, view.TransportWritten, view.PositionEstimated = "witness_pose_written", true, true
+	view.X, view.Y, view.Z = s.pos.x, s.pos.y, s.pos.z
+	return s.stateLocked()
 }

@@ -447,7 +447,7 @@ func (m *Manager) invokePolicySpell(ctx context.Context, inst *instance, md modd
 	case op.attempted:
 		return behavior.ActionUnknown, policyDispatchError(op.payload("transport_unconfirmed_no_retry", false, false, false), err)
 	}
-	if err == nil && op.movement != nil && op.movement.body && (op.movement.phase == "local_physics_refused" || op.movement.phase == "body_scope_not_dispatched") {
+	if err == nil && op.movement != nil && op.movement.body && (op.movement.phase == "local_physics_refused" || op.movement.phase == "body_scope_not_dispatched" || op.movement.phase == "witness_pose_refused") {
 		// The binding measured and refused the input before any packet write.
 		// This is a known non-dispatch, not an ambiguous transport outcome.
 		return behavior.ActionNotDispatched, op.payload(op.movement.phase, false, false, false)

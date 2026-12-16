@@ -9914,8 +9914,14 @@ type BodyMovementRequest struct {
 	Landing string `protobuf:"bytes,9,opt,name=landing,proto3" json:"landing,omitempty"`
 	// An ordinary Lua route-recovery input can constrain its physical trajectory.
 	RespectCreatureClearances bool `protobuf:"varint,10,opt,name=respect_creature_clearances,json=respectCreatureClearances,proto3" json:"respect_creature_clearances,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// A zero-distance press: one MSG_MOVE_HEARTBEAT at the body's current pose,
+	// recorded as the written pose for its position revision. It re-witnesses
+	// an own pose the realm never echoes (e.g. an inferred settled self spline)
+	// without moving. Requires bearing 0, duration 0, no jump, landing or idle
+	// token. Phase witness_pose_written, or witness_pose_refused with detail.
+	WitnessPose   bool `protobuf:"varint,11,opt,name=witness_pose,json=witnessPose,proto3" json:"witness_pose,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BodyMovementRequest) Reset() {
@@ -10014,6 +10020,13 @@ func (x *BodyMovementRequest) GetLanding() string {
 func (x *BodyMovementRequest) GetRespectCreatureClearances() bool {
 	if x != nil {
 		return x.RespectCreatureClearances
+	}
+	return false
+}
+
+func (x *BodyMovementRequest) GetWitnessPose() bool {
+	if x != nil {
+		return x.WitnessPose
 	}
 	return false
 }
@@ -19462,7 +19475,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x11transport_written\x18\t \x01(\bR\x10transportWritten\x12\x14\n" +
 	"\x05phase\x18\n" +
 	" \x01(\tR\x05phase\x12\x1a\n" +
-	"\bsequence\x18\v \x01(\x04R\bsequence\"\xe4\x02\n" +
+	"\bsequence\x18\v \x01(\x04R\bsequence\"\x87\x03\n" +
 	"\x13BodyMovementRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -19478,7 +19491,8 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"idle_token\x18\b \x01(\tR\tidleToken\x12\x18\n" +
 	"\alanding\x18\t \x01(\tR\alanding\x12>\n" +
 	"\x1brespect_creature_clearances\x18\n" +
-	" \x01(\bR\x19respectCreatureClearances\"\x83\x02\n" +
+	" \x01(\bR\x19respectCreatureClearances\x12!\n" +
+	"\fwitness_pose\x18\v \x01(\bR\vwitnessPose\"\x83\x02\n" +
 	"\x11BodyMovementState\x12\x1f\n" +
 	"\vsequence_id\x18\x01 \x01(\x04R\n" +
 	"sequenceId\x12\x19\n" +

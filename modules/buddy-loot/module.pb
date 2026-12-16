@@ -81,8 +81,8 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-ùÞ
-modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"¤
+¨ß
+modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ó
 PlayerState
 guid (Rguid
 present (Rpresent
@@ -157,7 +157,8 @@ race_known9 (R	raceKnown
 aura_state_known; (RauraStateKnown
 
 aura_state< (R	auraState+
-position_inferred= (RpositionInferred]
+position_inferred= (RpositionInferred-
+position_inferenceA (	RpositionInference]
 passenger_movement> (2..warcraftbuddy.world.v1.PassengerMovementFactsRpassengerMovementH
 
 appearance? (2(.warcraftbuddy.world.v1.PlayerAppearanceR
@@ -1056,7 +1057,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-±³
+Ô³
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2151,7 +2152,7 @@ targetGuid
 transport_written	 (RtransportWritten
 phase
  (	Rphase
-sequence (Rsequence"ä
+sequence (Rsequence"‡
 BodyMovementRequest
 
 session_id (	R	sessionId
@@ -2167,7 +2168,8 @@ durationMs
 idle_token (	R	idleToken
 landing	 (	Rlanding>
 respect_creature_clearances
- (RrespectCreatureClearances"ƒ
+ (RrespectCreatureClearances!
+witness_pose (RwitnessPose"ƒ
 BodyMovementState
 sequence_id (R
 sequenceId
