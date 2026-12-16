@@ -52,7 +52,7 @@ return {on_event=function() end,export_state=function() return {version=1,data={
   o=tick(x,500)
   if not (o.phase=="no_eligible_corpse" and o.action==nil) then return {ok=false,why="chosen again: "..tostring(o.phase)} end
   -- A refused (not dispatched) approach gives its corpse up at once.
-  loot=(function()`+"\n"+string(raw)+"\n"+`end)()
+  loot=(function()` + "\n" + string(raw) + "\n" + `end)()
   seq,now=0,1000
   o=tick(0,1000)
   if o.phase~="approach_corpse" then return {ok=false,why="fresh: "..tostring(o.phase)} end
@@ -60,7 +60,7 @@ return {on_event=function() end,export_state=function() return {version=1,data={
   o=tick(0,500)
   if not (o.phase=="no_eligible_corpse" and o.action==nil) then return {ok=false,why="after not_dispatched: "..tostring(o.phase)} end
   -- A body-level refusal pauses looting briefly, for every corpse, then resumes.
-  loot=(function()`+"\n"+string(raw)+"\n"+`end)()
+  loot=(function()` + "\n" + string(raw) + "\n" + `end)()
   seq,now=0,1000
   o=tick(0,1000)
   -- Go's real payload shape (policy_spell.go policyDispatchError).
