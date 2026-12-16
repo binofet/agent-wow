@@ -1,7 +1,7 @@
 -- An explicit owner destination is intent, never an owner-location witness.
 -- This frame belongs to encounter-tasks' existing checkpoint/action ledger.
 local pi=3.141592653589793
-local M={tuning={lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
+local M={tuning={canceled_walk_still_ms=3000,lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
     unanswered_read_ms=3000,unanswered_read_steps=60,unanswered_cleanup_reads=2}}
 local function finite(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function uint(n) return finite(n) and n>=0 and n<=4294967295 and n==math.floor(n) end
@@ -665,6 +665,21 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
             local a=base(task,obs,"stop_movement");a.targetGuid=task.selfGuid;a.rangeYards=0
             return propose("stopping_canceled_uncertain_destination",a)
         end
+        -- Joel 15 Dec, no stop states: the stop is sent and the body is seen
+        -- standing still. The canceled walk closes; its unknown operation
+        -- stays in the history and is never sent again (DMW 23:10: a boss
+        -- script's canceled walk waited here for good and held the plan).
+        local now=frame.clock and tonumber(frame.clock.monotonicMs)
+        local still=c.entered and self.movementKnown==true and self.moving~=true and (obs.navigation or {}).motionUnconfirmed~=true
+        if still and now then
+            c.stillSince=c.stillSince or now
+            if now-c.stillSince>=M.tuning.canceled_walk_still_ms then
+                task.history[#task.history+1]={reconciled="canceled_walk_closed_body_still",operation=old,
+                    position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
+                task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.travelCleanup=nil
+                return view(task,"canceled_walk_closed_body_still")
+            end
+        elseif c then c.stillSince=nil end
         local waiting=view(task,"destination_cleanup_needs_reconciliation")
         waiting.status.goalStatus="blocked"
         return waiting
