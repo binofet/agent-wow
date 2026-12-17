@@ -20,6 +20,7 @@ local M = {tuning = {
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
     engageYards = 30,           -- an enemy this near is handed to the encounter session to fight
     leashYards = 45,            -- once handed over, it is fought until it dies or is this far (or unseen)
+    leashSeconds = 15,          -- ...but beyond engageYards for this long, it is let go (unreachable or kiting)
     carrierFightYards = 8,      -- a carrier fights an enemy attacking it this near (it cannot outrun it)
     flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
     peelYards = 40,             -- an enemy focused on our flag carrier this near the carrier is the peel target
@@ -395,7 +396,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- Everyone else hands the chosen enemy within engageYards to the encounter
     -- session -- unless the enemy flag is near (the flag comes first), or this
     -- is a defender and the enemy is outside its guard area.
-    local nearest
+    local nearest, heldFar
     if carrying then
         local onMe
         for _, guid in ipairs(sorted_keys(type(enc.hostilePlayers) == "table" and enc.hostilePlayers or {})) do
@@ -414,19 +415,30 @@ local function match(context, frame, d, enc, bg, now, p, t)
         local guardAt = p.role == "defender" and type(p.guardPoint) == "table" and
             {positionKnown = true, x = p.guardPoint.x, y = p.guardPoint.y, z = p.guardPoint.z} or nil
         local guardYards = num(p.guardYards, 40)
-        -- The enemy already handed over is fought to the end: kept while it
-        -- lives, is seen and is within leashYards (a defender's, within its
-        -- guard area plus the same margin). Only a peel or the enemy carrier
-        -- in reach takes over from it, or the enemy flag in sight.
+        -- The enemy already handed over is fought to the end. Within
+        -- engageYards it is kept here: only a peel or the enemy carrier in
+        -- reach takes over (a healer in reach does not: heldTier 2 is any
+        -- non-carrier). Beyond engageYards, up to leashYards and for at most
+        -- leashSeconds, it is kept only where the objective rules allow (see
+        -- heldFar below), so a decoy cannot pin a body while our carrier or
+        -- our dropped flag needs it (Gazlowe, review of 960).
         local engagedGuid = d.engaged and d.engaged.guid
         local held = engagedGuid and type(enc.hostilePlayers) == "table" and enc.hostilePlayers[engagedGuid]
         local heldDistance = living(held) and range(me, held)
-        local leash = num(p.leashYards, t.leashYards)
+        local leash, reach = num(p.leashYards, t.leashYards), num(p.engageYards, t.engageYards)
         if heldDistance and heldDistance <= leash and
-           not (guardAt and (range(guardAt, held) or math.huge) > guardYards + leash - num(p.engageYards, t.engageYards)) then
+           not (guardAt and (range(guardAt, held) or math.huge) > guardYards + leash - reach) then
             local heldTier = carriers[engagedGuid] == true and 1 or 2
-            if not enemy or enemy.guid == engagedGuid or enemy.tier >= heldTier then
-                enemy = {guid = engagedGuid, unit = held, carrier = carriers[engagedGuid] == true, tier = heldTier, held = true}
+            if heldDistance <= reach then
+                d.engaged.farSince = nil
+                if not enemy or enemy.guid == engagedGuid or enemy.tier >= heldTier then
+                    enemy = {guid = engagedGuid, unit = held, carrier = carriers[engagedGuid] == true, tier = heldTier, held = true}
+                end
+            elseif not enemy then
+                d.engaged.farSince = d.engaged.farSince or now
+                if now - d.engaged.farSince <= num(p.leashSeconds, t.leashSeconds) then
+                    heldFar = {guid = engagedGuid, unit = held, carrier = carriers[engagedGuid] == true, tier = heldTier}
+                end
             end
         end
         local outsideGuard = enemy and not enemy.held and guardAt and (range(guardAt, enemy.unit) or math.huge) > guardYards
@@ -434,7 +446,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return engage(enemy, enemy.carrier and "fighting_flag_carrier" or "fighting_enemy")
         end
     end
-    if d.engaged then return disengage() end
+    if d.engaged and not heldFar then return disengage() end
 
     -- Objectives. Walking is this policy's own choice to make only out of combat, except for a carrier.
     -- Roles (goal param role): "defender" holds near guardPoint, "escort" stays with our carrier,
@@ -490,6 +502,19 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local hunter = (role == "hunter" or (ourFlagCarried and p.raider == true and role ~= "defender" and role ~= "escort")) and not carrying
     local hunting = hunter and nearest ~= nil and nearest.carrier == true
     local raiding = hunter and not hunting and ourFlagCarried and type(p.enemyBase) == "table"
+
+    -- A held fight beyond engageYards continues only where the in-combat
+    -- aggression close would: not for a returner near our dropped flag, the
+    -- enemy flag in sight, an escort, a defender, a hunter or raider, or a
+    -- standoff; and not when a peel or the enemy carrier outranks it.
+    if heldFar then
+        local standoff = inStandoff and role ~= "defender"
+        if not grab and not flagNear and not escortee and not defending and not hunting and not raiding and not standoff
+           and not (nearest and nearest.guid ~= heldFar.guid and nearest.tier < heldFar.tier) then
+            return engage(heldFar, heldFar.carrier and "fighting_flag_carrier" or "fighting_enemy")
+        end
+        return disengage()
+    end
 
     -- Standoff convergence (Grommash brief, 14 Dec): with both flags out, every body
     -- that is not carrying and not defending goes for the enemy carrier -- the one
