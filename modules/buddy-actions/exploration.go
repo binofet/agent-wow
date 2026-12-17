@@ -39,7 +39,7 @@ func (s *Service) explorationIdleBindingCurrentLocked(token string, w *worldv1.S
 		(w == nil || s.matchesCurrentEncounterVisitLocked(w) && w.VisitRevision == b.visit)
 }
 
-func (s *Service) explorationContextLocked(ctx context.Context, token string, mapID uint32) string {
+func (s *Service) explorationContextLocked(ctx context.Context, token string, mapID uint32, moveInCombat bool) string {
 	if !s.ownsExploration(token) || s.interactionUntil.Sub(s.now()) < time.Second {
 		return "exploration_lease_changed_or_expiring"
 	}
@@ -72,7 +72,13 @@ func (s *Service) explorationContextLocked(ctx context.Context, token string, ma
 		}
 	}
 	d, _ := ctx.Value(destinationOwnerKey{}).(destinationOwner)
-	if reason := safeQuestCharacterFlags(w, s.selfGUID, func(f, x uint32) bool { return destinationSelfMode(w, f, x) || d.gravity.current(w) }, s.groundTravelUnitFlags(w.Self)); reason != "" {
+	flags := s.groundTravelUnitFlags(w.Self)
+	if moveInCombat && s.idleInteraction.token == "" && !s.state.InteractionHarvest && target == nil {
+		// The ordinary movement request may opt out of combat interruption.
+		// Keep the observation intact for other actions and subsequent legs.
+		flags &^= unitFlagInCombat
+	}
+	if reason := safeQuestCharacterFlags(w, s.selfGUID, func(f, x uint32) bool { return destinationSelfMode(w, f, x) || d.gravity.current(w) }, flags); reason != "" {
 		return "exploration_" + reason
 	}
 	if w.Self.MapId != mapID {
@@ -116,6 +122,7 @@ func (s *Service) travelToOnce(ctx context.Context, r *actionsv1.TravelToRequest
 	// Capture the movement-only request once. Concurrent caller mutation cannot
 	// replace the destination, map or lease token during a route.
 	token, mapID, to := r.Token, r.MapId, position{x: r.X, y: r.Y, z: r.Z}
+	moveInCombat := r.MoveInCombat
 	if r.Flightmaster != nil {
 		r = proto.Clone(r).(*actionsv1.TravelToRequest)
 		if r.Flightmaster.Guid>>48 != 0xf130 || r.Flightmaster.PositionRevision == 0 {
@@ -158,7 +165,7 @@ func (s *Service) travelToOnce(ctx context.Context, r *actionsv1.TravelToRequest
 		s.mu.Unlock()
 		return nil, nil
 	}
-	reason := s.explorationContextLocked(call, token, mapID)
+	reason := s.explorationContextLocked(call, token, mapID, moveInCombat)
 	if reason == "" && (s.state.Reason != phase || s.state.Moving != moving) {
 		reason = "exploration_interrupted_by_controller_change"
 	}
@@ -311,7 +318,7 @@ func (s *Service) travelToOnce(ctx context.Context, r *actionsv1.TravelToRequest
 			s.mu.Unlock()
 			return nil, nil
 		}
-		why := s.explorationContextLocked(call, token, mapID)
+		why := s.explorationContextLocked(call, token, mapID, moveInCombat)
 		if why == "" && (s.state.Reason != phase || s.state.Moving != moving) {
 			why = "exploration_interrupted_by_controller_change"
 		}
