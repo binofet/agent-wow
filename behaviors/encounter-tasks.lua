@@ -2621,7 +2621,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,ladder_child_ms=30000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,ladder_child_ms=30000,ladder_relog_child_ms=60000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -4042,10 +4042,11 @@ local function ladder_rung(plan,obs,rung,now)
     end
     plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
     -- Khadgar, 17 Dec 00:26: a ladder child never holds the plan; see the
-    -- ladder_child_ms deadline in plan_child_watchdog. A relog is exempt: it
-    -- ends this VM itself.
-    plan.ladderChild=not cmd.relog and cmd.id or nil
-    plan.ladderSince=plan.ladderChild and number(now) and {id=cmd.id,at=now} or nil
+    -- ladder_child_ms deadline in plan_child_watchdog. Grommash, review of
+    -- 970: the relog rung too, with ladder_relog_child_ms (a relog that
+    -- happens ends this VM first).
+    plan.ladderChild=cmd.id
+    plan.ladderSince=number(now) and {id=cmd.id,at=now,relog=cmd.relog and true or nil} or nil
     M.on_event({kind="command",value=cmd})
     if not state.next or state.next.id~=plan.child then plan.child=nil;plan.ladderChild=nil;return end
     return "child"
@@ -5634,7 +5635,8 @@ local function plan_child_watchdog(plan,frame,obs)
     -- it, and the ladder moves on.
     if plan and plan.child and plan.ladderChild==plan.child and number(now) then
         plan.ladderSince=plan.ladderSince and plan.ladderSince.id==plan.child and plan.ladderSince or {id=plan.child,at=now}
-        if now-plan.ladderSince.at>=(M.plan_tuning.ladder_child_ms or 30000) then
+        local limit=plan.ladderSince.relog and (M.plan_tuning.ladder_relog_child_ms or 60000) or (M.plan_tuning.ladder_child_ms or 30000)
+        if now-plan.ladderSince.at>=limit then
             local child=plan.child
             plan_note(plan,{event="ladder_child_deadline",child=child,ms=now-plan.ladderSince.at,idleMs=number(plan.idleSince) and now-plan.idleSince or nil})
             plan.child=nil;plan.childKind=nil;plan.ladderChild=nil;plan.ladderSince=nil
