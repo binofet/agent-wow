@@ -692,6 +692,8 @@ func TestLeaderPlanEndsWhenTheWingsFinalBossIsDead(t *testing.T) {
 	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
 	if plan["result"] != "instance_complete" || planHistoryHas(plan, "explore", "") {
 		t.Fatalf("want the clear complete after the final boss, not an explore: %+v", plan)
+	}
+}
 
 // DMW 16 Dec 12:49-12:58: after a relog the new plan's anchor was the tank's
 // spot, a floor below the party, which could not route to it. With no
