@@ -439,6 +439,15 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   if (number(self.power) or 0)<M.tuning.bloodrage_below_rage then
    local b=action(2687,true);if b then return b end
   end
+ else
+  -- A warrior that is not the tank (a damage warrior in a party, a solo
+  -- quester, a flag carrier) answers observed health while enemies are on it
+  -- with learned spells: Victory Rush while it is usable, and with two or more
+  -- on it Intimidating Shout when badly hurt and Demoralizing Shout, both only
+  -- where the pack guard allows an area effect. Shield Wall and Last Stand stay
+  -- the tank's. Grukmar (Warsong Gulch 17 Dec) pressed none of these.
+  local a=M.non_tank_survival(obs,self,focus,targets,current_pose,action)
+  if a then return a end
  end
  if not active_melee then return end -- begin ordinary autoswing first
  if tank and victim==obs.selfGuid and self.healthKnown==true and (self.maxHealth or 0)>0 and self.health/self.maxHealth<=M.tuning.shield_block_health_fraction then
@@ -474,6 +483,35 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  for _,family in ipairs(M.profiles[spec]) do
   if family==78 and cleave then local a=action(845,false,travel);if a then return a end end
   local a=action(family);if a then return a end
+ end
+end
+M.tuning.victory_rush_health_fraction=0.90
+M.tuning.intimidating_shout_health_fraction=0.35
+-- Enemies observed attacking this body: the creature engagement victim, or an
+-- attack observation (an enemy player's selection while in combat).
+local function attackers_on(obs)
+ local n=0
+ for g,t in pairs(obs.targets or {}) do
+  local e=(obs.engagement or {})[g]
+  local a=type(t)=='table' and t.attackObservation
+  if type(t)=='table' and t.alive~=false and (type(e)=='table' and e.victimGuid==obs.selfGuid or
+     type(a)=='table' and a.victimKnown==true and a.victimGuid==obs.selfGuid) then n=n+1 end
+ end
+ return n
+end
+function M.non_tank_survival(obs,self,focus,targets,current_pose,action)
+ if self.healthKnown~=true or (self.maxHealth or 0)<=0 then return end
+ local on_me=attackers_on(obs)
+ if on_me==0 then return end
+ local fraction=self.health/self.maxHealth
+ local a
+ if fraction<=M.tuning.victory_rush_health_fraction then a=action(34428);if a then return a end end
+ if on_me>=2 then
+  local _,_,_,aoe_safe=pack_choices(obs,self,focus,targets,current_pose)
+  if aoe_safe then
+   if fraction<=M.tuning.intimidating_shout_health_fraction then a=action(5246,true);if a then return a end end
+   a=action(1160,true);if a then return a end
+  end
  end
 end
 -- Yield ordinary attacks to a safer tank anchor; keep reactive Taunt, Shield
