@@ -204,7 +204,17 @@ func disposalArmorAssertResult(t *testing.T, out map[string]any, want string) ma
 // remains a separate proof through the artifact-validated production helper.
 func disposalArmorSemanticRuntime(t *testing.T, source string) *Runtime {
 	t.Helper()
-	r, err := NewWithOptions(SessionOptions{ExecutionLimit: 100 * time.Millisecond})
+	// Reload and Evaluate each initialize a fresh Lua chunk. Give both
+	// the CI session budget when the runner has selected a longer limit.
+	limit := 100 * time.Millisecond
+	if os.Getenv("CI") == "true" {
+		configured, err := defaultSessionExecutionLimit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		limit = max(limit, configured)
+	}
+	r, err := NewWithOptions(SessionOptions{ExecutionLimit: limit})
 	if err != nil {
 		t.Fatal(err)
 	}
