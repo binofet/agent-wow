@@ -138,6 +138,7 @@ local function pop(task,status)
         standRefused=task.standRefused}
     if task.kind=="enter_instance" or task.kind=="go_to" and task.travelCleanup or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
+    if task.lastMotionRecovery then state.lastMotionRecovery=task.lastMotionRecovery end
     state.current=nil
 end
 -- Patrol ambush: the tank holds at its cubby anchor until the named patrol
@@ -3434,7 +3435,8 @@ local function plan_idle_clock(obs,frame,in_combat)
     if not number(now) then return end
     if in_combat or party_fighting(obs) then
         state.idle=nil
-        if plan then plan.idleSince=nil end
+        if state.explored then state.explored.floorMisses=0 end
+        if plan then plan.idleSince=nil;plan.floorDetours=nil end
         return
     end
     -- Keyed by map, not visit: drive2's tank relog starts a new visit in the
@@ -3567,7 +3569,7 @@ end
 -- straight lane toward it whose every sample stays outside each observed
 -- creature's aggro range plus advance_clear_yards. Candidates along that lane,
 -- farthest first, go to a floor survey; nothing here moves the body.
-local function remember_anchor(plan,q)
+local function remember_anchor(plan,q,floorMiss)
     local list=type(plan.anchors)=="table" and plan.anchors or {}
     list[#list+1]={x=q.x,y=q.y,z=q.z}
     local cap=M.plan_tuning.max_known_anchors
@@ -3582,6 +3584,8 @@ local function remember_anchor(plan,q)
     -- already been, for exploring when nothing is observed.
     local seen=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored or
         {mapId=plan.mapId,points={}}
+    seen.floorMisses=floorMiss and math.min(2,(seen.floorMisses or 0)+1) or 0
+    plan.floorDetours=nil
     seen.points=type(seen.points)=="table" and seen.points or {}
     seen.points[#seen.points+1]={x=q.x,y=q.y,z=q.z}
     if #seen.points>64 then local kept={};for i=#seen.points-63,#seen.points do kept[#kept+1]=seen.points[i] end;seen.points=kept end
@@ -3874,6 +3878,65 @@ local function advance_clear(obs,level,q,start,leaving)
     end
     return true
 end
+local function advance_blocked(plan,q)
+    local yards=M.plan_tuning.blocked_anchor_yards
+    for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<yards then return true end end
+    for _,b in ipairs(state.blockedAnchors or {}) do
+        if b.mapId==plan.mapId and flat(b,q)<yards and map_block_live(b) then return true end
+    end
+end
+
+-- A failed climb can send the next attempt back to the original anchor.
+-- Reject only a freshly checked leg that repeats that round trip, not a
+-- different detour or an advance that now gains a floor or closes the gap.
+local function repeats_floor_leg(plan,obs,cur,to)
+    local T=M.plan_tuning;local m=state.explored
+    if not cur.otherFloor or math.abs(to.z-plan.anchor.z)>T.advance_floor_yards or
+       not m or m.mapId~=plan.mapId or (m.floorMisses or 2)<2 then return false end
+    local goal=position((obs.targets or {})[cur.targetGuid],obs.mapId) or cur.goal
+    if flat(to,goal)<=flat(plan.anchor,goal)-T.min_advance_yards then return false end
+    -- Older checkpoints only have reached positions. Require two complete
+    -- round trips there. New observations count consecutive floor misses.
+    local needed=m.floorMisses and 3 or 5
+    local points=#(plan.anchors or {})>=needed and plan.anchors or m.points or {}
+    for i=0,needed-1 do
+        if not near(points[#points-i],i%2==0 and plan.anchor or to,T.home_yards) then return false end
+    end
+    return true
+end
+
+-- A reached position is a lead for a new route read, never a walk order.
+-- Prefer the nearest other level with an observed hostile. Keep checked
+-- landings apart, so a refused point cannot monopolise the next attempt.
+local function floor_detour(plan,obs)
+    local T=M.plan_tuning;local m=state.explored
+    local tried=plan.floorDetours or {}
+    if #tried>=T.max_known_anchors then return end
+    local me=(obs.players or {})[obs.selfGuid] or {}
+    local level=me.levelKnown==true and number(me.level) and me.level or 1
+    local legs=patrol_legs(obs,level)
+    local function useful(q)
+        if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards or entrance_side(m.arrival,q) or
+           dead_anchor_at(plan,q,state.clockMs) or advance_blocked(plan,q) then return false end
+        for _,p in ipairs(tried) do if near(p,q,T.home_yards) then return false end end
+        for g,npc in pairs(obs.targets or {}) do
+            local p=position(npc,obs.mapId)
+            if p and math.abs(p.z-q.z)<=T.advance_floor_yards and frontier_blocker(plan,obs,g) then
+                return advance_clear(obs,level,q) and not patrol_hit(obs,q,level) and not patrol_leg_hit(legs,q)
+            end
+        end
+    end
+    local best,bd
+    for _,q in ipairs(m.points or {}) do
+        local d=dist3(q,plan.anchor)
+        if (not bd or d<bd) and useful(q) then best,bd=q,d end
+    end
+    if not best then return end
+    local goal={x=best.x,y=best.y,z=best.z}
+    tried[#tried+1]=goal;plan.floorDetours=tried
+    return goal
+end
+
 -- The farthest point along a validated route leg toward the frontier whose
 -- walk from the anchor stays outside every observed creature's aggro range plus
 -- advance_clear_yards, within advance_yards of path, at least min_advance_yards
@@ -3927,12 +3990,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
             for _,b in ipairs(mem.points or {}) do if flat(b,q)<=T.home_yards then walkedHere=true end end
             if not walkedHere then stop="entrance";break end
         end
-        local blocked=false
-        for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
-        for _,b in ipairs(state.blockedAnchors or {}) do
-            if b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards and map_block_live(b) then blocked=true end
-        end
-        if i>1 and walked>=T.min_advance_yards and not blocked then to={x=q.x,y=q.y,z=q.z,walked=walked} end
+        if i>1 and walked>=T.min_advance_yards and not advance_blocked(plan,q) then to={x=q.x,y=q.y,z=q.z,walked=walked} end
         prev=q
     end
     return to,stop,blocker
@@ -4496,6 +4554,23 @@ end
 local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
     for k,v in pairs(extra or {}) do plan.pendingSignal[k]=v end
+end
+-- A reload between proposing an advance read and reserving it fences
+-- even its rejection. Nothing can answer that read. Use the same quiet
+-- interval as travel, and never retire a write or invent a receipt.
+local function waiting_for_plan_signal(plan,frame)
+    local op=plan.signal
+    if not op or op.settled then return false end
+    if op.uncertain or op.capability~="instance_entry_status" and op.capability~="plan_route_leg" then return true end
+    local now=frame.clock and frame.clock.monotonicMs
+    if not number(now) or not host_ledger_idle(frame) then op.quietSinceMs=nil;return true end
+    if not number(op.quietSinceMs) or now<op.quietSinceMs then op.quietSinceMs=now end
+    local tuning=instance_entry and instance_entry.tuning
+    if now-op.quietSinceMs<(tuning and tuning.unanswered_read_ms or 3000) then return true end
+    plan_note(plan,{event="advance_read_unanswered",requestId=op.requestId,capability=op.capability,ms=now-op.quietSinceMs})
+    plan.signal=nil
+    if plan.current and plan.current.advance then plan.current.readUnanswered=true end
+    return false
 end
 -- One decision for the plan while no ordinary task owns the slot.
 local plan_step,fallback_anchor
@@ -5154,7 +5229,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan.advanceHalt=nil
                 local fp=(blocked or halt) and plan.frontierPull or nil
                 plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=fp
-                remember_anchor(plan,to)
+                remember_anchor(plan,to,same and not chained and not fp)
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
                 if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
@@ -5247,7 +5322,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         end
     end
-    if plan.signal and not plan.signal.settled then return wait("waiting_for_signal_receipt") end
+    if waiting_for_plan_signal(plan,frame) then return wait("waiting_for_signal_receipt") end
     if plan.child then return end
     -- Pending signal presses.
     local ps=plan.pendingSignal
@@ -6150,6 +6225,14 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
         return wait(reason)
     end
+    if cur and cur.advance and cur.readUnanswered then
+        -- Recheck the body before asking for any route, even if only the
+        -- leg was lost. A second interruption skips this advance as usual.
+        if cur.readRestarted then return advance_skipped("advance_read_unanswered") end
+        cur.readRestarted=true;cur.readUnanswered=nil;cur.from=nil
+        next_signal(plan,"advance_status","instance_entry_status",{})
+        return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+    end
     if plan.stage=="advance_status" then
         local st=cur.status;cur.status=nil
         local q=type(st)=="table" and st.position
@@ -6217,6 +6300,15 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
                 walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z},pastUnseenPatrol=true})
         end
         if not to then return advance_skipped("no_clear_route") end
+        if repeats_floor_leg(plan,obs,cur,to) and not (stop=="aggro_range" and frontier_blocker(plan,obs,blocker)) then
+            local goal=floor_detour(plan,obs)
+            if not goal then return advance_skipped("repeated_floor_leg") end
+            plan_note(plan,{event="floor_detour",towards=cur.targetGuid,from=plan.anchor,repeated=to,goal=goal})
+            plan.current={advance=true,targetGuid="floor:"..#plan.floorDetours,goal=goal,otherFloor=true,explore=true}
+            plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=true
+            next_signal(plan,"advance_status","instance_entry_status",{})
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
         -- Khadgar, review of 901: the walk is one route leg (at most 180 yd).
         -- Toward another floor, an advance cut short by the leg or by the
         -- yard cap is chained: the next advance goes on toward the same
@@ -6705,32 +6797,60 @@ local function plan_child_watchdog(plan,frame,obs)
         M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
     end
 end
--- Stale uncertain motion: the host reports motionUnconfirmed while the body is
--- observed standing, nothing is pending at the host, and that has lasted
--- motion_stop_after_ms. Live, the Dire Maul tank sat like this until an
--- operator sent a stop. Nothing will settle it by itself, and every travel or
--- pull step is refused meanwhile, so Lua presses one distinct stop of its own
--- (never a replay of the uncertain write), at most motion_stop_max times per
--- episode and motion_stop_retry_ms apart.
+-- A successful last position write does not prove the character stopped.
+-- When a STOP is refused, the native projection deliberately withdraws
+-- movementKnown until a new input settles it. Time a lack of progress on
+-- this body instead of requiring that missing proof to issue the input.
 M.tuning.motion_stop_after_ms=5000
 M.tuning.motion_stop_retry_ms=5000
 M.tuning.motion_stop_max=3
-local motion_watch={}
 local function stale_motion_stop(obs,frame,sequence,can_act)
     local nav=obs.navigation or {};local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
-    local key=tostring(obs.sessionId)..":"..tostring(obs.selfGuid)..":"..tostring(obs.visitId)
-    if nav.motionUnconfirmed~=true or not number(now) or not alive(self) or self.movementKnown~=true or self.moving==true or
-       not guid(obs.selfGuid) or not guid(obs.visitId) then
-        motion_watch={};return
+    if nav.motionUnconfirmed~=true or not number(now) or not alive(self) or
+       not guid(obs.selfGuid) or not guid(obs.visitId) or obs.sessionId~=frame.session_id then
+        state.motionWatch=nil;return
     end
-    -- A press of its own still pending is the same episode, not a new one.
-    if type(frame.pending)~="table" or #frame.pending~=0 then return end
-    if motion_watch.key~=key then motion_watch={key=key,since=now,count=0} end
-    local w=motion_watch
-    if not can_act or w.count>=M.tuning.motion_stop_max or now-w.since<M.tuning.motion_stop_after_ms or
-       w.lastAt and now-w.lastAt<M.tuning.motion_stop_retry_ms then return end
-    return {motionStop=true,now=now,status={phase="stopping_stale_unconfirmed_motion",attempt=w.count+1},
+    local w=state.motionWatch
+    if type(w)~="table" or not number(w.since) or not number(w.count) or
+       w.lastAt~=nil and not number(w.lastAt) or w.point and (type(w.point)~="table" or not number(w.point.x) or not number(w.point.y) or not number(w.point.z)) or
+       w.session~=obs.sessionId or w.guid~=obs.selfGuid or w.visit~=obs.visitId or
+       w.map~=obs.mapId or now<w.since then
+        w={session=obs.sessionId,guid=obs.selfGuid,visit=obs.visitId,map=obs.mapId,since=now,count=0}
+        state.motionWatch=w
+    end
+    -- Never compete with the walk's own cancellation STOP, a live host
+    -- operation, a vehicle or a server-controlled spline. A retained unknown
+    -- in history is not an active write.
+    local task=state.current
+    local p=position(self,obs.mapId)
+    local hidden=self.movementKnown~=true
+    local surface=nav.movingSurface or {}
+    local recovery=obs.recovery or {}
+    local held=(obs.interaction or {}).owner=="recovery"
+    local cancel=task and task.kind=="go_to" and (task.finishing=="canceled" or task.finishing=="superseded")
+       and task.uncertain and task.uncertain.capability=="travel_to" and not held
+    if not (host_ledger_idle(frame) or frame.motionLedgerIdle) or self.moving==true or
+       cancel and not (task.travelCleanup or {}).entered or
+       self.guid~=obs.selfGuid or self.positionInferred==true or
+       (nav.movementOwner or {}).active==true or guid(surface.selfTransportGuid) or guid(surface.selfWrittenTransportGuid) or
+       hidden and (not p or self.positionEstimated~=true or
+          held and not (recovery.reason=="waiting_for_owned_stop" and recovery.motionPending==true)) then
+        w.since,w.point,w.observed=now,nil,nil
+        return
+    end
+    if not w.observed or w.hidden~=hidden or p and not near(w.point,p,.05) or not p and w.point then
+        w.since,w.point,w.observed,w.hidden=now,p,sequence,hidden
+        return
+    end
+    -- Back off after the first burst. Exhausting an attempt counter must
+    -- never turn a refused STOP into a permanent idle state.
+    local retry=M.tuning.motion_stop_retry_ms
+    if w.count>=M.tuning.motion_stop_max then retry=math.max(retry,20000) end
+    if not can_act or now-w.since<M.tuning.motion_stop_after_ms or
+       not newer_revision(sequence,w.observed) or w.lastAt and now-w.lastAt<retry then return end
+    return {motionStop=true,now=now,status={phase="stopping_stale_unconfirmed_motion",attempt=w.count+1,
+        stalledMs=now-w.since,movementKnown=not hidden},
         action={capability="stop_movement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
             observationSequence=sequence,targetGuid=obs.selfGuid,rangeYards=0}}
 end
@@ -6976,7 +7096,17 @@ end
 
 function M.commit(view,chosen)
     if view and view.motionStop then
-        if chosen and chosen==view.action then motion_watch.count=(motion_watch.count or 0)+1;motion_watch.lastAt=view.now end
+        local w=state.motionWatch
+        if w and chosen and chosen==view.action then
+            w.count,w.lastAt,w.observed=w.count+1,view.now,chosen.observationSequence
+            local request="motion-stop:"..w.visit..":"..chosen.observationSequence..":"..w.count
+            local task=state.current
+            if task and task.kind=="go_to" and task.uncertain and task.uncertain.capability=="travel_to" and
+               task.sessionId==chosen.sessionId and task.visitId==chosen.visitId and task.selfGuid==chosen.selfGuid then
+                task.motionStop={request=request,sequence=chosen.observationSequence}
+            end
+            return request
+        end
         return
     end
     local top=plan_top(state.plan)

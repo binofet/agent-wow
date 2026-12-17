@@ -7,6 +7,7 @@ import (
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
@@ -16,12 +17,19 @@ import (
 
 type instanceEntryAttributionSession struct {
 	sessionAPI
-	tokens   []string
-	canceled []bool
+	tokens     []string
+	canceled   []bool
+	routeStops int
 }
 
 func (f *instanceEntryAttributionSession) SendPacket(ctx context.Context, r *modv1.SendPacketRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	md, _ := metadata.FromOutgoingContext(ctx)
+	if r.Opcode == opcode.MSGMoveStop {
+		in := metadata.NewIncomingContext(ctx, md)
+		if follows, route, _ := modcb.IncomingRouteBodyInput(in); route && !follows && modcb.IncomingMovementAttempt(in) != "" {
+			f.routeStops++
+		}
+	}
 	values := md.Get("agentwow-policy-spell")
 	token := ""
 	if len(values) == 1 {
@@ -62,12 +70,33 @@ func TestInstanceEntryTravelCancellationKeepsDispatchIdentityOnOwedStop(t *testi
 	defer cancel()
 	s.approachDelay = func(ctx context.Context, d time.Duration) error { advance(d); cancel(); return ctx.Err() }
 	_, err := s.TravelTo(ctx, r)
-	if err == nil || countPackets(f, opcode.MSGMoveStartForward) != 1 || countPackets(f, opcode.MSGMoveStop) != 1 || len(client.tokens) != 2 || s.state.MotionUnconfirmed {
+	if err == nil || countPackets(f, opcode.MSGMoveStartForward) != 1 || countPackets(f, opcode.MSGMoveStop) != 1 || len(client.tokens) != 2 || s.state.MotionUnconfirmed || client.routeStops != 0 {
 		t.Fatal("canceled owned travel did not send its normal bounded cleanup", err, client.tokens, f.packets)
 	}
 	for i, got := range client.tokens {
 		if got != token || client.canceled[i] {
 			t.Fatal("normal movement/cleanup lost policy attribution or used canceled transport", i, got, client.canceled)
+		}
+	}
+}
+
+func TestLeasedTravelCancellationScopesOneStopWithoutRetry(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		s, f, advance, r := instanceEntryIdleTravelFixture(t)
+		client := &instanceEntryAttributionSession{sessionAPI: s.session}
+		s.session = client
+		base, dispatch := instanceEntryPolicyContext()
+		ctx, cancel := context.WithCancel(base)
+		f.failSend, f.failSendOpcode = unknown, opcode.MSGMoveStop
+		s.approachDelay = func(ctx context.Context, d time.Duration) error { advance(d); cancel(); return ctx.Err() }
+		_, err := s.TravelTo(ctx, r)
+		cancel()
+		if err == nil || len(client.tokens) != 2 || client.tokens[1] != dispatch || client.canceled[1] ||
+			client.routeStops != 1 || countPackets(f, opcode.MSGMoveStartForward) != 1 || countPackets(f, opcode.MSGMoveStop) != 1 {
+			t.Fatal("canceled travel must retain its own dispatch for one attempt-bound terminal STOP")
+		}
+		if s.state.MotionUnconfirmed != unknown || s.state.LastTransportFailure.GetOutcomeUnknown() != unknown {
+			t.Fatalf("terminal STOP uncertainty changed, expected unknown=%t", unknown)
 		}
 	}
 }

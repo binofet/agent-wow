@@ -35,6 +35,7 @@ type idleMotionScope struct {
 	mapID                                            uint32
 	cleanupOnly, broken, landing, selfOnly           bool
 	groundTravel, initialGroundRoute, newTripStop    bool
+	terminalGroundRoute                              bool
 	initialFlightmasterPackets                       uint64
 	writes                                           uint64
 	lastAttempt                                      string
@@ -298,6 +299,7 @@ func (s *Service) idleMotionBeforeWriteLocked(ctx context.Context, b *idleMotion
 	}
 	source := b.current
 	b.initialGroundRoute = b.groundTravel && b.writes == 0 && !b.cleanupOnly && buddynav.RouteBodyFrame(op, payload, b.binding.selfGUID)
+	b.terminalGroundRoute = b.terminalGroundRoute && op == opcode.MSGMoveStop && buddynav.RouteBodyFrame(op, payload, b.binding.selfGUID)
 	if b.initialGroundRoute && target != nil {
 		// Self-only movement continuity cannot speak for the selected NPC or
 		// its group. Pin their final World read at the socket as for a query.
@@ -331,11 +333,18 @@ func (s *Service) idleMotionBeforeWriteLocked(ctx context.Context, b *idleMotion
 	return clonePortalScope(source), nil
 }
 
+// A terminal route STOP can cross positively classified updates at the
+// socket. Only the read keyed by this exact attempt can supply its actual
+// revision. Strict ground writes must still advance their source by one.
+func (b *idleMotionScope) matchesGroundWrite(revision uint64) bool {
+	return !b.groundTravel || b.groundWriteRevision != 0 &&
+		(revision == b.groundWriteRevision || b.terminalGroundRoute && revision > b.groundWriteRevision)
+}
+
 func (s *Service) idleMotionAfterWriteLocked(ctx context.Context, b *idleMotionScope, op uint32, payload []byte, sent *modv1.TransportScope) error {
 	b.writes++
 	if b.groundTravel {
-		// A strict socket reservation advances once on this write. Pin the unique
-		// physical revision even if World or the subsequent report is unavailable.
+		// Exact for strict steps, a lower bound for the terminal route STOP.
 		b.groundWriteRevision = sent.GetMotionRevision() + 1
 	}
 	if b.destination != nil {
@@ -363,7 +372,7 @@ func (s *Service) idleMotionAfterWriteLocked(ctx context.Context, b *idleMotionS
 	}
 	if err != nil || worldErr != nil || ctx.Err() != nil || r.GetOpcode() != op || !bytes.Equal(r.GetPayload(), payload) ||
 		!samePortalCoreVisit(b.initial, r.GetTransportScope()) || r.GetTransportScope().GetMotionRevision() <= b.current.MotionRevision ||
-		b.groundTravel && !b.initialGroundRoute && (b.groundWriteRevision == 0 || r.GetTransportScope().GetMotionRevision() != b.groundWriteRevision) ||
+		!b.initialGroundRoute && !b.matchesGroundWrite(r.GetTransportScope().GetMotionRevision()) ||
 		s.idleMotionCurrentFailureLocked(&post, w, now, leaseMargin) != "" {
 		b.broken = true
 		if err != nil {
@@ -383,6 +392,7 @@ func (s *Service) idleMotionAfterWriteLocked(ctx context.Context, b *idleMotionS
 	}
 	if b.groundTravel {
 		b.groundWriteRevision = r.TransportScope.MotionRevision
+		b.terminalGroundRoute = false
 	}
 	b.current, b.pose, b.clientRevision = clonePortalScope(r.TransportScope), p, b.clientRevision+1
 	return nil
@@ -416,7 +426,7 @@ func (s *Service) observeIdleMotionStoppedLocked(ctx context.Context) bool {
 		r, err := s.readBodyMotionReport(ctx, b)
 		if err == nil && freshErr == nil && ctx.Err() == nil && s.idleInteraction == b.binding && s.interactionToken == b.binding.token &&
 			r.Opcode == opcode.MSGMoveStop && bytes.Equal(r.Payload, b.lastPayload) && samePortalCoreVisit(b.initial, r.TransportScope) &&
-			(!b.groundTravel || b.groundWriteRevision != 0 && r.TransportScope.MotionRevision == b.groundWriteRevision) &&
+			b.matchesGroundWrite(r.TransportScope.MotionRevision) &&
 			samePortalCoreVisit(b.initial, portalObservedWorldScope(fresh, s.selfGUID)) {
 			p, valid := idleMotionPacketPose(r.Payload, s.selfGUID)
 			if valid && p == s.pos && s.positionRevision == fresh.Self.PositionRevision && fresh.VisitRevision == b.binding.visit {

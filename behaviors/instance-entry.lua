@@ -132,6 +132,9 @@ function M.validate(task)
                 c.proof.sessionId~=task.sessionId or c.proof.selfGuid~=task.selfGuid or c.proof.visitId~=task.visitId or
                 c.proof.mapId~=task.mapId) then return false end
         end
+        local detour=task.recoveryLeg
+        if detour and (type(detour)~="table" or not bounded_point(detour.from) or not bounded_point(detour.refused)
+           or not bounded_point(detour.goal)) then return false end
         return taskid(task.id) and ident(task.selfGuid) and ident(task.visitId) and type(task.sessionId)=="string" and
             uint(task.mapId) and bounded_point(task.routeGoal) and arrival_radius(task.arrivalDistance) and
             type(task.history)=="table" and type(task.serial)=="number" and
@@ -336,6 +339,20 @@ function on_event(task,event)
             elseif not interruption.combatSequence then task.blocked=true;task.error=interruption.receipt.payload.result.reason end
         end
         return
+    end
+    -- This is a separate self STOP. It cannot settle the earlier trip,
+    -- or consume a different action's receipt. Await new body evidence.
+    local press=task.motionStop
+    if press and receipt and (receipt.payload or {}).capability=="stop_movement" then
+        local p=receipt.payload
+        if p.policy_request_id==press.request and p.self_guid==task.selfGuid and p.target_guid==task.selfGuid and
+           p.visit_id==task.visitId and ident(receipt.action_id) and later_revision(event.sequence,press.sequence) and
+           receipt.outcome=="settled_unverified" and p.phase=="transport_written" and p.transport_written==true and
+           p.effect_observed==false and p.reconciliationRequired~=true and p.transport_outcome_unknown~=true and
+           p.correlation_ambiguous~=true then
+            press.written,press.actionId=event.sequence,receipt.action_id
+            return
+        end
     end
     local c=task.travelCleanup
     if c and c.entered and receipt and (receipt.payload or {}).capability=="stop_movement" then
@@ -655,6 +672,11 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         local endpoint=route.endpoint
         -- Native TravelTo can already be within a half yard of a projected
         -- leg endpoint while the requested destination remains out of range.
+        local detour=task.recoveryLeg
+        if detour and distance2(p,detour.from)<=.05^2 and distance2(endpoint,detour.refused)<=.05^2 then
+            task.error="unchanged_interrupted_leg";task.blocked=true
+            return view(task,"refused_destination_leg")
+        end
         if distance2(p,endpoint)<=.25 then
             task.error="destination_leg_no_progress";task.blocked=true
             return view(task,"refused_destination_leg")
@@ -664,7 +686,10 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         return propose("traveling_verified_destination_leg",a)
     end
     local a=request(task,obs,"plan_route_leg");a.expectedPositionRevision=p.revision;a.mapId=task.mapId
-    local goal=task.routeGoal;a.x,a.y,a.z=goal.x,goal.y,goal.z
+    local leg=task.recoveryLeg
+    if leg and distance2(p,leg.from)>.05^2 then task.recoveryLeg=nil end
+    local goal=task.recoveryLeg and task.recoveryLeg.goal or task.routeGoal
+    a.x,a.y,a.z=goal.x,goal.y,goal.z
     return propose("planning_verified_destination_leg",a)
 end
 function M.step(task,obs,frame,sequence,in_combat,can_act)
@@ -689,30 +714,71 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     local function reported_motion(task,u)
         for i=#(task.history or {}),1,-1 do
             local h=task.history[i]
-            if type(h)=="table" and h.operation==u then
+            -- Export/import copies tables. Compare the bound leg as well as
+            -- object identity so a reload cannot lose a moving receipt.
+            local a=type(h)=="table" and h.operation
+            if a==u or type(a)=="table" and a.capability==u.capability and a.sessionId==u.sessionId and
+               a.selfGuid==u.selfGuid and a.visitId==u.visitId and a.mapId==u.mapId and a.token==u.token and
+               a.x==u.x and a.y==u.y and a.z==u.z then
                 local r=type(h.receipt)=="table" and type(h.receipt.payload)=="table" and h.receipt.payload.result
                 return type(r)=="table" and (r.moving==true or r.traveling==true)
             end
         end
         return false
     end
+    -- A long trip's current endpoint can be far from the final goal.
+    -- Settle only the issued leg. Discard its plan and require a fresh
+    -- status and route from the stopped pose before another travel press.
+    local function leg_reached(u)
+        local route=task.route
+        return route and point(route.start) and point(route.endpoint) and
+            point(u) and arrival_radius(u.arrivalDistance) and distance2(route.endpoint,u)==0 and
+            distance2(self,u)<=u.arrivalDistance^2 and distance2(self,route.start)>.05^2
+    end
     local u=task.uncertain
+    local press,movement=task.motionStop,obs.targetMovement or {}
+    local stopped=press and press.written and later_revision(sequence,press.written) and
+        movement.targetGuid==task.selfGuid and movement.visitId==task.visitId and
+        movement.phase=="stopped" and movement.ready==true and not (obs.recovery or {}).motionPending
     if task.kind=="go_to" and u and not task.operation and u.capability=="travel_to" and
        task.token and u.token==task.token and u.sessionId==task.sessionId and u.selfGuid==task.selfGuid and
        u.visitId==task.visitId and u.mapId==task.mapId and obs.visitId==task.visitId and
        self and self.present==true and self.aliveKnown==true and self.alive==true and self.mapKnown==true and
        self.mapId==task.mapId and self.positionKnown==true and self.positionInferred~=true and
        self.movementKnown==true and self.moving~=true and (obs.navigation or {}).motionUnconfirmed~=true and
-       at_goal(task,self) and host_ledger_empty(frame) and not reported_motion(task,u) then
-        task.history[#task.history+1]={reconciled="settled_at_goal_after_uncertain_travel",operation=u,
+       point(self) and (host_ledger_empty(frame) or frame.motionLedgerIdle) and
+       (stopped or (at_goal(task,self) or not task.finishing and leg_reached(u)) and not reported_motion(task,u)) then
+        local finish=at_goal(task,self)
+        local start=(task.route or {}).start
+        local reason=finish and "settled_at_goal_after_uncertain_travel" or
+            leg_reached(u) and "settled_at_leg_after_uncertain_travel" or "fresh_stop_observed"
+        local prev=task.history[#task.history] or {}
+        task.lastMotionRecovery={id=task.id,sessionId=task.sessionId,visitId=task.visitId,
+            travelAction=(prev.receipt or {}).action_id,outcome=(prev.receipt or {}).outcome,
+            stopAction=stopped and press.actionId or nil,reason=reason,observed=sequence}
+        task.history[#task.history+1]={reconciled=reason,operation=u,
             position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
-        task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.stage="status"
+        task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.stage="status";task.motionStop=nil
+        task.recoveryLeg=nil
+        if stopped and not finish and not task.finishing and (not point(start) or distance2(self,start)<=.05^2) then
+            -- No forward heartbeat was written. Ask for a shorter route from
+            -- the new pose, keeping the original goal, cancellation ID and
+            -- hold deadline. Only a freshly planned leg may produce movement.
+            local d=point(u) and math.sqrt(distance2(self,u))
+            if d and d>.65 then
+                local f=math.max(.55,d/2)/d
+                task.recoveryLeg={from={x=self.x,y=self.y,z=self.z},refused={x=u.x,y=u.y,z=u.z},
+                    goal={x=self.x+(u.x-self.x)*f,y=self.y+(u.y-self.y)*f,z=self.z+(u.z-self.z)*f}}
+            else
+                task.blocked,task.error=true,"no_shorter_destination_leg"
+            end
+        end
     end
     local old=task.uncertain
     if task.kind=="go_to" and old and not task.operation and
        (task.finishing=="canceled" or task.finishing=="superseded") and destination_self(task,obs) and
        self.aliveKnown==true and self.alive==true and
-       (task.travelCleanup or host_ledger_empty(frame)) and
+       (task.travelCleanup or host_ledger_empty(frame) or frame.motionLedgerIdle) and
        old.capability=="travel_to" and old.sessionId==task.sessionId and old.selfGuid==task.selfGuid and
        old.visitId==task.visitId and old.mapId==task.mapId and old.token==task.token and task.token then
         local c=task.travelCleanup
