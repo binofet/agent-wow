@@ -89,20 +89,24 @@ func TestBigPackShotWaitsForAPartyCrowdControl(t *testing.T) {
 	}
 }
 
-// Khadgar, DMW 16 Dec: a pack the party's controls cannot bring down to
-// max_pack, and larger than a body pull takes: no pull, a pack fault.
-func TestPackTooBigForThePartyIsAFault(t *testing.T) {
+// DMW 16 Dec 21:49-23:10: the Highborne room (ten creatures within 25 yd)
+// counted as one pack of 7-8 by proximity, and with no crowd control in the
+// party every target in it was skipped as pack_too_big: 80 minutes with no
+// pull. Proximity does not prove a pack (AGENTS.md); a shot pulls the target
+// and whatever the server sends with it. With the party ready and no
+// control, the shot goes.
+func TestACrowdWithNoControlIsShotWithThePartyReady(t *testing.T) {
 	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "clear1", "markIcon": 0})
 	packAround(o, [][2]float64{{38, 14}, {38, 6}, {42, 12}, {42, 8}, {40, 18}})
 	o.Players["3"].X = 12
 	plan, _ := planUntil(t, p, o, 14, func(plan map[string]any) bool {
 		return planHistoryHas(plan, "pull_planned", "") || planHistoryHas(plan, "target_skipped", "")
 	})
-	if planHistoryHas(plan, "pull_planned", "") {
-		t.Fatalf("want no pull of six: %+v", plan["history"])
+	if !planHistoryHas(plan, "pull_planned", "") || planHistoryHas(plan, "target_skipped", "pack_too_big") {
+		t.Fatalf("want the shot, not a skip: %+v", plan["history"])
 	}
-	if !planHistoryHas(plan, "pack_fault", "pack_too_big") || !planHistoryHas(plan, "target_skipped", "pack_too_big") {
-		t.Fatalf("want a pack fault and the target skipped: %+v", plan["history"])
+	if !planHistoryHas(plan, "crowd_unconfirmed", "") {
+		t.Fatalf("want the proximity crowd noted: %+v", plan["history"])
 	}
 }
 
