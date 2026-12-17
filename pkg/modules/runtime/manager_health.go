@@ -53,16 +53,30 @@ func (m *Manager) pollHealth(name string, inst *instance) {
 	ticker := time.NewTicker(m.healthInterval)
 	defer ticker.Stop()
 	client := grpc_health_v1.NewHealthClient(inst.conn)
+	check := func() (localTimeout bool, err error) {
+		ctx, cancel := context.WithTimeout(m.ctx, m.timeHealth)
+		defer cancel()
+		r, err := client.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+		if err != nil {
+			return ctx.Err() == context.DeadlineExceeded && status.Code(err) == codes.DeadlineExceeded, err
+		}
+		if r.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
+			return false, errors.New("health is not SERVING")
+		}
+		return false, nil
+	}
 	for {
 		select {
 		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(m.ctx, m.timeHealth)
-			r, err := client.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
-			cancel()
-			if err == nil && r.Status != grpc_health_v1.HealthCheckResponse_SERVING {
-				err = errors.New("health is not SERVING")
+			// Scheduling pressure can consume a local poll's entire deadline.
+			// Confirm once with a fresh read. Watch still fails independently.
+			timedOut, err := check()
+			if timedOut && m.ctx.Err() == nil {
+				m.logger.Warn("confirming timed-out module health check", "module", name, "timeout", m.timeHealth)
+				_, err = check()
+				ticker.Reset(m.healthInterval) // discard ticks queued during the checks
 			}
 			if err != nil {
 				m.fail(name, fmt.Errorf("health check: %w", err))
