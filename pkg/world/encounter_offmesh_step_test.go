@@ -16,7 +16,12 @@ import (
 // refused; the ladder must send that jumping step itself, toward a teammate,
 // and no more than offmesh_steps (3) times at one pose.
 func TestNeverStopStepsOffTheMeshTowardATeammate(t *testing.T) {
-	jumps, caps := offmeshRun(t, "complete recovery corridor: start: sample is outside ground polygon")
+	jumps, caps, rung := offmeshRun(t, "complete recovery corridor: start: sample is outside ground polygon")
+	// Grommash, review of 975: never_stop's caller reports plan.ladder.rung
+	// for a started child; the off-mesh step must set it (else a fault).
+	if !rung {
+		t.Fatalf("want plan.ladder to report the offmesh_step rung")
+	}
 	if jumps == 0 {
 		t.Fatalf("want a jumping off-mesh step once reads are refused from this pose: %v", caps)
 	}
@@ -28,14 +33,14 @@ func TestNeverStopStepsOffTheMeshTowardATeammate(t *testing.T) {
 // Grommash, review of 975: only the start-ground refusal is evidence. The
 // same refusals for an off-mesh destination send no jumping step.
 func TestNeverStopDoesNotJumpForADestinationRefusal(t *testing.T) {
-	if jumps, caps := offmeshRun(t, "complete recovery corridor: destination: sample is outside ground polygon"); jumps != 0 {
+	if jumps, caps, _ := offmeshRun(t, "complete recovery corridor: destination: sample is outside ground polygon"); jumps != 0 {
 		t.Fatalf("want no off-mesh step for destination refusals, got %d: %v", jumps, caps)
 	}
 }
 
 // offmeshRun refuses every read and step with errText and counts the plain
 // jumping steps (no clearance route) the plan presses.
-func offmeshRun(t *testing.T, errText string) (int, []any) {
+func offmeshRun(t *testing.T, errText string) (int, []any, bool) {
 	t.Helper()
 	src := strings.Replace(rangedRouteSource(t, ""), "local function decide(frame)",
 		"local test_skew=0\nlocal function decide(frame)\ntest_skew=test_skew+4000\n"+
@@ -72,11 +77,18 @@ func offmeshRun(t *testing.T, errText string) (int, []any) {
 			t.Fatal(err)
 		}
 	}
-	jumps, plain := 0, 0
+	jumps, plain, rung := 0, 0, false
 	_ = plain
 	var caps []any
 	for i := 0; i < 150; i++ {
 		d := p.decide(observeSparseEncounter(t, p, o))
+		if tk, _ := d.Output["task"].(map[string]any); tk != nil {
+			if pl, _ := tk["plan"].(map[string]any); pl != nil {
+				if l, _ := pl["ladder"].(map[string]any); l != nil && l["rung"] == "offmesh_step" {
+					rung = true
+				}
+			}
+		}
 		a, _ := d.Output["action"].(map[string]any)
 		if a == nil {
 			continue
@@ -102,5 +114,5 @@ func offmeshRun(t *testing.T, errText string) (int, []any) {
 			refuse(d)
 		}
 	}
-	return jumps, caps
+	return jumps, caps, rung
 }
