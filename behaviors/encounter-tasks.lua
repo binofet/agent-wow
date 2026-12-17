@@ -729,6 +729,15 @@ local function patrol_observe(o)
                     row.entry=uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or row.entry
                     if npc.levelKnown==true and number(npc.level) then row.level=npc.level end
                     patrol_sample(row,p,T)
+                    -- Heading of travel, from the last point 2 yd back: the
+                    -- intercept tells a companion from a passing patrol by it
+                    -- (Grommash, re-review of 951).
+                    local hp=row.hp
+                    if type(hp)~="table" or not number(hp.x) or not number(hp.y) then row.hp={x=p.x,y=p.y}
+                    else
+                        local dx,dy=p.x-hp.x,p.y-hp.y;local d=math.sqrt(dx*dx+dy*dy)
+                        if d>=(T.patrol_move_yards or 2) then row.heading={x=dx/d,y=dy/d};row.hp={x=p.x,y=p.y} end
+                    end
                     -- DMW 15 Dec 20:55: the server's own move packet names the
                     -- waypoints the patroller is walking: its route ahead. A patrol seen
                     -- only on the far side of its loop otherwise looks like
@@ -3406,44 +3415,116 @@ local function ladder_rung(plan,obs,rung,now)
         -- path (its server route ahead first, then where it walked) comes
         -- nearest the anchor on this floor and clear of other packs, engages
         -- it there and brings it home. The party holds at the anchor.
-        local b=state.patrols;local best,bestd
+        -- DMW 16 Dec 16:18 wipe: with the plan's own pull on one patrol
+        -- unresolved, the intercept went for a second patrol, and both came.
+        -- A meet point is refused while another observed patrol's path, or
+        -- an unresolved pull, comes within that creature's reach as way_clear
+        -- measures it (level-adjusted clearance plus a body edge); the next
+        -- nearest patrol is tried instead.
+        local b=state.patrols
         local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures or {}
+        local function path_of(row)
+            local out={}
+            local route=type(row.route)=="table" and type(row.route.samples)=="table" and (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
+            for _,list in ipairs({route,type(row.samples)=="table" and row.samples or {}}) do
+                for _,q in ipairs(list) do if number(q.x) and number(q.y) and number(q.z) then out[#out+1]=q end end
+            end
+            return out
+        end
+        local cands={}
         for g,row in pairs(book) do
             local npc=(obs.targets or {})[g];local q=npc and position(npc,obs.mapId)
             local miss=type(state.interceptMiss)=="table" and state.interceptMiss[g]
             if number(miss) and number(now) and now>=miss and now-miss<(T.intercept_miss_ms or 180000) then q=nil end
             if is_patrol(row) and q and alive(npc) and npc.attackable==true and npc.protected~=true and npc.engaged~=true and
                npc.factionTemplateHostileToSelf==true and not excluded(plan,npc) then
-                local d=dist3(q,plan.anchor)
-                if not bestd or d<bestd then best,bestd=g,d end
+                local d=dist3(q,plan.anchor);local k=#cands+1
+                while k>1 and cands[k-1].d>d do cands[k]=cands[k-1];k=k-1 end
+                cands[k]={g=g,d=d}
             end
         end
-        if not best then return end
-        local row=book[best];local npc=obs.targets[best]
+        if #cands==0 then return end
+        local unresolved={}
+        for g in pairs(type(plan.ambushFailures)=="table" and plan.ambushFailures or {}) do unresolved[g]=true end
+        -- The plan's own pending target counts too, by position and path:
+        -- 16:18, the intercept went for a second patrol while this one was
+        -- still unpulled, and both came (nit, 951).
+        if plan.targetGuid and (plan.pulls or 0)==0 then unresolved[plan.targetGuid]=true end
+        if type(plan.patrolWait)=="table" and plan.patrolWait.guid then unresolved[plan.patrolWait.guid]=true end
         local danger=(T.aggro_base or 20)+(T.aggro_margin or 3)
-        local function safe(q)
+        -- way_clear's reach: the level-adjusted creature clearance plus a
+        -- body edge, else the default danger radius.
+        local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
+            encounter_movement_points.creature_clearances(obs,{}) or {}
+        local function reach_of(g) return number(cl[g]) and cl[g]+(T.way_edge_yards or 1.5) or danger end
+        for _,c in ipairs(cands) do
+            local best=c.g
+            local row=book[best];local npc=obs.targets[best]
+            -- Other creatures whose reach a meet point must keep clear of.
+            -- Creatures walking with this patrol come with it anyway: part of
+            -- the same pull, not a second one (DMW 16 Dec 17:09: a group of
+            -- four patrollers each blocked the others' meet points for good).
+            -- Walking with it means beside it now AND heading the same way:
+            -- a separate patrol passing close in another direction still
+            -- blocks (Grommash, re-review of 951; the 16:18 shape).
+            local here=position(npc,obs.mapId)
+            local hd=row and type(row.heading)=="table" and row.heading
+            local others={}
             for g,o in pairs(obs.targets or {}) do
-                local op=g~=best and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
-                if op and (op.x-q.x)^2+(op.y-q.y)^2<danger^2 and math.abs(op.z-q.z)<=(T.patrol_floor_yards or 10) then return false end
-            end
-            return true
-        end
-        local meet,meetd
-        local route=type(row.route)=="table" and type(row.route.samples)=="table" and (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
-        for _,list in ipairs({route,type(row.samples)=="table" and row.samples or {}}) do
-            for _,q in ipairs(list) do
-                if number(q.x) and number(q.y) and number(q.z) and math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards and safe(q) then
-                    local d=flat(q,plan.anchor)
-                    if not meetd or d<meetd then meet,meetd={x=q.x,y=q.y,z=q.z},d end
+                local op0=position(o,obs.mapId)
+                local oh=book[g] and type(book[g].heading)=="table" and book[g].heading
+                local with=hd and oh and here and op0 and flat(here,op0)<=(T.pack_with_yards or 12) and math.abs(here.z-op0.z)<=(T.patrol_floor_yards or 10) and
+                    hd.x*oh.x+hd.y*oh.y>=(T.pack_with_heading or 0.7)
+                if g~=best and not with and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true then
+                    local reach=reach_of(g)
+                    local pts={}
+                    local op=position(o,obs.mapId)
+                    if op then pts[1]=op end
+                    if book[g] and is_patrol(book[g]) or unresolved[g] then
+                        for _,q in ipairs(book[g] and path_of(book[g]) or {}) do pts[#pts+1]=q end
+                        others[#others+1]={g=g,reach=reach,pts=pts,path=true}
+                    elseif op then
+                        others[#others+1]={g=g,reach=reach,pts=pts}
+                    end
                 end
             end
-            if meet then break end
+            local function safe(q)
+                for _,o in ipairs(others) do
+                    for _,op in ipairs(o.pts) do
+                        if (op.x-q.x)^2+(op.y-q.y)^2<o.reach^2 and math.abs(op.z-q.z)<=(T.patrol_floor_yards or 10) then return false,o.g end
+                    end
+                end
+                return true
+            end
+            local meet,meetd,blocker
+            local route=type(row.route)=="table" and type(row.route.samples)=="table" and (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
+            for _,list in ipairs({route,type(row.samples)=="table" and row.samples or {}}) do
+                for _,q in ipairs(list) do
+                    if number(q.x) and number(q.y) and number(q.z) and math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
+                        local ok,why=safe(q)
+                        if ok then
+                            local d=flat(q,plan.anchor)
+                            if not meetd or d<meetd then meet,meetd={x=q.x,y=q.y,z=q.z},d end
+                        else blocker=blocker or why end
+                    end
+                end
+                if meet then break end
+            end
+            if meet then
+                plan.skipped[best]=nil;plan.frontierSkipped[best]=nil
+                return "push",{kind="boss_pull",entry=npc_entry(npc),targetGuid=best,key="intercept:"..best,stopYards=T.boss_stop_yards,
+                    returnHome=true,meet=meet,meetYards=T.intercept_meet_yards or 27,goGetMs=T.ladder_go_get_ms or 45000,
+                    avoidYards=danger,floorYards=T.advance_floor_yards}
+            end
+            -- Noted when the blocker changes, not on every rung pass, so a
+            -- patrol-heavy area does not push older history out (nit, 951).
+            plan.interceptBlockers=type(plan.interceptBlockers)=="table" and plan.interceptBlockers or {}
+            if plan.interceptBlockers[best]~=blocker then
+                plan.interceptBlockers[best]=blocker
+                plan_note(plan,{event="intercept_skipped",targetGuid=best,blocker=blocker})
+            end
         end
-        if not meet then return end
-        plan.skipped[best]=nil;plan.frontierSkipped[best]=nil
-        return "push",{kind="boss_pull",entry=npc_entry(npc),targetGuid=best,key="intercept:"..best,stopYards=T.boss_stop_yards,
-            returnHome=true,meet=meet,meetYards=T.intercept_meet_yards or 27,goGetMs=T.ladder_go_get_ms or 45000,
-            avoidYards=danger,floorYards=T.advance_floor_yards}
+        return
     end
     local cmd={task="regain_floor",id=plan.id.."-n"..(plan.serial+1)}
     if rung=="step" then cmd.walkable={radius=T.never_stop_step_yards or 8}
@@ -4111,7 +4192,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     end
                 end
             end
-            if in_combat or row and row.engaged==true then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
+            -- DMW 16 Dec 16:18 wipe: the party was already fighting while the
+            -- tank's walk ended short, and the step ended boss_unreachable 3 s
+            -- into the fight, sending the plan back to gather. A fight the
+            -- party is in is this step's fight.
+            if in_combat or party_fighting(obs) or row and row.engaged==true then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
             -- DMW 16 Dec 00:42 and 00:58: the walk to the target ended blocked
             -- (no route the creature clearances allow) 40-50 yd short, and the
             -- step then waited boss_engage_wait_ms for an engagement that could

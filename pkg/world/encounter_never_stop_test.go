@@ -459,3 +459,154 @@ func TestNeverStopInterceptBoundCancelsARunningWalk(t *testing.T) {
 		t.Fatalf("want the running walk cancelled at the bound and the step timed out: cancelled=%v timedout=%v walks=%d %s", strings.Contains(all, "intercept_walk_cancelled"), strings.Contains(all, "intercept_timed_out"), strings.Count(all, "event:intercept_walk "), all[max(0, len(all)-600):])
 	}
 }
+
+// DMW 16 Dec 16:18 wipe: the intercept went for one patrol while a second
+// patrol's path ran beside it, and both came. A meet point within another
+// observed patrol's path reach is refused, so neither patrol is intercepted
+// here and the ladder falls through to its next rung.
+func TestNeverStopInterceptSkipsAPatrolBesideAnotherPatrolsPath(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	o.Players["4"].X = -60
+	walkPatrol(t, p, o, c, 30, patrolLoop()...)
+	const b = 0xf130002cca000999
+	addFallbackTarget(o, b, 0, 1000)
+	q := o.Targets[fallbackGUID(b)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(60)
+	q.Z = 10
+	walkPatrol(t, p, o, q, 42, patrolLoop()...) // 12 yd beside the first path
+	c.X, c.Y = 10, 160
+	c.PositionRevision++
+	q.X, q.Y = 24, 160 // and now 14 yd beside it
+	q.PositionRevision++
+	o.Players["4"].X = 10
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	var plan map[string]any
+	for i := 0; i < 12; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		if task["kind"] == "go_to" {
+			t.Fatalf("want no intercept walk beside another patrol's path: %v", task)
+		}
+		if x, _ := task["plan"].(map[string]any); x != nil {
+			plan = x
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	if !planHistoryHas(plan, "intercept_skipped", "") {
+		t.Fatalf("want the intercept skipped and noted: %+v", plan)
+	}
+}
+
+// DMW 16 Dec 17:09: four patrollers walking together each blocked the
+// others' meet points, so none was ever intercepted. A creature walking with
+// the patrol comes with it anyway: it does not block the intercept.
+func TestNeverStopInterceptTakesAPatrolWithItsCompanion(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	o.Players["4"].X = -60
+	const b = 0xf130002cca000999
+	addFallbackTarget(o, b, 0, 1000)
+	q := o.Targets[fallbackGUID(b)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(60)
+	q.Z = 10
+	// The two walk the loop side by side, 3 yd apart.
+	for _, y := range patrolLoop() {
+		c.X, c.Y = 30, y
+		q.X, q.Y = 33, y
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	c.X, c.Y = 10, 160
+	c.PositionRevision++
+	q.X, q.Y = 13, 160
+	q.PositionRevision++
+	o.Players["4"].X = 10
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	var walk map[string]any
+	for i := 0; i < 12 && walk == nil; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		if task["kind"] == "go_to" {
+			walk = task
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	if walk == nil {
+		t.Fatal("want the intercept to go for the pair walking together")
+	}
+}
+
+// Grommash, re-review of 951: a separate patrol walking the other way on a
+// parallel path, caught passing 6 yd beside the candidate, is not walking
+// with it: its path still blocks the meet points.
+func TestNeverStopInterceptRefusesAPatrolPassingTheOtherWay(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	o.Players["4"].X = -60
+	const b = 0xf130002cca000999
+	addFallbackTarget(o, b, 0, 1000)
+	q := o.Targets[fallbackGUID(b)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(60)
+	q.Z = 10
+	// The same loop, 6 yd off, walked the opposite way.
+	loop := patrolLoop()
+	for i, y := range loop {
+		c.X, c.Y = 30, y
+		q.X, q.Y = 36, loop[len(loop)-1-i]
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	// Caught passing: c walking toward +y, q toward -y, side by side.
+	for _, y := range []float32{148, 151, 154, 157, 160} {
+		c.X, c.Y = 10, y
+		c.PositionRevision++
+		q.X, q.Y = 16, 320-y
+		q.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.Players["4"].X = 10
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	for i := 0; i < 12; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		if task["kind"] == "go_to" {
+			t.Fatalf("want no intercept while a patrol passes the other way: %v", task)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+}
