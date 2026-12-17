@@ -2131,8 +2131,11 @@ local function floor_step(task,obs,sequence,frame,can_act)
             math.sqrt((p.x-t.x)^2+(p.y-t.y)^2)<=.5
         if sequence==op.sequence or not written and not received and not landed then
             -- An unstick never waits forever on a step that left no evidence:
-            -- the ladder climbs instead.
-            if task.unstick and sequence~=op.sequence then
+            -- the ladder climbs instead. DMW 15 Dec 18:45 and 17 Dec
+            -- 00:15-00:25: neither does the never-stop ladder's step child
+            -- (no unstick), which held its plan with no pull for ten minutes.
+            -- Every floor step's wait is bounded; the plan's ladder moves on.
+            if sequence~=op.sequence then
                 task.evidenceWaits=(task.evidenceWaits or 0)+1
                 if task.evidenceWaits>=M.tuning.unstick_evidence_waits then task.floorStepFrom=nil;finish(task,"floor_step_evidence_missing");return view end
             end
