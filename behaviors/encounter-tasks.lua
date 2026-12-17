@@ -314,6 +314,47 @@ end
 -- the floor around the body; if none is under it but some is within reach,
 -- take one bounded body step onto it, observe, and survey again. At most
 -- max_floor_steps steps; every end names its reason. No step is replayed.
+-- Grommash, review of 954: a walkable point is random navmesh with no
+-- creature clearances. Keep only points (and straight steps to them) outside
+-- every unengaged hostile's reach (the level-adjusted clearance plus a body
+-- edge, else aggro_base+aggro_margin) and off every known patrol path;
+-- prefer the point nearest the leader. None left: the rung is skipped.
+local function walkable_pick(obs,from,cands)
+    local T=M.plan_tuning or {}
+    local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
+        encounter_movement_points.creature_clearances(obs,{}) or {}
+    local danger={}
+    for g,o in pairs(obs.targets or {}) do
+        local op=alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
+        if op then
+            local r=number(cl[g]) and cl[g]+(T.way_edge_yards or 1.5) or (T.aggro_base or 20)+(T.aggro_margin or 3)
+            danger[#danger+1]={p=op,r=r}
+        end
+    end
+    local me=(obs.players or {})[obs.selfGuid]
+    local level=me and me.levelKnown==true and number(me.level) and me.level or 60
+    local g=(obs.party or {}).group or {}
+    local leader=g.leaderGuid and (obs.players or {})[g.leaderGuid]
+    local lp=leader and leader.present==true and position(leader,obs.mapId)
+    local best,bd
+    for _,q in ipairs(type(cands)=="table" and cands or {}) do
+        local ok=not (M.patrol_path_at and M.patrol_path_at(obs,q,level))
+        local d=math.sqrt((q.x-from.x)^2+(q.y-from.y)^2)
+        local n=math.max(1,math.ceil(d/2))
+        for i=0,n do
+            if not ok then break end
+            local t=i/n;local x,y=from.x+(q.x-from.x)*t,from.y+(q.y-from.y)*t
+            for _,z in ipairs(danger) do
+                if (z.p.x-x)^2+(z.p.y-y)^2<z.r*z.r then ok=false;break end
+            end
+        end
+        if ok then
+            local k=lp and math.sqrt((q.x-lp.x)^2+(q.y-lp.y)^2) or d
+            if not bd or k<bd then best,bd=q,k end
+        end
+    end
+    return best
+end
 M.tuning.max_floor_steps=3
 M.tuning.max_straight_steps=60
 M.tuning.straight_arrival_yards=2
@@ -347,13 +388,15 @@ local function floor_event(task,event)
     if op.capability=="self_relog" then finish(task,"relog_requested");return end
     if op.capability=="walkable_points" then
         local pts=r.outcome=="confirmed" and type(p.result)=="table" and p.result.points
-        local from=op.from;local best
+        local from=op.from;local cands={}
         for _,q in ipairs(type(pts)=="table" and pts or {}) do
             if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and
-               math.sqrt((q.x-from.x)^2+(q.y-from.y)^2)>=1.5 and math.abs(q.z-from.z)<=3 then best={x=q.x,y=q.y,z=q.z};break end
+               math.sqrt((q.x-from.x)^2+(q.y-from.y)^2)>=1.5 and math.abs(q.z-from.z)<=3 then cands[#cands+1]={x=q.x,y=q.y,z=q.z} end
         end
-        if not best then finish(task,"no_walkable_point");return end
-        task.toward,task.floorTarget,task.floorStage=best,{x=best.x,y=best.y,z=best.z},"step"
+        if #cands==0 then finish(task,"no_walkable_point");return end
+        -- Chosen with the next observation (walkable_pick): the read has no
+        -- creature clearances (Grommash, review of 954).
+        task.walkPoints,task.walkFrom,task.floorStage=cands,{x=from.x,y=from.y,z=from.z},"walkpick"
         return
     end
     if op.capability=="ground_layers" then
@@ -853,9 +896,9 @@ end
 -- A relog needs a safe party (relog_party_safe), at least 120 s since the
 -- last one, and fewer than 3 without a witnessed pose; otherwise the ladder
 -- keeps cycling the step and walkable rungs and reports why.
-M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8,relog_min_interval_ms=120000,max_relogs=3}
+M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8,relog_min_interval_ms=120000,max_relogs=3,relog_gap_ms=600000}
 local pose_rungs={"witness","step","step","step","step","walkable","relog"}
-local function relog_blocked(ob)
+local function relog_blocked(ob,gapMs)
     if ob.partySafe~=true then return "relog_deferred_party_unsafe" end
     local R=state.poseRelogs
     if type(R)=="table" and R.selfGuid==ob.selfGuid then
@@ -864,6 +907,14 @@ local function relog_blocked(ob)
             return "relog_deferred_interval"
         end
     end
+    -- Grommash, review of 954: one relog record per body for every ladder
+    -- (never_stop, the pose ladder, unrouted), on the wall clock: a relog
+    -- restarts the session's monotonic clock and starts a new visit. The
+    -- pose ladder keeps its own spacing (relog_min_interval_ms, review of
+    -- 921); the others wait relog_gap_ms after any relog of this body.
+    local at,now=state.relogAtUnixMs,state.clockUnixMs
+    local gap=number(gapMs) and gapMs or M.pose_ladder_tuning.relog_min_interval_ms
+    if number(at) and number(now) and now>=at and now-at<gap then return "relog_deferred_gap" end
 end
 local function pose_fault(ob,stuck,v,L,elapsed)
     local f=type(state.poseFault)=="table" and state.poseFault or {count=0}
@@ -1003,7 +1054,10 @@ function M.on_event(event)
         if state.observed.anchor and type(state.poseLadder)=="table" then
             state.poseRecovered={rung=state.poseLadder.rung,orderId=state.poseLadder.orderId,sequence=event.sequence};state.poseLadder=nil
         end
-        if state.observed.anchor then state.poseRelogs=nil end
+        -- Only a body that has moved since its relog has recovered: one still
+        -- on a ledge is witnessed every tick (Grommash, review of 954).
+        local R=state.poseRelogs;local an=state.observed.anchor
+        if an and type(R)=="table" and (not number(R.x) or not number(an.x) or math.sqrt((an.x-R.x)^2+(an.y-R.y)^2)>5) then state.poseRelogs=nil end
         -- After a self relog the restored policy resumes the order once.
         if type(state.poseResume)=="table" and o.sessionId and not state.current and not state.next and not state.plan then
             local again=state.poseResume;state.poseResume=nil
@@ -1884,6 +1938,12 @@ local function floor_step(task,obs,sequence,frame,can_act)
         task.floorStage="survey"
         end
     end
+    if task.floorStage=="walkpick" then
+        local best=walkable_pick(obs,task.walkFrom or p,task.walkPoints)
+        task.walkPoints=nil
+        if not best then finish(task,"no_safe_walkable_point");return view end
+        task.toward,task.floorTarget,task.floorStage=best,{x=best.x,y=best.y,z=best.z},"step"
+    end
     if not can_act or not host_ledger_idle(frame) then
         -- Grommash, review of 923: a held unstick or witness task never waits
         -- forever on the host; after 20 observations it ends and the ladder
@@ -1903,7 +1963,8 @@ local function floor_step(task,obs,sequence,frame,can_act)
         if not a then finish(task,"witness_unavailable");return view end
         view.floorOp={capability="move_body",witness=true}
     elseif task.floorStage=="relog" then
-        local why=relog_blocked({partySafe=relog_party_safe(obs) or nil,selfGuid=obs.selfGuid})
+        local long=task.relogReason=="unroutable_to_leader" or task.relogReason=="never_stop_ladder"
+        local why=relog_blocked({partySafe=relog_party_safe(obs) or nil,selfGuid=obs.selfGuid},long and M.pose_ladder_tuning.relog_gap_ms or nil)
         if why then finish(task,why);return view end
         a={capability="self_relog",sessionId=obs.sessionId,selfGuid=obs.selfGuid,reason=task.relogReason}
         view.floorOp={capability="self_relog"}
@@ -1911,7 +1972,9 @@ local function floor_step(task,obs,sequence,frame,can_act)
         if not task.relogCounted then
             local R=type(state.poseRelogs)=="table" and state.poseRelogs.selfGuid==obs.selfGuid and state.poseRelogs or {selfGuid=obs.selfGuid,count=0}
             R.count,R.lastMs=(number(R.count) and R.count or 0)+1,state.clockMs
+            R.x,R.y=p.x,p.y
             state.poseRelogs,task.relogCounted=R,true
+            state.relogAtUnixMs=state.clockUnixMs
         end
     elseif task.floorStage=="walkable" then
         -- DMW 16 Dec: without visitId the host refuses the read ("current
@@ -1995,6 +2058,8 @@ end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
     if clock then state.clockMs=clock end
+    local unix=frame and frame.clock and tonumber(frame.clock.unixMs)
+    if unix then state.clockUnixMs=unix end
     if not state.current and state.next then state.current,state.next=state.next,nil end
     local task=state.current
     if not task then
@@ -5099,8 +5164,84 @@ local function plan_advance_watch(plan,obs)
         end
     end
 end
+-- DMW 16 Dec 17:21: Immol'thar's portal (spell 22950) put Arlen on a ledge
+-- off the walkable mesh. Her follow then reported "first contact does not
+-- connect" for 17 min while the plan waited for her: a stop state. A member
+-- whose follow to its leader keeps failing climbs its own ladder (find the
+-- floor, a walkable step at 10 then 30 yd, one relog), then cycles the
+-- steps and publishes state.routeFault for a GM recovery host to act on.
+M.unrouted_tuning={start_ms=20000,rung_ms=15000,near_yards=40,progress_yards=5,clear_ms=10000}
+local unrouted_phases={last_seen_follow_replan_wait=true,last_seen_follow_route_unavailable=true,follow_navigation_replan_wait=true}
+local function member_unrouted(obs,frame,in_combat)
+    local T=M.unrouted_tuning
+    local now=frame and frame.clock and frame.clock.monotonicMs
+    local nav=obs.navigation or {}
+    local g=(obs.party or {}).group or {}
+    local me=(obs.players or {})[obs.selfGuid]
+    local leader=g.leaderGuid and (obs.players or {})[g.leaderGuid]
+    local mine=alive(me) and position(me,obs.mapId)
+    local lp=alive(leader) and position(leader,obs.mapId)
+    local failing=number(now) and mine and g.leaderGuid and g.leaderGuid~=obs.selfGuid and nav.ownerGuid==g.leaderGuid and
+        unrouted_phases[nav.phase]==true and not in_combat and not party_fighting(obs) and
+        not (lp and math.sqrt((lp.x-mine.x)^2+(lp.y-mine.y)^2)<=T.near_yards)
+    -- One episode per body and map, kept across a relog (a new visit and a
+    -- restarted clock). It ends on real progress (moved progress_yards from
+    -- where it started) or after clear_ms of a working follow, not on the
+    -- brief good ticks after an entry (Grommash, review of 954).
+    local U=state.unrouted
+    if type(U)=="table" and (U.selfGuid~=obs.selfGuid or U.mapId~=obs.mapId) then U=nil;state.unrouted=nil end
+    if type(U)=="table" and number(now) and (not number(U.at) or now<U.at) then
+        -- Restored session: the clock restarted; keep the elapsed time.
+        local was=number(U.at) and number(U.since) and U.at-U.since or 0
+        U.since=now-was;U.lastAt=nil
+    end
+    if type(U)=="table" then U.at=now end
+    -- Progress is getting closer to the leader, not moving: the ladder's own
+    -- steps along a ledge must not end the episode (Grommash, re-review of
+    -- 954). With the leader unseen, nothing counts as progress.
+    local lead=mine and lp and math.sqrt((lp.x-mine.x)^2+(lp.y-mine.y)^2)
+    local moved=type(U)=="table" and lead and number(U.lead) and lead<U.lead-(T.progress_yards or 5)
+    if not failing or moved then
+        if type(U)=="table" then
+            U.goodSince=U.goodSince or now
+            if moved or not number(now) or now-U.goodSince>=(T.clear_ms or 10000) then
+                if U.rung>0 then state.unroutedRecovered={rung=U.rung,at=now} end
+                state.unrouted=nil;state.routeFault=nil
+                -- Its own rung still running ends with it.
+                local c=state.current
+                if type(c)=="table" and c.kind=="regain_floor" and c.id==U.taskId then
+                    M.on_event({kind="command",value={task="cancel_task",id=c.id}})
+                end
+            end
+        end
+        return
+    end
+    if type(U)~="table" then
+        U={selfGuid=obs.selfGuid,mapId=obs.mapId,visitId=obs.visitId,since=now,at=now,rung=0,relogs=0,start={x=mine.x,y=mine.y},lead=lead};state.unrouted=U
+    end
+    U.goodSince=nil
+    if now-U.since<T.start_ms or state.current or state.next or (number(U.lastAt) and now-U.lastAt<T.rung_ms) then return end
+    U.rung=U.rung+1;U.lastAt=now
+    state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
+    local cmd={task="regain_floor",id="unrouted.u"..state.poseSerial,unstick=true}
+    local k=(U.rung-1)%3+1
+    local why=U.rung==4 and U.relogs==0 and relog_blocked(state.observed or {},M.pose_ladder_tuning.relog_gap_ms) or nil
+    if why then U.relogBlocked=why end
+    if U.rung==4 and U.relogs==0 and not why then
+        cmd.relog="unroutable_to_leader";U.relogs=1
+    elseif k==2 then cmd.walkable={radius=10}
+    elseif k==3 then cmd.walkable={radius=30} end
+    if U.rung>=4 then
+        state.routeFault={since=U.since,rung=U.rung,mapId=obs.mapId,visitId=obs.visitId,x=mine.x,y=mine.y,z=mine.z,
+            phase=nav.phase,detail=nav.detail,leaderGuid=g.leaderGuid,relogs=U.relogs,relogBlocked=U.relogBlocked}
+    end
+    U.taskId=cmd.id
+    M.on_event({kind="command",value=cmd})
+end
+
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_idle_clock(obs,frame,in_combat)
+    member_unrouted(obs,frame,in_combat)
     -- Seen-alive and seen-dead creatures for the boss step decay, every step.
     if guid(obs.visitId) and number(obs.mapId) and state.bossTries then boss_tries(obs) end
     plan_child_watchdog(plan_top(state.plan),frame,obs)
