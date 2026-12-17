@@ -238,7 +238,8 @@ local function request(v)
             -- short hop the route verifier refuses (a step it calls a ledge).
             local w=v.toward
             if type(w)~="table" or not number(w.x) or not number(w.y) or not number(w.z) then return end
-            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z},unstick=v.unstick==true or nil}
+            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z},unstick=v.unstick==true or nil,
+                    offmesh=v.offmesh==true or nil}
         end
         if v.witness==true then return {id=v.id,kind=v.task,floorStage="witness",floorSteps=0,unstick=v.unstick==true or nil} end
         if v.walkable~=nil then
@@ -312,6 +313,32 @@ local function request(v)
             deadline=v.deadlineMonotonicMs,stage="requested"}
 end
 
+-- One jumping move_body press toward goal, with no clearance route (the
+-- off-mesh step, offmesh_step): bearing relative to the body's facing,
+-- offmesh_step_ms long.
+local function offmesh_press(obs,sequence,goal)
+    local self=(obs.players or {})[obs.selfGuid];local nav=obs.navigation or {}
+    if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.positionKnown~=true or
+       nav.bodyMovementSupported~=true or type(nav.movementOwner)=="table" and nav.movementOwner.active==true or
+       (obs.interaction or {}).owner and obs.interaction.owner~="" or (obs.recovery or {}).active or
+       not number(goal.x) or not number(goal.y) then return end
+    local dx,dy=goal.x-(self.x or 0),goal.y-(self.y or 0)
+    local d=math.sqrt(dx*dx+dy*dy)
+    if d<.5 then return end
+    -- atan2 by bisection, as encounter_movement.anchor_step does.
+    local lo,hi=0,1.5707963267948966
+    local ratio=math.abs(dx)/d
+    for _=1,24 do local mid=(lo+hi)/2;if math.cos(mid)>ratio then lo=mid else hi=mid end end
+    local heading=(lo+hi)/2
+    if dx<0 then heading=3.141592653589793-heading end
+    if dy<0 then heading=-heading end
+    local bearing=heading-(number(self.orientation) and self.orientation or 0)
+    while bearing>3.141592653589793 do bearing=bearing-6.283185307179586 end
+    while bearing< -3.141592653589793 do bearing=bearing+6.283185307179586 end
+    return {capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+        observationSequence=sequence,sequenceId=sequence,bearingRadians=bearing,
+        durationMs=(M.plan_tuning or {}).offmesh_step_ms or 500,jump=true}
+end
 -- Regain walkable floor: the route planner refuses a start with no navmesh
 -- floor under it (a body nudged into a mesh gap by a step or a fight). Survey
 -- the floor around the body; if none is under it but some is within reach,
@@ -2309,7 +2336,17 @@ local function floor_step(task,obs,sequence,frame,can_act)
         -- body's own, nudged toward the point by at most a yard.
         if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
         -- A body stuck "moving" on stale flags may step: that step clears them.
-        a=encounter_movement.anchor_step(obs,sequence,goal,nil,{frozenMovingMs=M.tuning.frozen_moving_ms or 5000,inferredPose=task.unstick})
+        if task.offmesh then
+            -- DMW 17 Dec 01:52-02:03: from a body off the ground mesh every
+            -- route read, floor survey and clearance-checked step was
+            -- refused ("start: sample is outside ground polygon"); a plain
+            -- jumping move_body press toward a teammate (bearing, duration,
+            -- jump; no clearance route) was accepted and put the body back
+            -- on the mesh.
+            a=offmesh_press(obs,sequence,goal)
+        else
+            a=encounter_movement.anchor_step(obs,sequence,goal,nil,{frozenMovingMs=M.tuning.frozen_moving_ms or 5000,inferredPose=task.unstick})
+        end
         if not a then finish(task,"floor_step_unavailable");return view end
         view.floorOp={capability="move_body",from=p,sequence=sequence,clientRevision=self.writtenPositionRevision,positionRevision=self.positionRevision}
     end
@@ -2874,7 +2911,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,patrol_leg_yards=60,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,patrol_horizon_yards=45,patrol_floor_yards=10,patrol_zone_min_span_yards=20,
+    patrol_evade_yards=20,offmesh_evidence=2,offmesh_steps=3,offmesh_step_ms=500,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,patrol_leg_yards=60,patrol_horizon_yards=45,patrol_floor_yards=10,patrol_zone_min_span_yards=20,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -3010,7 +3047,14 @@ function plan_request(v)
     end
     return p
 end
+-- Refusals a body off the ground mesh draws (offmesh_step); counted per plan
+-- as they are noted, since the history keeps only the latest entries.
+local offmesh_reasons={route_read_refused=true,floor_ground_layers_refused=true,floor_move_body_refused=true,
+    floor_walkable_points_refused=true,no_floor_nearby=true,floor_survey_failed=true}
 local function plan_note(plan,entry)
+    if offmesh_reasons[entry.reason] or entry.event=="return_home_failed" and entry.phase=="blocked" then
+        plan.offMeshEvidence=(plan.offMeshEvidence or 0)+1
+    end
     -- A published pack fault ends with a kill, an anchor move or the pack's
     -- target pulled (Grommash, review of 958).
     local pf=state.packFault
@@ -4405,6 +4449,42 @@ local function ladder_rung(plan,obs,rung,now)
     if not state.next or state.next.id~=plan.child then plan.child=nil;plan.ladderChild=nil;return end
     return "child"
 end
+-- Khadgar, DMW 17 Dec 01:52-02:03: eleven minutes with no pull. The tank
+-- stood off the ground mesh: every pull's route read, the floor survey and
+-- the ladder's clearance-checked steps were refused ("start: sample is
+-- outside ground polygon"), plan after plan. A hand-sent jumping move_body
+-- step toward the party fixed it. Off-mesh evidence is offmesh_evidence (2)
+-- such refusals noted in this plan (plan_note); then, first on the ladder, a
+-- straight jumping step (regain_floor toward, offmesh) toward the nearest
+-- living teammate observed 3-40 yd away (they stand on walkable ground),
+-- else the anchor. At most offmesh_steps (3) per pose: the count starts
+-- again once the body has moved 2 yd.
+local function offmesh_step(plan,obs,now)
+    local T=M.plan_tuning
+    local self=(obs.players or {})[obs.selfGuid];local p=self and position(self,obs.mapId)
+    if not p then return end
+    if (plan.offMeshEvidence or 0)<(T.offmesh_evidence or 2) then return end
+    local S=state.offMesh
+    if type(S)~="table" or S.visitId~=obs.visitId or flat(S,p)>2 then S={visitId=obs.visitId,x=p.x,y=p.y,n=0};state.offMesh=S end
+    if S.n>=(T.offmesh_steps or 3) then return end
+    if number(S.at) and number(now) and now>=S.at and now-S.at<(T.ladder_rung_ms or 15000) then return end
+    local best,bd
+    for g,pl in pairs(obs.players or {}) do
+        local q=g~=obs.selfGuid and alive(pl) and pl.positionInferred~=true and pl.positionEstimated~=true and position(pl,obs.mapId)
+        local d=q and flat(q,p)
+        if d and d>=3 and d<=40 and math.abs(q.z-p.z)<=(T.advance_floor_yards or 6) and (not bd or d<bd) then best,bd=q,d end
+    end
+    if not best and plan.anchor and flat(plan.anchor,p)>=2 then best=plan.anchor end
+    if not best then return end
+    local cmd={task="regain_floor",id=plan.id.."-o"..(plan.serial+1),toward={x=best.x,y=best.y,z=best.z},offmesh=true}
+    plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
+    M.on_event({kind="command",value=cmd})
+    if not state.next or state.next.id~=plan.child then plan.child=nil;return end
+    S.n=S.n+1;S.at=now
+    plan_note(plan,{event="never_stop",rung="offmesh_step",n=S.n,idleMs=number(now) and number(plan.idleSince) and now-plan.idleSince or nil,
+        to={x=best.x,y=best.y,z=best.z}})
+    return "child"
+end
 -- Returns "child" when a rung started a child, "retry" when the plan should
 -- go on choosing now, nil when nothing happened.
 local function never_stop(plan,obs,now,can_act)
@@ -4414,6 +4494,7 @@ local function never_stop(plan,obs,now,can_act)
     if now-plan.idleSince<start then plan.ladder=nil;return end
     if party_down_or_fighting(obs) then return end
     if plan.child or plan.current or not can_act then return end
+    if offmesh_step(plan,obs,now) then return "child" end
     local L=state.ladder
     if type(L)~="table" or L.since~=plan.idleSince then L={since=plan.idleSince,n=0};state.ladder=L end
     if number(L.at) and now-L.at<(T.ladder_rung_ms or 15000) then return end
@@ -4735,7 +4816,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if plan.childTimedOut and reason=="canceled" then reason="pull_child_timed_out" end
             plan.childTimedOut=nil
             plan_note(plan,{event="pull_child_ended",targetGuid=cur and cur.targetGuid,reason=reason,
-                firingPoint=report.firingPoint,routeRefused=report.routeRefused,shotRefused=report.shotRefused,
+                firingPoint=report.firingPoint,routeRefused=report.routeRefused,shotRefused=report.shotRefused,routeError=report.routeError,
                 contact=report.contact and true or nil,go=report.cast and report.cast.receipt and report.cast.receipt.serverCastGo})
             local go=report.contact or report.cast and report.cast.receipt and report.cast.receipt.serverCastGo==true
             if plan.ownerEnded then plan.stage="end"
