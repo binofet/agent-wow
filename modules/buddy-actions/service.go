@@ -1979,7 +1979,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 				s.state.PracticeKills++
 				s.practiceKillCredited = true
 			}
-			if c := &s.recovery.combat; s.encounterVisit.bound && c.visit == s.encounterVisit.revision && target != 0 && target != s.selfGUID {
+			if c := &s.recovery.combat; s.personalCombatScopeLocked(packet.TransportScope) && target != 0 && target != s.selfGUID {
 				c.killTarget, c.killRevision = target, c.killRevision+1
 			}
 		}
@@ -1996,7 +1996,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		if err != nil {
 			malformed = true
 		} else if target == s.selfGUID && attacker != s.selfGUID {
-			s.observeOverkillLocked(attacker, damage, overkill)
+			s.observeOverkillLocked(packet.TransportScope, attacker, damage, overkill)
 		} else if attacker == s.selfGUID {
 			s.observeOwnMeleeActivityLocked(target)
 			if damage > 0 {
@@ -2062,7 +2062,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		if err != nil {
 			malformed = true
 		} else if target == s.selfGUID && caster != s.selfGUID {
-			s.observeOverkillLocked(caster, damage, overkill)
+			s.observeOverkillLocked(packet.TransportScope, caster, damage, overkill)
 		} else if caster == s.selfGUID {
 			s.offensiveDamageLocked(spell, damage)
 			s.observeOffenseDamageLocked(target, spell, damage)

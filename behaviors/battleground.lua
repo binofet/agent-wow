@@ -203,16 +203,22 @@ local function observe_hate(d, enc, me, bg, r, p, t)
         h.streak, h.killer, h.state = 0, nil, "stale"
         return
     end
+    local source = tostring(r.deathOverkillSourceGuid)
     if kills > h.kills then
-        if h.killer and tostring(r.personalKillTargetGuid) == h.killer then
-            h.streak, h.killer, h.state = 0, nil, "avenged"
-        elseif kills > h.kills + 1 then
-            h.streak, h.killer, h.state = 0, nil, "kill_gap"
-        end
+        local target = tostring(r.personalKillTargetGuid)
+        local gap = kills > h.kills + 1 or num(target, 0) <= 0
         h.kills = kills
+        -- The latest receipts cannot order a trade between polls. Consume
+        -- both, including a gap that could hide a credit for this opponent.
+        if gap or (epoch > h.epoch and target == source) then
+            h.epoch, h.streak, h.killer, h.state = epoch, 0, nil, gap and "kill_gap" or "trade"
+            return
+        end
+        if target == h.killer then
+            h.streak, h.killer, h.state = 0, nil, "avenged"
+        end
     end
     if epoch == h.epoch then return end
-    local source = tostring(r.deathOverkillSourceGuid)
     local guid = num(source, 0)
     local consecutive = epoch == h.epoch + 1 and source == h.killer
     h.epoch = epoch
@@ -475,6 +481,12 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- Dead: release once per death, then ask the graveyard spirit guide.
     local recovery = type(enc.recovery) == "table" and enc.recovery or {}
     observe_hate(d, enc, me, bg, recovery, p, t)
+    -- The session already retires a pull on a visit change. An unscoped
+    -- cancel for the previous opponent could cancel the new visit's pull.
+    if d.engaged and d.engaged.selfish and
+       (d.engaged.session ~= enc.sessionId or d.engaged.visit ~= tostring(enc.visitId)) then
+        d.engaged = nil
+    end
     if me.alive == false then
         d.gatherSince, d.raidCommitted = nil, nil -- a respawned raider gathers again
         d.sortieUntil, d.quietSince = nil, nil

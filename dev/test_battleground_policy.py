@@ -384,6 +384,37 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.tick(runner, seconds=4)['phase'], 'fighting_flag_carrier')
         self.assertEqual(self.engaged(), ['201', '202'])
 
+    def test_hate_hands_back_to_the_new_flag_run_in_combat(self):
+        runner = self.grudge(capturePoint=dict(x=-60., y=0., z=0.), captureTrigger=3647)
+        self.contact()
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_nemesis')
+        # While the grudge is active we become the carrier. The old healer
+        # target and the nemesis are still alive, neither is attacking us.
+        self.rpc.players['97'].update(combatKnown=True, inCombat=True)
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        self.assertEqual(self.tick(runner, seconds=4)['phase'], 'ending_engagement')
+        self.assertEqual([self.tick(runner)['phase'] for _ in range(4)], [
+            'carrying_flag_home', 'carrying_flag_home', 'releasing_movement_for_capture', 'capturing_flag'])
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(self.events()[1:], [dict(task='engage', enabled=False)])
+        travel, = self.rpc.did('travel_to')
+        self.assertEqual((travel['x'], travel['moveInCombat']), (-60., True))
+        self.assertEqual([p['triggerId'] for p in self.rpc.did('press_area_trigger')], [3647])
+        self.assertFalse(runner.data['pending'])
+
+    def test_hate_old_visit_must_not_cancel_combat_in_the_new_visit(self):
+        runner = self.grudge()
+        self.contact()
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_nemesis')
+        self.rpc.visit = '6'
+        self.rpc.recovery.update(combatVisitId='6', personalKillRevision='1', personalKillTargetGuid='201')
+        self.rpc.hostile.clear()
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=2., y=0., z=0.)]
+        self.assertEqual(self.tick(runner)['phase'], 'taking_enemy_flag')
+        self.assertEqual([p['objectGuid'] for p in self.rpc.did('use_game_object')], [FLAG])
+        self.assertEqual(self.hate(runner)['streak'], 0)
+        self.assertEqual(len(self.events()), 1)  # no unscoped cancel in the new visit
+
     def test_hate_decline_survives_urgency_change_reload_and_another_death(self):
         runner = self.grudge()
         self.tick(runner)  # the following first contact produces a different roll
@@ -488,6 +519,41 @@ class BattlegroundMatchTests(unittest.TestCase):
             self.tick(runner)
             self.assertNotIn('draw', self.hate(runner))
         self.assertEqual(self.engaged(), ['202'])
+
+    def test_hate_mutual_kills_and_skipped_credits_are_consumed_together(self):
+        runner = self.grudge(2)
+        # Both receipts arrived between polls. A later projectile may have
+        # avenged this death, even when our previous killer was someone else.
+        for killer, credit, revision in [(201, 201, 1), (202, 202, 2), (201, 299, 4)]:
+            self.rpc.recovery.update(personalKillRevision=str(revision), personalKillTargetGuid=str(credit))
+            self.death(runner, killer, repeat=True)
+            runner = self.reload_runner(runner)
+            self.tick(runner)
+            self.assertEqual(self.hate(runner)['streak'], 0)
+            self.assertEqual(self.hate(runner)['kills'], revision)
+            self.assertNotIn('killer', self.hate(runner))
+            self.death(runner, 201)
+            self.assertEqual(self.hate(runner)['streak'], 1)
+
+    def test_hate_missing_self_pose_cannot_draw_or_reopen_the_opportunity(self):
+        runner = self.grudge(hatePercent=100)
+        self.contact()
+        me = self.rpc.players['97']
+        me['positionKnown'] = False
+        self.tick(runner)
+        self.assertNotIn('draw', self.hate(runner))
+        self.assertFalse(self.events())
+        me['positionKnown'] = True
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_nemesis')
+        draw = self.hate(runner)['draw']
+        runner = self.reload_runner(runner)
+        me['positionKnown'] = False
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        me['positionKnown'] = True
+        runner = self.reload_runner(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.hate(runner)['draw'], draw)
+        self.assertEqual(self.engaged(), ['201', '202'])
 
     def test_hate_immediate_defense_uses_lower_odds_and_can_be_tuned_off(self):
         runner = self.grudge(hateUrgentPercent=0)

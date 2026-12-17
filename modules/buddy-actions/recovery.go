@@ -12,6 +12,7 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/areatriggerreference"
 	"github.com/agent-wow/agent-wow/pkg/buddynav"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -73,6 +74,7 @@ type deathRecovery struct {
 	delayEpoch                   uint64
 	queryPending                 bool
 	lifeKnown, lastObservedAlive bool
+	lifeVisit, lifePackets       uint64
 	path                         []position
 	index                        int
 	mapID                        uint32
@@ -96,9 +98,17 @@ type personalCombat struct {
 
 const overkillObservationWindow = 3 * time.Second
 
-func (s *Service) observeOverkillLocked(source uint64, damage, excess uint32) {
+// The socket and Actions count visits separately. Compare the packet to the
+// scope captured at world entry, not the local visit number or motion counter.
+func (s *Service) personalCombatScopeLocked(scope *modv1.TransportScope) bool {
+	return s.encounterVisit.bound && s.recovery.combat.visit == s.encounterVisit.revision &&
+		samePortalCoreVisit(s.summoning.visitScope, scope) && scope.SelfGuid == s.selfGUID &&
+		scope.MapId == s.encounterVisit.mapID
+}
+
+func (s *Service) observeOverkillLocked(scope *modv1.TransportScope, source uint64, damage, excess uint32) {
 	r, c := &s.recovery, &s.recovery.combat
-	if !s.encounterVisit.bound || c.visit != s.encounterVisit.revision || !r.lastObservedAlive || damage == 0 {
+	if !s.personalCombatScopeLocked(scope) || !r.lastObservedAlive || damage == 0 {
 		return
 	}
 	// Exact lethal and nonlethal hits both report zero. A second conflicting
@@ -221,6 +231,12 @@ func (s *Service) finishRecoveryMotionLocked(ctx context.Context, phase, reason 
 	return true
 }
 
+// Both the locked actuator and the unlocked encounter read observe life.
+// A delayed read must not reopen an older life after a newer death (or revive).
+func (r *deathRecovery) newerLifeThan(w *worldv1.SnapshotResponse) bool {
+	return r.lifeVisit > w.VisitRevision || (r.lifeVisit == w.VisitRevision && r.lifePackets > w.ObservedPackets)
+}
+
 // Life identity is raw observation bookkeeping, independent of recovery policy
 // enablement. A new positive death retires only that death's packet reservations.
 func (s *Service) observeRecoveryLifeLocked(w *worldv1.SnapshotResponse) {
@@ -229,6 +245,10 @@ func (s *Service) observeRecoveryLifeLocked(w *worldv1.SnapshotResponse) {
 	if p == nil || p.Guid != s.selfGUID || !p.Present || !p.AliveKnown || !p.HealthKnown || p.MaxHealth == 0 || p.Health > p.MaxHealth {
 		return
 	}
+	if w.VisitRevision < s.encounterVisit.revision || r.newerLifeThan(w) {
+		return
+	}
+	r.lifeVisit, r.lifePackets = w.VisitRevision, w.ObservedPackets
 	c := &r.combat
 	if !s.matchesCurrentEncounterVisitLocked(w) {
 		*c = personalCombat{}

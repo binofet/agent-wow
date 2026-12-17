@@ -134,6 +134,10 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 		identity.Reason = "world_visit_unbound"
 		return identity, nil
 	}
+	if s.recovery.newerLifeThan(w) {
+		identity.Reason = "world_observation_superseded"
+		return identity, nil
+	}
 	s.observeWrittenPoseBaselineLocked(w)
 	// If this exact operation receives GO during the read, already-observed
 	// life must remain unattributed even on later reads of that retained fact.
