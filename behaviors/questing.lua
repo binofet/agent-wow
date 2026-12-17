@@ -325,6 +325,15 @@ local function self_position(observations)
     if p.known and p.mapKnown then return p end
 end
 
+-- GroundLayers loads a local map window. A remote map pin is a bearing,
+-- never an observed floor, giver, or destination to tell another member.
+-- Re-read the full area inside one 180-yard leg, leaving room for
+-- the actual corridor to bend or change elevation.
+local GROUND_RANGE, TURNIN_DIRECT = 240, 160
+local function yards_xy(a, b)
+    return math.sqrt((number(a.x) - number(b.x))^2 + (number(a.y) - number(b.y))^2)
+end
+
 -- Objective indices the journal observes finished (current >= required).
 function M.finished_objectives(observations, questId)
     local finished = {}
@@ -350,6 +359,13 @@ function M.unlocated(state)
         local row = (memory.poi or {})[tostring(id)]
         local fresh = type(row) == "table" and equal(row.sessionId, sid)
             and (row.state == "located" or number(state.now) - number(row.at) < POI_RETRY_SECONDS)
+        if fresh and row.turninHint then
+            local p = self_position(state.observations)
+            local hint = row.turninHint
+            if p and (not equal(p.mapId or 0, hint.mapId) or yards_xy(p, hint) <= TURNIN_DIRECT) then
+                fresh = false  -- Resolve the real turn-in from its full POI once in range.
+            end
+        end
         local area = fresh and row.objective
         if area and M.finished_objectives(state.observations or {}, id)[tostring(number(area.objectiveIndex))] then
             fresh = false
@@ -434,7 +450,18 @@ function M.locate_quests(context, frame)
                 else
                     record(id, {state="locating"})
                     if objective then frame.areas[#frame.areas+1] = {questId=id, kind="objective", block=objective} end
-                    if turnin then frame.areas[#frame.areas+1] = {questId=id, kind="turnin", block=turnin} end
+                    if turnin then
+                        local points = candidates(turnin, number(p.z))
+                        local distant = true
+                        for _,point in ipairs(points) do
+                            if yards_xy(p, point) <= GROUND_RANGE then distant = false end
+                        end
+                        if distant then
+                            record(id, {state="distant", turninHint={mapId=number(p.mapId), x=points[1].x, y=points[1].y}})
+                        else
+                            frame.areas[#frame.areas+1] = {questId=id, kind="turnin", block=turnin}
+                        end
+                    end
                 end
             end
         end
@@ -473,6 +500,59 @@ function M.locate_quests(context, frame)
         return tasks.await(context, "quest_area_resolved")
     end
     return tasks.await(context, "quest_map_stage_unknown")
+end
+
+-- Resolve a nearby floor only when this turn-in actually wins scheduling.
+-- Shorter probes are alternatives to a missing floor or a refused route.
+local PROBE_YARDS = {140, 90, 45}
+function M.approach_turnin(context, frame)
+    local state, obs = context.state, context.observations
+    local row = (context.memory.poi or {})[tostring(frame.data.questId)]
+    local function finish(reason)
+        tasks.pop(context, {status=reason})
+        return tasks.await(context, reason)
+    end
+    if not row or not row.turninHint or not equal(row.sessionId, state.body.sessionId) then
+        return finish("turnin_reassess")
+    end
+    local hint, p = row.turninHint, self_position(obs)
+    if frame.child then
+        local child = frame.child
+        frame.child = nil
+        if child.status == "arrived" then return finish("turnin_approached") end
+        if child.reason ~= "travel_route_plan_unavailable" and child.reason ~= "travel_leg_not_closer" then
+            row.retryAfter = number(state.now) + 15
+            return finish(child.reason or "turnin_leg_unconfirmed")
+        end
+    end
+    if not frame.waiting then
+        if not p or not equal(p.mapId or 0, hint.mapId) or M.role(state) == "member"
+           or yards_xy(p, hint) <= TURNIN_DIRECT then return finish("turnin_reassess") end
+        frame.probe = number(frame.probe) + 1
+        local yards = PROBE_YARDS[frame.probe]
+        if not yards then
+            row.retryAfter = number(state.now) + 15
+            return finish("turnin_ground_unavailable")
+        end
+        local scale = yards / yards_xy(p, hint)
+        frame.point = {x=number(p.x)+(hint.x-number(p.x))*scale,
+                       y=number(p.y)+(hint.y-number(p.y))*scale, z=number(p.z)}
+    end
+    local reply, wait = tasks.call(context, frame, GROUND, {sessionId=state.body.sessionId,
+        selfGuid=state.body.selfGuid, mapId=hint.mapId, points={frame.point}}, "probing_turnin_approach")
+    if wait then return wait end
+    local c = (reply.columns or {})[1] or {}
+    local visit = (obs.encounter or {}).visitId
+    if not p or not equal(p.mapId or 0, hint.mapId) or not equal(reply.sessionId, state.body.sessionId)
+       or not equal(reply.selfGuid, state.body.selfGuid) or not equal(reply.mapId or 0, hint.mapId)
+       or number(visit) <= 0 or not equal(reply.visitId, visit)
+       or not c.point or yards_xy(c.point, frame.point) > 0.05 or (c.error or "") ~= "" or #(c.heights or {}) == 0 then
+        return tasks.await(context, "turnin_probe_unavailable")
+    end
+    local z = c.heights[1]
+    for _,h in ipairs(c.heights) do if math.abs(h-number(p.z)) < math.abs(z-number(p.z)) then z = h end end
+    tasks.push(context, "travel", {mapId=hint.mapId, x=number(c.point.x), y=number(c.point.y), z=z,
+        questId=frame.data.questId, toward=hint, visitId=visit, groupGuid=frame.data.groupGuid})
 end
 
 -- Party needs (known problem K17). Objectives are led by the party leader,
@@ -1225,7 +1305,7 @@ function M.quest_objective(context, frame)
 end
 
 expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
-    scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
+    approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
 function policy.decide(state)
@@ -1267,16 +1347,21 @@ function policy.decide(state)
         elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={sellOwn=trip.sellOwn == true}, stage="start"}
         elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
         elseif idle and auto and role ~= "member" and not trip then
-            -- One trip to each complete quest's turn-in area per five minutes;
-            -- expedition reads the giver there and hands the quest in.
+            -- Only the final trip starts the five-minute turn-in cooldown.
+            -- Expedition reads the actual giver and hands the quest in.
             memory.turninTrips = memory.turninTrips or {}
             for _,id in ipairs(M.log_ids(state.observations)) do
                 local own, key = log[tostring(id)], tostring(id)
-                local area = ((memory.poi or {})[key] or {}).turnin
+                local location = (memory.poi or {})[key] or {}
+                local area = location.turnin
                 if own.complete and not own.failed and area and not stack[2]
                    and number(state.now) - number(memory.turninTrips[key]) >= 300 then
                     memory.turninTrips[key] = state.now
                     stack[2] = {kind="travel", data={mapId=area.mapId, x=area.x, y=area.y, z=area.z}, stage="start"}
+                elseif own.complete and not own.failed and location.turninHint and not stack[2]
+                   and number(state.now) >= number(location.retryAfter) then
+                    stack[2] = {kind="approach_turnin", stage="start",
+                        data={questId=id, groupGuid=party_group(state.observations).groupGuid}}
                 end
             end
             -- Then a member's complete quest: take the party to its turn-in area.
