@@ -631,6 +631,41 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.count_calls('buddy-actions.acquire_movement'), 0)
             self.assertEqual(self.rpc.events, [])
 
+    def test_auto_giver_legacy_browse_without_offer_evidence_is_read_once(self):
+        # Dec 17 runner shape: same level, log and complete set even though
+        # no offer query for this giver was ever recorded.
+        self.auto_goal()
+        self.rpc.group_guid = None
+        self.rpc.quest['questLogRevision'] = '9'
+        self.rpc.quest['questLog'][:5] = [dict(questId=i, complete=i in (33, 54, 2158))
+                                          for i in (6, 33, 54, 2158, 60)]
+        self.rpc.offer_quests = [dict(questId=6, available=False)]
+        self.rpc.poi_blocks = []
+        call = self.rpc.call
+        def level_five(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot': value['self'].update(levelKnown=True, level=5)
+            return value
+        self.rpc.call = level_five
+        for x in (10, 80):
+            with self.subTest(giver_x=x), host.Store(self.folder / str(x)) as store:
+                self.rpc.calls.clear()
+                self.rpc.giver_x = x
+                self.rpc.discover()
+                runner = self.runner(store)
+                runner.data['memory']['browsed'] = {self.rpc.npc: dict(revision='9', level=5,
+                    complete='3:2245:4660969', at=time.time() - 420)}
+                self.until(runner, lambda: self.count_calls('buddy-quests.offer') == 1, limit=25)
+                runner.tick()
+                read = runner.data['memory']['browsed'][self.rpc.npc]
+                self.assertEqual(read['offerRevision'], '8')
+                self.assertEqual(read['complete'], '3:2245:4660969')
+                with mock.patch('time.time', return_value=time.time() + 700):
+                    for _ in range(6): runner.tick()
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.accept'), 0)
+
     def test_auto_leader_walks_to_a_giver_it_saw_and_reads_it_once(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
         self.goal['params']['townScanMax'] = 0  # Not this test's concern.

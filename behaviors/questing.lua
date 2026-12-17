@@ -1022,8 +1022,8 @@ function M.next_giver(state)
     local near = number((state.goal.params or {}).nearbyGiverYards)
     local level, best, bestYards = own_level(state), nil, nil
     for key,g in pairs(memory.givers or {}) do
-        local read = (memory.browsed or {})[key]
-        local worth = not read or (level > 0 and number(read.level) < level)
+        local read, cooling = expedition.browse_status(state, key)
+        local worth = not cooling and (not read or (level > 0 and number(read.level) < level))
         local d = yards(p, g)
         if worth and g.mapId == number(p.mapId) and number(g.trips) < 3 and d > near
            and number(state.now) - number(g.tripAt) >= 900 and (not best or d < bestYards) then

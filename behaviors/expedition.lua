@@ -701,8 +701,11 @@ local function giver_near(context,entry)
 end
 local function locate(context,frame)
     if frame.waiting and frame.waiting.method=="buddy-quests.discover" then
-        local _,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_actual_giver")
+        local reply,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_actual_giver")
         if out then return nil,out end
+        if frame.kind=="browse" and not equal(reply.sessionId,context.state.body.sessionId) then
+            return nil,defer_child(context,frame,"giver_discovery_unconfirmed")
+        end
         frame.discoveryAt=context.state.now
     end
     if frame.child then
@@ -1008,6 +1011,27 @@ local function has_auto_work(state,log)
     local context={state=state,memory=state.memory,observations=state.observations or {}}
     return auto_mode(context) and leader_near(context) and next_auto_task(context,log)~=nil
 end
+
+-- Old runners also stamped failed approaches as browsed. Only a matching
+-- offer revision proves a list was read, both nearby and when planning a trip.
+local function browse_status(state,key)
+    local read=(state.memory.browsed or {})[key]
+    local retry=(state.memory.browseRetryAfter or {})[key]
+    if read and number(read.offerRevision)<=0 then read=nil end
+    return read, number(state.now)<number(retry)
+end
+-- Leave other givers eligible while this one cools. Drop expired failures
+-- even if the party never returns to that giver.
+local BROWSE_RETRY_SECONDS=30
+local function schedule_browse_retry(context,frame)
+    local memory,now=context.memory,context.state.now
+    local key=tostring(frame.guid or frame.data.guid)
+    if memory.browsed then memory.browsed[key]=nil end
+    local retries=memory.browseRetryAfter or {}
+    for guid,untilAt in pairs(retries) do if now>=untilAt then retries[guid]=nil end end
+    retries[key]=now+BROWSE_RETRY_SECONDS
+    memory.browseRetryAfter=retries
+end
 handlers.browse=function(context,frame)
     if frame.stage=="start" and ((frame.child or {}).reason=="leader_moved_on" or not leader_near(context)) then
         -- Consume an outstanding discovery. An already issued offer goes
@@ -1021,15 +1045,18 @@ handlers.browse=function(context,frame)
     end
     local q,log=journal(context)
     if not q then return tasks.await(context,"own_quest_log_unknown") end
-    local function done(result)
-        context.memory.browsed=context.memory.browsed or {}
-        context.memory.browsed[tostring(frame.guid or frame.data.guid)]={revision=q.questLogRevision,
-            level=self_level(context),complete=complete_key(log),at=context.state.now}
-        tasks.pop(context,{status=result,taskKind="browse",data=frame.data})
-    end
     if frame.stage=="offer" and frame.waiting then
-        local _,out=tasks.call(context,frame,"buddy-quests.offer",{},"reading_giver_quest_list")
+        local reply,out=tasks.call(context,frame,"buddy-quests.offer",{},"reading_giver_quest_list")
         if out then return out end
+        -- A refused query can leave an earlier offer visible in quests.state.
+        local snapshot=reply.state or {}
+        if reply.transportWritten and reply.serverResponseReceived and equal(snapshot.sessionId,context.state.body.sessionId) then
+            local list,panel=snapshot.offer or {},snapshot.turnInOffer or {}
+            if equal(list.npcGuid,frame.guid) then frame.offerRevision=list.revision end
+            if equal(panel.npcGuid,frame.guid) then
+                frame.panelRevision,frame.panelQuest=panel.revision,panel.questId
+            end
+        end
         frame.stage="read"
     end
     if not quiet(context,false) or q.actionInFlight then return tasks.await(context,"browse_waiting_for_safe_idle") end
@@ -1037,11 +1064,7 @@ handlers.browse=function(context,frame)
         local near,out=locate(context,frame)
         if out or not near then
             if not out then return end
-            if (context.memory.stack[#context.memory.stack] or {}).kind~="browse" then
-                context.memory.browsed=context.memory.browsed or {}
-                context.memory.browsed[tostring(frame.data.guid)]={revision=q.questLogRevision,level=self_level(context),
-                    complete=complete_key(log),at=context.state.now}
-            end
+            if context.memory.stack[#context.memory.stack]~=frame then schedule_browse_retry(context,frame) end
             return out
         end
         frame.stage="offer"
@@ -1052,8 +1075,27 @@ handlers.browse=function(context,frame)
     end
     if frame.stage~="read" then return tasks.await(context,"browse_stage_unknown") end
     local offer=q.offer or {}
-    if not equal(offer.npcGuid,frame.guid) or number(offer.revision)<=0 then
-        done("giver_quest_list_not_observed");return tasks.await(context,"giver_quest_list_not_observed")
+    if not equal(offer.npcGuid,frame.guid) or number(offer.revision)<=0 or number(offer.expiresInMs)<=0
+       or not equal(offer.revision,frame.offerRevision) then
+        schedule_browse_retry(context,frame)
+        -- Hello can open a single turn-in panel directly. Only the own log
+        -- proves completion. Hand_in still obtains its normal bound receipt.
+        local panel=q.turnInOffer or {}
+        local own=log[tostring(frame.panelQuest)]
+        if own and own.complete and not own.failed and equal(panel.npcGuid,frame.guid)
+           and equal(panel.questId,frame.panelQuest) and equal(panel.revision,frame.panelRevision)
+           and number(panel.revision)>0 and number(panel.expiresInMs)>0 and panel.canComplete and not panel.rewardRequested
+           and (panel.source=="reward_offer" or panel.source=="requirements") then
+            local row=frame.data
+            local queue=context.memory.autoTodo or {}
+            queue[#queue+1]={kind="hand_in",data={questId=panel.questId,npcEntry=row.npcEntry,
+                mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
+            context.memory.autoTodo=queue
+            tasks.pop(context,{status="giver_turn_in_observed"})
+            return tasks.await(context,"giver_turn_in_observed")
+        end
+        tasks.pop(context,{status="giver_quest_list_not_observed"})
+        return tasks.await(context,"giver_quest_list_not_observed")
     end
     local todo,party,other={},{},{}
     local preferred=context.state.goal.params.partyQuestIds or {}
@@ -1076,7 +1118,12 @@ handlers.browse=function(context,frame)
     end
     context.memory.autoTodo=context.memory.autoTodo or {}
     for _,entry in ipairs(todo) do context.memory.autoTodo[#context.memory.autoTodo+1]=entry end
-    done("browsed")
+    local key=tostring(frame.guid)
+    if context.memory.browseRetryAfter then context.memory.browseRetryAfter[key]=nil end
+    context.memory.browsed=context.memory.browsed or {}
+    context.memory.browsed[key]={revision=q.questLogRevision,offerRevision=offer.revision,
+        level=self_level(context),complete=complete_key(log),at=context.state.now}
+    tasks.pop(context,{status="browsed",taskKind="browse",data=frame.data})
     return tasks.await(context,"giver_quest_list_read")
 end
 
@@ -1248,7 +1295,7 @@ handlers.journal_sync=function(context,frame)
         local marks=giver_marks_allowed(context) and giver_marks(q)
         for _,near in ipairs(q.nearby or {}) do
             local npc=near.creature or {}
-            local seen=(context.memory.browsed or {})[tostring(npc.guid)]
+            local seen,cooling=browse_status(context.state,tostring(npc.guid))
             -- A giver's offers change with this body's quest log, level or completed
             -- quests, not with time: re-reading on a timer kept members at givers
             -- while the leader left.
@@ -1256,7 +1303,7 @@ handlers.journal_sync=function(context,frame)
                 or seen.complete~=complete_key(log)
             local mark=marks and marks[tostring(npc.guid)]
             if marks and not (mark and GIVER_WANTED[mark.statusName]) then stale=false end
-            if p and stale and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
+            if p and stale and not cooling and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
                and (not best or distance(p,npc)<bestDistance) then
                 best,bestDistance=npc,distance(p,npc)
             end
@@ -1315,7 +1362,8 @@ handlers.journal_sync=function(context,frame)
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
-local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding,has_auto_work=has_auto_work}
+local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding,has_auto_work=has_auto_work,
+    browse_status=browse_status}
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")

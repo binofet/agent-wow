@@ -397,6 +397,151 @@ class ExpeditionTests(unittest.TestCase):
         self.rpc.discover()
         return leader, self.movement_hold()
 
+    def test_browse_blocked_giver_yields_to_another_and_retries_only_with_leader(self):
+        leader = self.member_with_leader_at(12)
+        self.rpc.offer_quests = [dict(questId=999, available=False)]
+        other = str(int(self.rpc.npc) + (1 << 24))
+        blocked = True
+        original = self.rpc.discover
+        def discover():
+            original()
+            first = self.rpc.quest['nearby'][0]
+            first['canInteract'] = not blocked
+            second = copy.deepcopy(first)
+            second['creature'].update(guid=other, entry=1235, x=11)
+            second.update(distance=1, canInteract=True)
+            self.rpc.quest['nearby'].append(second)
+        self.rpc.discover = discover
+        discover()
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-quests.offer':
+                self.rpc.quest['offer']['npcGuid'] = value['state']['offer']['npcGuid'] = params['npcGuid']
+            return value
+        self.rpc.call = fake
+        def queried():
+            return [p['npcGuid'] for m, p in self.rpc.calls if m == 'buddy-quests.offer']
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: runner.data['phase'] == 'quest_child_deferred')
+            self.assertNotIn(self.rpc.npc, runner.data['memory'].get('browsed', {}))
+            blocked = False
+            self.until(runner, lambda: other in runner.data['memory'].get('browsed', {}))
+            self.assertEqual(queried(), [other])
+            leader['present'] = False
+            with patch('time.time', return_value=time.time() + 61):
+                for _ in range(5): runner.tick()
+                self.assertEqual(queried(), [other])
+                leader['present'] = True
+                self.until(runner, lambda: self.rpc.npc in runner.data['memory'].get('browsed', {}))
+                self.assertEqual(queried(), [other, self.rpc.npc])
+
+    def test_browse_refused_discovery_cannot_use_old_interaction_range(self):
+        self.auto_goal()
+        call = self.rpc.call
+        def refused(method, params, timeout=5):
+            if method == 'buddy-quests.discover' and not self.count(method):
+                self.rpc.calls.append((method, params))
+                raise host.RPCRejected(method, self.rpc.url, 'discover', -32000, 'refused',
+                    dict(module='buddy-quests', method='discover', grpc_status='FailedPrecondition'))
+            return call(method, params, timeout)
+        self.rpc.call = refused
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            runner.data['memory']['discoveredAt'] = time.time()  # The next read is the interaction check.
+            self.until(runner, lambda: self.count('buddy-quests.discover'))
+            for _ in range(3): runner.tick()
+            self.assertEqual(self.count('buddy-quests.offer'), 0)
+            self.assertFalse(runner.data['memory'].get('browsed'))
+            with patch('time.time', return_value=time.time() + 61):
+                self.until(runner, lambda: self.count('buddy-quests.offer') == 1)
+
+    def test_browse_unconfirmed_offer_never_consumes_stale_list_and_retries(self):
+        self.auto_goal()
+        for failure in ('absent', 'wrong_giver', 'changed_revision', 'expired', 'no_response', 'refused'):
+            with self.subTest(failure=failure), host.Store(self.folder / failure) as store:
+                self.rpc = Endpoint()
+                self.rpc.discover()
+                self.rpc.offer_quests = [dict(questId=701, available=False)]
+                # A previous offer for the very same giver may still be visible after a refusal.
+                self.rpc.quest['offer'] = dict(npcGuid=self.rpc.npc, revision='8', expiresInMs='4000',
+                                               quests=self.rpc.offer_quests)
+                call = self.rpc.call
+                def fake(method, params, timeout=5):
+                    if method != 'buddy-quests.offer' or self.count(method):
+                        return call(method, params, timeout)
+                    if failure == 'refused':
+                        self.rpc.calls.append((method, params))
+                        raise host.RPCRejected(method, self.rpc.url, 'offer', -32000, 'refused',
+                            dict(module='buddy-quests', method='offer', grpc_status='FailedPrecondition'))
+                    result = call(method, params, timeout)
+                    if failure == 'absent': self.rpc.quest.pop('offer')
+                    if failure == 'wrong_giver': self.rpc.quest['offer']['npcGuid'] = '88'
+                    if failure == 'changed_revision': self.rpc.quest['offer']['revision'] = '9'
+                    if failure == 'expired': self.rpc.quest['offer']['expiresInMs'] = '0'
+                    if failure == 'no_response': result['serverResponseReceived'] = False
+                    return result
+                self.rpc.call = fake
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count('buddy-quests.offer') == 1)
+                for _ in range(4): runner.tick()
+                self.assertFalse(runner.data['pending'])
+                self.assertFalse(runner.data['memory'].get('browsed'))
+                self.assertFalse(runner.data['memory'].get('autoTodo'))
+                self.assertEqual(self.count('buddy-quests.turn_in'), 0)
+                self.assertEqual(self.count('buddy-quests.offer'), 1)
+                with patch('time.time', return_value=time.time() + 61):
+                    self.until(runner, lambda: self.count('buddy-quests.turn_in') == 1)
+                self.assertEqual(self.count('buddy-quests.offer'), 2)
+
+    def test_browse_unknown_offer_preserves_reservation_even_with_visible_list(self):
+        self.auto_goal()
+        call = self.rpc.call
+        def uncertain(method, params, timeout=5):
+            result = call(method, params, timeout)
+            if method == 'buddy-quests.offer': raise host.Error('rpc_result_unconfirmed')
+            return result
+        self.rpc.call = uncertain
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: runner.data['pending'])
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertEqual(pending[0]['method'], 'buddy-quests.offer')
+            with patch('time.time', return_value=time.time() + 600):
+                for _ in range(4): runner.tick()
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count('buddy-quests.offer'), 1)
+            self.assertFalse(runner.data['memory'].get('browsed'))
+            self.assertFalse(runner.data['memory'].get('autoTodo'))
+            self.assertEqual(self.count('buddy-quests.turn_in'), 0)
+
+    def test_browse_direct_reward_requires_complete_own_quest_and_is_not_a_list(self):
+        self.auto_goal()
+        call = self.rpc.call
+        def panel(method, params, timeout=5):
+            result = call(method, params, timeout)
+            if method == 'buddy-quests.offer':
+                self.rpc.quest.pop('offer')
+                self.rpc.quest['turnInOffer'] = dict(npcGuid=self.rpc.npc, revision='9', questId=701,
+                    source='reward_offer', canComplete=True, expiresInMs='4000')
+                result['state'] = copy.deepcopy(self.rpc.quest)
+            return result
+        self.rpc.call = panel
+        self.rpc.quest['questLog'][0]['complete'] = False
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.offer') == 1)
+            for _ in range(4): runner.tick()
+            self.assertFalse(runner.data['memory'].get('browsed'))
+            self.assertEqual(self.count('buddy-quests.turn_in'), 0)
+            self.rpc.quest['questLog'][0]['complete'] = True
+            with patch('time.time', return_value=time.time() + 61):
+                self.until(runner, lambda: self.count('buddy-quests.turn_in') == 1)
+            self.assertEqual(self.count('buddy-quests.offer'), 2)
+            self.assertFalse(runner.data['memory'].get('browsed'))
+            self.assertFalse(runner.data['memory'].get('completed'))
+
     def test_browse_follows_leader_who_left_during_acquire(self):
         leader, hold = self.browsing_member()
         leader['as'] = 'owner'
