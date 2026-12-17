@@ -1065,16 +1065,29 @@ end
 -- report and a self relog, after which the restored policy resumes the
 -- order. Past half the 60 s budget it goes straight to the report and relog.
 -- A relog needs a safe party (relog_party_safe), at least 120 s since the
--- last one, and fewer than 3 without a witnessed pose; otherwise the ladder
--- keeps cycling the step and walkable rungs and reports why.
-M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8,relog_min_interval_ms=120000,max_relogs=3,relog_gap_ms=600000}
+-- last one and fewer than three in the rolling window. While deferred,
+-- the ladder keeps cycling the step and walkable rungs and reports why.
+M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8,relog_min_interval_ms=120000,max_relogs=3,relog_window_ms=1800000,relog_gap_ms=600000}
 local pose_rungs={"witness","step","step","step","step","walkable","relog"}
 local function relog_blocked(ob,gapMs)
     if ob.partySafe~=true then return "relog_deferred_party_unsafe" end
     local R=state.poseRelogs
     if type(R)=="table" and R.selfGuid==ob.selfGuid then
-        if (number(R.count) and R.count or 0)>=M.pose_ladder_tuning.max_relogs then return "relog_limit_reached" end
-        if number(R.lastMs) and number(state.clockMs) and state.clockMs-R.lastMs<M.pose_ladder_tuning.relog_min_interval_ms then
+        -- The monotonic clock restarts on login. For older checkpoints,
+        -- conservatively age all prior attempts from the last known relog
+        -- (or the first wall time we can observe). Migrate only once.
+        local n,now=0,state.clockUnixMs
+        if type(R.times)~="table" and number(now) then
+            local at=number(state.relogAtUnixMs) and state.relogAtUnixMs or now
+            R.times={}
+            for i=1,math.min(number(R.count) and R.count or 0,M.pose_ladder_tuning.max_relogs) do R.times[i]=at end
+        end
+        if type(R.times)=="table" and number(now) then
+            for _,at in ipairs(R.times) do if number(at) and now-at<M.pose_ladder_tuning.relog_window_ms then n=n+1 end end
+        else n=number(R.count) and R.count or 0 end
+        if n>=M.pose_ladder_tuning.max_relogs then return "relog_limit_reached" end
+        local last=type(R.times)=="table" and R.times[#R.times]
+        if number(last) and number(now) and now-last<M.pose_ladder_tuning.relog_min_interval_ms then
             return "relog_deferred_interval"
         end
     end
@@ -1111,8 +1124,13 @@ pose_escalate=function(v)
         return
     end
     local L=state.poseLadder
-    if type(L)~="table" or L.sessionId~=ob.sessionId or L.selfGuid~=ob.selfGuid or L.visitId~=ob.visitId then
-        L={sessionId=ob.sessionId,selfGuid=ob.selfGuid,visitId=ob.visitId,rung=0,startMs=state.clockMs,startSequence=ob.sequence}
+    -- Khadgar, 17 Dec 02:5x: keyed on the frozen pose (session, body, visit
+    -- and the pose revision), so a re-issued order continues the same
+    -- ladder at its next rung, and only a new freeze starts it again.
+    if type(L)~="table" or L.sessionId~=ob.sessionId or L.selfGuid~=ob.selfGuid or L.visitId~=ob.visitId or
+       L.positionRevision~=stuck.positionRevision then
+        L={sessionId=ob.sessionId,selfGuid=ob.selfGuid,visitId=ob.visitId,positionRevision=stuck.positionRevision,rung=0,
+           startMs=state.clockMs,startSequence=ob.sequence}
         state.poseLadder=L
     end
     local now,budget=state.clockMs,M.pose_ladder_tuning.budget_ms
@@ -2222,6 +2240,14 @@ local function floor_step(task,obs,sequence,frame,can_act)
         if not task.relogCounted then
             local R=type(state.poseRelogs)=="table" and state.poseRelogs.selfGuid==obs.selfGuid and state.poseRelogs or {selfGuid=obs.selfGuid,count=0}
             R.count,R.lastMs=(number(R.count) and R.count or 0)+1,state.clockMs
+            -- Wall-clock times for relog_blocked's rolling window (the last
+            -- max_relogs kept).
+            local kept={}
+            if type(R.times)=="table" then
+                for i=math.max(1,#R.times-M.pose_ladder_tuning.max_relogs+2),#R.times do kept[#kept+1]=R.times[i] end
+            end
+            if number(state.clockUnixMs) then kept[#kept+1]=state.clockUnixMs end
+            R.times=kept
             R.x,R.y=p.x,p.y
             state.poseRelogs,task.relogCounted=R,true
             state.relogAtUnixMs=state.clockUnixMs
