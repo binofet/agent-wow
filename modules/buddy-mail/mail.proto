@@ -95,6 +95,7 @@ message ListedMail {
   uint32 stationery = 7;
   float expiry = 8;          // server expiration timer raw value
   repeated BagAttachment attachments = 9;
+  uint32 flags = 10;
 }
 // General money take. The packet is written only when the listed mail's money
 // equals expected_copper and cod is zero; COD mail is never paid silently.
@@ -121,17 +122,11 @@ message TakeMoneyReceipt {
   uint32 confirmed_copper = 12;
   uint32 server_error = 13;
   string reason = 14;
-  // Set when a fresh mail list reconciles this uncertain outcome: the mail is
-  // gone (the take landed) or still listed (it did not). Reconciled receipts no
-  // longer block a new, deliberately different take of the same mail.
+  // A newer list showed the money or its absence. This does not prove a take.
   bool reconciled = 15;
-  // Request ids of earlier takes of this same mail that were still uncertain
-  // (unconfirmed / write-unconfirmed, not reconciled) when this take was made.
-  // Go never refuses a new take because an earlier one is unconfirmed (AGENTS.md
-  // 6 Dec): the new take is transmitted with its own request id and its own
-  // receipt, and reports the earlier unresolved ids here so Lua sees them and
-  // never has to guess which press a server result belongs to.
+  // A distinct new take retains the identities of prior uncertain requests.
   repeated string prior_unresolved = 16;
+  TakeMoneyRequest request = 17;
 }
 // General attachment take: any attachment of any listed mail, not just Party bags.
 message TakeItemRequest {
@@ -160,14 +155,11 @@ message TakeItemReceipt {
   uint32 server_error = 12;
   uint32 equipment_error = 13;
   string reason = 14;
-  // Set when a fresh mail list reconciles this uncertain outcome: the attachment
-  // mail is gone (the take landed) or still listed (it did not). Reconciled
-  // receipts no longer block a new, deliberately different take.
+  // A newer list showed the item or its absence. This does not prove a take.
   bool reconciled = 15;
-  // Request ids of earlier takes of this same attachment that were still
-  // uncertain when this take was made; a new take is never refused because an
-  // earlier one is unconfirmed (AGENTS.md 6 Dec). See TakeMoneyReceipt.
   repeated string prior_unresolved = 16;
+  TakeItemRequest request = 17;
+  uint32 entry = 18;
 }
 message State {
   string session_id = 1;

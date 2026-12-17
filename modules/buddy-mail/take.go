@@ -34,7 +34,7 @@ func (s *Service) listedMailLocked(mailID uint32) *mailv1.ListedMail {
 // and mailbox, the mail is listed, it is not COD, and its money matches exactly.
 func (s *Service) validateTakeListLocked(r *mailv1.TakeMoneyRequest) error {
 	age := s.now().Sub(s.listAt)
-	if r.SessionId != s.state.SessionId || !s.state.ListKnown || age < 0 || age >= 15*time.Second || r.ListRevision != s.state.ListRevision || r.MailboxGuid != s.state.MailboxGuid {
+	if s.closed || r.SessionId != s.state.SessionId || !s.state.ListKnown || age < 0 || age >= 15*time.Second || r.ListRevision != s.state.ListRevision || r.MailboxGuid != s.state.MailboxGuid {
 		return status.Error(codes.FailedPrecondition, "mail list changed, expired or mailbox mismatch")
 	}
 	mail := s.listedMailLocked(r.MailId)
@@ -44,7 +44,7 @@ func (s *Service) validateTakeListLocked(r *mailv1.TakeMoneyRequest) error {
 	if mail.Cod != 0 {
 		return status.Error(codes.FailedPrecondition, "cash-on-delivery mail is never paid")
 	}
-	if mail.Money != r.ExpectedCopper {
+	if mail.Money == 0 || mail.Money != r.ExpectedCopper {
 		return status.Error(codes.FailedPrecondition, "listed money does not equal expected copper")
 	}
 	return nil
@@ -52,7 +52,7 @@ func (s *Service) validateTakeListLocked(r *mailv1.TakeMoneyRequest) error {
 
 func (s *Service) validateTakeItemListLocked(r *mailv1.TakeItemRequest) error {
 	age := s.now().Sub(s.listAt)
-	if r.SessionId != s.state.SessionId || !s.state.ListKnown || age < 0 || age >= 15*time.Second || r.ListRevision != s.state.ListRevision || r.MailboxGuid != s.state.MailboxGuid {
+	if s.closed || r.SessionId != s.state.SessionId || !s.state.ListKnown || age < 0 || age >= 15*time.Second || r.ListRevision != s.state.ListRevision || r.MailboxGuid != s.state.MailboxGuid {
 		return status.Error(codes.FailedPrecondition, "mail list changed, expired or mailbox mismatch")
 	}
 	mail := s.listedMailLocked(r.MailId)
@@ -63,7 +63,7 @@ func (s *Service) validateTakeItemListLocked(r *mailv1.TakeItemRequest) error {
 		return status.Error(codes.FailedPrecondition, "cash-on-delivery mail is never paid")
 	}
 	for _, a := range mail.Attachments {
-		if a.AttachmentIndex == r.AttachmentIndex && a.ItemGuidLow == r.ItemGuidLow && a.Count == r.ExpectedCount {
+		if a.AttachmentIndex == r.AttachmentIndex && a.ItemGuidLow == r.ItemGuidLow && a.Entry != 0 && a.Count == r.ExpectedCount {
 			return nil
 		}
 	}
@@ -77,7 +77,7 @@ func (s *Service) applyTakeMoneyWalletLocked(w *worldv1.SnapshotResponse) {
 		return
 	}
 	for _, r := range s.state.TakeMoneyReceipts {
-		if r.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED || r.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED || !r.TransportWritten {
+		if r.Reconciled || !takeOpen(r.Status) {
 			continue
 		}
 		if w.SelfCopperRevision < r.ObservedCopperRevision {
@@ -85,8 +85,8 @@ func (s *Service) applyTakeMoneyWalletLocked(w *worldv1.SnapshotResponse) {
 		}
 		r.ObservedCopper = w.SelfCopper
 		r.ObservedCopperRevision = w.SelfCopperRevision
-		r.WalletIncreaseObserved = w.SelfCopperRevision > r.BaselineCopperRevision && uint64(w.SelfCopper) >= uint64(r.BaselineCopper)+uint64(r.ExpectedCopper)
-		if r.ServerAcknowledged && r.WalletIncreaseObserved && r.Status != mailv1.ClaimStatus_CLAIM_SERVER_REJECTED {
+		r.WalletIncreaseObserved = w.SelfCopperRevision > r.BaselineCopperRevision && uint64(w.SelfCopper) == uint64(r.BaselineCopper)+uint64(r.ExpectedCopper)
+		if r.ServerAcknowledged && r.WalletIncreaseObserved {
 			r.Status = mailv1.ClaimStatus_CLAIM_CONFIRMED
 			r.ConfirmedCopper = r.ExpectedCopper
 			r.Reason = "take_money_confirmed_by_server_and_wallet"
@@ -100,7 +100,7 @@ func (s *Service) applyTakeMoneyResultLocked(result mailResult) {
 		return
 	}
 	for _, r := range s.state.TakeMoneyReceipts {
-		if r.MailId != result.id || r.Reconciled || r.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED || r.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED {
+		if r.MailId != result.id || r.Reconciled || r.ServerAcknowledged || !takeOpen(r.Status) {
 			continue
 		}
 		r.ServerError = result.result
@@ -119,14 +119,14 @@ func (s *Service) applyTakeItemResultLocked(result mailResult) {
 		return
 	}
 	for _, r := range s.state.TakeItemReceipts {
-		if r.MailId != result.id || r.Reconciled || r.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED || r.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED {
+		if r.MailId != result.id || r.Reconciled || r.ServerAcknowledged || !takeOpen(r.Status) {
 			continue
 		}
 		if result.result == 0 {
 			if result.itemLow == r.ItemGuidLow && result.count == r.ExpectedCount {
 				r.ServerAcknowledged = true
 			}
-		} else if !r.ServerAcknowledged {
+		} else {
 			r.ServerError, r.EquipmentError = result.result, result.equip
 			r.Status = mailv1.ClaimStatus_CLAIM_SERVER_REJECTED
 			r.Reason = "take_item_rejected_by_server"
@@ -135,38 +135,66 @@ func (s *Service) applyTakeItemResultLocked(result mailResult) {
 	}
 }
 
-func itemInInventory(w *worldv1.SnapshotResponse, itemLow, count uint32) bool {
-	if w == nil {
-		return false
+// The wire result has no request ID. Even an item rejection can name only
+// the envelope. Never give that packet to more than one possible operation,
+// including a legacy claim on the same mailbox contents.
+func (s *Service) ambiguousMailResultLocked(result mailResult) bool {
+	candidates := 0
+	switch result.action {
+	case 1:
+		if r := s.state.LastClaim; r != nil && r.MailId == result.id && !r.ServerAcknowledged && takeOpen(r.Status) {
+			candidates++
+		}
+		for _, r := range s.state.TakeMoneyReceipts {
+			if r.MailId == result.id && !r.ServerAcknowledged && !r.Reconciled && takeOpen(r.Status) {
+				candidates++
+			}
+		}
+	case 2:
+		matches := func(id, low, count uint32) bool {
+			return id == result.id && (result.result != 0 || (result.itemLow == low && result.count == count))
+		}
+		for _, r := range s.state.BagClaims {
+			if r.TransportAttempted && !r.ServerAcknowledged && r.Status != mailv1.BagClaimStatus_BAG_CLAIM_CONFIRMED && r.Status != mailv1.BagClaimStatus_BAG_CLAIM_SERVER_REJECTED && matches(r.Request.MailId, r.Request.ItemGuidLow, 1) {
+				candidates++
+			}
+		}
+		for _, r := range s.state.TakeItemReceipts {
+			if !r.Reconciled && !r.ServerAcknowledged && takeOpen(r.Status) && matches(r.MailId, r.ItemGuidLow, r.ExpectedCount) {
+				candidates++
+			}
+		}
 	}
+	return candidates > 1
+}
+
+func takeOpen(status mailv1.ClaimStatus) bool {
+	return status == mailv1.ClaimStatus_CLAIM_REQUESTED || status == mailv1.ClaimStatus_CLAIM_UNCONFIRMED || status == mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED
+}
+
+func carriedAttachment(w *worldv1.SnapshotResponse, low uint32) *worldv1.BackpackSlot {
 	for _, b := range w.InventoryBags {
-		if b == nil {
-			continue
-		}
-		for _, item := range b.Slots {
-			if item == nil || item.ItemGuid == 0 {
-				continue
-			}
-			if uint32(item.ItemGuid) == itemLow && item.StackCount == count {
-				return true
+		for _, item := range b.GetSlots() {
+			if item.GetItemGuid() == bagItemGUID(low) {
+				return item
 			}
 		}
 	}
-	return false
+	return nil
 }
 
 func (s *Service) applyTakeItemInventoryLocked(w *worldv1.SnapshotResponse) {
 	for _, r := range s.state.TakeItemReceipts {
-		if r.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED || r.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED || !r.TransportWritten {
+		if r.Reconciled || !takeOpen(r.Status) {
 			continue
 		}
 		if w.InventoryRevision < r.ObservedInventoryRevision {
 			continue
 		}
-		if w.InventoryRevision > r.BaselineInventoryRevision && itemInInventory(w, r.ItemGuidLow, r.ExpectedCount) {
-			r.ObservedInventoryRevision = w.InventoryRevision
-			r.InventoryConfirmed = true
-		}
+		r.ObservedInventoryRevision = w.InventoryRevision
+		item := carriedAttachment(w, r.ItemGuidLow)
+		r.InventoryConfirmed = w.InventoryKnown && w.InventoryRevision > r.BaselineInventoryRevision &&
+			item.GetMetadataKnown() && item.Entry == r.Entry && item.StackCount == r.ExpectedCount
 		if r.ServerAcknowledged && r.InventoryConfirmed {
 			r.Status = mailv1.ClaimStatus_CLAIM_CONFIRMED
 			r.Reason = "take_item_confirmed_by_server_and_inventory"
@@ -175,35 +203,41 @@ func (s *Service) applyTakeItemInventoryLocked(w *worldv1.SnapshotResponse) {
 	}
 }
 
-// reconcileTakeReceiptsLocked runs when a fresh mail list is observed. An
-// uncertain (UNCONFIRMED/WRITE_UNCONFIRMED) receipt is reconciled by what the
-// fresh list shows: the mail is gone (the take landed) or still listed (it did
-// not). Reconciled receipts stop blocking a new, deliberately different take.
-func (s *Service) reconcileTakeReceiptsLocked(entries []mailEntry) {
-	present := make(map[uint32]bool, len(entries))
-	for _, e := range entries {
-		present[e.id] = true
-	}
+// A page can omit a mail. Only a complete list proves absence, and even
+// then only a matching server result and wallet/inventory change prove credit.
+func (s *Service) reconcileTakeReceiptsLocked(complete bool) {
 	for _, r := range s.state.TakeMoneyReceipts {
-		if r.Reconciled || (r.Status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED && r.Status != mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED) {
+		if r.Reconciled || !takeOpen(r.Status) {
 			continue
 		}
-		r.Reconciled = true
-		if present[r.MailId] {
-			r.Reason = "reconciled_mail_still_listed"
-		} else {
+		mail := s.listedMailLocked(r.MailId)
+		switch {
+		case mail == nil && !complete:
+			continue
+		case mail == nil:
 			r.Reason = "reconciled_mail_gone"
+		case mail.Money == r.ExpectedCopper:
+			r.Reason = "reconciled_mail_still_listed"
+		default:
+			r.Reason = "reconciled_mail_money_changed"
 		}
+		r.Reconciled = true
 	}
 	for _, r := range s.state.TakeItemReceipts {
-		if r.Reconciled || (r.Status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED && r.Status != mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED) {
+		if r.Reconciled || !takeOpen(r.Status) {
+			continue
+		}
+		mail := s.listedMailLocked(r.MailId)
+		if mail == nil && !complete {
 			continue
 		}
 		r.Reconciled = true
-		if present[r.MailId] {
-			r.Reason = "reconciled_mail_still_listed"
-		} else {
-			r.Reason = "reconciled_mail_gone"
+		r.Reason = "reconciled_attachment_absent"
+		for _, a := range mail.GetAttachments() {
+			if a.ItemGuidLow == r.ItemGuidLow {
+				r.Reason = "reconciled_attachment_still_listed"
+				break
+			}
 		}
 	}
 }
@@ -219,7 +253,7 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 	s.mu.Lock()
 	for _, prior := range s.state.TakeMoneyReceipts {
 		if prior.RequestId == r.RequestId {
-			if prior.MailId != r.MailId || prior.ExpectedCopper != r.ExpectedCopper {
+			if !proto.Equal(prior.Request, r) {
 				s.mu.Unlock()
 				return nil, status.Error(codes.AlreadyExists, "request id has another immutable payload")
 			}
@@ -229,10 +263,7 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 			return out, nil
 		}
 	}
-	// AGENTS.md 6 Dec: Go never refuses a new Lua press because an earlier one is
-	// pending or UNKNOWN. A new request id for the same mail is always admitted;
-	// the earlier uncertain receipt keeps its own identity and is reported to Lua
-	// via PriorUnresolved on the new receipt so nothing is conflated or guessed.
+	// Preserve distinct requests, including earlier uncertain results.
 	var priorUnresolved []string
 	for _, prior := range s.state.TakeMoneyReceipts {
 		if prior.MailId == r.MailId && !prior.Reconciled && (prior.Status == mailv1.ClaimStatus_CLAIM_UNCONFIRMED || prior.Status == mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED) {
@@ -247,13 +278,15 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 		s.mu.Unlock()
 		return nil, err
 	}
+	if s.state.OperationInFlight {
+		s.mu.Unlock()
+		return nil, status.Error(codes.FailedPrecondition, "mail operation unavailable or busy")
+	}
+	s.state.OperationInFlight = true
 	s.mu.Unlock()
+	defer s.finish()
 	call, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	if err := s.reserve(call); err != nil {
-		return nil, err
-	}
-	defer s.finish()
 	if _, _, err := s.gate(call, r.MailboxGuid); err != nil {
 		return nil, err
 	}
@@ -275,6 +308,7 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 		return nil, err
 	}
 	receipt := &mailv1.TakeMoneyReceipt{
+		Request:                r,
 		RequestId:              r.RequestId,
 		MailId:                 r.MailId,
 		Status:                 mailv1.ClaimStatus_CLAIM_REQUESTED,
@@ -349,7 +383,7 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 	s.mu.Lock()
 	for _, prior := range s.state.TakeItemReceipts {
 		if prior.RequestId == r.RequestId {
-			if prior.MailId != r.MailId || prior.AttachmentIndex != r.AttachmentIndex || prior.ItemGuidLow != r.ItemGuidLow || prior.ExpectedCount != r.ExpectedCount {
+			if !proto.Equal(prior.Request, r) {
 				s.mu.Unlock()
 				return nil, status.Error(codes.AlreadyExists, "request id has another immutable payload")
 			}
@@ -359,9 +393,7 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 			return out, nil
 		}
 	}
-	// AGENTS.md 6 Dec: a new request id is a new deliberate press and is never
-	// refused because an earlier take of the same attachment is unconfirmed. The
-	// earlier uncertain receipt keeps its own identity; report it via PriorUnresolved.
+	// Preserve distinct requests, including earlier uncertain results.
 	var priorUnresolved []string
 	for _, prior := range s.state.TakeItemReceipts {
 		if prior.MailId == r.MailId && prior.AttachmentIndex == r.AttachmentIndex && prior.ItemGuidLow == r.ItemGuidLow && !prior.Reconciled && (prior.Status == mailv1.ClaimStatus_CLAIM_UNCONFIRMED || prior.Status == mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED) {
@@ -376,13 +408,15 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 		s.mu.Unlock()
 		return nil, err
 	}
+	if s.state.OperationInFlight {
+		s.mu.Unlock()
+		return nil, status.Error(codes.FailedPrecondition, "mail operation unavailable or busy")
+	}
+	s.state.OperationInFlight = true
 	s.mu.Unlock()
+	defer s.finish()
 	call, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	if err := s.reserve(call); err != nil {
-		return nil, err
-	}
-	defer s.finish()
 	if _, _, err := s.gate(call, r.MailboxGuid); err != nil {
 		return nil, err
 	}
@@ -403,7 +437,19 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 		s.mu.Unlock()
 		return nil, err
 	}
+	if carriedAttachment(w, r.ItemGuidLow) != nil {
+		s.mu.Unlock()
+		return nil, status.Error(codes.FailedPrecondition, "listed attachment already carried")
+	}
+	var entry uint32
+	for _, a := range s.listedMailLocked(r.MailId).Attachments {
+		if a.ItemGuidLow == r.ItemGuidLow && a.AttachmentIndex == r.AttachmentIndex {
+			entry = a.Entry
+			break
+		}
+	}
 	receipt := &mailv1.TakeItemReceipt{
+		Request: r, Entry: entry,
 		RequestId:                 r.RequestId,
 		MailId:                    r.MailId,
 		AttachmentIndex:           r.AttachmentIndex,

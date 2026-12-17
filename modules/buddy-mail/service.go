@@ -2,6 +2,7 @@ package buddymail
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"sync"
@@ -441,13 +442,14 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 				Cod:        entry.cod,
 				Stationery: entry.stationery,
 				Expiry:     entry.expiry,
+				Flags:      entry.flags,
 			}
 			for _, a := range entry.attachments {
 				lm.Attachments = append(lm.Attachments, &mailv1.BagAttachment{AttachmentIndex: uint32(a.index), ItemGuidLow: a.itemLow, Entry: a.entry, Count: a.count})
 			}
 			s.state.Mails = append(s.state.Mails, lm)
 		}
-		s.reconcileTakeReceiptsLocked(entries)
+		s.reconcileTakeReceiptsLocked(binary.LittleEndian.Uint32(p.Payload) == uint32(len(entries)))
 		s.listAt = s.now()
 		s.state.Phase = "server_mail_list_observed"
 		s.signalLocked()
@@ -457,11 +459,15 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			s.state.MalformedPackets++
 			break
 		}
+		if s.ambiguousMailResultLocked(r) {
+			s.state.Phase = "ambiguous_mail_result"
+			break
+		}
 		s.applyBagResultLocked(r)
 		s.applyTakeMoneyResultLocked(r)
 		s.applyTakeItemResultLocked(r)
 		claim := s.state.LastClaim
-		if claim == nil || claim.MailId != r.id || r.action != 1 || claim.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED || claim.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED {
+		if claim == nil || claim.ServerAcknowledged || claim.MailId != r.id || r.action != 1 || claim.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED || claim.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED {
 			break
 		}
 		claim.ServerError = r.result

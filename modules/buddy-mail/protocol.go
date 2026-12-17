@@ -1,5 +1,4 @@
-// Package buddymail implements only normal mailbox listing and the explicitly
-// authorized Training stipend money and exact Party bags attachment claims.
+// Package buddymail lists mailbox entries and tracks money and attachment claims.
 package buddymail
 
 import (
@@ -13,12 +12,12 @@ import (
 const stipendCopper uint32 = 10000
 
 type mailEntry struct {
-	id, money, cod, stationery uint32
-	sender                     uint64
-	typeID, items              byte
-	subject                    string
-	expiry                     float32
-	attachments                []mailAttachment
+	id, money, cod, stationery, flags uint32
+	sender                            uint64
+	typeID, items                     byte
+	subject                           string
+	expiry                            float32
+	attachments                       []mailAttachment
 }
 
 type mailAttachment struct {
@@ -94,6 +93,7 @@ func decodeMailList(p []byte) ([]mailEntry, error) {
 		m.cod = binary.LittleEndian.Uint32(row[i:])
 		m.stationery = binary.LittleEndian.Uint32(row[i+8:])
 		m.money = binary.LittleEndian.Uint32(row[i+12:])
+		m.flags = binary.LittleEndian.Uint32(row[i+16:])
 		days := math.Float32frombits(binary.LittleEndian.Uint32(row[i+20:]))
 		if math.IsNaN(float64(days)) || math.IsInf(float64(days), 0) || days < 0 {
 			return nil, bad

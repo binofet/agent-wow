@@ -851,6 +851,7 @@ type ListedMail struct {
 	Stationery    uint32                 `protobuf:"varint,7,opt,name=stationery,proto3" json:"stationery,omitempty"`
 	Expiry        float32                `protobuf:"fixed32,8,opt,name=expiry,proto3" json:"expiry,omitempty"` // server expiration timer raw value
 	Attachments   []*BagAttachment       `protobuf:"bytes,9,rep,name=attachments,proto3" json:"attachments,omitempty"`
+	Flags         uint32                 `protobuf:"varint,10,opt,name=flags,proto3" json:"flags,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -946,6 +947,13 @@ func (x *ListedMail) GetAttachments() []*BagAttachment {
 		return x.Attachments
 	}
 	return nil
+}
+
+func (x *ListedMail) GetFlags() uint32 {
+	if x != nil {
+		return x.Flags
+	}
+	return 0
 }
 
 // General money take. The packet is written only when the listed mail's money
@@ -1050,17 +1058,11 @@ type TakeMoneyReceipt struct {
 	ConfirmedCopper        uint32                 `protobuf:"varint,12,opt,name=confirmed_copper,json=confirmedCopper,proto3" json:"confirmed_copper,omitempty"`
 	ServerError            uint32                 `protobuf:"varint,13,opt,name=server_error,json=serverError,proto3" json:"server_error,omitempty"`
 	Reason                 string                 `protobuf:"bytes,14,opt,name=reason,proto3" json:"reason,omitempty"`
-	// Set when a fresh mail list reconciles this uncertain outcome: the mail is
-	// gone (the take landed) or still listed (it did not). Reconciled receipts no
-	// longer block a new, deliberately different take of the same mail.
+	// A newer list showed the money or its absence. This does not prove a take.
 	Reconciled bool `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
-	// Request ids of earlier takes of this same mail that were still uncertain
-	// (unconfirmed / write-unconfirmed, not reconciled) when this take was made.
-	// Go never refuses a new take because an earlier one is unconfirmed (AGENTS.md
-	// 6 Dec): the new take is transmitted with its own request id and its own
-	// receipt, and reports the earlier unresolved ids here so Lua sees them and
-	// never has to guess which press a server result belongs to.
-	PriorUnresolved []string `protobuf:"bytes,16,rep,name=prior_unresolved,json=priorUnresolved,proto3" json:"prior_unresolved,omitempty"`
+	// A distinct new take retains the identities of prior uncertain requests.
+	PriorUnresolved []string          `protobuf:"bytes,16,rep,name=prior_unresolved,json=priorUnresolved,proto3" json:"prior_unresolved,omitempty"`
+	Request         *TakeMoneyRequest `protobuf:"bytes,17,opt,name=request,proto3" json:"request,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1207,6 +1209,13 @@ func (x *TakeMoneyReceipt) GetPriorUnresolved() []string {
 	return nil
 }
 
+func (x *TakeMoneyReceipt) GetRequest() *TakeMoneyRequest {
+	if x != nil {
+		return x.Request
+	}
+	return nil
+}
+
 // General attachment take: any attachment of any listed mail, not just Party bags.
 type TakeItemRequest struct {
 	state                     protoimpl.MessageState `protogen:"open.v1"`
@@ -1332,14 +1341,11 @@ type TakeItemReceipt struct {
 	ServerError               uint32                 `protobuf:"varint,12,opt,name=server_error,json=serverError,proto3" json:"server_error,omitempty"`
 	EquipmentError            uint32                 `protobuf:"varint,13,opt,name=equipment_error,json=equipmentError,proto3" json:"equipment_error,omitempty"`
 	Reason                    string                 `protobuf:"bytes,14,opt,name=reason,proto3" json:"reason,omitempty"`
-	// Set when a fresh mail list reconciles this uncertain outcome: the attachment
-	// mail is gone (the take landed) or still listed (it did not). Reconciled
-	// receipts no longer block a new, deliberately different take.
-	Reconciled bool `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
-	// Request ids of earlier takes of this same attachment that were still
-	// uncertain when this take was made; a new take is never refused because an
-	// earlier one is unconfirmed (AGENTS.md 6 Dec). See TakeMoneyReceipt.
-	PriorUnresolved []string `protobuf:"bytes,16,rep,name=prior_unresolved,json=priorUnresolved,proto3" json:"prior_unresolved,omitempty"`
+	// A newer list showed the item or its absence. This does not prove a take.
+	Reconciled      bool             `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
+	PriorUnresolved []string         `protobuf:"bytes,16,rep,name=prior_unresolved,json=priorUnresolved,proto3" json:"prior_unresolved,omitempty"`
+	Request         *TakeItemRequest `protobuf:"bytes,17,opt,name=request,proto3" json:"request,omitempty"`
+	Entry           uint32           `protobuf:"varint,18,opt,name=entry,proto3" json:"entry,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1484,6 +1490,20 @@ func (x *TakeItemReceipt) GetPriorUnresolved() []string {
 		return x.PriorUnresolved
 	}
 	return nil
+}
+
+func (x *TakeItemReceipt) GetRequest() *TakeItemRequest {
+	if x != nil {
+		return x.Request
+	}
+	return nil
+}
+
+func (x *TakeItemReceipt) GetEntry() uint32 {
+	if x != nil {
+		return x.Entry
+	}
+	return 0
 }
 
 type State struct {
@@ -1787,7 +1807,7 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\robserved_slot\x18\x0e \x01(\rR\fobservedSlot\x12!\n" +
 	"\fserver_error\x18\x0f \x01(\rR\vserverError\x12'\n" +
 	"\x0fequipment_error\x18\x10 \x01(\rR\x0eequipmentError\x12%\n" +
-	"\x0elease_released\x18\x11 \x01(\bR\rleaseReleased\"\xa9\x02\n" +
+	"\x0elease_released\x18\x11 \x01(\bR\rleaseReleased\"\xbf\x02\n" +
 	"\n" +
 	"ListedMail\x12\x17\n" +
 	"\amail_id\x18\x01 \x01(\rR\x06mailId\x12\x1f\n" +
@@ -1802,7 +1822,9 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"stationery\x18\a \x01(\rR\n" +
 	"stationery\x12\x16\n" +
 	"\x06expiry\x18\b \x01(\x02R\x06expiry\x12F\n" +
-	"\vattachments\x18\t \x03(\v2$.warcraftbuddy.mail.v1.BagAttachmentR\vattachments\"\xda\x01\n" +
+	"\vattachments\x18\t \x03(\v2$.warcraftbuddy.mail.v1.BagAttachmentR\vattachments\x12\x14\n" +
+	"\x05flags\x18\n" +
+	" \x01(\rR\x05flags\"\xda\x01\n" +
 	"\x10TakeMoneyRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
@@ -1811,7 +1833,7 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\rlist_revision\x18\x03 \x01(\x04R\flistRevision\x12!\n" +
 	"\fmailbox_guid\x18\x04 \x01(\x04R\vmailboxGuid\x12\x17\n" +
 	"\amail_id\x18\x05 \x01(\rR\x06mailId\x12'\n" +
-	"\x0fexpected_copper\x18\x06 \x01(\rR\x0eexpectedCopper\"\xbe\x05\n" +
+	"\x0fexpected_copper\x18\x06 \x01(\rR\x0eexpectedCopper\"\x81\x06\n" +
 	"\x10TakeMoneyReceipt\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x17\n" +
@@ -1832,7 +1854,8 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\n" +
 	"reconciled\x18\x0f \x01(\bR\n" +
 	"reconciled\x12)\n" +
-	"\x10prior_unresolved\x18\x10 \x03(\tR\x0fpriorUnresolved\"\xe6\x02\n" +
+	"\x10prior_unresolved\x18\x10 \x03(\tR\x0fpriorUnresolved\x12A\n" +
+	"\arequest\x18\x11 \x01(\v2'.warcraftbuddy.mail.v1.TakeMoneyRequestR\arequest\"\xe6\x02\n" +
 	"\x0fTakeItemRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
@@ -1844,7 +1867,7 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\x10attachment_index\x18\x06 \x01(\rR\x0fattachmentIndex\x12\"\n" +
 	"\ritem_guid_low\x18\a \x01(\rR\vitemGuidLow\x12%\n" +
 	"\x0eexpected_count\x18\b \x01(\rR\rexpectedCount\x12>\n" +
-	"\x1bexpected_inventory_revision\x18\t \x01(\x04R\x19expectedInventoryRevision\"\xb9\x05\n" +
+	"\x1bexpected_inventory_revision\x18\t \x01(\x04R\x19expectedInventoryRevision\"\x91\x06\n" +
 	"\x0fTakeItemReceipt\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x17\n" +
@@ -1865,7 +1888,9 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\n" +
 	"reconciled\x18\x0f \x01(\bR\n" +
 	"reconciled\x12)\n" +
-	"\x10prior_unresolved\x18\x10 \x03(\tR\x0fpriorUnresolved\"\xf1\t\n" +
+	"\x10prior_unresolved\x18\x10 \x03(\tR\x0fpriorUnresolved\x12@\n" +
+	"\arequest\x18\x11 \x01(\v2&.warcraftbuddy.mail.v1.TakeItemRequestR\arequest\x12\x14\n" +
+	"\x05entry\x18\x12 \x01(\rR\x05entry\"\xf1\t\n" +
 	"\x05State\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
@@ -1963,38 +1988,40 @@ var file_modules_buddy_mail_mail_proto_depIdxs = []int32{
 	1,  // 3: warcraftbuddy.mail.v1.BagClaimReceipt.status:type_name -> warcraftbuddy.mail.v1.BagClaimStatus
 	6,  // 4: warcraftbuddy.mail.v1.ListedMail.attachments:type_name -> warcraftbuddy.mail.v1.BagAttachment
 	0,  // 5: warcraftbuddy.mail.v1.TakeMoneyReceipt.status:type_name -> warcraftbuddy.mail.v1.ClaimStatus
-	0,  // 6: warcraftbuddy.mail.v1.TakeItemReceipt.status:type_name -> warcraftbuddy.mail.v1.ClaimStatus
-	4,  // 7: warcraftbuddy.mail.v1.State.stipends:type_name -> warcraftbuddy.mail.v1.StipendMail
-	5,  // 8: warcraftbuddy.mail.v1.State.last_claim:type_name -> warcraftbuddy.mail.v1.ClaimReceipt
-	7,  // 9: warcraftbuddy.mail.v1.State.bag_mails:type_name -> warcraftbuddy.mail.v1.BagMail
-	9,  // 10: warcraftbuddy.mail.v1.State.last_bag_claim:type_name -> warcraftbuddy.mail.v1.BagClaimReceipt
-	9,  // 11: warcraftbuddy.mail.v1.State.bag_claims:type_name -> warcraftbuddy.mail.v1.BagClaimReceipt
-	10, // 12: warcraftbuddy.mail.v1.State.mails:type_name -> warcraftbuddy.mail.v1.ListedMail
-	12, // 13: warcraftbuddy.mail.v1.State.take_money_receipts:type_name -> warcraftbuddy.mail.v1.TakeMoneyReceipt
-	12, // 14: warcraftbuddy.mail.v1.State.last_take_money:type_name -> warcraftbuddy.mail.v1.TakeMoneyReceipt
-	14, // 15: warcraftbuddy.mail.v1.State.take_item_receipts:type_name -> warcraftbuddy.mail.v1.TakeItemReceipt
-	14, // 16: warcraftbuddy.mail.v1.State.last_take_item:type_name -> warcraftbuddy.mail.v1.TakeItemReceipt
-	2,  // 17: warcraftbuddy.mail.v1.BuddyMail.List:input_type -> warcraftbuddy.mail.v1.ListRequest
-	3,  // 18: warcraftbuddy.mail.v1.BuddyMail.ClaimStipend:input_type -> warcraftbuddy.mail.v1.ClaimRequest
-	8,  // 19: warcraftbuddy.mail.v1.BuddyMail.ClaimBagAttachment:input_type -> warcraftbuddy.mail.v1.ClaimBagAttachmentRequest
-	11, // 20: warcraftbuddy.mail.v1.BuddyMail.TakeMoney:input_type -> warcraftbuddy.mail.v1.TakeMoneyRequest
-	13, // 21: warcraftbuddy.mail.v1.BuddyMail.TakeItem:input_type -> warcraftbuddy.mail.v1.TakeItemRequest
-	16, // 22: warcraftbuddy.mail.v1.BuddyMail.GetState:input_type -> google.protobuf.Empty
-	17, // 23: warcraftbuddy.mail.v1.BuddyMail.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	16, // 24: warcraftbuddy.mail.v1.BuddyMail.BeforeLogout:input_type -> google.protobuf.Empty
-	15, // 25: warcraftbuddy.mail.v1.BuddyMail.List:output_type -> warcraftbuddy.mail.v1.State
-	15, // 26: warcraftbuddy.mail.v1.BuddyMail.ClaimStipend:output_type -> warcraftbuddy.mail.v1.State
-	15, // 27: warcraftbuddy.mail.v1.BuddyMail.ClaimBagAttachment:output_type -> warcraftbuddy.mail.v1.State
-	15, // 28: warcraftbuddy.mail.v1.BuddyMail.TakeMoney:output_type -> warcraftbuddy.mail.v1.State
-	15, // 29: warcraftbuddy.mail.v1.BuddyMail.TakeItem:output_type -> warcraftbuddy.mail.v1.State
-	15, // 30: warcraftbuddy.mail.v1.BuddyMail.GetState:output_type -> warcraftbuddy.mail.v1.State
-	16, // 31: warcraftbuddy.mail.v1.BuddyMail.OnPacket:output_type -> google.protobuf.Empty
-	16, // 32: warcraftbuddy.mail.v1.BuddyMail.BeforeLogout:output_type -> google.protobuf.Empty
-	25, // [25:33] is the sub-list for method output_type
-	17, // [17:25] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	11, // 6: warcraftbuddy.mail.v1.TakeMoneyReceipt.request:type_name -> warcraftbuddy.mail.v1.TakeMoneyRequest
+	0,  // 7: warcraftbuddy.mail.v1.TakeItemReceipt.status:type_name -> warcraftbuddy.mail.v1.ClaimStatus
+	13, // 8: warcraftbuddy.mail.v1.TakeItemReceipt.request:type_name -> warcraftbuddy.mail.v1.TakeItemRequest
+	4,  // 9: warcraftbuddy.mail.v1.State.stipends:type_name -> warcraftbuddy.mail.v1.StipendMail
+	5,  // 10: warcraftbuddy.mail.v1.State.last_claim:type_name -> warcraftbuddy.mail.v1.ClaimReceipt
+	7,  // 11: warcraftbuddy.mail.v1.State.bag_mails:type_name -> warcraftbuddy.mail.v1.BagMail
+	9,  // 12: warcraftbuddy.mail.v1.State.last_bag_claim:type_name -> warcraftbuddy.mail.v1.BagClaimReceipt
+	9,  // 13: warcraftbuddy.mail.v1.State.bag_claims:type_name -> warcraftbuddy.mail.v1.BagClaimReceipt
+	10, // 14: warcraftbuddy.mail.v1.State.mails:type_name -> warcraftbuddy.mail.v1.ListedMail
+	12, // 15: warcraftbuddy.mail.v1.State.take_money_receipts:type_name -> warcraftbuddy.mail.v1.TakeMoneyReceipt
+	12, // 16: warcraftbuddy.mail.v1.State.last_take_money:type_name -> warcraftbuddy.mail.v1.TakeMoneyReceipt
+	14, // 17: warcraftbuddy.mail.v1.State.take_item_receipts:type_name -> warcraftbuddy.mail.v1.TakeItemReceipt
+	14, // 18: warcraftbuddy.mail.v1.State.last_take_item:type_name -> warcraftbuddy.mail.v1.TakeItemReceipt
+	2,  // 19: warcraftbuddy.mail.v1.BuddyMail.List:input_type -> warcraftbuddy.mail.v1.ListRequest
+	3,  // 20: warcraftbuddy.mail.v1.BuddyMail.ClaimStipend:input_type -> warcraftbuddy.mail.v1.ClaimRequest
+	8,  // 21: warcraftbuddy.mail.v1.BuddyMail.ClaimBagAttachment:input_type -> warcraftbuddy.mail.v1.ClaimBagAttachmentRequest
+	11, // 22: warcraftbuddy.mail.v1.BuddyMail.TakeMoney:input_type -> warcraftbuddy.mail.v1.TakeMoneyRequest
+	13, // 23: warcraftbuddy.mail.v1.BuddyMail.TakeItem:input_type -> warcraftbuddy.mail.v1.TakeItemRequest
+	16, // 24: warcraftbuddy.mail.v1.BuddyMail.GetState:input_type -> google.protobuf.Empty
+	17, // 25: warcraftbuddy.mail.v1.BuddyMail.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	16, // 26: warcraftbuddy.mail.v1.BuddyMail.BeforeLogout:input_type -> google.protobuf.Empty
+	15, // 27: warcraftbuddy.mail.v1.BuddyMail.List:output_type -> warcraftbuddy.mail.v1.State
+	15, // 28: warcraftbuddy.mail.v1.BuddyMail.ClaimStipend:output_type -> warcraftbuddy.mail.v1.State
+	15, // 29: warcraftbuddy.mail.v1.BuddyMail.ClaimBagAttachment:output_type -> warcraftbuddy.mail.v1.State
+	15, // 30: warcraftbuddy.mail.v1.BuddyMail.TakeMoney:output_type -> warcraftbuddy.mail.v1.State
+	15, // 31: warcraftbuddy.mail.v1.BuddyMail.TakeItem:output_type -> warcraftbuddy.mail.v1.State
+	15, // 32: warcraftbuddy.mail.v1.BuddyMail.GetState:output_type -> warcraftbuddy.mail.v1.State
+	16, // 33: warcraftbuddy.mail.v1.BuddyMail.OnPacket:output_type -> google.protobuf.Empty
+	16, // 34: warcraftbuddy.mail.v1.BuddyMail.BeforeLogout:output_type -> google.protobuf.Empty
+	27, // [27:35] is the sub-list for method output_type
+	19, // [19:27] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_mail_mail_proto_init() }

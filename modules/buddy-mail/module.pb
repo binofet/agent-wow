@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-¢6
+Ó7
 modules/buddy-mail/mail.protowarcraftbuddy.mail.v1api/module/v1/session.protogoogle/protobuf/empty.proto"0
 ListRequest!
 mailbox_guid (RmailboxGuid"Ž
@@ -146,7 +146,7 @@ request_id (	R	requestId#
 observed_slot (RobservedSlot!
 server_error (RserverError'
 equipment_error (RequipmentError%
-lease_released (RleaseReleased"©
+lease_released (RleaseReleased"¿
 
 ListedMail
 mail_id (RmailId
@@ -161,7 +161,9 @@ senderGuid
 stationery (R
 stationery
 expiry (RexpiryF
-attachments	 (2$.warcraftbuddy.mail.v1.BagAttachmentRattachments"Ú
+attachments	 (2$.warcraftbuddy.mail.v1.BagAttachmentRattachments
+flags
+ (Rflags"Ú
 TakeMoneyRequest
 
 session_id (	R	sessionId
@@ -170,7 +172,7 @@ request_id (	R	requestId#
 list_revision (RlistRevision!
 mailbox_guid (RmailboxGuid
 mail_id (RmailId'
-expected_copper (RexpectedCopper"¾
+expected_copper (RexpectedCopper"
 TakeMoneyReceipt
 
 request_id (	R	requestId
@@ -191,7 +193,8 @@ request_id (	R	requestId
 
 reconciled (R
 reconciled)
-prior_unresolved (	RpriorUnresolved"æ
+prior_unresolved (	RpriorUnresolvedA
+request (2'.warcraftbuddy.mail.v1.TakeMoneyRequestRrequest"æ
 TakeItemRequest
 
 session_id (	R	sessionId
@@ -203,7 +206,7 @@ request_id (	R	requestId#
 attachment_index (RattachmentIndex"
 item_guid_low (RitemGuidLow%
 expected_count (RexpectedCount>
-expected_inventory_revision	 (RexpectedInventoryRevision"¹
+expected_inventory_revision	 (RexpectedInventoryRevision"‘
 TakeItemReceipt
 
 request_id (	R	requestId
@@ -224,7 +227,9 @@ request_id (	R	requestId
 
 reconciled (R
 reconciled)
-prior_unresolved (	RpriorUnresolved"ñ	
+prior_unresolved (	RpriorUnresolved@
+request (2&.warcraftbuddy.mail.v1.TakeItemRequestRrequest
+entry (Rentry"ñ	
 State
 
 session_id (	R	sessionId
