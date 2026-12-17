@@ -4095,7 +4095,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
             for _,b in ipairs(mem.points or {}) do if flat(b,q)<=T.home_yards then walkedHere=true end end
             if not walkedHere then stop="entrance";break end
         end
-        if i>1 and walked>=T.min_advance_yards and not advance_blocked(plan,q) then to={x=q.x,y=q.y,z=q.z,walked=walked} end
+        if i>1 and walked>=T.min_advance_yards and not advance_blocked(plan,q) then to={x=q.x,y=q.y,z=q.z,walked=walked,index=i} end
         prev=q
     end
     return to,stop,blocker
@@ -6448,6 +6448,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
                 walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z},pastUnseenPatrol=true})
         end
         if not to then return advance_skipped("no_clear_route") end
+        local through=to.index;to.index=nil
         if repeats_floor_leg(plan,obs,cur,to) and not (stop=="aggro_range" and frontier_blocker(plan,obs,blocker)) then
             local goal=floor_detour(plan,obs)
             if not goal then return advance_skipped("repeated_floor_leg") end
@@ -6464,12 +6465,11 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         plan.advanceCut=cur.otherFloor and (stop=="advance_yards" or leg.goalReached~=true) or nil
         plan.advanceWalked=to.walked
         to.walked=nil
-        -- The route walked, kept for the mid-walk check (plan_advance_watch).
+        -- route_leg validated and copied at most 256 XYZ samples. Watch
+        -- every point through the chosen index, even if the route passes
+        -- near the endpoint earlier. Leave the unselected suffix out.
         local route={}
-        for _,q in ipairs(leg.plannedPoints) do
-            if #route<128 then route[#route+1]={x=q.x,y=q.y,z=q.z} end
-            if near(q,to,.05) then break end
-        end
+        for i=1,through do route[i]=leg.plannedPoints[i] end
         plan.advanceRoute=route;plan.advanceBlocked=nil
         -- Khadgar, DMW 16 Dec 21:49-23:14: an advance that halts at a
         -- creature's aggro edge stops beside the next pull. On arrival that

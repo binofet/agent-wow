@@ -22,7 +22,7 @@ func TestClearContinuesAnImprovingFloorDetour(t *testing.T) {
 	const fn = "local function decide(frame)\n"
 	src := strings.Replace(rangedRouteSource(t, ""), fn, fn+"    frame.clock.monotonicMs=frame.input.testMs\n", 1)
 	for _, tc := range []string{
-		"descent", "unknown travel", "refused", "unknown", "canceled", "replaced", "owner pause", "combat", "combat during read", "unanswered",
+		"descent", "late blocker", "unknown travel", "refused", "unknown", "canceled", "replaced", "owner pause", "combat", "combat during read", "unanswered",
 		"new aggro", "another partial", "no progress", "no arrival gain", "changed pose", "max advances", "canceled child",
 		"unwalked edge", "wrong start", "changed written pose", "lead vanished", "no party", "interrupted prefix", "wrong visit",
 	} {
@@ -278,6 +278,14 @@ func TestClearContinuesAnImprovingFloorDetour(t *testing.T) {
 				switch tc {
 				case "combat":
 					o.Players["4"].InCombat = true
+				case "late blocker":
+					points := make([][3]float32, 162)
+					for i := range points {
+						for j := range a {
+							points[i][j] = float32(a[j] + (landing[j]-a[j])*float64(i)/161)
+						}
+					}
+					r = rangedLegReply(o, points)
 				case "new aggro":
 					// Move the mob onto the route but keep the landing clear.
 					n.X, n.Y, n.Z = 24, 413, -17
@@ -314,6 +322,11 @@ func TestClearContinuesAnImprovingFloorDetour(t *testing.T) {
 			d = tick()
 			pl := planOf(t, d.Output)
 			switch tc {
+			case "late blocker":
+				// Only the last part of the descending corridor is inside
+				// this newly visible mob's clearance.
+				checkAdvanceTail(t, p, o, tick, src, 162, [3]float32{23, 401, -9}, [3]float32{24.72, 477, -20.7})
+				return
 			case "descent":
 				arrive(landing)
 				if planOf(t, d.Output)["advances"] != 2. {
