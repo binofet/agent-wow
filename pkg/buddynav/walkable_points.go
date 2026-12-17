@@ -117,26 +117,26 @@ func (p *planner) walkablePoints(ctx context.Context, start Point, o WalkableOpt
 // floor near the point I asked for" after a route refusal such as "no nearby
 // ground polygon". ok is false when no such floor exists in the searched box.
 // It never moves, approves or replans anything.
-func NearestWalkableContext(ctx context.Context, dataDir string, mapID uint32, start, at Point, radius, floorBand float32) (point Point, ok bool, err error) {
+func NearestWalkableContext(ctx context.Context, dataDir string, mapID uint32, start, at Point, radius, floorBand float32) (point Point, ok, truncated bool, err error) {
 	if !(radius > 0 && radius <= WalkableRadiusMax) || !(floorBand > 0 && floorBand <= WalkableFloorBandMax) {
-		return Point{}, false, errors.New("nearest walkable needs radius in (0, 60] and floor band in (0, 10] yd")
+		return Point{}, false, false, errors.New("nearest walkable needs radius in (0, 60] and floor band in (0, 10] yd")
 	}
 	_, err = withGroundPlanner(ctx, dataDir, mapID, start, at, func(_ context.Context, p *planner, w mapWindow) ([]Point, error) {
 		if !w.contains(at) {
 			return nil, errors.New("nearest walkable point is outside the navigation tile window")
 		}
 		var e error
-		point, ok, e = p.nearestWalkable(at, radius, floorBand)
+		point, ok, truncated, e = p.nearestWalkable(at, radius, floorBand)
 		return nil, e
 	})
-	return point, ok, err
+	return point, ok, truncated, err
 }
 
 const nearestWalkableCandidates = 512
 
-func (p *planner) nearestWalkable(at Point, radius, floorBand float32) (Point, bool, error) {
+func (p *planner) nearestWalkable(at Point, radius, floorBand float32) (Point, bool, bool, error) {
 	if p.query == nil {
-		return Point{}, false, errors.New("nearest walkable query requires a navigation mesh")
+		return Point{}, false, false, errors.New("nearest walkable query requires a navigation mesh")
 	}
 	v := recast(at)
 	ext := [3]float32{radius, floorBand, radius}
@@ -144,10 +144,11 @@ func (p *planner) nearestWalkable(at Point, radius, floorBand float32) (Point, b
 	var count int
 	st := p.query.QueryPolygons(v[:], ext[:], p.filter, refs[:], &count, len(refs))
 	if detour.DtStatusFailed(st) || count < 0 || count > len(refs) {
-		return Point{}, false, errors.New("nearest walkable candidate query failed")
+		return Point{}, false, false, errors.New("nearest walkable candidate query failed")
 	}
-	// A full buffer still yields a valid nearest among the candidates read;
-	// the bounded search is an observation, not a proof of absence.
+	// A full buffer still yields a valid nearest among the candidates read,
+	// but a nearer polygon may be unread: report that, never hide it.
+	truncated := st&detour.DT_BUFFER_TOO_SMALL != 0 || count == len(refs)
 	best, found := math.Inf(1), false
 	var out Point
 	for _, ref := range refs[:count] {
@@ -176,5 +177,5 @@ func (p *planner) nearestWalkable(at Point, radius, floorBand float32) (Point, b
 			best, out, found = d, q, true
 		}
 	}
-	return out, found, nil
+	return out, found, truncated, nil
 }

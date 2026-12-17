@@ -39,6 +39,15 @@ func TestResurrectionApproachClimbsLadderOnRefusedRoutes(t *testing.T) {
 	mob.X, mob.Y, mob.Z = 42.9, 828.3, -29.0
 	mob.Attackable, mob.UnitFlagsKnown, mob.UnitFlags = false, true, 2
 	mob.LevelKnown, mob.Level, mob.FactionTemplate, mob.FactionTemplateHostileToSelf = true, proto.Uint32(60), 90, proto.Bool(true)
+	// A pullable hostile also reaches the corpse's range disc, a little
+	// farther from it than the summoner. It is named first: the tank can
+	// pull it, not the summoner.
+	const guard = uint64(0xf130002cca000240)
+	addFallbackTarget(obs, guard, 0, 1000)
+	g := obs.Targets[fallbackGUID(guard)]
+	g.MapId = proto.Uint32(429)
+	g.X, g.Y, g.Z = 60, 860, -29.0
+	g.LevelKnown, g.Level, g.FactionTemplate, g.FactionTemplateHostileToSelf = true, proto.Uint32(60), 90, proto.Bool(true)
 
 	press := func() (map[string]any, behavior.Decision, map[string]any) {
 		t.Helper()
@@ -69,8 +78,12 @@ func TestResurrectionApproachClimbsLadderOnRefusedRoutes(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			a, d, l := press()
 			hazards, _ := a["clearanceTargetGuids"].([]any)
+			avoided := false
+			for _, h := range hazards {
+				avoided = avoided || h == fallbackGUID(summoner)
+			}
 			if a["capability"] != "approach_target" || a["targetGuid"] != fallbackGUID(corpse) || a["minRangeYards"] != minRange ||
-				(len(hazards) == 1) != avoidsSummoner || l["phase"] != phase || l["rung"] != float64(n) {
+				avoided != avoidsSummoner || len(hazards) == 0 || l["phase"] != phase || l["rung"] != float64(n) {
 				t.Fatalf("rung %d press %d: %v %v", n, i, a, l)
 			}
 			refuse(d)
@@ -81,9 +94,9 @@ func TestResurrectionApproachClimbsLadderOnRefusedRoutes(t *testing.T) {
 	rung(3, "positioning_past_idle_non_attackable", nil, false)
 
 	a, d, l := press()
-	if a["capability"] != "send_party_message" || a["body"] != "rezblock|"+fallbackGUID(fallbackLeader)+"|"+fallbackGUID(summoner) ||
+	if a["capability"] != "send_party_message" || a["body"] != "rezblock|"+fallbackGUID(fallbackLeader)+"|"+fallbackGUID(guard) ||
 		l["phase"] != "resurrection_blocked_by_hazard" {
-		t.Fatalf("expected one published block naming the summoner: %v %v", a, l)
+		t.Fatalf("expected one published block naming the pullable guard: %v %v", a, l)
 	}
 	supportRetryReceipt(t, p.host, d, behavior.ActionConfirmed, "send_party_message", "")
 	for i := 0; i < 5; i++ {
@@ -92,8 +105,8 @@ func TestResurrectionApproachClimbsLadderOnRefusedRoutes(t *testing.T) {
 			t.Fatalf("blocked healer kept pressing: %v %v", a, l)
 		}
 	}
-	// The tank pulls the summoner away: the hazards change and the ladder restarts.
-	mob.X, mob.Y = 140, 900
+	// The tank pulls the guard away: the hazards change and the ladder restarts.
+	g.X, g.Y = 140, 900
 	if a, _, l := press(); a["capability"] != "approach_target" || a["minRangeYards"] != 22.5 || l["rung"] != float64(1) {
 		t.Fatalf("a changed hazard set must restart at rung 1: %v %v", a, l)
 	}

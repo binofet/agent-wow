@@ -7,7 +7,7 @@ local state={blocked={},resurrections={},rezRoutes={}}
 -- names the hazards and holds (healing and defense keep running) until the
 -- hazards change or blocked_retry_ms passes. Live DMW 2026-12-16 04:22-04:30:
 -- 1,841 identical refused approaches in 8 minutes.
-local resurrection_tuning={enabled=true,retry_ms=500,route_refusals_per_rung=3,blocked_retry_ms=15000,blocked_retry_steps=60}
+local resurrection_tuning={enabled=true,retry_ms=500,offer_wait_ms=30000,route_refusals_per_rung=3,blocked_retry_ms=15000,blocked_retry_steps=60}
 -- Every route refusal the host reports before writing an approach
 -- (policy_movement.go approachRefusedBeforeWrite). Each rung changes the band
 -- or clearance, so its refusal can carry any of these phases.
@@ -58,14 +58,33 @@ local function party_online(obs, patient)
   return true
 end
 
+local function number_or_nil(v) return type(v)=="number" and v or nil end
 local function resurrection_ready(option,frame)
   local prior=state.resurrections[option.patientGuid]
   if not prior then return true end
-  if prior.blocked then return false end
-  if prior.retry then
-    local now=frame and frame.clock and frame.clock.monotonicMs
+  local now=frame and frame.clock and frame.clock.monotonicMs
+  if prior.blocked then
+    -- DMW 16 Dec 16:20: a resurrect the transport accepted never reached the
+    -- tank as an offer (it waited at waiting_for_resurrection_offer), and the
+    -- healer held "blocked" for good. A patient still dead offer_wait_ms after
+    -- the press gets one new, distinct press (its own action and receipt; the
+    -- old press is never replayed), with a reposition first. Gazlowe's #950
+    -- keeps the harness publishing the option meanwhile. AzerothCore repops an
+    -- unreleased corpse after 6 min, so the new press must come well inside
+    -- that. The client's own re-offer of a declined rez comes after about 31 s;
+    -- the 30 s wait is about the same. A late receipt of the old press can
+    -- re-arm the hold: a delay only.
     if type(now)~="number" then return false end
-    if not prior.at then prior.at=now+resurrection_tuning.retry_ms end
+    -- Grommash, review of 949: the behavior clock restarts at 0 after a
+    -- watchdog restore, but this state survives it (it resets only on a new
+    -- game session). A stamp ahead of now restarts the wait from now.
+    if not number_or_nil(prior.blockedAt) or prior.blockedAt>now then prior.blockedAt=now end
+    if now-prior.blockedAt<resurrection_tuning.offer_wait_ms then return false end
+    prior.blocked=nil;prior.blockedAt=nil;prior.retry=true;prior.at=nil;prior.reposition=true;prior.checked=nil
+  end
+  if prior.retry then
+    if type(now)~="number" then return false end
+    if type(prior.at)~="number" or prior.at>now+resurrection_tuning.retry_ms then prior.at=now+resurrection_tuning.retry_ms end
     if now<prior.at then return false end
   end
   return true
@@ -115,20 +134,21 @@ local function patient_point(obs,option,movement)
   local body=(obs.players or {})[option.patientGuid] or (obs.targets or {})[option.castTargetGuid]
   return body and movement.current_pose(body)
 end
--- Hazards whose clearance reaches into the corpse's spell-range disc, nearest
--- to the corpse first: the units the tank would have to clear or pull.
+-- Hazards whose clearance reaches into the corpse's spell-range disc: the
+-- units the tank would have to clear or pull. Ones the party can attack come
+-- first (the tank can pull those), then nearest to the corpse.
 local function band_blockers(obs,hazards,corpse,range,clearance,movement)
   local rows={}
   for _,id in ipairs(hazards) do
     local p=movement.current_pose((obs.targets or {})[id])
     if p and corpse then
       local d=math.sqrt((p.x-corpse.x)^2+(p.y-corpse.y)^2+(p.z-corpse.z)^2)
-      if d<range+clearance then rows[#rows+1]={id=id,d=d} end
+      if d<range+clearance then rows[#rows+1]={id=id,d=d,a=obs.targets[id].attackable==true and 0 or 1} end
     end
   end
   for i=2,#rows do
     local v,j=rows[i],i-1
-    while j>0 and (rows[j].d>v.d or rows[j].d==v.d and rows[j].id>v.id) do rows[j+1]=rows[j];j=j-1 end
+    while j>0 and (rows[j].a>v.a or rows[j].a==v.a and (rows[j].d>v.d or rows[j].d==v.d and rows[j].id>v.id)) do rows[j+1]=rows[j];j=j-1 end
     rows[j+1]=v
   end
   local out={}
@@ -427,7 +447,7 @@ local function on_event(event)
         prior.blocked=nil;prior.retry=true;prior.at=nil;prior.reposition=true;prior.checked=nil
       elseif r.outcome=="transport_accepted" or r.outcome=="unknown" or
              r.outcome=="settled_unverified" or r.outcome=="confirmed" then
-        prior.blocked=true
+        prior.blocked=true;prior.blockedAt=nil
       end
     end
   elseif p.capability=="approach_target" and guid(p.target_guid) then

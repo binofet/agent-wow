@@ -37,6 +37,26 @@ type policyStateResponse struct {
 	LastDispatch        *policyDispatchSnapshot         `json:"lastDispatch"`
 	ObservationHealth   *policyObservationHealth        `json:"observationHealth"`
 	RetainedCompletions []behavior.ActionReceipt        `json:"retainedCompletions"`
+	// Ledger is the Lua action ledger's occupancy, for Lua and watchers to see
+	// a filling ledger before it refuses ordinary actions.
+	Ledger policyLedgerOccupancy `json:"ledger"`
+}
+
+// active counts reserved and accepted operations (UNKNOWN rows are retained
+// history and do not count). Ordinary actions are refused at
+// capacity-recoveryReserve; self_relog, stop_movement and the witness press
+// may use the reserve.
+type policyLedgerOccupancy struct {
+	Active          int `json:"active"`
+	RetainedUnknown int `json:"retainedUnknown"`
+	Capacity        int `json:"capacity"`
+	RecoveryReserve int `json:"recoveryReserve"`
+	OrdinaryFree    int `json:"ordinaryFree"`
+}
+
+func ledgerOccupancy(st behavior.SessionStatus) policyLedgerOccupancy {
+	return policyLedgerOccupancy{Active: st.PendingActive, RetainedUnknown: st.Pending - st.PendingActive, Capacity: st.PendingCapacity,
+		RecoveryReserve: st.PendingRecoveryReserve, OrdinaryFree: max(0, st.PendingCapacity-st.PendingRecoveryReserve-st.PendingActive)}
 }
 
 func (m *Manager) readPolicyState(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {
@@ -84,7 +104,7 @@ func (m *Manager) readPolicyState(ctx context.Context, params json.RawMessage) (
 		PendingActionIDs: make([]string, 0, len(view.Pending)), Swapping: view.Status.Swapping,
 		PendingActions: view.Pending, RetainedCompletions: host.retainedCompletionSnapshot(),
 		Fault: view.Status.Fault, LastExecutionFault: view.Status.LastExecutionFault, Clock: view.Clock, Checkpoint: view.Checkpoint, LatestDecision: view.LatestDecision,
-		LastDispatch: host.dispatchSnapshot(view.Status), ObservationHealth: host.observationHealth.Load()}
+		LastDispatch: host.dispatchSnapshot(view.Status), ObservationHealth: host.observationHealth.Load(), Ledger: ledgerOccupancy(view.Status)}
 	if out.Fault != "" {
 		out.FaultRecovery = host.faultRecovery.Load()
 	}

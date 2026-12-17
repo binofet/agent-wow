@@ -242,6 +242,9 @@ func TestOwnSplineSettlementMarksOnlyLegacyPoseAndNeverSynthesizesRawFlags(t *te
 	packet(t, s, opcode.SMSGClientControlUpdate, []byte{1, 1, 1})
 	advance(time.Second)
 	after := ownMovementSnapshot(t, s)
+	if after.Self.PositionInference != "realm_spline_destination" {
+		t.Fatalf("settled self spline pose source = %q, want realm_spline_destination", after.Self.PositionInference)
+	}
 	if !after.Self.PositionKnown || !after.Self.PositionInferred || after.Self.X != 14 || after.Self.Y != 24 || after.Self.Z != 34 || after.Self.MovementFlags&splineMotionFlags != 0 {
 		t.Fatal("existing own spline settlement changed or lacks inferred provenance", after)
 	}
@@ -251,7 +254,7 @@ func TestOwnSplineSettlementMarksOnlyLegacyPoseAndNeverSynthesizesRawFlags(t *te
 	}
 	base, _ = hex.DecodeString(heartbeatGolden)
 	r := packet(t, s, opcode.MSGMoveHeartbeat, ownMovementMessage(1, base[2:]))
-	if r.Self.PositionInferred || !r.SelfMovementFacts.Known || r.SelfMovementFacts.SourceOpcode != opcode.MSGMoveHeartbeat || r.SelfMovementFacts.Revision != after.SelfMovementFacts.Revision+1 {
+	if r.Self.PositionInferred || r.Self.PositionInference != "" || !r.SelfMovementFacts.Known || r.SelfMovementFacts.SourceOpcode != opcode.MSGMoveHeartbeat || r.SelfMovementFacts.Revision != after.SelfMovementFacts.Revision+1 {
 		t.Fatal("new actual movement did not replace inferred legacy position", r)
 	}
 }
