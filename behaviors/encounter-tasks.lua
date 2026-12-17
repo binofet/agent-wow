@@ -4795,6 +4795,7 @@ function fallback_anchor(plan,obs,now)
     end
     if m and ok(m.arrival) then return m.arrival,"arrival" end
 end
+local plan_route_or_pull
 function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid]
@@ -5997,6 +5998,16 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         plan.stage="planned"
     end
+    return plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
+end
+
+-- Keep these stages in a sibling function. The complete bundle also captures
+-- its module locals and Lua 5.1 allows only 60 upvalues per function.
+-- Continue the same decision with the selected target and its wait status.
+function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
+    local T=M.plan_tuning
+    local self=(obs.players or {})[obs.selfGuid]
+    local now=frame.clock and frame.clock.monotonicMs
     local function advance_skipped(reason)
         plan_note(plan,{event="advance_skipped",towards=plan.advanceToward,reason=reason})
         if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
