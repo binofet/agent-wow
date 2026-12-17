@@ -2,6 +2,7 @@ package buddyactions
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"testing"
 )
 
@@ -27,5 +28,12 @@ func TestHeirloomWeaponQueryIsAValidWeaponProof(t *testing.T) {
 	}
 	if p.damageKnown {
 		t.Fatalf("a scaling weapon's template damage is not known damage: %+v", p)
+	}
+	// The same inverted range on an unscaled item stays malformed (the
+	// mutation buddy-inventory's scaled_weapon_template_test.go uses).
+	unscaled := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint32(unscaled[140:], 0)
+	if p, err := decodeWeaponQuery(unscaled); err == nil || p.valid {
+		t.Fatalf("an inverted damage range on an unscaled item was accepted: %+v", p)
 	}
 }

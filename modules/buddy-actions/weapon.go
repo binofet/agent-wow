@@ -70,7 +70,11 @@ func decodeWeaponQuery(data []byte) (weaponProof, error) {
 	at += 84
 	stats := binary.LittleEndian.Uint32(data[at:])
 	at += 4
-	if stats > 10 || !skip(int(stats)*8+8) || len(data)-at < 24 {
+	if stats > 10 || !skip(int(stats)*8) || len(data)-at < 8 {
+		return weaponProof{}, bad
+	}
+	scaled := binary.LittleEndian.Uint32(data[at:]) != 0 // ScalingStatDistribution, then ScalingStatValue
+	if !skip(8) || len(data)-at < 24 {
 		return weaponProof{}, bad
 	}
 	for i := 0; i < 2; i++ {
@@ -80,9 +84,10 @@ func decodeWeaponQuery(data []byte) (weaponProof, error) {
 		}
 		// A scaling (heirloom) weapon's damage comes from its ScalingStatValue;
 		// its template row can read min 1, max 0 (Bloodied Arcanite Reaper,
-		// 42943). A row with no maximum carries no damage information. It is
-		// not a malformed frame, and it must not void the weapon proof.
-		if high == 0 {
+		// 42943). On a scaled item a row with no maximum carries no damage
+		// information and must not void the weapon proof (as buddy-inventory's
+		// item metadata parser accepts it). On an unscaled item it stays bad.
+		if scaled && high == 0 {
 			continue
 		}
 		if high < low {
