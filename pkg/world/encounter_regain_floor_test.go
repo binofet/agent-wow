@@ -868,3 +868,76 @@ func TestLadderStepWithNoEvidenceEndsItsChild(t *testing.T) {
 	}
 	t.Fatalf("the ladder's step child still holds the plan after 80 decisions: phase %v", phase)
 }
+
+// Khadgar, 17 Dec 00:26: a never-stop ladder child that never gets its
+// evidence is abandoned within ladder_child_ms (30 s) on the frame clock,
+// and another rung acts within 60 s of it starting. The evidence-wait bound
+// is switched off here so only the deadline can end the child.
+func TestLadderChildDeadlineLetsAnotherRungAct(t *testing.T) {
+	src := rangedRouteSource(t, "")
+	src = strings.Replace(src, "M.tuning.unstick_evidence_waits=20", "M.tuning.unstick_evidence_waits=100000", 1)
+	// The plan stays idle with nothing to pull, as live (see TestNeverStopStepRungDoesNotRepeatForever).
+	src = strings.Replace(src, "body_pull_reasons={", "body_pull_reasons={},unused_body_pull_reasons={", 1)
+	src = strings.Replace(src, "        if not target then plan_end(plan,reason);return end",
+		"        if not target then return wait(reason) end", 1)
+	src = strings.Replace(src, "local function decide(frame)",
+		"local test_skew=0\nlocal function decide(frame)\ntest_skew=test_skew+4000\n"+
+			"if frame.clock and frame.clock.monotonicMs then frame.clock.monotonicMs=frame.clock.monotonicMs+test_skew end", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	for _, q := range o.Players {
+		q.AliveKnown, q.Alive, q.CombatKnown, q.InCombat = true, proto.Bool(true), true, false
+	}
+	self := o.Players["4"]
+	self.MovementKnown, self.Moving = true, false
+	self.GroundRunSpeed = proto.Float32(7)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "dl", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	var deadlineIdle float64 = -1
+	var childStartIdle float64 = -1
+	for i := 0; i < 120; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "walkable_points":
+				settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"points": []any{
+					map[string]any{"x": float64(self.X) + 4, "y": float64(self.Y), "z": float64(self.Z)}}})
+			case "move_body", "movement_owner":
+				// Written and settled; the body never shows it moved.
+				settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+			case "send_party_message", "set_raid_mark":
+				settleSignal(t, p, d, behavior.ActionSettledUnverified)
+			case "ground_layers", "line_of_sight", "instance_entry_status":
+				t.Fatalf("fixture: unexpected read %v", a["capability"])
+			}
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		plan, _ := task["plan"].(map[string]any)
+		hist, _ := plan["history"].([]any)
+		for _, h := range hist {
+			m, _ := h.(map[string]any)
+			idle, _ := m["idleMs"].(float64)
+			switch {
+			case m["event"] == "never_stop" && m["rung"] == "step" && childStartIdle < 0:
+				childStartIdle = idle
+			case m["event"] == "ladder_child_deadline" && deadlineIdle < 0:
+				deadlineIdle = idle
+			case m["event"] == "never_stop" && deadlineIdle >= 0 && idle >= deadlineIdle && idle > childStartIdle:
+				if idle-childStartIdle > 60000 {
+					t.Fatalf("another rung acted %v ms after the child started, want within 60 s", idle-childStartIdle)
+				}
+				if deadlineIdle-childStartIdle > 34000 {
+					t.Fatalf("the child was abandoned %v ms after it started, want within ladder_child_ms", deadlineIdle-childStartIdle)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("want ladder_child_deadline and then another rung (child started at idle %v, deadline at %v)", childStartIdle, deadlineIdle)
+}
