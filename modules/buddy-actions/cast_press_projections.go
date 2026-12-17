@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"strings"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -282,8 +283,8 @@ func (s *Service) castPressEffectPacketLocked(code uint32, p []byte) (bool, erro
 		}
 		op.view.EffectObserved = true
 		op.effectLogConsumed = true
-		delete(s.resurrectionBindings, op.owner)
 		s.finishCastPressEffectLocked(op, "confirmed_resurrection_offer_effect")
+		s.retireResurrectionBindingLocked(op)
 		return true, nil
 	}
 	if code == opcode.SMSGSpelldispellog {
@@ -418,6 +419,13 @@ func (s *Service) closeCastPressObservationsLocked(code uint32, p []byte) {
 			// not erase that positive fact or reopen a completed generic action.
 			if !op.view.ServerCastGo || s.supportOp == op && s.state.CastPending {
 				s.finishCastPressEffectLocked(op, "outcome_unconfirmed_no_retry")
+			} else if strings.HasPrefix(op.view.Phase, "waiting_") {
+				// A newer press already replaced this one, which is still
+				// waiting for its effect evidence (an overheal leaves no heal
+				// log). Its GO stays a positive fact; publish the end of the
+				// window as a final phase, or Lua's ledger keeps the press
+				// in flight for good (DMW 16 Dec: 256 such heals filled it).
+				s.finishCastPressEffectLocked(op, "server_cast_go_effect_unverified")
 			}
 		}
 	}
@@ -493,7 +501,10 @@ func (s *Service) observeCastPressSelfAuraLocked(guid uint64, a observedBuffAura
 	}
 }
 
-func (s *Service) retireRejectedResurrectionBindingLocked(rejected *supportAttempt) {
+// retireResurrectionBindingLocked ends the death binding when this press has
+// resolved (a rejection or its confirmed offer) and no other press on the
+// same death is still open; that other press's own later log still needs it.
+func (s *Service) retireResurrectionBindingLocked(rejected *supportAttempt) {
 	if rejected.view.Capability != "resurrect" || rejected.owner == 0 {
 		return
 	}

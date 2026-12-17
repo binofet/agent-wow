@@ -124,7 +124,10 @@ func TestLuaSupportUncertainResurrectionKeepsSameDeathCustodyAcrossReload(t *tes
 			if _, err = host.Reload(context.Background(), source+"\n-- preserve death custody", host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
-			input["clock"].(map[string]any)["monotonicMs"] = float64(1000000)
+			// Custody holds across the reload until offer_wait_ms after the
+			// hold was first read (clock 0 here).
+			clock := input["clock"].(map[string]any)
+			clock["monotonicMs"] = float64(29999)
 			supportRetryAction(t, supportRetryDecide(t, host, input), "")
 			patient := input["obs"].(map[string]any)["players"].(map[string]any)["3"].(map[string]any)
 			patient["alive"] = true
@@ -152,4 +155,91 @@ func TestLuaSupportRetryTuningAndOtherPatientRemainIndependent(t *testing.T) {
 	if action["targetGuid"] != "9" {
 		t.Fatal("one rejected patient blocked other resurrection", action)
 	}
+}
+
+// DMW 16 Dec 16:20: a transport-accepted resurrect never reached the tank as
+// an offer, and the healer held it for good while the tank lay dead. A
+// patient still dead offer_wait_ms after the hold began gets a new press,
+// after a reposition, as for a rejected press.
+func TestLuaSupportUncertainResurrectionPressesAgainAfterTheOfferWait(t *testing.T) {
+	source := supportRetrySource(t)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	input := supportRetryInput()
+	first := supportRetryDecide(t, host, input)
+	supportRetryAction(t, first, "resurrect")
+	id := supportRetryReceipt(t, host, first, behavior.ActionTransportAccepted, "resurrect", "3")
+	if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "resurrect", "target_guid": "3", "spell_id": float64(2006)}}}); err != nil {
+		t.Fatal(err)
+	}
+	clock := input["clock"].(map[string]any)
+	clock["monotonicMs"] = float64(1000)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(30999)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(31000)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(31500)
+	reposition := supportRetryDecide(t, host, input)
+	action := supportRetryAction(t, reposition, "approach_target")
+	if action["targetGuid"] != "17366161638117294133" {
+		t.Fatal("want a reposition to the same corpse before the new press", action)
+	}
+	supportRetryReceipt(t, host, reposition, behavior.ActionSettledUnverified, "approach_target", "17366161638117294133")
+	obs := input["obs"].(map[string]any)
+	obs["targetMovement"] = map[string]any{"targetGuid": "17366161638117294133", "visitId": "1", "ready": true, "requireLos": true, "rangeYards": float64(30)}
+	clock["monotonicMs"] = float64(32000)
+	second := supportRetryDecide(t, host, input)
+	supportRetryAction(t, second, "resurrect")
+	// One new, distinct press: its own action and receipt.
+	id2 := supportRetryReceipt(t, host, second, behavior.ActionTransportAccepted, "resurrect", "3")
+	if id2 == id {
+		t.Fatal("want a new action for the new press, not a replay", id, id2)
+	}
+	if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id2, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "resurrect", "target_guid": "3", "spell_id": float64(2006)}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Then nothing again for offer_wait_ms.
+	for _, ms := range []float64{32500, 45000, 62499} {
+		clock["monotonicMs"] = ms
+		supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	}
+}
+
+// Grommash, review of 949: a watchdog restore restarts the behavior clock at
+// 0 while this state survives. A hold stamped on the old clock must not last
+// until the old stamp: it restarts from the new clock's now.
+func TestLuaSupportResurrectionHoldSurvivesAClockRestart(t *testing.T) {
+	source := supportRetrySource(t)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	input := supportRetryInput()
+	clock := input["clock"].(map[string]any)
+	clock["monotonicMs"] = float64(500000)
+	first := supportRetryDecide(t, host, input)
+	supportRetryAction(t, first, "resurrect")
+	id := supportRetryReceipt(t, host, first, behavior.ActionTransportAccepted, "resurrect", "3")
+	if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "resurrect", "target_guid": "3", "spell_id": float64(2006)}}}); err != nil {
+		t.Fatal(err)
+	}
+	clock["monotonicMs"] = float64(510000)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	// Restored: the clock starts again near 0.
+	clock["monotonicMs"] = float64(1000)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(30999)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(31000)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(31500)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "approach_target")
 }
