@@ -3374,9 +3374,15 @@ local function ladder_rung(plan,obs,rung,now)
             local best=c.g
             local row=book[best];local npc=obs.targets[best]
             -- Other creatures whose reach a meet point must keep clear of.
+            -- Creatures walking with this patrol come with it anyway: part of
+            -- the same pull, not a second one (DMW 16 Dec 17:09: a group of
+            -- four patrollers each blocked the others' meet points for good).
+            local here=position(npc,obs.mapId)
             local others={}
             for g,o in pairs(obs.targets or {}) do
-                if g~=best and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true then
+                local op0=position(o,obs.mapId)
+                local with=here and op0 and flat(here,op0)<=(T.pack_with_yards or 12) and math.abs(here.z-op0.z)<=(T.patrol_floor_yards or 10)
+                if g~=best and not with and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true then
                     local reach=reach_of(g)
                     local pts={}
                     local op=position(o,obs.mapId)

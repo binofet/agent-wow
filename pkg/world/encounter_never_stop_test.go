@@ -509,3 +509,53 @@ func TestNeverStopInterceptSkipsAPatrolBesideAnotherPatrolsPath(t *testing.T) {
 		t.Fatalf("want the intercept skipped and noted: %+v", plan)
 	}
 }
+
+// DMW 16 Dec 17:09: four patrollers walking together each blocked the
+// others' meet points, so none was ever intercepted. A creature walking with
+// the patrol comes with it anyway: it does not block the intercept.
+func TestNeverStopInterceptTakesAPatrolWithItsCompanion(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	o.Players["4"].X = -60
+	const b = 0xf130002cca000999
+	addFallbackTarget(o, b, 0, 1000)
+	q := o.Targets[fallbackGUID(b)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(60)
+	q.Z = 10
+	// The two walk the loop side by side, 3 yd apart.
+	for _, y := range patrolLoop() {
+		c.X, c.Y = 30, y
+		q.X, q.Y = 33, y
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	c.X, c.Y = 10, 160
+	c.PositionRevision++
+	q.X, q.Y = 13, 160
+	q.PositionRevision++
+	o.Players["4"].X = 10
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	var walk map[string]any
+	for i := 0; i < 12 && walk == nil; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		if task["kind"] == "go_to" {
+			walk = task
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	if walk == nil {
+		t.Fatal("want the intercept to go for the pair walking together")
+	}
+}
