@@ -254,19 +254,23 @@ func TestLeaderPlanAdvanceStopsBeforeAPatrolsLegAhead(t *testing.T) {
 // observation says before projecting its previous heading onto our route.
 func TestLeaderPlanPatrolLegUsesCurrentGeometry(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		z                float32
-		path             [][3]float32
-		missing, blocked bool
-		age              uint64
+		name     string
+		z        float32
+		path     [][3]float32
+		missing  bool
+		maxSafeX float64
+		age      uint64
 	}{
-		{"patrol overhead", 30, nil, false, false, 0},
-		{"out of sight", 10, nil, true, false, 0},
-		{"server turned east", 10, [][3]float32{{70, 80, 10}, {120, 80, 10}}, false, false, 0},
-		{"server crosses ahead", 10, [][3]float32{{70, 80, 10}, {55, 80, 10}, {55, 10, 10}}, false, true, 0},
-		{"descends to the route", 30, [][3]float32{{70, 80, 30}, {55, 45, 10}, {55, 10, 10}}, false, true, 0},
-		{"expired path", 10, [][3]float32{{70, 80, 10}, {55, 10, 10}}, false, false, 10000},
-		{"past the turn", 10, [][3]float32{{55, 10, 10}, {55, 80, 10}, {120, 80, 10}}, false, false, 7000},
+		{"patrol overhead", 30, nil, false, 0, 0},
+		{"out of sight", 10, nil, true, 0, 0},
+		// A short announced segment can end before the intersection.
+		// The patrol is still moving along its observed heading.
+		{"continues south", 10, [][3]float32{{70, 80, 10}, {70, 65, 10}, {70, 45, 10}}, false, 39, 0},
+		{"server turned east", 10, [][3]float32{{70, 80, 10}, {120, 80, 10}}, false, 0, 0},
+		{"server crosses ahead", 10, [][3]float32{{70, 80, 10}, {55, 80, 10}, {55, 10, 10}}, false, 22, 0},
+		{"descends to the route", 30, [][3]float32{{70, 80, 30}, {55, 45, 10}, {55, 10, 10}}, false, 22, 0},
+		{"expired path", 10, [][3]float32{{70, 80, 10}, {55, 10, 10}}, false, 0, 10000},
+		{"past the turn", 10, [][3]float32{{55, 10, 10}, {55, 80, 10}, {120, 80, 10}}, false, 0, 7000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
@@ -294,9 +298,9 @@ func TestLeaderPlanPatrolLegUsesCurrentGeometry(t *testing.T) {
 					continue
 				}
 				to, _ := plan["advanceTo"].(map[string]any)
-				if tc.blocked {
-					if h["stop"] != "patrol_leg" || to != nil && to["x"].(float64) > 22 {
-						t.Fatalf("must stop before x=55 patrol lane: %+v", h)
+				if tc.maxSafeX > 0 {
+					if h["stop"] != "patrol_leg" || to != nil && to["x"].(float64) > tc.maxSafeX {
+						t.Fatalf("must stop before patrol lane: %+v", h)
 					}
 				} else if to == nil || to["x"].(float64) < 55 || h["stop"] == "patrol_leg" {
 					t.Fatalf("clear lane blocked: %+v", h)

@@ -945,11 +945,11 @@ local function patrol_legs(obs,level)
         if at and not (patrol_skip and patrol_skip[g]) and not patrol_in_combat(obs,g,npc) and is_patrol(row) then
             local l=number(row.level) and row.level or level
             local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
-            local t=npc.trajectory
+            local t,h=npc.trajectory,row.heading
+            local d=T.patrol_leg_yards or 60
+            local heading=type(h)=="table" and number(h.x) and number(h.y)
             if type(t)~="table" or t.known~=true then
-                local h=row.heading
-                if type(h)=="table" and number(h.x) and number(h.y) then
-                    local d=T.patrol_leg_yards or 60
+                if heading then
                     add(g,r,at,{x=at.x+h.x*d,y=at.y+h.y*d,z=at.z})
                 end
             elseif t.linearPathKnown==true and type(t.linearPath)=="table" and t.stopped~=true and
@@ -970,10 +970,24 @@ local function patrol_legs(obs,level)
                         pts[i]=p
                     end
                     local elapsed=total*age/t.durationMs
+                    -- A long straight patrol arrives in separate short
+                    -- moves. The packet ending short of our lane is not a
+                    -- stop. Keep only the unused part of the heading horizon
+                    -- and only while the path agrees with that heading.
+                    local extra=d-(total-elapsed)
+                    local straight=heading and extra>0 and total>0
                     for i=2,#pts do
+                        if straight then
+                            local dx,dy=pts[i].x-pts[i-1].x,pts[i].y-pts[i-1].y
+                            if dx*h.x+dy*h.y<0.9*pts[i].length then straight=false end
+                        end
                         local len=pts[i].length
                         if len>elapsed then add(g,r,pts[i-1],pts[i],elapsed/len) end
                         elapsed=math.max(0,elapsed-len)
+                    end
+                    if straight then
+                        local last=pts[#pts]
+                        add(g,r,last,{x=last.x+h.x*extra,y=last.y+h.y*extra,z=last.z})
                     end
                 end
             end
