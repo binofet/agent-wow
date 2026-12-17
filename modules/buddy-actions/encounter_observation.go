@@ -91,10 +91,12 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 	var w *worldv1.SnapshotResponse
 	var state *partyv1.StateResponse
 	var readErr error
+	var health *actionsv1.SelfMovementHealth
 	if !closed {
 		call, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 		w, readErr = s.readWorldSnapshot(call)
 		cancel()
+		health = s.readMovementHealth(ctx)
 		if readErr == nil {
 			state = s.readPartyStateLocked(ctx)
 		}
@@ -160,6 +162,13 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 		Spells:     make(map[string]*actionsv1.EncounterSpell),
 	}
 	out.Recovery.MotionPending = s.state.Moving || s.state.MotionUnconfirmed
+	out.SelfMovementHealth = health
+	if out.SelfMovementHealth == nil {
+		out.SelfMovementHealth = &actionsv1.SelfMovementHealth{}
+	}
+	if w.Self != nil && w.Self.MovementFlagsKnown {
+		out.SelfMovementHealth.ServerFlagsKnown, out.SelfMovementHealth.ServerFlags = true, w.Self.MovementFlags
+	}
 	if s.state.LastTransportFailure != nil {
 		out.LastTransportFailure = proto.Clone(s.state.LastTransportFailure).(*actionsv1.TransportFailure)
 	}
@@ -264,16 +273,25 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 		}
 		if guid == s.selfGUID && s.matchesCurrentEncounterVisitLocked(w) && p.Present && p.MapKnown && view.PositionKnown &&
 			s.posKnown && finite(s.pos) && s.posMap == p.MapId && s.positionRevision == p.PositionRevision &&
-			s.posEstimated && s.posWrittenVisit == w.VisitRevision &&
-			!s.state.MotionUnconfirmed && !s.clientControlLost && !s.clientControlRestoring {
+			s.posEstimated && s.posWrittenVisit == w.VisitRevision {
 			// Own movement is not echoed by the server. World retains the
 			// raw baseline; Actions knows the pose it actually wrote against
 			// that same map/revision. Lua must plan from that current pose.
 			view.X, view.Y, view.Z, view.Orientation = s.pos.x, s.pos.y, s.pos.z, s.pos.o
-			view.MovementKnown, view.Moving, view.Swimming = true, s.state.Moving, s.swimming
 			view.PositionAgeMs = uint64(max(s.now().Sub(s.posAt).Milliseconds(), 0))
 			view.PositionEstimated, view.PositionInferred = true, false
-			view.WrittenPositionRevision = s.posRevision
+			if !s.state.MotionUnconfirmed && !s.clientControlLost && !s.clientControlRestoring {
+				view.MovementKnown, view.Moving, view.Swimming = true, s.state.Moving, s.swimming
+				view.WrittenPositionRevision = s.posRevision
+			} else {
+				// An unconfirmed write or a control update makes the movement
+				// state and the write counter unknown, not the realm baseline
+				// true: that baseline can be the last realm-supplied pose from
+				// long ago (DMW 16 Dec 18:46: a dead tank's row read its ~18:08
+				// pose). The realm moving the body changes PositionRevision and
+				// ends this overlay.
+				view.MovementKnown, view.Moving, view.Swimming = false, false, false
+			}
 		}
 		if p.AliveKnown {
 			view.Alive = proto.Bool(p.Alive)

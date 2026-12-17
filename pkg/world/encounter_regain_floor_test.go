@@ -1,6 +1,10 @@
 package world
 
 import (
+	"context"
+	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -310,23 +314,9 @@ func TestClearAreaUnsticksAFrozenMovingBody(t *testing.T) {
 	if a == nil || a["capability"] != "move_body" {
 		t.Fatalf("want one step to clear the stale moving flags: task=%+v action=%+v", d.Output["task"], d.Output["action"])
 	}
-	// Grommash, review of 861: bounded by construction. The step lands but
-	// the flags and the position age stay frozen (the Go fault persists): no
-	// second step; the replayed order ends with its own reason, and the
-	// unstick is counted.
-	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
-	self.X += 1
-	for tick := 0; tick < 12; tick++ {
-		d = p.decide(observeSparseEncounter(t, p, o))
-		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" {
-			t.Fatalf("a second unstick step for one order: %+v", d.Output)
-		} else if a != nil && a["capability"] == "movement_owner" {
-			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
-		}
-	}
-	task, _ := d.Output["task"].(map[string]any)
-	if task["phase"] != "anchor_not_witnessed_after_unstick" || task["frozenUnsticks"] != float64(1) {
-		t.Fatalf("want the replayed order ended and the unstick counted: %+v", task)
+	// Grommash, review of 921: later rungs are TestUnwitnessedPoseClimbsTheNeverStopLadder.
+	if b, _ := a["bearingRadians"].(float64); math.Abs(b) > 1e-3 {
+		t.Fatalf("first unstick step must go along the facing: %+v", a)
 	}
 }
 
@@ -356,5 +346,477 @@ func TestStartOnlyLipLegRegainsFloorLikeAPlannerRefusal(t *testing.T) {
 	d = p.decide(observeSparseEncounter(t, p, o))
 	if task := taskStatus(t, d.Output); task == nil || task["id"] != "walk.floor" {
 		t.Fatalf("want the floor survey after the start-only lip leg: %+v", d.Output)
+	}
+}
+
+// DMW 16 Dec 05:36-05:48: after the Prince kill the tank's own pose stayed
+// positionInferred (a realm-driven self spline settled at its destination)
+// while he stood still, and ten clear_area orders ended anchor_not_witnessed.
+// Khadgar, 16 Dec: the Lua presses a zero-distance witness_pose proactively
+// whenever the own pose reads inferred while standing and alive, so the order
+// is never refused for it: no step, and the clear_area runs from the written
+// pose. An order that arrives while the press is in flight replays after it.
+func TestInferredStandingPoseIsWitnessedBeforeAnyOrder(t *testing.T) {
+	for _, tc := range []string{"idle", "order during press"} {
+		t.Run(tc, func(t *testing.T) {
+			p, o := regainFloorPolicy(t)
+			self := o.Players["4"]
+			self.PositionInferred, self.MovementKnown, self.Moving = true, true, false
+			d := p.decide(observeSparseEncounter(t, p, o))
+			a, _ := d.Output["action"].(map[string]any)
+			if a == nil || a["capability"] != "move_body" || a["witnessPose"] != true || a["bearingRadians"] != nil || a["durationMs"] != nil {
+				t.Fatalf("want a proactive zero-distance witness press: %+v", d.Output)
+			}
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc == "order during press" {
+				waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "prince", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+			}
+			if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+				Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "move_body", "policy_request_id": d.Output["actionRequestId"],
+					"phase": "witness_pose_written", "transport_written": true, "effect_observed": false}}}); err != nil {
+				t.Fatal(err)
+			}
+			// Actions now shows the pose it wrote against this revision.
+			self.PositionInferred, self.PositionEstimated = false, true
+			if tc == "idle" {
+				waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "prince", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+			}
+			var task map[string]any
+			for tick := 0; tick < 12; tick++ {
+				d = p.decide(observeSparseEncounter(t, p, o))
+				if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" && a["witnessPose"] != true {
+					t.Fatalf("a step for a witnessed pose: %+v", d.Output)
+				} else if a != nil && a["capability"] == "movement_owner" {
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				}
+				if task, _ = d.Output["task"].(map[string]any); task["kind"] == "clear_area" {
+					break
+				}
+			}
+			if task["kind"] != "clear_area" || task["id"] != "prince" {
+				t.Fatalf("want the clear_area running from the witnessed pose: %+v", task)
+			}
+		})
+	}
+}
+
+// ladderRun is what one climb did: step bearings, walkable reads, relog
+// presses and the relog deferrals reported on the running unstick task.
+type ladderRun struct {
+	witnessed int
+	bearings  []float64
+	walkable  int
+	relogs    []string
+	deferrals map[string]int
+	exhausted bool
+}
+
+// climbLadder settles every ladder action for ticks decisions. A step lands a
+// yard along its bearing but the pose stays unwitnessed; onRelog runs after
+// each settled self_relog press.
+func climbLadder(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, ticks int, onRelog func(n int) bool) ladderRun {
+	t.Helper()
+	self := o.Players["4"]
+	run := ladderRun{deferrals: map[string]int{}}
+	for tick := 0; tick < ticks; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task != nil {
+			if f, _ := task["poseFault"].(map[string]any); f != nil {
+				if why, _ := f["relog"].(string); why != "" {
+					run.deferrals[why]++
+				}
+			}
+			if task["relogsExhausted"] == true {
+				run.exhausted = true
+			}
+		}
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "movement_owner":
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		case a["capability"] == "move_body" && a["witnessPose"] == true:
+			// The press is written but the pose stays unwitnessed.
+			run.witnessed++
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		case a["capability"] == "move_body":
+			b := a["bearingRadians"].(float64)
+			run.bearings = append(run.bearings, b)
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+			self.X += float32(math.Cos(float64(self.Orientation) + b))
+			self.Y += float32(math.Sin(float64(self.Orientation) + b))
+		case a["capability"] == "walkable_points":
+			run.walkable++
+			settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"points": []any{
+				map[string]any{"x": float64(self.X) + 4, "y": float64(self.Y), "z": float64(self.Z)}}})
+		case a["capability"] == "self_relog":
+			reason, _ := a["reason"].(string)
+			run.relogs = append(run.relogs, reason)
+			settleFlightpointDecision(t, p, d, behavior.ActionSettledUnverified, map[string]any{})
+			if onRelog != nil && !onRelog(len(run.relogs)) {
+				return run
+			}
+		default:
+			t.Fatalf("unexpected action %+v", a)
+		}
+	}
+	return run
+}
+
+func ladderPolicy(t *testing.T, frozen bool, source string) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+	t.Helper()
+	var p *fallbackPolicyTest
+	if source == "" {
+		p = newFallbackPolicyTest(t, "")
+	} else {
+		host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(host.Close)
+		p = &fallbackPolicyTest{t: t, host: host}
+	}
+	o := leaderPlanObservation()
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	for _, q := range o.Players {
+		q.CombatKnown, q.InCombat = true, false
+	}
+	self := o.Players["4"]
+	if frozen {
+		self.MovementKnown, self.Moving, self.PositionAgeMs = true, true, 9000
+	} else {
+		self.PositionInferred, self.MovementKnown, self.Moving = true, true, false
+	}
+	if d := p.decide(observeSparseEncounter(t, p, o)); d.Output["action"] != nil {
+		// The proactive witness press: written, but the pose stays inferred.
+		settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "lad", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+	return p, o
+}
+
+func relogCompleted(t *testing.T, p *fallbackPolicyTest) {
+	t.Helper()
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "self_relog", Value: map[string]any{"outcome": "completed", "phase": "policy_restored"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Grommash, review of 921: an own pose that stays unwitnessed must never end
+// in a stop. Each failure of the same body and visit escalates: a step along
+// the facing, then +90, +180 and +270 degrees, then a random walkable point,
+// then a fault report and a self relog; the relog's completion resumes the
+// order on the restored policy.
+func TestUnwitnessedPoseClimbsTheNeverStopLadder(t *testing.T) {
+	for _, frozen := range []bool{false, true} {
+		t.Run(map[bool]string{false: "inferred", true: "frozen moving"}[frozen], func(t *testing.T) {
+			p, o := ladderPolicy(t, frozen, "")
+			run := climbLadder(t, p, o, 400, func(int) bool { return false })
+			if run.witnessed == 0 && !frozen {
+				t.Fatal("no witness_pose press before the steps")
+			}
+			want := []float64{0, math.Pi / 2, math.Pi, -math.Pi / 2}
+			if len(run.bearings) < 4 {
+				t.Fatalf("want four rotated steps: %v", run.bearings)
+			}
+			for i, w := range want {
+				if d := math.Remainder(run.bearings[i]-w, 2*math.Pi); math.Abs(d) > 1e-3 {
+					t.Fatalf("step %d bearing %v, want %v (all %v)", i+1, run.bearings[i], w, run.bearings)
+				}
+			}
+			kind := map[bool]string{false: "inferred", true: "frozen moving"}[frozen]
+			if run.walkable != 1 || len(run.relogs) != 1 || !strings.Contains(run.relogs[0], kind) {
+				t.Fatalf("want the walkable rung then a relog reporting %q: %+v", kind, run)
+			}
+			// The restored policy resumes the order: a fresh ladder from the
+			// first rung, not a stop.
+			relogCompleted(t, p)
+			for tick := 0; tick < 12; tick++ {
+				d := p.decide(observeSparseEncounter(t, p, o))
+				a, _ := d.Output["action"].(map[string]any)
+				if a != nil && a["capability"] == "movement_owner" {
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				}
+				if a != nil && a["capability"] == "move_body" {
+					// Rung one: the witness press, or for a body reading
+					// "moving" (no press possible) the step along the facing.
+					if frozen && a["witnessPose"] == true || !frozen && a["witnessPose"] != true ||
+						frozen && math.Abs(a["bearingRadians"].(float64)) > 1e-3 {
+						t.Fatalf("resumed order should restart at the first rung: %+v", a)
+					}
+					return
+				}
+			}
+			t.Fatal("the order was not resumed after the relog")
+		})
+	}
+}
+
+// Grommash, review of 922 (the 04:21 lesson): no relog with a member dead or
+// in combat, or the self in combat. The ladder keeps stepping and reports
+// relog_deferred_party_unsafe.
+func TestPoseLadderNeverRelogsAnUnsafeParty(t *testing.T) {
+	for _, tc := range []string{"member dead", "member in combat", "member combat unknown"} {
+		t.Run(tc, func(t *testing.T) {
+			p, o := ladderPolicy(t, false, "")
+			q := o.Players["3"]
+			switch tc {
+			case "member dead":
+				q.Alive = proto.Bool(false)
+			case "member in combat":
+				q.InCombat = true
+			default:
+				q.CombatKnown = false
+			}
+			run := climbLadder(t, p, o, 400, nil)
+			if len(run.relogs) != 0 || run.deferrals["relog_deferred_party_unsafe"] == 0 || len(run.bearings) < 8 {
+				t.Fatalf("want stepping and a reported deferral, no relog: relogs=%v deferrals=%v steps=%d", run.relogs, run.deferrals, len(run.bearings))
+			}
+		})
+	}
+}
+
+// Grommash, review of 922: at least 120 s between relogs. Two consecutive
+// climbs to the relog rung within that time press self_relog once.
+func TestPoseLadderSpacesRelogs(t *testing.T) {
+	p, o := ladderPolicy(t, false, "")
+	run := climbLadder(t, p, o, 600, func(n int) bool { relogCompleted(t, p); return true })
+	if len(run.relogs) != 1 || run.deferrals["relog_deferred_interval"] == 0 {
+		t.Fatalf("want one relog and the second deferred by the interval: relogs=%d deferrals=%v", len(run.relogs), run.deferrals)
+	}
+}
+
+// Grommash, review of 922: after 3 relogs without a witnessed pose the ladder
+// stops relogging, keeps stepping and publishes the fault; a witnessed pose
+// resets the count.
+func TestPoseLadderStopsRelogAfterThreeAndAWitnessResets(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "relog_min_interval_ms=120000", "relog_min_interval_ms=0", 1)
+	if source == readEncounterBundle(t) {
+		t.Fatal("relog interval tuning not found")
+	}
+	p, o := ladderPolicy(t, false, source)
+	run := climbLadder(t, p, o, 1500, func(n int) bool { relogCompleted(t, p); return true })
+	if len(run.relogs) != 3 || run.deferrals["relog_limit_reached"] == 0 || !run.exhausted {
+		t.Fatalf("want exactly three relogs, then the limit reported: relogs=%d deferrals=%v exhausted=%v", len(run.relogs), run.deferrals, run.exhausted)
+	}
+	// A witnessed pose resets the count: the next stall may relog again.
+	self := o.Players["4"]
+	self.PositionInferred, self.PositionEstimated = false, true
+	// The last unstick task ends (its replayed order now finds a witness).
+	for tick := 0; tick < 60; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "move_body" || a["capability"] == "movement_owner") {
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		}
+		if task, _ := d.Output["task"].(map[string]any); task == nil || task["kind"] != "regain_floor" {
+			break
+		}
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan"})
+	var idle map[string]any
+	for tick := 0; tick < 3; tick++ {
+		idle, _ = p.decide(observeSparseEncounter(t, p, o)).Output["task"].(map[string]any)
+	}
+	if idle == nil || idle["poseRelogs"] != nil || idle["poseFaults"] == nil {
+		t.Fatalf("want the relog count reset and the fault history kept: %+v", idle)
+	}
+}
+
+// Grommash, review of 923: an UNKNOWN witness press is never followed by an
+// automatic second press for the same position revision, and its retained
+// UNKNOWN row does not hold the body: no witness task waits behind it. A new
+// revision may be pressed (a new operation), and a press known to be refused
+// is pressed again after 20 observations.
+func TestWitnessPressNeverRepeatsAnUnknownAndNeverHolds(t *testing.T) {
+	for _, outcome := range []behavior.ActionOutcome{behavior.ActionUnknown, behavior.ActionNotDispatched} {
+		t.Run(string(outcome), func(t *testing.T) {
+			p, o := regainFloorPolicy(t)
+			self := o.Players["4"]
+			self.PositionInferred, self.MovementKnown, self.Moving = true, true, false
+			d := p.decide(observeSparseEncounter(t, p, o))
+			if a, _ := d.Output["action"].(map[string]any); a == nil || a["witnessPose"] != true {
+				t.Fatalf("want the proactive press: %+v", d.Output)
+			}
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: outcome,
+				Payload: map[string]any{"capability": "move_body", "policy_request_id": d.Output["actionRequestId"], "phase": "witness_pose_refused", "transport_written": false}}}); err != nil {
+				t.Fatal(err)
+			}
+			presses := 0
+			for tick := 0; tick < 25; tick++ {
+				d = p.decide(observeSparseEncounter(t, p, o))
+				if a, _ := d.Output["action"].(map[string]any); a != nil && a["witnessPose"] == true {
+					presses++
+					settleRangedBody(t, p, d, behavior.ActionNotDispatched)
+				}
+				if tick == 24 && outcome == behavior.ActionUnknown {
+					if task, _ := d.Output["task"].(map[string]any); task != nil && task["kind"] == "regain_floor" && task["phase"] != "complete" {
+						t.Fatalf("a witness task holds the body behind an UNKNOWN: %+v", task)
+					}
+				}
+			}
+			switch outcome {
+			case behavior.ActionUnknown:
+				if presses != 0 {
+					t.Fatalf("an UNKNOWN press was pressed again %d times for the same revision", presses)
+				}
+				// A new revision is a new operation, not a replay; the
+				// retained UNKNOWN row does not block it.
+				self.PositionRevision++
+				d = p.decide(observeSparseEncounter(t, p, o))
+				if a, _ := d.Output["action"].(map[string]any); a == nil || a["witnessPose"] != true {
+					t.Fatalf("a new revision was not pressed behind the retained UNKNOWN: %+v", d.Output)
+				}
+			default:
+				if presses != 1 {
+					t.Fatalf("a refused press should be pressed again once after 20 observations: %d", presses)
+				}
+			}
+		})
+	}
+}
+
+// Grommash, review of 923: the witness stage waits for the host's active
+// ledger (pending_active), not the retained rows, and that wait is bounded:
+// with another operation still in flight the task ends
+// witness_waiting_on_pending after 20 observations instead of holding.
+func TestWitnessPressWaitOnTheHostIsBounded(t *testing.T) {
+	p, o := regainFloorPolicy(t)
+	self := o.Players["4"]
+	self.PositionInferred, self.MovementKnown, self.Moving = true, true, false
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["witnessPose"] != true {
+		t.Fatalf("want the proactive press: %+v", d.Output)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Transport accepted, still in flight at the host.
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionTransportAccepted,
+		Payload: map[string]any{"capability": "move_body", "policy_request_id": d.Output["actionRequestId"], "phase": "witness_pose_written", "transport_written": true}}}); err != nil {
+		t.Fatal(err)
+	}
+	self.PositionRevision++
+	ended := false
+	for tick := 0; tick < 30; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			t.Fatalf("pressed while the host still has an operation in flight: %+v", a)
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil && task["phase"] == "complete" && task["reason"] == "witness_waiting_on_pending" {
+			ended = true
+		}
+	}
+	if !ended {
+		t.Fatal("the witness task never ended witness_waiting_on_pending")
+	}
+}
+
+// DMW 16 Dec 11:00-12:22: the never-stop ladder's step rung ended
+// floor_walkable_points_refused every time. The host admits a walkable
+// points read only for the current body and its observed visit
+// (policy_instance_entry.go), and the read carried no visitId.
+func TestWalkableFloorReadCarriesTheObservedVisit(t *testing.T) {
+	p, o := regainFloorPolicy(t)
+	waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "walk-visit", "walkable": map[string]any{"radius": 8}})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	a, _ := d.Output["action"].(map[string]any)
+	if a == nil || a["capability"] != "walkable_points" {
+		t.Fatalf("want a walkable points read: %+v", d.Output)
+	}
+	if fmt.Sprint(a["visitId"]) != fmt.Sprint(o.VisitId) {
+		t.Fatalf("want the read bound to the observed visit %v: %+v", o.VisitId, a)
+	}
+}
+
+// DMW 16 Dec 20:31-20:44: Arlen, revived at the entrance, stood 13 min. Her
+// go_to's route was refused, the floor survey found her already on the floor
+// (0 steps), and the retry was dropped. On the floor the go_to resumes, and a
+// retry refused again walks a shorter leg toward the same destination.
+func TestRefusedGoToOnTheFloorKeepsWalkingInLegs(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "go_to", "id": "walk", "mapId": float64(o.GetMapId()), "x": 60, "y": 10, "z": 10})
+	refuse := func() {
+		t.Helper()
+		d := pullAction(t, p, o, "instance_entry_status")
+		rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+		d = pullAction(t, p, o, "acquire_idle_interaction")
+		state := rangedStatusReply(o)
+		state["interactionOwner"], state["interactionLeaseRemainingMs"] = "exploration", "30000"
+		rangedReadReceipt(t, p, d, map[string]any{"token": "walk-token", "state": state}, behavior.ActionConfirmed)
+		d = pullAction(t, p, o, "plan_route_leg")
+		rangedReadReceipt(t, p, d, nil, behavior.ActionFailed)
+		d = pullAction(t, p, o, "instance_entry_status") // the go_to reconciles its own lease
+		rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+	}
+	refuse()
+	self := o.Players["4"]
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if task := taskStatus(t, d.Output); task == nil || task["id"] != "walk.floor" {
+		t.Fatalf("want the floor survey after the refused go_to: %+v", d.Output)
+	}
+	// Already on the floor: every column has floor at the body's height.
+	settleSurvey(t, p, d, func(float64, float64) []any { return []any{float64(self.Z)} })
+	var task map[string]any
+	for tick := 0; tick < 4; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if task = taskStatus(t, d.Output); task != nil && task["id"] == "walk.retry" {
+			if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+				rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+			}
+			break
+		}
+	}
+	if task == nil || task["id"] != "walk.retry" || task["kind"] != "go_to" {
+		t.Fatalf("want the destination sent again from the floor: %+v", task)
+	}
+	// The retry is refused too: answer its reads until the route is refused.
+	refused := false
+	for tick := 0; tick < 12 && !refused; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "instance_entry_status":
+			rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+		case a["capability"] == "acquire_idle_interaction":
+			state := rangedStatusReply(o)
+			state["interactionOwner"], state["interactionLeaseRemainingMs"] = "exploration", "30000"
+			rangedReadReceipt(t, p, d, map[string]any{"token": "walk-token", "state": state}, behavior.ActionConfirmed)
+		case a["capability"] == "plan_route_leg":
+			rangedReadReceipt(t, p, d, nil, behavior.ActionFailed)
+			refused = true
+		default:
+			t.Fatalf("unexpected action while retrying: %+v", a)
+		}
+	}
+	if !refused {
+		t.Fatalf("want the retry to plan its route")
+	}
+	for tick := 0; tick < 6; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+			rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+			continue
+		}
+		if task = taskStatus(t, d.Output); task != nil && task["id"] == "walk.retry.l1" {
+			break
+		}
+	}
+	if task == nil || task["id"] != "walk.retry.l1" || task["kind"] != "go_to" {
+		t.Fatalf("want a shorter leg toward the destination after the retry was refused: %+v", task)
+	}
+	// Half way along the straight line from (10,10) to (60,10).
+	if dest, _ := task["destination"].(map[string]any); dest == nil || dest["x"] != float64(35) || dest["y"] != float64(10) {
+		t.Fatalf("want the leg half way to the destination: %+v", task)
 	}
 }

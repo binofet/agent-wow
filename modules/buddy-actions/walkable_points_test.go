@@ -67,24 +67,24 @@ func TestWalkablePointsRefusesUnboundedRequests(t *testing.T) {
 
 func TestNearestWalkableReportsEachColumn(t *testing.T) {
 	s, f, route := routeLegRig(t)
-	s.nearestWalkableAt = func(_ context.Context, _ string, _ uint32, _ position, at position, radius, band float32) (position, bool, error) {
+	s.nearestWalkableAt = func(_ context.Context, _ string, _ uint32, _ position, at position, radius, band float32) (position, bool, bool, error) {
 		if radius != defaultNearestRadius || band != defaultWalkableFloorBand {
 			t.Fatalf("radius %v band %v", radius, band)
 		}
 		switch at.x {
 		case 1:
-			return position{x: 4, y: 6, z: -3.4}, true, nil
+			return position{x: 4, y: 6, z: -3.4}, true, true, nil
 		case 2:
-			return position{}, false, nil
+			return position{}, false, false, nil
 		}
-		return position{}, false, errors.New("nearest walkable point is outside the navigation tile window")
+		return position{}, false, false, errors.New("nearest walkable point is outside the navigation tile window")
 	}
 	got, err := s.NearestWalkable(context.Background(), &actionsv1.NearestWalkableRequest{SessionId: route.SessionId, SelfGuid: 4, MapId: route.MapId,
 		Points: []*actionsv1.RouteLegPoint{{X: 1, Y: 2, Z: -3}, {X: 2, Y: 2, Z: 9}, {X: 3}}})
 	if err != nil || got.VisitId != f.world.VisitRevision || len(got.Columns) != 3 {
 		t.Fatal(got, err)
 	}
-	if c := got.Columns[0]; c.Nearest == nil || c.Nearest.Z != -3.4 || c.Distance != 5 || c.Error != "" {
+	if c := got.Columns[0]; c.Nearest == nil || c.Nearest.Z != -3.4 || c.Distance != 5 || !c.Truncated || c.Error != "" {
 		t.Fatalf("found column %+v", c)
 	}
 	if c := got.Columns[1]; c.Nearest != nil || c.Error != "" {

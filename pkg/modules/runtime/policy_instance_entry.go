@@ -144,10 +144,10 @@ func (p *SessionPolicy) resolveInstanceEntry(action map[string]any, capability s
 		method, path = capability, actionsv1.BuddyActions_WalkablePoints_FullMethodName
 		request, response = &actionsv1.WalkablePointsRequest{}, &actionsv1.WalkablePointsResponse{}
 		add("sessionId", "selfGuid", "mapId", "minRadius", "maxRadius", "floorBand", "count", "seed")
-		for _, key := range []string{"minRadius", "maxRadius", "floorBand"} {
+		for key, limit := range map[string]float64{"minRadius": 60, "maxRadius": 60, "floorBand": 10} {
 			if value, supplied := action[key]; supplied || key == "maxRadius" {
-				if n, ok := instanceEntryNumber(value, 60); !ok || n < 0 {
-					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "walkable point radius and floor band must be finite yards in 0..60")
+				if n, ok := instanceEntryNumber(value, limit); !ok || n < 0 {
+					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "walkable point radius must be 0..60 and floor band 0..10 finite yards")
 				}
 			}
 		}
@@ -180,10 +180,10 @@ func (p *SessionPolicy) resolveInstanceEntry(action map[string]any, capability s
 				}
 			}
 		}
-		for _, key := range []string{"radius", "floorBand"} {
+		for key, limit := range map[string]float64{"radius": 60, "floorBand": 10} {
 			if value, supplied := action[key]; supplied {
-				if n, ok := instanceEntryNumber(value, 60); !ok || n < 0 {
-					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "nearest walkable radius and floor band must be finite yards in 0..60")
+				if n, ok := instanceEntryNumber(value, limit); !ok || n < 0 {
+					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "nearest walkable radius must be 0..60 and floor band 0..10 finite yards")
 				}
 			}
 		}

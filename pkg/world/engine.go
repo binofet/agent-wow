@@ -52,12 +52,14 @@ type engine struct {
 	bodyWrittenAt      time.Time
 	ownMovementAttempt string
 	impulse            *knockbackMotion
+	fall               stalledFall
 	pendingPlacement   *knockbackMotion
 	// A realm-driven self spline that may need finishing after control returns.
 	selfSpline *selfSplineRecovery
 	// The recovery's terminal STOP: a computed point, never published as an own report.
 	selfSplineReport   *selfSplineReport
 	spectatorCreatures spectatorCreatureQueries
+	health             movementHealthState
 }
 
 func (e *engine) write(op uint32, body []byte) error {
@@ -255,6 +257,12 @@ func (e *engine) loop(packets <-chan packet) error {
 	defer ping.Stop()
 	e.pongTimer = time.NewTimer(e.timing.pong)
 	var creatureTimer *time.Timer
+	var fallTimer *time.Timer
+	defer func() {
+		if fallTimer != nil {
+			fallTimer.Stop()
+		}
+	}()
 	defer func() {
 		if creatureTimer != nil {
 			creatureTimer.Stop()
@@ -338,9 +346,27 @@ func (e *engine) loop(packets <-chan packet) error {
 		} else if creatureTimer != nil {
 			creatureTimer.Stop()
 		}
+		var fallDue <-chan time.Time
+		if delay, stalled := e.stalledFallDelay(time.Now()); stalled {
+			if fallTimer == nil {
+				fallTimer = time.NewTimer(delay)
+			} else {
+				fallTimer.Reset(delay)
+			}
+			fallDue = fallTimer.C
+		} else if fallTimer != nil {
+			fallTimer.Stop()
+		}
 		select {
 		case <-rateReady:
 		case <-latchDue:
+		case <-fallDue:
+			e.beforeScopedWrite = drain
+			err := e.landStalledFall()
+			e.beforeScopedWrite = nil
+			if err != nil {
+				return err
+			}
 		case <-creatureDue:
 			if err := drain(); err != nil {
 				return err

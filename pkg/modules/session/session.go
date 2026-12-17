@@ -4,6 +4,7 @@ package modsession
 import (
 	"context"
 
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 )
@@ -31,4 +32,13 @@ type Session struct {
 	ParsedTaxiBodyOrigin func(*modv1.TransportScope, []byte)
 	KnockbackReport      func(*modv1.WorldPacket, bool) *modv1.WorldPacket
 	MeasuredKnockback    func(*modv1.WorldPacket, []byte)
+	// MovementHealth is a read-only diagnostic snapshot of the own movement
+	// state; it never answers, releases or changes any order or frame.
+	MovementHealth func() MovementHealth
 }
+
+// HeldOrder and MovementHealth are defined beside their private callback.
+type (
+	HeldOrder      = modcb.HeldOrder
+	MovementHealth = modcb.MovementHealth
+)
