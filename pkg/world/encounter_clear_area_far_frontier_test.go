@@ -24,9 +24,10 @@ func TestClearAreaAdvancesTowardAHostileObservedBeyondTheArea(t *testing.T) {
 	}
 }
 
-// With no observed hostile at all, the plan ends as before.
+// With no observed hostile at all and exploring turned off
+// (explore_when_empty=false), the plan ends as before.
 func TestClearAreaEndsWhenNoHostileIsObserved(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p, o := noExplorePolicy(t), leaderPlanObservation()
 	delete(o.Targets, fallbackGUID(fallbackNPC))
 	o.Players["3"].X = 12
 	p.decide(observeSparseEncounter(t, p, o))
