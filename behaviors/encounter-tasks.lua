@@ -2618,7 +2618,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,cycle_fail_limit=2,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,cycle_fail_limit=2,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -4054,16 +4054,34 @@ local function never_stop(plan,obs,now,can_act)
     local L=state.ladder
     if type(L)~="table" or L.since~=plan.idleSince then L={since=plan.idleSince,n=0};state.ladder=L end
     if number(L.at) and now-L.at<(T.ladder_rung_ms or 15000) then return end
+    -- Khadgar, DMW 16 Dec 21:49-23:14: the step rung fired 94 times with no
+    -- fight between. A rung other than relog acts at most ladder_repeat_max
+    -- times per idle period (no pull or fight since), so the ladder moves on
+    -- to the next rung. With every rung spent, the counts start again after
+    -- ladder_reset_ms.
+    L.acts=type(L.acts)=="table" and L.acts or {}
+    if L.exhaustedAt and now-L.exhaustedAt>=(T.ladder_reset_ms or 45000) then L.acts={};L.exhaustedAt=nil end
+    local cap=T.ladder_repeat_max or 3
     for _=1,#ladder_rungs do
         L.n=L.n+1
         local rung=ladder_rungs[(L.n-1)%#ladder_rungs+1]
-        local acted,bstep=ladder_rung(plan,obs,rung,now)
+        local acted,bstep
+        if rung=="relog" or (L.acts[rung] or 0)<cap then acted,bstep=ladder_rung(plan,obs,rung,now) end
         if acted then
+            L.acts[rung]=(L.acts[rung] or 0)+1
             L.at=now
             plan.ladder={rung=rung,n=L.n,idleMs=now-plan.idleSince}
             plan_note(plan,{event="never_stop",rung=rung,n=L.n,idleMs=now-plan.idleSince,targetGuid=bstep and bstep.targetGuid or nil})
             return acted,bstep
         end
+    end
+    if not L.exhaustedAt then
+        L.exhaustedAt=now
+        plan_note(plan,{event="ladder_exhausted",n=L.n,acts=L.acts,idleMs=now-plan.idleSince})
+        -- Gazlowe, review of 967 (Joel's 60 s rule): the counts start again
+        -- after ladder_reset_ms (45 s), so a rung acts within a minute. No
+        -- early relog here: DMW 16 Dec 10:12 relogs before ladder_relog_ms
+        -- cost about 30 s each while targets were in reach.
     end
     L.at=now
 end
@@ -4319,7 +4337,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     for _,g in ipairs(plan.advanceGroup or {}) do frontier[g]=true end
                 end
                 plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
-                local fp=blocked and plan.frontierPull or nil
+                local halt=not blocked and plan.advanceHalt
+                if halt and frontier_blocker(plan,obs,halt) then
+                    plan.frontierPull=halt
+                    plan_note(plan,{event="advance_halt_pull",targetGuid=halt})
+                else halt=nil end
+                plan.advanceHalt=nil
+                local fp=(blocked or halt) and plan.frontierPull or nil
                 plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=fp
                 remember_anchor(plan,to)
             else
@@ -5254,6 +5278,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if near(q,to,.05) then break end
         end
         plan.advanceRoute=route;plan.advanceBlocked=nil
+        -- Khadgar, DMW 16 Dec 21:49-23:14: an advance that halts at a
+        -- creature's aggro edge stops beside the next pull. On arrival that
+        -- creature is pulled from there (frontierPull), even beyond
+        -- areaYards, instead of advancing again into the same edge.
+        plan.advanceHalt=stop=="aggro_range" and guid(blocker) and blocker or nil
         plan.current=nil
         plan.stage="gather";plan.advanceTo=to
         plan.serial=plan.serial+1;plan.child=plan.id.."-a"..plan.serial;plan.childKind="advance"
