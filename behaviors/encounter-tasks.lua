@@ -919,8 +919,9 @@ end
 -- from every point it had already walked, so patrol_hit passed it, and the
 -- patrol walked onto the party. The leg ahead: from the patrol's latest
 -- observed position, its observed heading continued patrol_leg_yards, and
--- the server's own announced path while it walks one. Only for a row
--- observed moving (no invented paths); a point within its aggro range plus
+-- the server's own announced path while it walks one. Only for a recorded
+-- patroller (is_patrol: its walked samples span patrol_min_span_yards); a
+-- random wanderer's heading is no path. A point within its aggro range plus
 -- patrol_margin_yards of that leg is in its way.
 local function patrol_leg_hit(obs,q,level)
     local b=state.patrols
@@ -930,7 +931,7 @@ local function patrol_leg_hit(obs,q,level)
         local npc=(obs.targets or {})[g]
         local gone=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
         local engaged=type(npc)=="table" and npc.engaged==true
-        if not gone and not engaged and not (patrol_skip and patrol_skip[g]) and patrol_moving(row) then
+        if not gone and not engaged and not (patrol_skip and patrol_skip[g]) and is_patrol(row) then
             local at=type(npc)=="table" and alive(npc) and position(npc,obs.mapId) or row.samples[#row.samples]
             local l=number(row.level) and row.level or level
             local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
