@@ -30,7 +30,7 @@ function M.creature_clearances(obs,engaged)
         local playerControlled=unit.unitFlagsKnown and math.floor((unit.unitFlags or 0)/8)%2==1
         if unit.factionTemplateHostileToSelf==true and unit.present==true and unit.aliveKnown==true and unit.alive==true and
            unit.attackable==true and unit.positionKnown==true and unit.mapKnown==true and unit.mapId==obs.mapId and
-           unit.levelKnown==true and number(unit.level) and unit.level>0 and not playerControlled and
+           unit.levelKnown==true and number(unit.level) and unit.level>0 and not playerControlled and unit.player~=true and
            (not template or template.creatureType~=11 and template.creatureType~=12) and
            (unit.protected==true or not engaged[id]) then
             local tuning=M.aggro_tuning
