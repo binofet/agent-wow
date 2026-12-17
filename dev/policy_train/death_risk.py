@@ -46,6 +46,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rows as rowfile  # noqa: E402
 from features import History  # noqa: E402  (sibling module)
 
+# Increment when label or feature semantics change, even if tensor width does not.
+DATASET_VERSION = 2  # contiguous visibility, causal race and history features
 TICK_MS = 250
 WINDOW_TICKS = 40          # 10 s warning window
 VIEW_YARDS = 100           # policyrec --view-yards default; rows beyond are unreliable
@@ -458,6 +460,7 @@ def build_dataset(rows_root, plan_path, view_yards=VIEW_YARDS):
             features = base_tensor
 
     return {
+        "dataset_version": DATASET_VERSION,
         "features": features,
         "labels": torch.tensor(labels, dtype=torch.float32),
         "threats": torch.tensor([1.0 if t else 0.0 for t in threats], dtype=torch.float32),
@@ -879,8 +882,14 @@ def main(argv=None):
         print(json.dumps(res, indent=2, default=str))
 
 
-def match_split(meta, heldout_groups):
-    """Never fold unassigned captures or a misspelled hold-out into training."""
+def match_split(ds, heldout_groups):
+    """Both training and sanity checks need current, informative match splits."""
+    if ds.get("dataset_version") != DATASET_VERSION:
+        raise ValueError("outdated death-risk dataset semantics; rebuild the dataset")
+    width = feature_width(ds["class_vocab"])
+    if ds["feature_width"] != width or ds["features"].shape[1] != width:
+        raise ValueError(f"expected feature_width {width}; rebuild the dataset")
+    meta = ds["meta"]
     groups = {m.get("group") for m in meta}
     if not groups or None in groups or "" in groups:
         raise ValueError("every row needs a match group")
@@ -888,7 +897,12 @@ def match_split(meta, heldout_groups):
     if not heldout or not heldout < groups:
         raise ValueError("expected a nonempty proper subset of known match groups")
     train_mask = torch.tensor([m["group"] not in heldout for m in meta])
-    return sorted(groups), heldout, train_mask, ~train_mask
+    held_mask = ~train_mask
+    for name, mask in (("training", train_mask), ("held-out", held_mask)):
+        labels = ds["labels"][mask]
+        if not (labels == 0).any() or not (labels == 1).any():
+            raise ValueError(f"inconclusive {name} split: need both positive and negative rows")
+    return sorted(groups), heldout, train_mask, held_mask
 
 
 def run_train_eval(ds, heldout_groups=None, log=None):
@@ -897,13 +911,7 @@ def run_train_eval(ds, heldout_groups=None, log=None):
     meta = ds["meta"]
     width = ds["feature_width"]
 
-    expected_w = feature_width(ds["class_vocab"])
-    if width != expected_w:
-        raise ValueError(
-            f"dataset feature_width {width} != {expected_w} expected for class_vocab "
-            f"{ds['class_vocab']}; the feature encoding changed, rebuild the dataset")
-
-    groups, heldout, train_mask, held_mask = match_split(meta, heldout_groups)
+    groups, heldout, train_mask, held_mask = match_split(ds, heldout_groups)
 
     n_train_pos = int(labels[train_mask].sum().item())
     n_held_pos = int(labels[held_mask].sum().item())
@@ -968,15 +976,8 @@ def health_only_sanity(ds, heldout_groups=None, hidden=64, epochs=30, seed=0, to
     features = ds["features"]
     labels = ds["labels"]
     meta = ds["meta"]
-    width = ds["feature_width"]
 
-    expected_w = feature_width(ds["class_vocab"])
-    if width != expected_w:
-        raise ValueError(
-            f"dataset feature_width {width} != {expected_w} expected for class_vocab "
-            f"{ds['class_vocab']}; the feature encoding changed, rebuild the dataset")
-
-    _, heldout, train_mask, held_mask = match_split(meta, heldout_groups)
+    _, heldout, train_mask, held_mask = match_split(ds, heldout_groups)
 
     health = features[:, :2]  # hp_frac, hp_known
     model = train_model(health, labels, train_mask, width=2, hidden=hidden,

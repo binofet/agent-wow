@@ -349,6 +349,7 @@ class TestTrainEval(unittest.TestCase):
                          "warning_ticks": 20 if hp < 0.5 else None,
                          "hp_frac": hp, "tick": 0})
         return {
+            "dataset_version": dr.DATASET_VERSION,
             "features": torch.tensor(feats, dtype=torch.float32),
             "labels": torch.tensor(labels, dtype=torch.float32),
             "threats": torch.tensor(threats, dtype=torch.float32),
@@ -366,7 +367,29 @@ class TestTrainEval(unittest.TestCase):
                     run(ds, heldout_groups=held)
         ds["meta"][0]["group"] = None
         with self.assertRaises(ValueError):
-            dr.match_split(ds["meta"], ["a"])
+            dr.match_split(ds, ["a"])
+
+    def test_single_outcome_is_inconclusive_on_either_side(self):
+        for group, side in (("a", "training"), ("b", "held-out")):
+            for outcome in (0, 1):
+                ds = self._synthetic_dataset()
+                mask = torch.tensor([m["group"] == group for m in ds["meta"]])
+                ds["labels"][mask] = outcome
+                for run in (dr.run_train_eval, dr.health_only_sanity):
+                    with self.subTest(group=group, outcome=outcome, run=run.__name__):
+                        with self.assertRaisesRegex(ValueError, "inconclusive " + side):
+                            run(ds, ["b"])
+
+    def test_equal_width_does_not_make_an_old_dataset_compatible(self):
+        for version in (None, dr.DATASET_VERSION - 1):
+            ds = self._synthetic_dataset()
+            del ds["dataset_version"]
+            if version is not None:
+                ds["dataset_version"] = version
+            for run in (dr.run_train_eval, dr.health_only_sanity):
+                with self.subTest(version=version, run=run.__name__):
+                    with self.assertRaisesRegex(ValueError, "rebuild the dataset"):
+                        run(ds, ["b"])
 
     def test_run_train_eval_shapes(self):
         ds = self._synthetic_dataset()
@@ -406,7 +429,8 @@ class TestHealthOnlySanity(unittest.TestCase):
                              "death_unix_ms": 1 if y else None,
                              "warning_ticks": 20 if y else None,
                              "hp_frac": hp, "tick": 0})
-        return {"features": torch.tensor(feats, dtype=torch.float32),
+        return {"dataset_version": dr.DATASET_VERSION,
+                "features": torch.tensor(feats, dtype=torch.float32),
                 "labels": torch.tensor(labels, dtype=torch.float32),
                 "threats": torch.tensor(threats, dtype=torch.float32),
                 "meta": meta, "class_vocab": [1, 2],
