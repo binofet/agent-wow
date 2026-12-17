@@ -203,6 +203,7 @@ func (e *Encounter) Observe(tick uint64, tMs int64, raw map[string]any) (*Observ
 		o.Map = u32p(raw, "mapId", true)
 	}
 	players := byGUID(obj(raw["players"]))
+	hostiles := byGUID(obj(raw["hostilePlayers"]))
 	targets := byGUID(obj(raw["targets"]))
 	navigation := obj(raw["navigation"])
 	owner := guidOf(navigation["ownerGuid"])
@@ -228,6 +229,14 @@ func (e *Encounter) Observe(tick uint64, tMs int64, raw map[string]any) (*Observ
 	}
 	for _, guid := range sortedGUIDs(obj(raw["players"])) {
 		add(guid)
+	}
+	// Enemy players are separate EncounterPlayer rows. Allocate their slots
+	// before resolving casts, without displacing party or friendly rows.
+	for _, guid := range sortedGUIDs(obj(raw["hostilePlayers"])) {
+		if players[guid] == nil {
+			players[guid] = hostiles[guid]
+			add(guid)
+		}
 	}
 	creatures := []uint64{}
 	for _, guid := range sortedGUIDs(obj(raw["targets"])) {
@@ -313,6 +322,8 @@ func (e *Encounter) Observe(tick uint64, tMs int64, raw map[string]any) (*Observ
 			u.Kind = "player"
 			if inParty[guid] {
 				u.Kind = "party"
+			} else if hostiles[guid] != nil {
+				u.Hostile = ptr(true)
 			}
 			u.IsOwner = guid == owner
 			if present(p, "selectedTargetGuid") {

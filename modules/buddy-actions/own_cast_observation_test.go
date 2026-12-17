@@ -32,7 +32,7 @@ const (
 )
 
 // ownCastStart builds SMSG_SPELL_START:
-// [source GUID][caster GUID][cast count][spell][flags][duration][target mask (+target)].
+// [source GUID][caster GUID][cast count][spell][flags][duration][target mask (+target)][remaining power].
 func ownCastStart(caster uint64, count byte, spell uint32, durationMs uint32, target uint64) []byte {
 	p := append(packedGUID(caster), packedGUID(caster)...)
 	p = append(p, count)
@@ -41,9 +41,11 @@ func ownCastStart(caster uint64, count byte, spell uint32, durationMs uint32, ta
 	p = binary.LittleEndian.AppendUint32(p, durationMs)
 	if target != 0 {
 		p = binary.LittleEndian.AppendUint32(p, 2) // TARGET_FLAG_UNIT
-		return append(p, packedGUID(target)...)
+		p = append(p, packedGUID(target)...)
+	} else {
+		p = binary.LittleEndian.AppendUint32(p, 0)
 	}
-	return binary.LittleEndian.AppendUint32(p, 0)
+	return binary.LittleEndian.AppendUint32(p, 123) // CAST_FLAG_POWER_LEFT_SELF
 }
 
 // ownCastGo builds SMSG_SPELL_GO:
@@ -557,14 +559,18 @@ func TestOwnCastObservationRealCaptureReplay(t *testing.T) {
 			if view.GcdRemainingMs == nil || *view.GcdRemainingMs != 1500 {
 				t.Fatalf("Flash Heal GCD not observed exactly: %v", view.GcdRemainingMs)
 			}
-			// Mid-cast: 750ms in, both windows show 750ms remaining.
-			advance(750 * time.Millisecond)
-			view = ownPlayerView(t, s, f)
-			if view.Casting == nil || view.Casting.RemainingMs == nil || *view.Casting.RemainingMs != 750 {
-				t.Fatalf("mid-cast remaining wrong: %+v", view.Casting)
+			// Sample the midpoint without advancing the replay clock.
+			mid := now.Add(750 * time.Millisecond)
+			cast := s.ownCastObservationLocked(f.world.Self, mid)
+			gcd, known := s.ownGCDRemainingLocked(mid)
+			if cast.GetRemainingMs() != 750 || !known || gcd != 750 {
+				t.Fatalf("mid-cast snapshot: cast=%+v, GCD=%d, known=%v", cast, gcd, known)
 			}
-			if view.GcdRemainingMs == nil || *view.GcdRemainingMs != 750 {
-				t.Fatalf("mid-cast GCD wrong: %v", view.GcdRemainingMs)
+		case pkt.AtMs == 2530551:
+			// The next real packet is 456ms into the cast.
+			view := ownPlayerView(t, s, f)
+			if view.GetCasting().GetRemainingMs() != 1044 || view.GetGcdRemainingMs() != 1044 {
+				t.Fatalf("clock moved outside capture: cast %v GCD %d", view.Casting, view.GetGcdRemainingMs())
 			}
 		case pkt.Opcode == opcode.SMSGSpellGo && pkt.AtMs == 2531595:
 			// The Flash Heal GO at +1500ms: the cast launched; both windows end.
@@ -656,7 +662,7 @@ func (x *ownCastReplayExpect) observeOwnCast(t *testing.T, s *Service, op uint32
 		startGCD(spell)
 	case opcode.SMSGSpellFailure, opcode.SMSGSpellFailedOther:
 		caster, n, err := readGUID(p)
-		if err != nil || caster != s.selfGUID || n+5 > len(p) {
+		if err != nil || caster != s.selfGUID || n+6 != len(p) || p[n+5] == 105 {
 			return
 		}
 		count, spell := p[n], binary.LittleEndian.Uint32(p[n+1:])
@@ -738,7 +744,7 @@ func TestOwnCastObservationRejectsIncompleteEvidence(t *testing.T) {
 	s.applySpellbookLocked(map[uint32]bool{ownCastFlashHeal: true, ownCastEvocation: true})
 	// The cast header is intact, but the required packed target is truncated.
 	start := ownCastStart(s.selfGUID, 5, ownCastFlashHeal, 1500, ownerGUID)
-	feedOwnCast(t, s, opcode.SMSGSpellStart, start[:len(start)-1])
+	feedOwnCast(t, s, opcode.SMSGSpellStart, start[:len(start)-5])
 	if v := ownPlayerView(t, s, f); v.Casting != nil || v.GcdRemainingMs != nil {
 		t.Error("short target created a cast or GCD")
 	}
@@ -796,5 +802,96 @@ func TestOwnCastObservationPushbackOnlyExtendsLiveSelfCast(t *testing.T) {
 	delay(s.selfGUID)
 	if v := ownPlayerView(t, s, f); v.Casting != nil {
 		t.Fatal("late pushback resurrected cast")
+	}
+}
+
+func TestOwnCastObservationRequiresTargetPayloadAndPower(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mask, flags uint32
+		partial     []byte
+	}{
+		{"object", 2, 0, []byte{1}},
+		{"item", 0x10, 0, nil},
+		{"source", 0x20, 0, []byte{0}},
+		{"destination", 0x40, 0, nil},
+		{"destination_short", 0x40, 0, make([]byte, 12)},
+		{"string", 0x2000, 0, []byte("x")},
+		{"power", 0, 0x800, nil},
+		{"destination_short_power", 0x40, 0x800, make([]byte, 16)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _ := rig(t)
+			s.applySpellbookLocked(map[uint32]bool{ownCastEvocation: true})
+			truncated := func(packet []byte, end int) []byte {
+				_, _, _, off, err := castEvent(packet)
+				if err != nil {
+					t.Fatal(err)
+				}
+				binary.LittleEndian.PutUint32(packet[off:], tc.flags)
+				packet = packet[:len(packet)-end]
+				return append(binary.LittleEndian.AppendUint32(packet, tc.mask), tc.partial...)
+			}
+			start := ownCastStart(s.selfGUID, 3, ownCastEvocation, 1500, 0)
+			feedOwnCast(t, s, opcode.SMSGSpellStart, truncated(start, 8))
+			if v := ownPlayerView(t, s, f); v.Casting != nil || v.GcdRemainingMs != nil {
+				t.Error("incomplete START published a cast or GCD")
+			}
+			feedOwnCast(t, s, opcode.SMSGSpellStart, ownCastStart(s.selfGUID, 3, ownCastEvocation, 1500, 0))
+			feedOwnCast(t, s, opcode.SMSGSpellGo, truncated(ownCastGo(s.selfGUID, 3, ownCastEvocation), 4))
+			if s.spellOnCooldownLocked(s.learnedContractsLocked()[ownCastEvocation]) {
+				t.Error("incomplete GO changed readiness")
+			}
+			if v := ownPlayerView(t, s, f); v.Casting == nil {
+				t.Error("incomplete GO ended a cast")
+			}
+			if v := ownSpellViews(t, s, f)[encounterGUID(uint64(ownCastEvocation))]; v == nil || v.CooldownRemainingMs != nil {
+				t.Error("incomplete GO published cooldown")
+			}
+		})
+	}
+}
+
+func TestOwnCastObservationInProgressFailureKeepsMatchingCast(t *testing.T) {
+	for _, op := range []uint32{opcode.SMSGCastFailed, opcode.SMSGSpellFailure, opcode.SMSGSpellFailedOther} {
+		s, f, _ := rig(t)
+		feedOwnCast(t, s, opcode.SMSGSpellStart, ownCastStart(s.selfGUID, 7, ownCastFlashHeal, 1500, 93))
+		failure := func(code byte) []byte {
+			if op == opcode.SMSGCastFailed {
+				return ownCastFailed(7, ownCastFlashHeal, code)
+			}
+			return ownCastFailure(s.selfGUID, 7, ownCastFlashHeal, code)
+		}
+		feedOwnCast(t, s, op, failure(105))
+		if v := ownPlayerView(t, s, f); v.Casting == nil || v.Casting.TargetGuid != 93 {
+			t.Errorf("opcode %d, result 105 cleared a matching cast", op)
+		}
+		feedOwnCast(t, s, op, failure(40))
+		if v := ownPlayerView(t, s, f); v.Casting != nil {
+			t.Errorf("opcode %d, interruption left a cast", op)
+		}
+	}
+}
+
+func TestOwnCastObservationAcceptsCompleteDestinationAndPower(t *testing.T) {
+	s, f, _ := rig(t)
+	// Zero transport GUID, three destination floats and the flagged power.
+	destination := func(p []byte, tail int) []byte {
+		_, _, _, offset, err := castEvent(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary.LittleEndian.PutUint32(p[offset:], 0x800)
+		p = binary.LittleEndian.AppendUint32(p[:len(p)-tail], 0x40)
+		p = append(p, make([]byte, 13)...)
+		return binary.LittleEndian.AppendUint32(p, 123)
+	}
+	feedOwnCast(t, s, opcode.SMSGSpellStart, destination(ownCastStart(s.selfGUID, 7, ownCastFlashHeal, 1500, 0), 8))
+	if v := ownPlayerView(t, s, f); v.Casting == nil || v.Casting.TargetGuid != 0 || v.GetGcdRemainingMs() != 1500 {
+		t.Fatal("valid destination START", v)
+	}
+	feedOwnCast(t, s, opcode.SMSGSpellGo, destination(ownCastGo(s.selfGUID, 7, ownCastFlashHeal), 4))
+	if v := ownPlayerView(t, s, f); v.Casting != nil {
+		t.Fatal("valid destination GO", v)
 	}
 }

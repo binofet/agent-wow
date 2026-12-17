@@ -146,3 +146,34 @@ func TestRecordedEpisodeWithOwnCastValidates(t *testing.T) {
 		t.Fatalf("self.gcd_remaining_ms coverage = %d, want 1", report.Coverage["self.gcd_remaining_ms"])
 	}
 }
+
+func TestSelfCastingTargetOnlyInHostilePlayersKeepsSlot(t *testing.T) {
+	raw := selfCastingRaw(t, func(self, _ map[string]any) {
+		self["casting"] = map[string]any{"spellId": float64(133), "targetGuid": "201"}
+	})
+	hostiles := map[string]any{"201": map[string]any{"guid": "201", "present": true, "healthKnown": true, "health": float64(500)}}
+	raw["hostilePlayers"] = hostiles
+	e := NewEncounter(DefaultUnitSlots)
+	previous := -1
+	for tick := uint64(1); tick <= 2; tick++ {
+		o, _ := e.Observe(tick, int64(tick)*100, raw)
+		slot, ok := e.Units.Lookup(201)
+		if !ok || o.Self.Casting == nil || o.Self.Casting.Target == nil || *o.Self.Casting.Target != slot || slot == 0 || previous != -1 && slot != previous {
+			t.Fatalf("lost hostile cast target at tick %d: slot=%d, cast=%+v", tick, slot, o.Self.Casting)
+		}
+		found := 0
+		for _, u := range o.Units {
+			if u.Slot == slot {
+				found++
+				if u.Kind != "player" || u.Hostile == nil || !*u.Hostile || u.HP == nil || *u.HP != 500 {
+					t.Fatal("missing hostile player attributes", u)
+				}
+			}
+		}
+		if found != 1 {
+			t.Fatalf("found %d units for the target", found)
+		}
+		previous = slot
+		hostiles["105"] = map[string]any{"guid": "105", "present": true}
+	}
+}

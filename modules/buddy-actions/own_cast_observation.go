@@ -7,6 +7,7 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/spellcast"
 )
 
 // The body's own cast and global cooldown, observed from what the server
@@ -44,8 +45,8 @@ type observedOwnLaunch struct {
 
 // Spell GO precedes its target mask with hit and miss lists. A cast header
 // alone cannot establish a start or launch. Validate the mandatory prefix,
-// including a packed object target if present, before changing the observation.
-func ownCastTarget(body []byte, launched bool) (uint64, bool) {
+// including the complete target and any mandatory power field.
+func ownCastTarget(body []byte, flags uint32, launched bool) (uint64, bool) {
 	if launched {
 		if len(body) < 2 {
 			return 0, false
@@ -70,11 +71,11 @@ func ownCastTarget(body []byte, launched bool) (uint64, bool) {
 			body = body[n:]
 		}
 	}
-	if len(body) < 4 {
+	n, err := spellcast.TargetPrefixLen(body)
+	if err != nil || flags&0x800 != 0 && len(body)-n < 4 { // CAST_FLAG_POWER_LEFT_SELF
 		return 0, false
 	}
-	const objectMask = 0x2 | 0x200 | 0x800 | 0x8000 | 0x10000
-	if binary.LittleEndian.Uint32(body)&objectMask == 0 {
+	if binary.LittleEndian.Uint32(body)&spellcast.ObjectMask == 0 {
 		return 0, true
 	}
 	target, _, err := readGUID(body[4:])
@@ -94,7 +95,7 @@ func (s *Service) observeOwnCastPacketLocked(op uint32, p []byte) {
 		if err != nil || guid != s.selfGUID || spell == 0 {
 			return
 		}
-		target, ok := ownCastTarget(p[offset+8:], false)
+		target, ok := ownCastTarget(p[offset+8:], binary.LittleEndian.Uint32(p[offset:]), false)
 		if !ok {
 			return
 		}
@@ -117,13 +118,10 @@ func (s *Service) observeOwnCastPacketLocked(op uint32, p []byte) {
 		if err != nil || guid != s.selfGUID || spell == 0 {
 			return
 		}
-		// Keep the existing readiness mirror independent of the extra
-		// validation for the published deadline.
-		_, validTargets := ownCastTarget(p[offset+8:], true)
-		s.observeOwnSpellGoCooldownLocked(p, spell, validTargets)
-		if !validTargets {
+		if _, ok := ownCastTarget(p[offset+8:], binary.LittleEndian.Uint32(p[offset:]), true); !ok {
 			return
 		}
+		s.observeOwnSpellGoCooldownLocked(p, spell)
 		if s.ownCast.spell == spell && s.ownCast.count == count {
 			// The tracked cast launched. Its global cooldown already began
 			// at the server-evidenced start; do not restart it here.
@@ -152,30 +150,20 @@ func (s *Service) observeOwnCastPacketLocked(op uint32, p []byte) {
 	case opcode.SMSGSpellFailure, opcode.SMSGSpellFailedOther:
 		// [caster GUID][cast count][spell][interruption result]
 		caster, n, err := readGUID(p)
-		if err != nil || caster != s.selfGUID || n+6 > len(p) {
+		if err != nil || caster != s.selfGUID || len(p) != n+6 {
 			return
 		}
-		count, spell := p[n], binary.LittleEndian.Uint32(p[n+1:])
-		if spell == 0 {
-			return
-		}
-		if s.ownCast.spell == spell && s.ownCast.count == count {
-			s.ownCast = observedOwnCast{}
-		}
-		if s.ownLaunch.spell == spell && s.ownLaunch.count == count {
-			s.ownLaunch = observedOwnLaunch{}
-		}
-		// The global cooldown is not cleared: an interrupted or failed cast
-		// still started its window, which is what the server's own NOT_READY
-		// answers have been measured against.
+		p = p[n:]
+		fallthrough
 	case opcode.SMSGCastFailed:
-		// [cast count][spell][result (+ result-specific parameters)] —
-		// implicitly this body's own press outcome; no caster GUID.
-		if len(p) < 6 {
+		// All three carry count, spell and result. CAST_FAILED can add
+		// result-specific parameters. A rejection for an in-progress cast
+		// does not interrupt the running cast or clear its GCD.
+		if len(p) < 6 || p[5] == spellFailedCastInProgress {
 			return
 		}
-		count, spell, result := p[0], binary.LittleEndian.Uint32(p[1:]), p[5]
-		if spell == 0 || result == spellFailedCastInProgress {
+		count, spell := p[0], binary.LittleEndian.Uint32(p[1:])
+		if spell == 0 {
 			return
 		}
 		if s.ownCast.spell == spell && s.ownCast.count == count {

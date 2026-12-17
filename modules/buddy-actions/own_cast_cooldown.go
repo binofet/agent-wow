@@ -11,7 +11,7 @@ const spellAttrDisabledWhileActive = 0x01000000
 // Mirror that observation so reflected availability stops reporting a spent
 // cooldown as ready. This is an observation for Lua only: a press is still
 // encoded and sent, and the server remains the authority on NOT_READY.
-func (s *Service) observeOwnSpellGoCooldownLocked(p []byte, id uint32, validTargets bool) {
+func (s *Service) observeOwnSpellGoCooldownLocked(p []byte, id uint32) {
 	item, _, err := readGUID(p)
 	if err != nil || item != s.selfGUID || !s.knownSpells[id] {
 		return
@@ -25,9 +25,7 @@ func (s *Service) observeOwnSpellGoCooldownLocked(p []byte, id uint32, validTarg
 		s.spellReady = map[uint32]time.Time{}
 	}
 	until := now.Add(time.Duration(max(r.CooldownMs, r.CategoryCooldownMs)) * time.Millisecond)
-	if validTargets {
-		s.noteOwnSpellDeadlineLocked(id, until)
-	}
+	s.noteOwnSpellDeadlineLocked(id, until)
 	if until.After(s.spellReady[id]) {
 		s.spellReady[id] = until
 	}
