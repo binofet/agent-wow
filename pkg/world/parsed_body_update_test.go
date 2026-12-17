@@ -789,11 +789,12 @@ func TestCopiedMeasuredInputRespectsPhysicalCapabilitiesAtSelection(t *testing.T
 	}
 }
 
-// Separate the two reported timings: traffic before START, or after START
-// while its original physical receipt is the only source for the next step.
+// Place traffic before START, after its write, or at the final socket drain
+// after Actions has already verified the preceding moving checkpoint.
 type idleGroundTripSession struct {
 	*bodyContinuitySession
 	beforeStart func()
+	beforeStop  func()
 }
 
 func (c *idleGroundTripSession) GetClock(ctx context.Context, r *emptypb.Empty, opts ...grpc.CallOption) (*modv1.ClockResponse, error) {
@@ -805,6 +806,14 @@ func (c *idleGroundTripSession) GetClock(ctx context.Context, r *emptypb.Empty, 
 	return c.bodyContinuitySession.GetClock(ctx, r, opts...)
 }
 func (c *idleGroundTripSession) SendPacket(ctx context.Context, r *modv1.SendPacketRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+	if r.Opcode == opcode.MSGMoveStop && c.beforeStop != nil {
+		c.e.beforeScopedWrite = func() error {
+			c.e.beforeScopedWrite = nil
+			c.beforeStop()
+			c.beforeStop = nil
+			return nil
+		}
+	}
 	md, _ := metadata.FromOutgoingContext(ctx)
 	in := metadata.NewIncomingContext(ctx, md)
 	if follows, route, _ := modcb.IncomingRouteBodyInput(in); route {
@@ -823,7 +832,11 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 	if root == "" {
 		t.Skip("set BUDDY_NAV_POOL_TEST_DATA_DIR to the copied navigation assets")
 	}
-	for _, timing := range []string{"before_start", "after_start", "own_death_before_start", "settled_swim_rate", "settled_run_rate", "settled_mounted_run_rate"} {
+	for _, timing := range []string{
+		"before_start", "after_start", "own_death_before_start",
+		"before_stop", "own_death_before_stop", "spline_before_stop", "visit_before_stop", "writer_before_stop",
+		"settled_swim_rate", "settled_run_rate", "settled_mounted_run_rate",
+	} {
 		t.Run(timing, func(t *testing.T) {
 			base, conn := newBodyContinuitySession(t)
 			c := &idleGroundTripSession{bodyContinuitySession: base}
@@ -851,9 +864,36 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 			bystander := func() {
 				c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(23, 0x18, 87)))
 			}
+			var checkpoint *modv1.WorldPacket
 			switch timing {
 			case "before_start":
 				c.beforeStart = bystander
+			case "before_stop":
+				c.beforeStop = func() {
+					checkpoint = c.e.ownMovementReport
+					bystander()
+				}
+			case "own_death_before_stop":
+				c.beforeStop = func() {
+					c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x18, 0), bodyValuesBlock(99, 0x18, 100)))
+				}
+			case "spline_before_stop":
+				c.beforeStop = func() {
+					c.e.observeTransportScope(opcode.SMSGMonsterMove, scopeSpline(99, 101, false, 5))
+					if !c.e.transport.scope.SplineActive {
+						t.Fatal("missing own spline")
+					}
+				}
+			case "visit_before_stop":
+				c.beforeStop = func() { c.observe(opcode.SMSGNewWorld, positionBody(0, x, y, z, o)) }
+			case "writer_before_stop":
+				c.beforeStop = func() {
+					prior := c.e.ownMovementReport
+					other := modsession.WithWriteOrigin(ctx, modsession.WriteOrigin{Module: "buddy-actions", Writer: "module", MovementAttempt: strings.Repeat("e", 64)})
+					if _, _, err := c.e.writeContext(other, prior.Opcode, prior.Payload); err != nil {
+						t.Fatal(err)
+					}
+				}
 			case "after_start":
 				c.afterWrite = func(op uint32) {
 					if op == opcode.MSGMoveStartForward {
@@ -868,6 +908,26 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 			state, err := a.TravelTo(ctx, &actionsv1.TravelToRequest{Token: lease.Token, MapId: 0, X: -5424.85, Y: -2929.87, Z: 347.645, ArrivalDistance: 3})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if c.beforeStop != nil {
+				t.Fatal("did not reach final STOP reservation")
+			}
+			if strings.HasSuffix(timing, "_before_stop") {
+				failure := state.GetLastTransportFailure()
+				if !state.GetMotionUnconfirmed() || failure.GetOpcode() != opcode.MSGMoveStop || failure.GetOutcomeUnknown() || slices.Contains(conn.opcodes, opcode.MSGMoveStop) {
+					t.Fatal("disproved prior frame admitted STOP", state.GetReason(), conn.opcodes)
+				}
+				return
+			}
+			if timing == "before_stop" {
+				stop := c.e.ownMovementReport
+				from, moving := movementinfo.OwnFrame(checkpoint.GetPayload(), 99)
+				to, stationary := movementinfo.OwnFrame(stop.GetPayload(), 99)
+				if state.GetMotionUnconfirmed() || !moving || !stationary || checkpoint.GetOpcode() != opcode.MSGMoveHeartbeat ||
+					stop.GetOpcode() != opcode.MSGMoveStop || from.Flags != 1 || to.Flags != 0 || from.X != to.X || from.Y != to.Y || from.Z != to.Z ||
+					stop.TransportScope.MotionRevision != checkpoint.TransportScope.MotionRevision+2 || slices.Index(conn.opcodes, uint32(opcode.MSGMoveStop)) != len(conn.opcodes)-1 {
+					t.Fatalf("STOP not confirmed at last checkpoint: reason=%s moving=%t unconfirmed=%t frames=%v", state.GetReason(), state.GetMoving(), state.GetMotionUnconfirmed(), conn.opcodes)
+				}
 			}
 			if timing == "own_death_before_start" {
 				if len(conn.opcodes) != 0 || state.GetMotionUnconfirmed() {

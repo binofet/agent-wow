@@ -963,11 +963,11 @@ func (s *Service) sendPacketLocked(ctx context.Context, op uint32, payload []byt
 			groundAttempt, err = newMovementAttemptID()
 			if err == nil {
 				sendCtx = modcb.WithMovementAttempt(sendCtx, groundAttempt)
-				if motion.initialGroundRoute {
-					// Core qualifies the original pre-planning source for the first
-					// step, including an arrival without a prior client STOP.
+				if motion.initialGroundRoute || motion.terminalGroundRoute {
+					// Core proves the original source at the socket for the first
+					// step and for the same trip's terminal stationary frame.
 					sendCtx = modcb.WithRouteBodyInput(sendCtx, false)
-					if motion.initialFlightmasterPackets != 0 {
+					if motion.initialGroundRoute && motion.initialFlightmasterPackets != 0 {
 						sendCtx = modcb.WithFlightpathWorldPackets(sendCtx, motion.initialFlightmasterPackets)
 					}
 				}
@@ -1273,12 +1273,18 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 		_, portalStop := ctx.Value(portalStopGuardKey{}).(portalStopAdmission)
 		if !portalStop {
 			scope, _ := ctx.Value(idleMotionScopeKey{}).(*idleMotionScope)
+			// Only the originating TravelTo carries its scope into the deferred
+			// STOP. An explicit stop or lease cleanup may borrow the last pose
+			// below, but must keep its own strict reservation.
+			tripStop := scope != nil && scope.groundTravel && scope.writes > 0 && scope.lastAttempt != "" &&
+				(scope.lastOpcode == opcode.MSGMoveStartForward || scope.lastOpcode == opcode.MSGMoveHeartbeat)
 			if scope == nil && s.idleMotion != nil && s.idleMotion.groundTravel && !s.idleMotion.broken && s.idleMotion.writes > 0 && s.idleMotion.lastOpcode != opcode.MSGMoveStop && s.idleMotion.binding == s.idleInteraction {
 				scope = s.idleMotion
 			}
 			if scope != nil {
 				cleanup := *scope
 				cleanup.cleanupOnly = true
+				cleanup.terminalGroundRoute = tripStop
 				ctx = context.WithValue(ctx, idleMotionScopeKey{}, &cleanup)
 			} else {
 				if snapshotErr != nil || p != s.pos {
