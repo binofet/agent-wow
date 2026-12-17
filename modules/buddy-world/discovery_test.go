@@ -231,3 +231,42 @@ func TestDiscoveryAuthoritativeEpochInvalidatesButForeignOrMalformedDoesNot(t *t
 		})
 	}
 }
+
+// DMW 16 Dec 20:24: Nixwick's imp kept the tank's creature coverage
+// incomplete for the whole visit, so the warrior never chose an area threat
+// (Thunder Clap, Demoralizing Shout, Cleave, Challenging Shout) and two of
+// five went to the healer. A pet whose CREATE names a player owner is that
+// player's pet, not an NPC creature: neither it nor its later updates deny
+// coverage. A pet with no player owner still does.
+func TestPlayerOwnedPetKeepsCreatureCoverage(t *testing.T) {
+	pet := uint64(0xf140)<<48 | 0x12300001a
+	withOwner := func(field int, owner uint64) map[int]uint32 {
+		f := npcFields(0)
+		f[field], f[field+1] = uint32(owner), uint32(owner>>32)
+		return f
+	}
+	for name, fields := range map[string]map[int]uint32{"summoned": withOwner(0x0e, 3), "created": withOwner(0x10, 3)} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := discoveryRig(t)
+			if w := packet(t, s, opcode.SMSGUpdateObject, objectFixture(pet, 3, fields)); w.MalformedPackets != 0 || !w.NearbyCreaturesComplete {
+				t.Fatal("a player's pet denied creature coverage", w.NearbyCreaturesComplete)
+			}
+			if w := packet(t, s, opcode.SMSGUpdateObject, deltaFixture(pet, map[int]uint32{0x18: 80})); !w.NearbyCreaturesComplete {
+				t.Fatal("a player's pet's health update denied creature coverage", w.NearbyCreaturesComplete)
+			}
+			destroy := append(binary.LittleEndian.AppendUint64(nil, pet), 0)
+			packet(t, s, opcode.SMSGDestroyObject, destroy)
+			if w := packet(t, s, opcode.SMSGUpdateObject, deltaFixture(pet, map[int]uint32{0x18: 80})); w.NearbyCreaturesComplete {
+				t.Fatal("an update after the pet left was treated as its known CREATE", w.NearbyCreaturesComplete)
+			}
+		})
+	}
+	for name, fields := range map[string]map[int]uint32{"npc_owner": withOwner(0x0e, npcGUID), "no_owner": npcFields(0)} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := discoveryRig(t)
+			if w := packet(t, s, opcode.SMSGUpdateObject, objectFixture(pet, 3, fields)); w.NearbyCreaturesComplete {
+				t.Fatal("a pet without a player owner left coverage complete", w.NearbyCreaturesComplete)
+			}
+		})
+	}
+}

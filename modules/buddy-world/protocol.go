@@ -215,6 +215,7 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		state.creatures = make(map[uint64]*observed)
 		state.creatureCoverageLost = false
 		state.unreflectedUnits = nil
+		state.playerPets = nil
 		state.gameObjects = make(map[uint64]*observed)
 		state.groundEffects = nil
 		state.groundEffectsOverflow = false
@@ -245,6 +246,7 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		state.creatures = make(map[uint64]*observed)
 		state.creatureCoverageLost = false
 		state.unreflectedUnits = nil
+		state.playerPets = nil
 		state.gameObjects = make(map[uint64]*observed)
 		state.groundEffects = nil
 		state.groundEffectsOverflow = false
@@ -589,7 +591,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 				priorShipEntry = p.fields[objectEntry]
 			}
 			newCreature, newItem, newGameObject, newPlayer, newCorpse := false, false, false, false, false
-			newGroundEffect := false
+			newGroundEffect, petCreate := false, false
 			if typ == 0 || typ == 1 {
 				state.noteUnitWithoutCreate(guid)
 			}
@@ -705,7 +707,9 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 					}
 					newItem = true
 				} else {
-					if objectType == 3 {
+					if objectType == 3 && guid>>48 == 0xf140 {
+						petCreate = true
+					} else if objectType == 3 {
 						state.noteUnreflectedUnit(guid)
 					}
 					p = nil
@@ -720,6 +724,10 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 				if err := movementUpdate(c, p, now, ownerMovement, source); err != nil {
 					return err
 				}
+			}
+			if petCreate {
+				peek := *c
+				state.notePetCreate(guid, createOwner(&peek))
 			}
 			if typ != 1 {
 				// Classify each VALUES block before mutation. A later block can
@@ -991,6 +999,39 @@ func (s *observations) recordBodyField(p *observed, field int, value uint32) {
 		row += fmt.Sprintf("=%s>0x%08x", old, value)
 	}
 	s.bodyInputFields = append(s.bodyInputFields, row)
+}
+
+// createOwner reads a copy of a unit's VALUES block for its summoner
+// (UNIT_FIELD_SUMMONEDBY), else its creator (UNIT_FIELD_CREATEDBY). Zero when
+// neither is present or the block is short.
+func createOwner(c *cursor) uint64 {
+	const summonedBy, createdBy = 0x0e, 0x10
+	n := int(c.u8())
+	masks := make([]uint32, n)
+	for i := range masks {
+		masks[i] = c.u32()
+	}
+	got := map[int]uint32{}
+	for block, mask := range masks {
+		for bit := 0; bit < 32; bit++ {
+			if mask&(uint32(1)<<bit) == 0 {
+				continue
+			}
+			v := c.u32()
+			if c.err != nil {
+				return 0
+			}
+			if f := block*32 + bit; f >= summonedBy && f <= createdBy+1 {
+				got[f] = v
+			}
+		}
+	}
+	for _, f := range []int{summonedBy, createdBy} {
+		if owner := uint64(got[f]) | uint64(got[f+1])<<32; owner != 0 {
+			return owner
+		}
+	}
+	return 0
 }
 
 func values(c *cursor, p *observed, now time.Time, create bool, restricted *observations, source transportSource) (bool, error) {

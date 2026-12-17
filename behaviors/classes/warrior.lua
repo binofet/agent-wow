@@ -79,9 +79,18 @@ local function range(self,target,row,point,margin)
 end
 -- An engaged enemy is loose when its observed target (or, without a target
 -- observation, its witnessed victim) is a living, online party member other
--- than this tank. The list is ranked for the peel: the lowest observed health
--- fraction on the ally first, then the squishiest ally (lowest maximum
--- health), then the shared kill order. Only existing observations are used.
+-- than this tank. The list is ranked for the peel: an ally at or below
+-- challenging_shout_ally_health_fraction first, then the party's healer, then
+-- the lowest observed health fraction on the ally, then the squishiest ally
+-- (lowest maximum health), then the shared kill order. Only existing
+-- observations are used. Party rows carry no role, so a healer is an ally of
+-- a healing class (M.healer_classes) observed on mana: a feral druid on rage
+-- or energy is not one. DMW 16 Dec 20:24: two of five went to Arlen on
+-- healing threat while Taunt went to others, and she died.
+M.healer_classes={[2]=true,[5]=true,[7]=true,[11]=true}
+local function healer(ally)
+ return ally.classKnown==true and M.healer_classes[ally.classId]==true and ally.powerKnown==true and ally.powerType==0
+end
 local function loose_enemies(obs,focus,queue)
  local group=(obs.party or {}).group or {}
  if group.known~=true or group.inGroup~=true then return {} end
@@ -105,12 +114,13 @@ local function loose_enemies(obs,focus,queue)
   if ally.healthKnown==true and (number(ally.maxHealth) or 0)>0 then
    fraction,maxHealth=(number(ally.health) or 0)/ally.maxHealth,ally.maxHealth
   end
-  local row={npc=npc,ally=ally,fraction=fraction,maxHealth=maxHealth,order=order}
+  local tier=fraction<=M.tuning.challenging_shout_ally_health_fraction and 0 or healer(ally) and 1 or 2
+  local row={npc=npc,ally=ally,fraction=fraction,maxHealth=maxHealth,order=order,tier=tier}
   -- Insertion order: no table library in the policy sandbox.
   local i=#out+1
   while i>1 do
    local o=out[i-1]
-   if o.fraction<fraction or o.fraction==fraction and (o.maxHealth<maxHealth or o.maxHealth==maxHealth and o.order<=order) then break end
+   if o.tier<tier or o.tier==tier and (o.fraction<fraction or o.fraction==fraction and (o.maxHealth<maxHealth or o.maxHealth==maxHealth and o.order<=order)) then break end
    out[i]=o;i=i-1
   end
   out[i]=row

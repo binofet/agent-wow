@@ -47,8 +47,11 @@ type observations struct {
 	creatures             map[uint64]*observed
 	creatureCoverageLost  bool
 	unreflectedUnits      map[uint64]bool
-	items                 map[uint64]*observed
-	gameObjects           map[uint64]*observed
+	// Pets whose full CREATE named a player owner. They are not NPC
+	// creatures, so their later updates do not deny creature coverage.
+	playerPets  map[uint64]bool
+	items       map[uint64]*observed
+	gameObjects map[uint64]*observed
 	// During a passenger worldport the old map is no longer visible. Keep
 	// its candidate vessels private to the transfer decoder until NEW_WORLD.
 	departingHulls        map[uint64]*observed
@@ -90,6 +93,7 @@ func (s observations) clone() observations {
 	}
 	s.creatures = maps.Clone(s.creatures)
 	s.unreflectedUnits = maps.Clone(s.unreflectedUnits)
+	s.playerPets = maps.Clone(s.playerPets)
 	s.nearbyPlayers = maps.Clone(s.nearbyPlayers)
 	s.items = maps.Clone(s.items)
 	s.gameObjects = maps.Clone(s.gameObjects)
@@ -146,6 +150,7 @@ func (s *observations) remove(guid uint64, now time.Time) {
 	delete(s.nearbyPlayers, guid)
 	delete(s.creatures, guid)
 	delete(s.unreflectedUnits, guid)
+	delete(s.playerPets, guid)
 	delete(s.gameObjects, guid)
 	delete(s.groundEffects, guid)
 	delete(s.corpses, guid)
@@ -187,10 +192,26 @@ func (s *observations) noteUnreflectedUnit(guid uint64) {
 	s.unreflectedUnits[guid] = true
 }
 
+// A pet CREATE that names a player as its summoner or creator is that
+// player's pet (a warlock's imp, a hunter's beast), not an NPC creature that
+// could be pulled. Any other unreflected unit still denies coverage.
+func (s *observations) notePetCreate(guid uint64, owner uint64) {
+	if publicPlayerGUID(owner) {
+		delete(s.unreflectedUnits, guid)
+		if s.playerPets == nil {
+			s.playerPets = make(map[uint64]bool)
+		}
+		s.playerPets[guid] = true
+		return
+	}
+	delete(s.playerPets, guid)
+	s.noteUnreflectedUnit(guid)
+}
+
 func (s *observations) noteUnitWithoutCreate(guid uint64) {
 	switch guid >> 48 {
 	case 0xf130, 0xf140, 0xf150:
-		if s.creatures[guid] == nil {
+		if s.creatures[guid] == nil && !s.playerPets[guid] {
 			s.noteUnreflectedUnit(guid)
 		}
 	}
