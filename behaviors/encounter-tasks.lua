@@ -399,19 +399,24 @@ local function floor_event(task,event)
     local p=r.payload or {}
     if p.policy_request_id~=op.id or p.capability~=op.capability then return end
     task.floorReceipt=r
+    -- Plain move_body retires the host row even for an unconfirmed
+    -- dispatch. The correlated phase still forbids a retry, including
+    -- when transport_written only proves an earlier packet in the step.
+    local uncertain=r.outcome=="unknown" or p.reconciliationRequired==true or
+        op.capability=="move_body" and r.outcome=="settled_unverified" and
+        (p.phase=="transport_unconfirmed_no_retry" or p.phase=="witness_pose_unconfirmed_no_retry" or
+         p.phase=="dispatch_unconfirmed_no_retry")
     if op.witness and type(state.witnessTry)=="table" and state.witnessTry.taskId==task.id then
-        state.witnessTry.outcome=(r.outcome=="unknown" or p.reconciliationRequired==true) and "unknown" or
+        state.witnessTry.outcome=uncertain and "unknown" or
             (r.outcome~="not_dispatched" and r.outcome~="failed" and p.transport_written==true) and "written" or "refused"
     end
-    -- An UNKNOWN stays in the host's retained ledger (custody, never
-    -- replayed); the task itself ends floor_outcome_unknown instead of
-    -- holding the body on a receipt that will never settle.
+    -- End the task without changing custody of any retained host UNKNOWN.
     task.floorPending=nil
-    if r.outcome=="unknown" or p.reconciliationRequired==true then
+    if uncertain then
         local resume=state.clearResume
         if resume and resume.pose==task.id and op.capability=="move_body" then
             resume.uncertainPose={revision=op.positionRevision or (state.witnessTry or {}).revision,
-                written=op.clientRevision,actionId=r.action_id}
+                written=op.clientRevision,actionId=r.action_id,phase=p.phase}
         end
         task.floorUnknown=true;return
     end
@@ -2462,7 +2467,8 @@ local function floor_step(task,obs,sequence,frame,can_act)
     if task.floorStage=="witness" then
         a=encounter_movement.witness_press(obs,sequence)
         if not a then finish(task,"witness_unavailable");return view end
-        view.floorOp={capability="move_body",witness=true}
+        view.floorOp={capability="move_body",witness=true,positionRevision=self.positionRevision,
+            clientRevision=self.writtenPositionRevision}
     elseif task.floorStage=="relog" then
         local long=task.relogReason=="unroutable_to_leader" or task.relogReason=="never_stop_ladder"
         local why=relog_blocked({partySafe=relog_party_safe(obs) or nil,selfGuid=obs.selfGuid},long and M.pose_ladder_tuning.relog_gap_ms or nil)
@@ -7042,7 +7048,7 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
                 if not u.fault and elapsed>=M.pose_ladder_tuning.budget_ms then
                     local q=(o or {}).stuckPose or {positionRevision=u.revision}
                     local fault=pose_fault(o or {},q,r.command,state.poseLadder or {rung=0},elapsed)
-                    fault.last.reason,fault.last.actionId="floor_outcome_unknown",u.actionId
+                    fault.last.reason,fault.last.actionId,fault.last.phase="floor_outcome_unknown",u.actionId,u.phase
                     u.fault=fault.last
                 end
             end

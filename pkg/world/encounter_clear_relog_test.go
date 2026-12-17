@@ -84,6 +84,7 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 		"failed", "unconfirmed logout", "no restore", "other session", "other body", "other map", "other leader", "other group",
 		"death", "gm hold", "active recovery", "cancel before capture", "hold before capture", "cancel", "replacement", "replaced visit", "unrelated cancel",
 		"witness", "cancel during witness", "owner regain", "frozen", "witness still inferred", "uncertain step",
+		"native step", "native prefix", "native witness", "missing dispatch",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			checkpoint := pending
@@ -188,10 +189,22 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 			if tc == "owner regain" {
 				waitTaskCommand(t, q, map[string]any{"task": "regain_floor", "id": "owner-witness", "witness": true})
 			}
-			if tc == "witness" || tc == "cancel during witness" || tc == "frozen" || tc == "witness still inferred" || tc == "uncertain step" {
+			// Plain body input settles its ledger row even when the native
+			// phase says the write is unconfirmed. There is no reconciliation flag.
+			var phase string
+			switch tc {
+			case "native step", "native prefix":
+				phase = "transport_unconfirmed_no_retry"
+			case "native witness":
+				phase = "witness_pose_unconfirmed_no_retry"
+			case "missing dispatch":
+				phase = "dispatch_unconfirmed_no_retry"
+			}
+			if tc == "witness" || tc == "cancel during witness" || tc == "frozen" || tc == "witness still inferred" || tc == "uncertain step" || phase != "" {
 				me := ob.Players["4"]
 				me.GroundRunSpeed = proto.Float32(7)
-				me.PositionInferred = tc != "frozen" && tc != "uncertain step"
+				me.PositionInferred = tc == "witness" || tc == "cancel during witness" || tc == "witness still inferred" || tc == "native witness"
+				var actionID uint64
 				me.Moving, me.PositionAgeMs = !me.PositionInferred, 9000
 				press := func(witness bool, outcome behavior.ActionOutcome) {
 					t.Helper()
@@ -217,20 +230,30 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 						if tc == "cancel during witness" {
 							waitTaskCommand(t, q, map[string]any{"task": "cancel_plan", "id": "clear-old"})
 						}
+						actionID = op
+						payload := map[string]any{"capability": "move_body", "policy_request_id": req,
+							"self_guid": a["selfGuid"], "visit_id": a["visitId"], "sequence_id": a["sequenceId"],
+							"transport_written": outcome == behavior.ActionSettledUnverified, "effect_observed": false}
+						if phase != "" {
+							payload["phase"], payload["transport_written"] = phase, tc == "native prefix"
+						}
 						if _, err := next.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
-							SessionID: nextID, ActionID: op, Outcome: outcome, Payload: map[string]any{"capability": "move_body",
-								"policy_request_id": req, "transport_written": outcome == behavior.ActionSettledUnverified}}}); err != nil {
+							SessionID: nextID, ActionID: op, Outcome: outcome, Payload: payload}}); err != nil {
 							t.Fatal(err)
 						}
 						return
 					}
 					t.Fatalf("no recovery press, witness=%t, task=%v", witness, latest.Output["task"])
 				}
-				if me.PositionInferred {
-					press(true, behavior.ActionSettledUnverified)
+				if me.PositionInferred || phase != "" {
+					press(me.PositionInferred, behavior.ActionSettledUnverified)
 				}
-				if tc == "uncertain step" {
-					press(false, behavior.ActionUnknown)
+				if tc == "uncertain step" || phase != "" {
+					retained := 0
+					if phase == "" {
+						press(false, behavior.ActionUnknown)
+						retained = 1
+					}
 					at := func(ms int) map[string]any {
 						t.Helper()
 						seq := observeSparseEncounter(t, q, ob)
@@ -251,8 +274,14 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 							t.Fatal("replayed uncertain recovery", out["action"])
 						}
 						_, rows := next.Inspect()
-						if len(rows) != 1 || rows[0].Outcome != behavior.ActionUnknown {
-							t.Fatal("lost uncertain recovery receipt", rows)
+						if len(rows) != retained || retained == 1 && (rows[0].Outcome != behavior.ActionUnknown || rows[0].ActionID != actionID) {
+							t.Fatal("wrong ledger after recovery", rows)
+						}
+						if me.PositionInferred {
+							attempt, _ := data()["witnessTry"].(map[string]any)
+							if attempt["outcome"] != "unknown" {
+								t.Fatal("uncertain witness eligible for retry", attempt)
+							}
 						}
 						task, _ := out["task"].(map[string]any)
 						fault, _ := task["poseFault"].(map[string]any)
@@ -260,16 +289,23 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 							if fault != nil {
 								t.Fatal("early pose fault", fault)
 							}
-						} else if fault["reason"] != "floor_outcome_unknown" || fault["elapsedMs"] != float64(60000) || fault["actionId"] != fallbackGUID(rows[0].ActionID) ||
+						} else if fault["reason"] != "floor_outcome_unknown" || fault["elapsedMs"] != float64(60000) || fault["actionId"] != fallbackGUID(actionID) ||
+							phase != "" && fault["phase"] != phase ||
 							fault["positionRevision"] != fallbackGUID(me.PositionRevision) || data()["poseFault"].(map[string]any)["count"] != float64(1) {
 							t.Fatal("missing or repeated 60s diagnostic", task)
 						}
 					}
-					me.Moving = false
+					// Cross the proactive witness retry threshold on this same pose.
+					for i := 1; i <= 21; i++ {
+						if a := at(121000 + i)["action"]; a != nil {
+							t.Fatal("repeated unconfirmed press", a)
+						}
+					}
+					me.Moving, me.PositionInferred = false, false
 					me.PositionRevision++
-					at(121001)
-					if plan, _ := data()["plan"].(map[string]any); plan["goalId"] != "clear-old" || next.Status().Pending != 1 || next.Status().PendingActive != 0 {
-						t.Fatal("fresh anchor did not release wait with UNKNOWN intact", plan)
+					at(121022)
+					if plan, _ := data()["plan"].(map[string]any); plan["goalId"] != "clear-old" || next.Status().Pending != retained || next.Status().PendingActive != 0 {
+						t.Fatal("fresh anchor did not release wait with original ledger intact", plan)
 					}
 					return
 				}
