@@ -296,6 +296,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local recovery = type(enc.recovery) == "table" and enc.recovery or {}
     if me.alive == false then
         d.gatherSince, d.raidCommitted = nil, nil -- a respawned raider gathers again
+        d.sortieUntil, d.quietSince = nil, nil
         d.engaged = nil -- the session retires its engage at death; a revived body engages anew
         local ghost = math.floor(num(me.playerFlags, 0) / 16) % 2 == 1 or recovery.ghostObserved == true
         if not ghost then
@@ -406,12 +407,17 @@ local function match(context, frame, d, enc, bg, now, p, t)
             if distance and distance <= num(p.flagFirstYards, t.flagFirstYards) then flagNear = true end
         end
     end
+
+    -- Decide whether we are guarding before choosing *or keeping* a fight.
+    -- A sortie opens the whole field, but a threat or expiry must end that
+    -- exception even while the encounter session is fighting a distant enemy.
     local role = p.role
     local guard = type(p.guardPoint) == "table" and {positionKnown = true, x = p.guardPoint.x, y = p.guardPoint.y, z = p.guardPoint.z} or nil
     local guardYards = num(p.guardYards, 40)
     local ownDropped = first_object(context.observations.ownFlagDropped)
     local states = type(bg.worldStates) == "table" and type(bg.worldStates.values) == "table" and bg.worldStates.values or {}
-    local ourFlagCarried = p.ownFlagState ~= nil and num(states[tostring(p.ownFlagState)], 0) == 2
+    local flagState = p.ownFlagState and num(states[tostring(p.ownFlagState)])
+    local ourFlagCarried = flagState == 2
     -- Standoff (Grommash brief, 14 Dec): both flags are out -- an ally carries the
     -- enemy flag while the realm reports our flag carried (ownFlagState == 2). Our
     -- carrier holds near home instead of pressing a capture that cannot count;
@@ -432,6 +438,40 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local raider = p.raider == true and role ~= "defender" and role ~= "escort"
     local hunter = not carrying and (role == "hunter" or defenderHunt or (ourFlagCarried and raider))
 
+    local defending = role == "defender" and guard ~= nil and not carrying
+    local wasOnSortie = d.sortieUntil ~= nil
+    if defending then
+        local duration = num(p.sortieSeconds, t.sortieSeconds)
+        local threat = ourFlagCarried or flagState == 3 or ownDropped ~= nil
+        for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
+            local u = enc.hostilePlayers[guid]
+            if living(u) and (range(guard, u) or math.huge) <= guardYards then
+                threat = true
+                break
+            end
+        end
+        if threat then
+            d.sortieUntil, d.quietSince = nil, nil
+        elseif wasOnSortie then
+            -- A restored clock must not extend a sortie beyond its duration.
+            if now < d.sortieUntil and d.sortieUntil - now <= duration then
+                defending = false
+            else
+                d.sortieUntil, d.quietSince = nil, nil
+            end
+        elseif (range(me, guard) or math.huge) <= guardYards and me.inCombat ~= true then
+            d.quietSince = math.min(d.quietSince or now, now)
+            if now - d.quietSince >= num(p.defenderQuietSeconds, t.defenderQuietSeconds) then
+                d.sortieUntil, d.quietSince = now + duration, nil
+                defending = false
+            end
+        else
+            d.quietSince = nil
+        end
+    else
+        d.sortieUntil, d.quietSince = nil, nil
+    end
+
     -- A flag carrier fights or runs, whatever wins (Joel, 16 Dec: "Fight to
     -- the death. Or run."). It leans home: it runs from anything it can
     -- outrun, and fights an enemy attacking it within carrierFightYards, which
@@ -448,7 +488,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     else
         local enemy
         enemy, nearest = choose_enemy(enc, me, p, carriers, t)
-        local guardAt = role == "defender" and not (defenderHunt and nearest and nearest.carrier) and guard
+        if defenderHunt and nearest and nearest.carrier then defending = false end
         -- The enemy already handed over is fought to the end. Within
         -- engageYards it is kept here: only a peel or the enemy carrier in
         -- reach takes over (a healer in reach does not: heldTier 2 is any
@@ -460,8 +500,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
         local held = engagedGuid and type(enc.hostilePlayers) == "table" and enc.hostilePlayers[engagedGuid]
         local heldDistance = living(held) and range(me, held)
         local leash, reach = num(p.leashYards, t.leashYards), num(p.engageYards, t.engageYards)
+        -- The normal extra chase leash applies to fights started on guard.
+        -- Do not let it keep a sortie target outside the room on recall.
+        local guardLeash = guardYards + ((wasOnSortie or inStandoff) and 0 or leash - reach)
         if heldDistance and heldDistance <= leash and
-           not (guardAt and (range(guardAt, held) or math.huge) > guardYards + (inStandoff and 0 or leash - reach)) then
+           not (defending and (range(guard, held) or math.huge) > guardLeash) then
             local heldTier = carriers[engagedGuid] == true and 1 or 2
             if heldDistance <= reach then
                 d.engaged.farSince = nil
@@ -482,16 +525,13 @@ local function match(context, frame, d, enc, bg, now, p, t)
         if pursuing and enemy and not enemy.carrier then
             enemy = nearest_attacker(enc, me, math.min(reach, num(p.meleeYards, t.meleeYards)))
         end
-        local outsideGuard = enemy and not enemy.held and guardAt and (range(guardAt, enemy.unit) or math.huge) > guardYards
+        local outsideGuard = enemy and not enemy.held and defending and (range(guard, enemy.unit) or math.huge) > guardYards
         if enemy and (not flagNear or pursuing) and not outsideGuard then
             return engage(enemy, enemy.carrier and "fighting_flag_carrier" or "fighting_enemy")
         end
     end
     if d.engaged and not heldFar then return disengage() end
 
-    -- Objectives. Walking is this policy's own choice to make only out of combat, except for a carrier.
-    -- Roles (goal param role): "defender" holds near guardPoint, "escort" stays with our carrier,
-    -- anything else attacks. Returning our own dropped flag nearby beats waiting out a fight.
     -- Only the `returners` (2) living allies nearest our dropped flag go back
     -- for it; the rest keep fighting. Live 14 Dec: three or four left one fight.
     local returner = false
@@ -517,37 +557,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local hunting = hunter and nearest ~= nil and nearest.carrier == true
     local raiding = hunter and not hunting and ourFlagCarried and type(p.enemyBase) == "table"
 
-    local defending = role == "defender" and guard ~= nil and not carrying and not (hunting or raiding)
-    -- Defender sortie (Khadgar, 17 Dec, Joel's never-stop rule): Gorzul guarded
-    -- an empty flag room for a whole match (02:18-02:45) with 0 damage. A
-    -- defender at its guard point with no threat for defenderQuietSeconds goes
-    -- out as an attacker for sortieSeconds, then walks back. A threat ends the
-    -- sortie at once: an enemy seen within guardYards of the guard point, our
-    -- flag carried (ownFlagState) or our flag dropped.
-    if defending then
-        local threat = ourFlagCarried or ownDropped ~= nil
-        for _, guid in ipairs(sorted_keys(type(enc.hostilePlayers) == "table" and enc.hostilePlayers or {})) do
-            local u = enc.hostilePlayers[guid]
-            if living(u) and (range(guard, u) or math.huge) <= guardYards then threat = true end
-        end
-        if threat then
-            d.sortieUntil, d.quietSince = nil, nil
-        elseif d.sortieUntil and now < d.sortieUntil then
-            defending = false
-        elseif d.sortieUntil then
-            d.sortieUntil, d.quietSince = nil, nil
-        elseif (range(me, guard) or math.huge) <= guardYards and me.inCombat ~= true then
-            d.quietSince = d.quietSince or now
-            if now - d.quietSince >= num(p.defenderQuietSeconds, t.defenderQuietSeconds) then
-                d.sortieUntil, d.quietSince = now + num(p.sortieSeconds, t.sortieSeconds), nil
-                defending = false
-            end
-        else
-            d.quietSince = nil
-        end
-    else
-        d.sortieUntil, d.quietSince = nil, nil
-    end
+    if defenderHunt and raiding then defending = false end
 
     -- A held fight beyond engageYards continues only where the in-combat
     -- aggression close would: not for a returner near our dropped flag, the
@@ -805,6 +815,7 @@ local function handler(context, frame)
         local board = bg.scoreboard
         if not d.inMatch then
             d.inMatch, d.pressKind = true, nil
+            d.sortieUntil, d.quietSince = nil, nil
             -- A runner that arrives in a match already running (a restart) can
             -- still see the previous match's ended board; it ends nothing here.
             -- Live 13 Dec 23:26: 30 fresh runners left match 5 and got Deserter.
