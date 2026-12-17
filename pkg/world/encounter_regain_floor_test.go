@@ -1017,3 +1017,121 @@ func ladderChildDeadline(t *testing.T, pending bool) {
 	}
 	t.Fatalf("want ladder_child_deadline and then another rung (child started at idle %v, deadline at %v)", childStartIdle, deadlineIdle)
 }
+
+// Khadgar, 17 Dec 02:5x (DMW 02:05-02:27, a 23 min freeze): a lifetime cap of
+// three relogs is itself a stop state. The cap is a rolling window
+// (relog_window_ms, 30 min of wall clock): with the clock advancing 5 s per
+// decision, a body that keeps freezing is relogged again once its oldest
+// relog leaves the window, after the limit was reported in between.
+func TestPoseLadderRelogCapIsARollingWindow(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "relog_min_interval_ms=120000", "relog_min_interval_ms=0", 1)
+	source = strings.Replace(source, "local function decide(frame)",
+		"local test_unix=0\nlocal function decide(frame)\ntest_unix=test_unix+5000\n"+
+			"if frame.clock and frame.clock.unixMs then frame.clock.unixMs=frame.clock.unixMs+test_unix end", 1)
+	p, o := ladderPolicy(t, false, source)
+	run := climbLadder(t, p, o, 1500, func(n int) bool { relogCompleted(t, p); return n < 5 })
+	if len(run.relogs) < 5 || run.deferrals["relog_limit_reached"] == 0 {
+		t.Fatalf("want the limit reported and then more relogs once the window rolls: relogs=%d deferrals=%v", len(run.relogs), run.deferrals)
+	}
+}
+
+// Khadgar, 17 Dec 02:5x: the driver re-issues its order every ~35 s while the
+// pose stays frozen. The pose ladder is keyed on the frozen pose, so a new
+// order continues at the next rung (no second witness press); a new freeze
+// (another pose revision) starts the ladder again.
+func TestPoseLadderContinuesAcrossAReissuedOrder(t *testing.T) {
+	p, o := ladderPolicy(t, false, "")
+	self := o.Players["4"]
+	stepOnce := func() (witness bool, bearing bool) {
+		t.Helper()
+		for tick := 0; tick < 80; tick++ {
+			d := p.decide(observeSparseEncounter(t, p, o))
+			a, _ := d.Output["action"].(map[string]any)
+			switch {
+			case a == nil:
+			case a["capability"] == "movement_owner":
+				settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+			case a["capability"] == "move_body" && a["witnessPose"] == true:
+				settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				return true, false
+			case a["capability"] == "move_body":
+				// The step lands a yard along its bearing (as climbLadder).
+				b := a["bearingRadians"].(float64)
+				settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				self.X += float32(math.Cos(float64(self.Orientation) + b))
+				self.Y += float32(math.Sin(float64(self.Orientation) + b))
+				return false, true
+			default:
+				t.Fatalf("unexpected action %+v", a)
+			}
+		}
+		t.Fatal("no ladder press")
+		return
+	}
+	// The driver's re-issue: the running unstick task (and its replayed
+	// order) is canceled and a new clear_area order arrives.
+	reissue := func(id string) {
+		t.Helper()
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			t.Fatalf("reissue: unexpected press: %+v", a)
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil && task["kind"] == "regain_floor" {
+			waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": task["id"]})
+		}
+		waitTaskCommand(t, p, map[string]any{"task": "cancel_plan"})
+		waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": id, "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+	}
+
+	if w, _ := stepOnce(); !w {
+		t.Fatal("fixture: want the first rung to be the witness press")
+	}
+	reissue("lad2")
+	if w, b := stepOnce(); w || !b {
+		t.Fatalf("want the re-issued order to continue at the next rung (a step), not a new witness press")
+	}
+	// A new freeze: another pose revision starts the ladder at the witness press.
+	self.PositionRevision += 7
+	reissue("lad3")
+	if w, _ := stepOnce(); !w {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		t.Fatalf("want a new frozen pose to start the ladder again at the witness press: %+v", d.Output["task"])
+	}
+}
+
+// Grommash, review of 979: a relog restarts the session's monotonic clock but
+// the relog record survives it. Here the clock runs 1e9 ms ahead until the
+// first relog, then restarts low while the wall clock keeps advancing 5 s per
+// decision; the body stays frozen and must relog again after the 120 s
+// spacing (main deferred it for the old session's age).
+func TestPoseLadderSpacesRelogsOnTheWallClock(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "local function decide(frame)",
+		"local test_unix,test_shift=0,1e9\nlocal function decide(frame)\n"+
+			"if frame.input and frame.input.kind==\"self_relog\" then test_shift=0 end\n"+
+			"if frame.clock then test_unix=test_unix+5000\n"+
+			"if frame.clock.unixMs then frame.clock.unixMs=frame.clock.unixMs+test_unix end\n"+
+			"if frame.clock.monotonicMs then frame.clock.monotonicMs=frame.clock.monotonicMs+test_shift end end", 1)
+	p, o := ladderPolicy(t, false, source)
+	run := climbLadder(t, p, o, 600, func(n int) bool { relogCompleted(t, p); return n < 2 })
+	// Main: one relog, then relog_deferred_interval on every later climb.
+	if len(run.relogs) != 2 {
+		t.Fatalf("want a second relog after the wall-clock spacing: relogs=%d deferrals=%v", len(run.relogs), run.deferrals)
+	}
+}
+
+// An older checkpoint records only a count and the most recent wall time.
+// Upgrading it at the cap must neither allow an immediate relog nor lock the
+// character out of the recovery rung forever.
+func TestPoseLadderLegacyCapExpires(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "local function relog_blocked(ob,gapMs)",
+		"local function relog_blocked(ob,gapMs)\n"+
+			"if not state.poseRelogs then state.poseRelogs={selfGuid=ob.selfGuid,count=3};state.relogAtUnixMs=state.clockUnixMs end", 1)
+	source = strings.Replace(source, "local function decide(frame)",
+		"local test_unix=0\nlocal function decide(frame)\ntest_unix=test_unix+5000\n"+
+			"if frame.clock and frame.clock.unixMs then frame.clock.unixMs=frame.clock.unixMs+test_unix end", 1)
+	p, o := ladderPolicy(t, false, source)
+	run := climbLadder(t, p, o, 600, func(int) bool { return false })
+	if run.deferrals["relog_limit_reached"] == 0 || len(run.relogs) != 1 {
+		t.Fatalf("legacy cap must hold and then expire: deferrals=%v relogs=%v", run.deferrals, run.relogs)
+	}
+}
