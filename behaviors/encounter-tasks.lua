@@ -4915,8 +4915,55 @@ local function plan_advance_watch(plan,obs)
         end
     end
 end
+-- DMW 16 Dec 17:21: Immol'thar's portal (spell 22950) put Arlen on a ledge
+-- off the walkable mesh. Her follow then reported "first contact does not
+-- connect" for 17 min while the plan waited for her: a stop state. A member
+-- whose follow to its leader keeps failing climbs its own ladder (find the
+-- floor, a walkable step at 10 then 30 yd, one relog), then cycles the
+-- steps and publishes state.routeFault for a GM recovery host to act on.
+M.unrouted_tuning={start_ms=20000,rung_ms=15000,near_yards=40}
+local unrouted_phases={last_seen_follow_replan_wait=true,last_seen_follow_route_unavailable=true,follow_navigation_replan_wait=true}
+local function member_unrouted(obs,frame,in_combat)
+    local T=M.unrouted_tuning
+    local now=frame and frame.clock and frame.clock.monotonicMs
+    local nav=obs.navigation or {}
+    local g=(obs.party or {}).group or {}
+    local me=(obs.players or {})[obs.selfGuid]
+    local leader=g.leaderGuid and (obs.players or {})[g.leaderGuid]
+    local mine=alive(me) and position(me,obs.mapId)
+    local lp=alive(leader) and position(leader,obs.mapId)
+    local failing=number(now) and mine and g.leaderGuid and g.leaderGuid~=obs.selfGuid and nav.ownerGuid==g.leaderGuid and
+        unrouted_phases[nav.phase]==true and not in_combat and not party_fighting(obs) and
+        not (lp and math.sqrt((lp.x-mine.x)^2+(lp.y-mine.y)^2)<=T.near_yards)
+    local U=state.unrouted
+    if not failing then
+        if type(U)=="table" and U.rung>0 then state.unroutedRecovered={rung=U.rung,at=now} end
+        state.unrouted=nil;state.routeFault=nil;return
+    end
+    if type(U)~="table" or U.visitId~=obs.visitId then
+        U={visitId=obs.visitId,since=now,rung=0,relogs=0};state.unrouted=U
+    end
+    if now-U.since<T.start_ms or state.current or state.next or (number(U.lastAt) and now-U.lastAt<T.rung_ms) then return end
+    U.rung=U.rung+1;U.lastAt=now
+    state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
+    local cmd={task="regain_floor",id="unrouted.u"..state.poseSerial,unstick=true}
+    local k=(U.rung-1)%3+1
+    local why=U.rung==4 and U.relogs==0 and relog_blocked(state.observed or {}) or nil
+    if why then U.relogBlocked=why end
+    if U.rung==4 and U.relogs==0 and not why then
+        cmd.relog="unroutable_to_leader";U.relogs=1
+    elseif k==2 then cmd.walkable={radius=10}
+    elseif k==3 then cmd.walkable={radius=30} end
+    if U.rung>=4 then
+        state.routeFault={since=U.since,rung=U.rung,mapId=obs.mapId,visitId=obs.visitId,x=mine.x,y=mine.y,z=mine.z,
+            phase=nav.phase,detail=nav.detail,leaderGuid=g.leaderGuid,relogs=U.relogs,relogBlocked=U.relogBlocked}
+    end
+    M.on_event({kind="command",value=cmd})
+end
+
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_idle_clock(obs,frame,in_combat)
+    member_unrouted(obs,frame,in_combat)
     -- Seen-alive and seen-dead creatures for the boss step decay, every step.
     if guid(obs.visitId) and number(obs.mapId) and state.bossTries then boss_tries(obs) end
     plan_child_watchdog(plan_top(state.plan),frame,obs)
