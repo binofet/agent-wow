@@ -820,3 +820,31 @@ func TestRefusedGoToOnTheFloorKeepsWalkingInLegs(t *testing.T) {
 		t.Fatalf("want the leg half way to the destination: %+v", task)
 	}
 }
+
+// DMW 15 Dec 18:36 and 20:30 (tank), 16 Dec 23:41-00:03 (all five, no pull
+// for 22 minutes): an own pose left client-written (positionEstimated) at
+// rest, revision frozen, refused every clear_area start anchor_not_witnessed
+// until a client restart. Khadgar, 17 Dec: it climbs the same never-stop pose
+// ladder (witness press, steps, walkable point) to a relog that reports it.
+func TestEstimatedStandingPoseClimbsThePoseLadder(t *testing.T) {
+	p := newFallbackPolicyTest(t, "")
+	o := leaderPlanObservation()
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	for _, q := range o.Players {
+		q.CombatKnown, q.InCombat = true, false
+	}
+	self := o.Players["4"]
+	// As read live at 23:59: estimated, movement state unknown, not moving.
+	self.PositionEstimated, self.MovementKnown, self.Moving = true, false, false
+	if d := p.decide(observeSparseEncounter(t, p, o)); d.Output["action"] != nil {
+		settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "lad", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+	run := climbLadder(t, p, o, 400, func(int) bool { return false })
+	if len(run.relogs) != 1 || !strings.Contains(run.relogs[0], "estimated") {
+		t.Fatalf("want the pose ladder to reach a relog reporting an estimated pose: %+v", run)
+	}
+	if run.witnessed == 0 && len(run.bearings) == 0 {
+		t.Fatalf("want the cheaper rungs before the relog: %+v", run)
+	}
+}
