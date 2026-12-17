@@ -75,6 +75,7 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 		"missing event", "wrong request", "wrong reason", "wrong relog", "unknown relog", "other active", "truncated", "manual",
 		"failed", "unconfirmed logout", "no restore", "other session", "other body", "other map", "other leader", "other group",
 		"death", "gm hold", "active recovery", "cancel before capture", "cancel", "replacement", "replaced visit", "unrelated cancel",
+		"witness", "cancel during witness", "owner regain", "frozen", "witness still inferred", "uncertain step",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			checkpoint := pending
@@ -171,6 +172,72 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 				}
 			}
 			ok := tc == "captured reservation" || tc == "admission applied" || tc == "new session pending" || tc == "retained history" || tc == "same visit number" || tc == "unrelated cancel"
+			if tc == "owner regain" {
+				waitTaskCommand(t, q, map[string]any{"task": "regain_floor", "id": "owner-witness", "witness": true})
+			}
+			if tc == "witness" || tc == "cancel during witness" || tc == "frozen" || tc == "witness still inferred" || tc == "uncertain step" {
+				me := ob.Players["4"]
+				me.GroundRunSpeed = proto.Float32(7)
+				me.PositionInferred = tc != "frozen" && tc != "uncertain step"
+				me.Moving, me.PositionAgeMs = !me.PositionInferred, 9000
+				press := func(witness bool, outcome behavior.ActionOutcome) {
+					t.Helper()
+					for i := 0; i < 6; i++ {
+						tick()
+						a, _ := latest.Output["action"].(map[string]any)
+						if a == nil {
+							continue
+						}
+						if a["capability"] != "move_body" || (a["witnessPose"] == true) != witness ||
+							!witness && a["respectCreatureClearances"] != true {
+							t.Fatal("unexpected pose recovery", a)
+						}
+						op, err := next.ReserveAction(latest)
+						if err != nil {
+							t.Fatal(err)
+						}
+						req := latest.Output["actionRequestId"]
+						tick()
+						if latest.Output["action"] != nil || next.Status().PendingActive != 1 || data()["plan"] != nil {
+							t.Fatal("lost pose reservation", latest.Output["action"])
+						}
+						if tc == "cancel during witness" {
+							waitTaskCommand(t, q, map[string]any{"task": "cancel_plan", "id": "clear-old"})
+						}
+						if _, err := next.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+							SessionID: nextID, ActionID: op, Outcome: outcome, Payload: map[string]any{"capability": "move_body",
+								"policy_request_id": req, "transport_written": outcome == behavior.ActionSettledUnverified}}}); err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					t.Fatalf("no recovery press, witness=%t, task=%v", witness, latest.Output["task"])
+				}
+				if me.PositionInferred {
+					press(true, behavior.ActionSettledUnverified)
+				}
+				if tc == "uncertain step" {
+					press(false, behavior.ActionUnknown)
+					for i := 0; i < 8; i++ {
+						tick()
+						if latest.Output["action"] != nil || data()["plan"] != nil {
+							t.Fatal("replayed uncertain recovery", latest.Output["action"])
+						}
+					}
+					_, rows := next.Inspect()
+					if len(rows) != 1 || rows[0].Outcome != behavior.ActionUnknown {
+						t.Fatal("lost uncertain recovery receipt", rows)
+					}
+					return
+				}
+				if tc == "frozen" || tc == "witness still inferred" {
+					press(false, behavior.ActionSettledUnverified)
+				}
+				me.Moving, me.PositionInferred = false, false
+				me.PositionRevision++
+				tick()
+				ok = tc != "cancel during witness"
+			}
 			if ok || tc == "replaced visit" {
 				ob.Party.Group.Known = false
 				tick()
