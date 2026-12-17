@@ -40,6 +40,8 @@ class Endpoint(expedition_test.Endpoint):
                 targets=copy.deepcopy(targets))])
         if method == 'buddy-party.state':
             self.calls.append((method, copy.deepcopy(params)))
+            if hasattr(self, 'group_override'):
+                return dict(sessionId=self.sid, group=copy.deepcopy(self.group_override))
             if self.group_guid is None:
                 return dict(sessionId=self.sid, group=dict(known=True, inGroup=False))
             return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid=self.group_guid, leaderGuid=self.leader or self.guid,
@@ -251,13 +253,52 @@ class QuestingTests(unittest.TestCase):
                     self.assertFalse(runner.data['pending'])
 
     def test_final_turnin_solo_and_another_members_quest_still_travel(self):
-        for source in ('solo', 'reported'):
+        for source in ('solo', 'initial', 'reported'):
             with self.subTest(source=source), host.Store(self.folder / source) as store:
                 self.final_turnin(source)
+                if source == 'initial':
+                    self.rpc.group_override = {}  # NewService before the first group update.
                 runner = self.runner(store)
                 self.until(runner, lambda: self.rpc.pose['x'] == -60 and not self.rpc.lease, limit=35)
                 self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
                 self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+
+    def test_final_turnin_requires_a_consistent_group_before_scheduling(self):
+        unknown = [dict(inGroup=True, groupGuid='900', leaderGuid=self.rpc.guid),
+                   dict(groupGuid='900'), dict(leaderGuid='88'), dict(members=[dict(guid='88')])]
+        for i, group in enumerate(unknown):
+            with self.subTest(group=group), host.Store(self.folder / str(i)) as store:
+                self.final_turnin('own')
+                self.rpc.group_override = group
+                runner = self.runner(store)
+                for _ in range(17): runner.tick()
+                self.assertFalse(runner.data.get('policyError'))
+                self.assertIn('turnin', runner.data['memory']['poi']['7'])
+                self.assertNotIn('7', runner.data['memory'].get('turninTrips', {}))
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+
+    def test_final_turnin_rechecks_join_or_lost_group_evidence_at_acquire(self):
+        for change in ('join', 'missing_known', 'missing_in_group', 'partial_roster'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                self.final_turnin('own')
+                if change in ('join', 'partial_roster'):
+                    self.rpc.group_override = {}
+                runner = self.runner(store)
+                self.until(runner, lambda: self.rpc.lease, limit=30)
+                token = self.rpc.lease
+                if change == 'join':
+                    del self.rpc.group_override  # Newly grouped, even with self as leader.
+                elif change == 'missing_known':
+                    self.rpc.group_override = dict(inGroup=True, groupGuid='900', leaderGuid=self.rpc.guid)
+                elif change == 'missing_in_group':
+                    self.rpc.group_override = dict(groupGuid='900', leaderGuid=self.rpc.guid)
+                else:
+                    self.rpc.group_override = dict(members=[dict(guid='88')])
+                self.until(runner, lambda: not self.rpc.lease)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual([p['token'] for m,p in self.rpc.calls if m == 'buddy-actions.release_interaction'], [token])
+                self.assertFalse(runner.data['pending'])
 
     def distant_turnin(self):
         self.rpc = Endpoint()

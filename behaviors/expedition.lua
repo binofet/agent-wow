@@ -226,25 +226,39 @@ end
 local function travel_blocked(context,reason)
     tasks.pop(context,{status="blocked",reason=reason})
 end
+-- The party service starts with an empty Group until its first roster
+-- update. Permit that solo case, never a partial roster or a missing read.
+local function turnin_binding(state,member)
+    local obs=state.observations or {}
+    local party=obs.party or {}
+    local group,visit=party.group,(obs.encounter or {}).visitId
+    if not group or not equal(party.sessionId,state.body.sessionId) or number(visit)<=0 then return end
+    if group.inGroup then
+        if not group.known or number(group.groupGuid)<=0 or not equal(group.leaderGuid,state.body.selfGuid) then return end
+    elseif member or number(group.groupGuid)~=0 or number(group.leaderGuid)~=0 or #(group.members or {})>0 then
+        return
+    end
+    if member then
+        local found=false
+        for _,m in ipairs(group.members or {}) do
+            if equal(m.guid,member) and m.online then found=true;break end
+        end
+        if not found then return end
+    end
+    return {visitId=visit,grouped=group.inGroup==true,groupGuid=group.groupGuid,member=member}
+end
 -- Recheck turn-in ownership before planning, on the plan response and
 -- after acquisition. Never interrupt settlement of an already-sent call.
 local function turnin_current(context,frame,plan)
     local binding=frame.data.turnin
     if not binding then return not frame.data.toward end
-    local obs=context.observations
-    local group=(obs.party or {}).group or {}
-    if not group.known or (group.inGroup==true)~=binding.grouped
-       or number(binding.visitId)<=0 or not equal((obs.encounter or {}).visitId,binding.visitId)
+    local current=turnin_binding(context.state,binding.member)
+    if not current or current.grouped~=binding.grouped or not equal(current.visitId,binding.visitId)
+       or (binding.grouped and not equal(current.groupGuid,binding.groupGuid))
        or (plan and not equal(plan.visitId,binding.visitId))
        or (frame.token and not same_point(position(context),frame.planStart)) then return false end
-    if binding.grouped and (number(binding.groupGuid)<=0 or not equal(group.groupGuid,binding.groupGuid)
-       or not equal(group.leaderGuid,context.state.body.selfGuid)) then return false end
-    if binding.member then
-        for _,member in ipairs(group.members or {}) do
-            if binding.grouped and equal(member.guid,binding.member) and member.online then return true end
-        end
-        return false
-    end
+    -- A member reports a place to visit. Only our own trip requires our quest.
+    if binding.member then return true end
     local _,log=journal(context)
     local own=log and log[tostring(frame.data.questId)]
     return own and own.complete and not own.failed
@@ -1266,7 +1280,7 @@ handlers.journal_sync=function(context,frame)
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
-local policy={handlers=handlers,rewarded=rewarded_in}
+local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding}
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")

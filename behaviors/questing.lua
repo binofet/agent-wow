@@ -502,15 +502,6 @@ function M.locate_quests(context, frame)
     return tasks.await(context, "quest_map_stage_unknown")
 end
 
--- A member reports a place to visit. Only the leader's own turn-in
--- depends on a complete row in the leader's log.
-local function turnin_binding(state, member)
-    local obs = state.observations or {}
-    local group = (obs.party or {}).group or {}
-    return {visitId=(obs.encounter or {}).visitId, grouped=group.inGroup == true,
-            groupGuid=group.groupGuid, member=member}
-end
-
 -- Resolve a nearby floor only when this turn-in actually wins scheduling.
 -- Shorter probes are alternatives to a missing floor or a refused route.
 local PROBE_YARDS = {140, 90, 45}
@@ -1358,30 +1349,32 @@ function policy.decide(state)
         elseif idle and auto and role ~= "member" and not trip then
             -- Only the final trip starts the five-minute turn-in cooldown.
             -- Expedition reads the actual giver and hands the quest in.
+            local binding = expedition.turnin_binding(state)
             memory.turninTrips = memory.turninTrips or {}
             for _,id in ipairs(M.log_ids(state.observations)) do
                 local own, key = log[tostring(id)], tostring(id)
                 local location = (memory.poi or {})[key] or {}
                 local area = location.turnin
-                if own.complete and not own.failed and area and not stack[2]
+                if binding and own.complete and not own.failed and area and not stack[2]
                    and number(state.now) - number(memory.turninTrips[key]) >= 300 then
                     memory.turninTrips[key] = state.now
-                    stack[2] = {kind="travel", stage="start", data={questId=id, turnin=turnin_binding(state),
+                    stack[2] = {kind="travel", stage="start", data={questId=id, turnin=binding,
                         mapId=area.mapId, x=area.x, y=area.y, z=area.z}}
-                elseif own.complete and not own.failed and location.turninHint and not stack[2]
+                elseif binding and own.complete and not own.failed and location.turninHint and not stack[2]
                    and number(state.now) >= number(location.retryAfter) then
                     stack[2] = {kind="approach_turnin", stage="start",
-                        data={questId=id, turnin=turnin_binding(state)}}
+                        data={questId=id, turnin=binding}}
                 end
             end
             -- Then a member's complete quest: take the party to its turn-in area.
             local _, turnins = M.party_needs(state)
             for _,t in ipairs(turnins) do
                 local key = tostring(t.member) .. ":" .. tostring(t.questId)
+                local reported = expedition.turnin_binding(state, t.member)
                 memory.partyTurninTrips = memory.partyTurninTrips or {}
-                if not stack[2] and number(state.now) - number(memory.partyTurninTrips[key]) >= 300 then
+                if reported and not stack[2] and number(state.now) - number(memory.partyTurninTrips[key]) >= 300 then
                     memory.partyTurninTrips[key] = state.now
-                    stack[2] = {kind="travel", stage="start", data={questId=t.questId, turnin=turnin_binding(state, t.member),
+                    stack[2] = {kind="travel", stage="start", data={questId=t.questId, turnin=reported,
                         mapId=t.mapId, x=t.x, y=t.y, z=t.z}}
                 end
             end
