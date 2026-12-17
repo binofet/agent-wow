@@ -68,7 +68,17 @@ class Discover(unittest.TestCase):
         self.assertEqual(found['mage'], 8612)
         self.assertEqual(found['owner'], 91)
         self.assertEqual(found['casters'], {8611: '92', 8612: '93', 8614: '95'})
-        worker.wire(found)
+        # wire installs the discovered party in the shared adapters. Preserve
+        # their defaults for other tests running in the same interpreter.
+        for module, fields in (
+            (worker.party_mana_drink, ('CASTERS',)),
+            (worker.party_bag_pressure, ('PARTY',)),
+            (worker.party_mana_supply, ('MIRA', 'MIRA_GUID', 'OWNER_GUID', 'RECIPIENTS')),
+        ):
+            for field in fields:
+                self.addCleanup(setattr, module, field, getattr(module, field))
+        with patch.dict(worker.CASTERS), patch.dict(worker.PARTY):
+            worker.wire(found)
         self.assertEqual(worker.party_mana_supply.RECIPIENTS, {8611: 92, 8614: 95})
         self.assertEqual((worker.party_mana_supply.MIRA, worker.party_mana_supply.MIRA_GUID), (8612, 93))
         self.assertEqual(worker.party_bag_pressure.PARTY, {port: int(body['guid']) for port, body in BODIES.items()})
