@@ -289,3 +289,36 @@ func TestClearAreaDoesNotAmbushAPatrolFarAway(t *testing.T) {
 		t.Fatalf("ambushed a patrol 150 yd away: %+v", plan)
 	}
 }
+
+// Khadgar, DMW 17 Dec 01:04: an Ironbark Protector walked toward the route
+// of an advance, observed only far from it; the advance stopped 50 yd ahead
+// of it on its own line and it walked onto the party. Here a patrol walks
+// south along x=70, observed from y=150 down to y=80 (70 yd and more from
+// the eastward route along y=10, so no walked point is near it). Its leg
+// ahead crosses the route near x=70: the advance stops before it.
+func TestLeaderPlanAdvanceStopsBeforeAPatrolsLegAhead(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 90 // the frontier, 80 yd east
+	o.Players["3"].X = 12
+	c := addPatrol(o, 70, 150)
+	walkPatrol(t, p, o, c, 70, 150, 145, 140, 135, 130, 125, 120, 115, 110, 105, 100, 95, 90, 85, 80)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{90, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to != nil && to["x"].(float64) >= 50 {
+		t.Fatalf("want the advance to stop before the patrol's leg ahead (x 70): advanceTo %+v %+v", to, plan["history"])
+	}
+	if !planHistoryHas(plan, "advance_route", "") {
+		t.Fatalf("fixture: want an advance route: %+v", plan)
+	}
+	stopped := false
+	for _, raw := range plan["history"].([]any) {
+		if h, _ := raw.(map[string]any); h["event"] == "advance_route" && h["stop"] == "patrol_leg" {
+			stopped = true
+		}
+	}
+	if !stopped {
+		t.Fatalf("want the advance stopped at patrol_leg: %+v", plan["history"])
+	}
+}
