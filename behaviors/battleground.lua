@@ -414,7 +414,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
     else
         local enemy
         enemy, nearest = choose_enemy(enc, me, p, carriers, t)
-        local guardAt = p.role == "defender" and type(p.guardPoint) == "table" and
+        -- A defender on a sortie (d.sortieUntil, set below) fights where it
+        -- goes: Malvor (WSG 17 Dec 04:09-05:03) walked into the enemy half on
+        -- every sortie and was handed no enemy, 0 damage in two matches.
+        local onSortie = d.sortieUntil ~= nil and now < d.sortieUntil
+        local guardAt = p.role == "defender" and not onSortie and type(p.guardPoint) == "table" and
             {positionKnown = true, x = p.guardPoint.x, y = p.guardPoint.y, z = p.guardPoint.z} or nil
         local guardYards = num(p.guardYards, 40)
         -- The enemy already handed over is fought to the end. Within

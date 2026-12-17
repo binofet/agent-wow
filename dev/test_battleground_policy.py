@@ -970,6 +970,20 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('in_match', phases)                             # on the sortie
         self.assertTrue(set(phases[-3:]) <= guard, phases)            # then back on guard
 
+    def test_a_defender_on_sortie_engages_an_enemy_outside_its_guard_area(self):
+        # Malvor, WSG 17 Dec 04:09-05:03: on every sortie the guard-area rule
+        # still refused enemies away from the flag room, so he engaged nothing.
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
+                             rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90)
+        for _ in range(7): self.tick(runner, seconds=10)
+        self.assertNotIn(self.tick(runner, seconds=10)['phase'], {'guarding_flag_room', 'returning_to_guard'})
+        me = self.rpc.players['97']
+        me['x'] = 150.
+        self.rpc.hostile = {'201': body(201, x=165.)}  # 165 yd from the guard point, 15 yd from the body
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('fighting_enemy', phases)
+        self.assertIn('201', self.engaged())
+
     def test_a_defender_on_sortie_comes_back_when_our_flag_is_taken(self):
         runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
                              rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90)
