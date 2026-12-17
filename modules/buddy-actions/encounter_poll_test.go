@@ -185,10 +185,19 @@ func TestEncounterObservationDistinguishesWrittenPoseFromInferredSplineEndpoint(
 			t.Fatalf("%s exposed a stale write: %v", label, own)
 		}
 	}
+	// An unconfirmed write or lost control leaves the realm baseline as old as
+	// it was: the written pose stays, estimated, with movement unknown and no
+	// write counter (DMW 16 Dec 18:46: the raw row was a 40-minute-old pose).
+	checkWritten := func(label string) {
+		t.Helper()
+		if own := observe().Players["1"]; own.PositionInferred || !own.PositionEstimated || own.X != written.X || own.MovementKnown || own.WrittenPositionRevision != 0 {
+			t.Fatalf("%s replaced the written pose: %v", label, own)
+		}
+	}
 	s.state.MotionUnconfirmed = true
-	checkRaw("unknown movement")
+	checkWritten("unknown movement")
 	s.state.MotionUnconfirmed, s.clientControlLost = false, true
-	checkRaw("lost control")
+	checkWritten("lost control")
 	s.clientControlLost = false
 	earlier, err := s.readWorldSnapshot(context.Background())
 	if err != nil {
