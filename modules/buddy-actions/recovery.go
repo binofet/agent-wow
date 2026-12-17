@@ -12,6 +12,7 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/areatriggerreference"
 	"github.com/agent-wow/agent-wow/pkg/buddynav"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -68,10 +69,12 @@ func recoveryLegWithProgress(ctx context.Context, complete, progress recoveryLeg
 
 type deathRecovery struct {
 	state                        actionsv1.RecoveryState
+	combat                       personalCombat
 	delayAt, delayUntil          time.Time
 	delayEpoch                   uint64
 	queryPending                 bool
 	lifeKnown, lastObservedAlive bool
+	lifeVisit, lifePackets       uint64
 	path                         []position
 	index                        int
 	mapID                        uint32
@@ -83,6 +86,46 @@ type deathRecovery struct {
 	releasePositionRevision      uint64
 	releaseMap                   uint32
 	graveyardPoseObserved        bool
+}
+
+// Packet evidence is independent of release/resurrection policy. A hit alone
+// does not advance the observed death epoch or settle any action.
+type personalCombat struct {
+	visit, killTarget, killRevision uint64
+	source, candidate               uint64
+	candidateAt                     time.Time
+}
+
+const overkillObservationWindow = 3 * time.Second
+
+// The socket and Actions count visits separately. Compare the packet to the
+// scope captured at world entry, not the local visit number or motion counter.
+func (s *Service) personalCombatScopeLocked(scope *modv1.TransportScope) bool {
+	return s.encounterVisit.bound && s.recovery.combat.visit == s.encounterVisit.revision &&
+		samePortalCoreVisit(s.summoning.visitScope, scope) && scope.SelfGuid == s.selfGUID &&
+		scope.MapId == s.encounterVisit.mapID
+}
+
+func (s *Service) observeOverkillLocked(scope *modv1.TransportScope, source uint64, damage, excess uint32) {
+	r, c := &s.recovery, &s.recovery.combat
+	if !s.personalCombatScopeLocked(scope) || !r.lastObservedAlive || damage == 0 {
+		return
+	}
+	// Exact lethal and nonlethal hits both report zero. A second conflicting
+	// hit before the life observation makes the attribution ambiguous.
+	now := s.now()
+	if !c.candidateAt.IsZero() && now.Sub(c.candidateAt) <= overkillObservationWindow {
+		if source != c.candidate || excess == 0 || excess >= damage {
+			c.candidate = 0
+		}
+		return
+	}
+	if excess > 0 && excess < damage {
+		c.candidate, c.candidateAt = 0, now
+		if source>>48 == 0 {
+			c.candidate = source
+		}
+	}
 }
 
 func (r *deathRecovery) snapshot(now time.Time) *actionsv1.RecoveryState {
@@ -98,6 +141,10 @@ func (r *deathRecovery) snapshot(now time.Time) *actionsv1.RecoveryState {
 func (s *Service) recoveryStateLocked() *actionsv1.RecoveryState {
 	now := s.now()
 	out := s.recovery.snapshot(now)
+	if c := &s.recovery.combat; s.encounterVisit.bound && c.visit == s.encounterVisit.revision {
+		out.CombatVisitId, out.DeathOverkillSourceGuid = c.visit, c.source
+		out.PersonalKillTargetGuid, out.PersonalKillRevision = c.killTarget, c.killRevision
+	}
 	if out.CorpseQueryKnown && out.CorpseFound && out.CorpseLocation.GetKnown() && out.CorpseLocation.GetMapKnown() && out.CorpseLocation.MapId != out.CorpseMapId {
 		for _, row := range areatriggerreference.All() {
 			if row.SourceMap == out.CorpseLocation.MapId && row.DestinationMap == out.CorpseMapId {
@@ -184,6 +231,12 @@ func (s *Service) finishRecoveryMotionLocked(ctx context.Context, phase, reason 
 	return true
 }
 
+// Both the locked actuator and the unlocked encounter read observe life.
+// A delayed read must not reopen an older life after a newer death (or revive).
+func (r *deathRecovery) newerLifeThan(w *worldv1.SnapshotResponse) bool {
+	return r.lifeVisit > w.VisitRevision || (r.lifeVisit == w.VisitRevision && r.lifePackets > w.ObservedPackets)
+}
+
 // Life identity is raw observation bookkeeping, independent of recovery policy
 // enablement. A new positive death retires only that death's packet reservations.
 func (s *Service) observeRecoveryLifeLocked(w *worldv1.SnapshotResponse) {
@@ -192,7 +245,24 @@ func (s *Service) observeRecoveryLifeLocked(w *worldv1.SnapshotResponse) {
 	if p == nil || p.Guid != s.selfGUID || !p.Present || !p.AliveKnown || !p.HealthKnown || p.MaxHealth == 0 || p.Health > p.MaxHealth {
 		return
 	}
+	if w.VisitRevision < s.encounterVisit.revision || r.newerLifeThan(w) {
+		return
+	}
+	r.lifeVisit, r.lifePackets = w.VisitRevision, w.ObservedPackets
+	c := &r.combat
+	if !s.matchesCurrentEncounterVisitLocked(w) {
+		*c = personalCombat{}
+	} else if c.visit != w.VisitRevision {
+		*c = personalCombat{visit: w.VisitRevision}
+	}
 	if !p.Alive && (!r.lifeKnown || r.lastObservedAlive) {
+		c.source = 0
+		// The two packet queues can be sampled a little apart. Never carry
+		// a stale hit into an unrelated death or a later life.
+		if age := s.now().Sub(c.candidateAt); c.candidate != 0 && age >= 0 && age <= overkillObservationWindow {
+			c.source = c.candidate
+		}
+		c.candidate, c.candidateAt = 0, time.Time{}
 		r.state = actionsv1.RecoveryState{Enabled: true, Active: r.state.Active,
 			DeathEpoch: r.state.DeathEpoch + 1, Phase: "observed_death", MovementUnconfirmed: s.state.MotionUnconfirmed,
 			ReclaimDelayKnown: r.delayEpoch == r.state.DeathEpoch+1}

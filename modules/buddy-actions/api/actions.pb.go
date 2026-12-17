@@ -4239,8 +4239,16 @@ type RecoveryState struct {
 	CorpseEntryUnknown   bool                 `protobuf:"varint,32,opt,name=corpse_entry_unknown,json=corpseEntryUnknown,proto3" json:"corpse_entry_unknown,omitempty"`
 	// Adjacent scoped World transfer observed, not resurrection/corpse/party-copy proof.
 	CorpseEntryDestinationObserved bool `protobuf:"varint,33,opt,name=corpse_entry_destination_observed,json=corpseEntryDestinationObserved,proto3" json:"corpse_entry_destination_observed,omitempty"`
-	unknownFields                  protoimpl.UnknownFields
-	sizeCache                      protoimpl.SizeCache
+	// Personal combat evidence, scoped to this visit of the observed body.
+	CombatVisitId uint64 `protobuf:"varint,34,opt,name=combat_visit_id,json=combatVisitId,proto3" json:"combat_visit_id,omitempty"`
+	// Direct player source of a positive overkill witnessed at this death_epoch.
+	// Zero means attribution unavailable, including exact lethal hits.
+	DeathOverkillSourceGuid uint64 `protobuf:"varint,35,opt,name=death_overkill_source_guid,json=deathOverkillSourceGuid,proto3" json:"death_overkill_source_guid,omitempty"`
+	// Latest SMSG_PARTYKILLLOG naming self as killer, never an assist.
+	PersonalKillTargetGuid uint64 `protobuf:"varint,36,opt,name=personal_kill_target_guid,json=personalKillTargetGuid,proto3" json:"personal_kill_target_guid,omitempty"`
+	PersonalKillRevision   uint64 `protobuf:"varint,37,opt,name=personal_kill_revision,json=personalKillRevision,proto3" json:"personal_kill_revision,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *RecoveryState) Reset() {
@@ -4502,6 +4510,34 @@ func (x *RecoveryState) GetCorpseEntryDestinationObserved() bool {
 		return x.CorpseEntryDestinationObserved
 	}
 	return false
+}
+
+func (x *RecoveryState) GetCombatVisitId() uint64 {
+	if x != nil {
+		return x.CombatVisitId
+	}
+	return 0
+}
+
+func (x *RecoveryState) GetDeathOverkillSourceGuid() uint64 {
+	if x != nil {
+		return x.DeathOverkillSourceGuid
+	}
+	return 0
+}
+
+func (x *RecoveryState) GetPersonalKillTargetGuid() uint64 {
+	if x != nil {
+		return x.PersonalKillTargetGuid
+	}
+	return 0
+}
+
+func (x *RecoveryState) GetPersonalKillRevision() uint64 {
+	if x != nil {
+		return x.PersonalKillRevision
+	}
+	return 0
 }
 
 // A genuine SMSG_RESURRECT_REQUEST, not a chosen recovery action. Age is a
@@ -19131,7 +19167,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x05token\x18\x01 \x01(\tR\x05token\"_\n" +
 	"\x10InteractionLease\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x125\n" +
-	"\x05state\x18\x02 \x01(\v2\x1f.warcraftbuddy.actions.v1.StateR\x05state\"\xd2\f\n" +
+	"\x05state\x18\x02 \x01(\v2\x1f.warcraftbuddy.actions.v1.StateR\x05state\"\xa8\x0e\n" +
 	"\rRecoveryState\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x16\n" +
 	"\x06active\x18\x02 \x01(\bR\x06active\x12\x14\n" +
@@ -19169,7 +19205,11 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x16corpse_entry_attempted\x18\x1e \x01(\bR\x14corpseEntryAttempted\x120\n" +
 	"\x14corpse_entry_written\x18\x1f \x01(\bR\x12corpseEntryWritten\x120\n" +
 	"\x14corpse_entry_unknown\x18  \x01(\bR\x12corpseEntryUnknown\x12I\n" +
-	"!corpse_entry_destination_observed\x18! \x01(\bR\x1ecorpseEntryDestinationObserved\"\x84\x03\n" +
+	"!corpse_entry_destination_observed\x18! \x01(\bR\x1ecorpseEntryDestinationObserved\x12&\n" +
+	"\x0fcombat_visit_id\x18\" \x01(\x04R\rcombatVisitId\x12;\n" +
+	"\x1adeath_overkill_source_guid\x18# \x01(\x04R\x17deathOverkillSourceGuid\x129\n" +
+	"\x19personal_kill_target_guid\x18$ \x01(\x04R\x16personalKillTargetGuid\x124\n" +
+	"\x16personal_kill_revision\x18% \x01(\x04R\x14personalKillRevision\"\x84\x03\n" +
 	"\x11ResurrectionOffer\x12\x1f\n" +
 	"\vcaster_guid\x18\x01 \x01(\x04R\n" +
 	"casterGuid\x12\x1a\n" +

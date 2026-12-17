@@ -17,6 +17,10 @@ import (
 // cast transport acknowledgement. Zero damage (e.g. full absorb) stays zero.
 // Debug extensions are deliberately unsupported and fail locally.
 func decodeSpellDamage(data []byte) (caster uint64, target uint64, spell uint32, damage uint32, err error) {
+	return decodeSpellDamageReport(data, nil)
+}
+
+func decodeSpellDamageReport(data []byte, overkill *uint32) (caster uint64, target uint64, spell uint32, damage uint32, err error) {
 	bad := errors.New("invalid ordinary spell damage log")
 	target, n, err := readGUID(data)
 	if err != nil || target == 0 || !bytes.Equal(packedGUID(target), data[:n]) {
@@ -37,12 +41,19 @@ func decodeSpellDamage(data []byte) (caster uint64, target uint64, spell uint32,
 		return 0, 0, 0, 0, bad
 	}
 	damage = binary.LittleEndian.Uint32(tail[4:])
+	if overkill != nil {
+		*overkill = binary.LittleEndian.Uint32(tail[8:])
+	}
 	return caster, target, spell, damage, nil
 }
 
 // Unit::SendAttackStateUpdate: full ordinary melee damage packet. Optional
 // absorb/resist/block/rage words depend on HitInfo; debug extensions fail closed.
 func decodeMeleeDamage(data []byte) (attacker, target uint64, damage uint32, err error) {
+	return decodeMeleeDamageReport(data, nil)
+}
+
+func decodeMeleeDamageReport(data []byte, overkill *uint32) (attacker, target uint64, damage uint32, err error) {
 	bad := errors.New("invalid ordinary melee damage log")
 	if len(data) < 4 {
 		return 0, 0, 0, bad
@@ -66,6 +77,7 @@ func decodeMeleeDamage(data []byte) (attacker, target uint64, damage uint32, err
 		return 0, 0, 0, bad
 	}
 	damage = binary.LittleEndian.Uint32(data[at:])
+	excess := binary.LittleEndian.Uint32(data[at+4:])
 	if damage > 0 && flags&0x01000010 != 0 { // Fake damage and a miss are not positive-damage evidence.
 		return 0, 0, 0, bad
 	}
@@ -111,6 +123,9 @@ func decodeMeleeDamage(data []byte) (attacker, target uint64, damage uint32, err
 	}
 	if at != len(data) {
 		return 0, 0, 0, bad
+	}
+	if overkill != nil {
+		*overkill = excess
 	}
 	return attacker, target, damage, nil
 }

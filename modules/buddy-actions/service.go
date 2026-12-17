@@ -1973,9 +1973,15 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 	case opcode.SMSGPartykilllog:
 		if len(p) != 16 {
 			malformed = true
-		} else if s.state.Practicing && s.practicePullStarted && !s.practiceKillCredited && binary.LittleEndian.Uint64(p) == s.selfGUID && binary.LittleEndian.Uint64(p[8:]) == s.practiceTarget {
-			s.state.PracticeKills++
-			s.practiceKillCredited = true
+		} else if binary.LittleEndian.Uint64(p) == s.selfGUID {
+			target := binary.LittleEndian.Uint64(p[8:])
+			if s.state.Practicing && s.practicePullStarted && !s.practiceKillCredited && target == s.practiceTarget {
+				s.state.PracticeKills++
+				s.practiceKillCredited = true
+			}
+			if c := &s.recovery.combat; s.personalCombatScopeLocked(packet.TransportScope) && target != 0 && target != s.selfGUID {
+				c.killTarget, c.killRevision = target, c.killRevision+1
+			}
 		}
 	case opcode.SMSGItemQuerySingleResponse:
 		proof, err := decodeWeaponQuery(p)
@@ -1985,9 +1991,12 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 			s.weapons[proof.entry] = proof
 		}
 	case opcode.SMSGAttackerstateupdate:
-		attacker, target, damage, err := decodeMeleeDamage(p)
+		var overkill uint32
+		attacker, target, damage, err := decodeMeleeDamageReport(p, &overkill)
 		if err != nil {
 			malformed = true
+		} else if target == s.selfGUID && attacker != s.selfGUID {
+			s.observeOverkillLocked(packet.TransportScope, attacker, damage, overkill)
 		} else if attacker == s.selfGUID {
 			s.observeOwnMeleeActivityLocked(target)
 			if damage > 0 {
@@ -2048,9 +2057,12 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 			s.clearAutoAttackLocked()
 		}
 	case opcode.SMSGSpellnonmeleedamagelog:
-		caster, target, spell, damage, err := decodeSpellDamage(p)
+		var overkill uint32
+		caster, target, spell, damage, err := decodeSpellDamageReport(p, &overkill)
 		if err != nil {
 			malformed = true
+		} else if target == s.selfGUID && caster != s.selfGUID {
+			s.observeOverkillLocked(packet.TransportScope, caster, damage, overkill)
 		} else if caster == s.selfGUID {
 			s.offensiveDamageLocked(spell, damage)
 			s.observeOffenseDamageLocked(target, spell, damage)

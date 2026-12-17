@@ -512,6 +512,14 @@ message RecoveryState {
   bool corpse_entry_unknown = 32;
   // Adjacent scoped World transfer observed, not resurrection/corpse/party-copy proof.
   bool corpse_entry_destination_observed = 33;
+  // Personal combat evidence, scoped to this visit of the observed body.
+  uint64 combat_visit_id = 34;
+  // Direct player source of a positive overkill witnessed at this death_epoch.
+  // Zero means attribution unavailable, including exact lethal hits.
+  uint64 death_overkill_source_guid = 35;
+  // Latest SMSG_PARTYKILLLOG naming self as killer, never an assist.
+  uint64 personal_kill_target_guid = 36;
+  uint64 personal_kill_revision = 37;
 }
 // A genuine SMSG_RESURRECT_REQUEST, not a chosen recovery action. Age is a
 // local elapsed observation; an optional server timer is reclaim delay, not
