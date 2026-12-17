@@ -2210,6 +2210,7 @@ local function heal_reach_step(task,obs,can_act)
     view.healOp={capability=view.action.capability}
     return view
 end
+local offmesh_clear
 local function floor_step(task,obs,sequence,frame,can_act)
     local bound=task.requested or obs
     task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
@@ -2370,6 +2371,10 @@ local function floor_step(task,obs,sequence,frame,can_act)
             -- jumping move_body press toward a teammate (bearing, duration,
             -- jump; no clearance route) was accepted and put the body back
             -- on the mesh.
+            -- A queued child can outlive the observation that chose it.
+            if party_down_or_fighting(obs) or not offmesh_clear(obs,p,task.floorTarget) then
+                finish(task,"offmesh_path_unsafe");return view
+            end
             a=offmesh_press(obs,sequence,goal)
         else
             a=encounter_movement.anchor_step(obs,sequence,goal,nil,{frozenMovingMs=M.tuning.frozen_moving_ms or 5000,inferredPose=task.unstick})
@@ -3085,7 +3090,7 @@ local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 -- included, except those in skip. A body already standing inside a radius
 -- may walk on, but never closer to that creature than where it starts.
 -- Returns true, or false and the blocker.
-local function way_clear(obs,from,to,skip,radius)
+local function way_clear(obs,from,to,skip,radius,jumpLevel)
     local T=M.plan_tuning
     local r=(T.aggro_base or 20)+(T.aggro_margin or 3)
     -- One danger policy (AGENTS.md; Gazlowe, 931 follow-up): the routes use
@@ -3105,11 +3110,16 @@ local function way_clear(obs,from,to,skip,radius)
         if radius then rg=math.max(radius,edge or 0) end
         if op then danger[#danger+1]={g=g,p=op,r2=math.min(rg*rg,(op.x-from.x)^2+(op.y-from.y)^2-1)} end
     end
+    local legs=jumpLevel and patrol_legs(obs,jumpLevel)
     local d=flat(from,to);local step=T.way_step_yards or 3
     local n=math.max(1,math.ceil(d/step))
     for k=0,n do
         local f=k/n
         local q={x=from.x+(to.x-from.x)*f,y=from.y+(to.y-from.y)*f,z=from.z+(to.z-from.z)*f}
+        if k>0 and jumpLevel then
+            local g=patrol_hit(obs,q,jumpLevel) or patrol_leg_hit(legs,q)
+            if g then return false,g end
+        end
         for _,a in ipairs(danger) do
             if (a.p.x-q.x)^2+(a.p.y-q.y)^2<a.r2 and math.abs(a.p.z-q.z)<=10 then return false,a.g end
         end
@@ -4634,6 +4644,19 @@ local function ladder_rung(plan,obs,rung,now)
     end
     return start_ladder_child(plan,cmd,now)
 end
+-- PlanBodyMotionContext traces a jump to first support within its
+-- 1.1 s BodyMotionHorizon. The press duration and a close teammate
+-- do not stop the body in mid-air. Check the whole reachable path.
+offmesh_clear=function(obs,p,q)
+    local T=M.plan_tuning
+    local self=obs.players[obs.selfGuid]
+    local d=flat(p,q)
+    if d<.5 or math.abs(q.z-p.z)>(T.advance_floor_yards or 6) then return false end
+    local speed=number(self.groundRunSpeed) and self.groundRunSpeed>0 and self.groundRunSpeed or 7
+    local f=speed*1.1/d
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    return way_clear(obs,p,{x=p.x+(q.x-p.x)*f,y=p.y+(q.y-p.y)*f,z=p.z},nil,nil,level)
+end
 -- Khadgar, DMW 17 Dec 01:52-02:03: eleven minutes with no pull. The tank
 -- stood off the ground mesh: every pull's route read, the floor survey and
 -- the ladder's clearance-checked steps were refused ("start: sample is
@@ -4654,25 +4677,16 @@ local function offmesh_step(plan,obs,now)
     if type(S)~="table" or S.visitId~=obs.visitId or flat(S,p)>2 then S={visitId=obs.visitId,x=p.x,y=p.y,n=0};state.offMesh=S end
     if S.n>=(T.offmesh_steps or 3) then return end
     if number(S.at) and number(now) and now>=S.at and now-S.at<(T.ladder_rung_ms or 15000) then return end
-    -- The navmesh cannot supply a route from here, but we still know the
-    -- observed danger zones. Check the jump segment, not a full chase.
-    local speed=number(self.groundRunSpeed) and self.groundRunSpeed>0 and self.groundRunSpeed or 7
-    local stride=speed*(T.offmesh_step_ms or 500)/1000
-    local function safe(q,d)
-        if math.abs(q.z-p.z)>(T.advance_floor_yards or 6) then return false end
-        local f=stride/d
-        return way_clear(obs,p,{x=p.x+(q.x-p.x)*f,y=p.y+(q.y-p.y)*f,z=p.z})
-    end
     local best,bd
     for _,m in ipairs(((obs.party or {}).group or {}).members or {}) do
         local pl=m.guid~=obs.selfGuid and (obs.players or {})[m.guid]
         local q=alive(pl) and witnessed_position(pl,obs.mapId)
         local d=q and flat(q,p)
-        if d and d>=3 and d<=40 and (not bd or d<bd) and safe(q,d) then best,bd=q,d end
+        if d and d>=3 and d<=40 and (not bd or d<bd) and offmesh_clear(obs,p,q) then best,bd=q,d end
     end
     if not best and plan.anchor then
         local d=flat(plan.anchor,p)
-        if d>=2 and safe(plan.anchor,d) then best=plan.anchor end
+        if d>=2 and offmesh_clear(obs,p,plan.anchor) then best=plan.anchor end
     end
     if not best then return end
     local cmd={task="regain_floor",id=plan.id.."-o"..(plan.serial+1),toward={x=best.x,y=best.y,z=best.z},offmesh=true}

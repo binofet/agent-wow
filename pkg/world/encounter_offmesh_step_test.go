@@ -92,6 +92,49 @@ func TestOffmeshRangedPullRouteErrorReachesLeaderPlan(t *testing.T) {
 	t.Fatalf("missing ranged pull route refusal in plan history: %+v", history)
 }
 
+// This step is queued before the last patrol observation. The southbound
+// leg at x=50 ends at y=10, 40 yards from the body. Its 33-yard zone covers
+// the end of the 7.7-yard jump envelope, beyond both the 4-yard goal and
+// the distance covered during the 500 ms button press.
+func TestOffmeshJumpRechecksReachableLanding(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		y, z    float32
+		blocked bool
+	}{
+		{"enters during queue", 70, 10, true},
+		{"still short of lane", 90, 10, false},
+		{"other floor", 70, 40, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, o := newFallbackPolicyTest(t, ""), leaderPlanObservation()
+			o.Players["4"].GroundRunSpeed = proto.Float32(7)
+			o.Targets[fallbackGUID(fallbackNPC)].X = 110
+			c := addPatrol(o, 50, 150)
+			c.Z = tc.z
+			walkPatrol(t, p, o, c, 50, 150, 135, 120, 105, 90)
+			waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "hop", "offmesh": true,
+				"toward": map[string]any{"x": 14, "y": 10, "z": 10}})
+			c.Y = tc.y
+			out := p.decide(observeSparseEncounter(t, p, o)).Output
+			a, _ := out["action"].(map[string]any)
+			if !tc.blocked {
+				if a["capability"] != "move_body" || a["jump"] != true {
+					t.Fatalf("missing safe jump: %+v", out)
+				}
+				return
+			}
+			if a != nil {
+				t.Fatalf("jump into projected patrol: %+v", a)
+			}
+			out = p.decide(observeSparseEncounter(t, p, o)).Output
+			if out["action"] != nil || lastTask(t, out)["reason"] != "offmesh_path_unsafe" {
+				t.Fatalf("expected unsafe child to finish without a press: %+v", out)
+			}
+		})
+	}
+}
+
 // A witnessed step leaves the body several yards from the teammate. The
 // escape must return control to the plan instead of chasing the teammate.
 func TestOffmeshStepStopsAfterOneObservedJump(t *testing.T) {
