@@ -820,3 +820,200 @@ func TestRefusedGoToOnTheFloorKeepsWalkingInLegs(t *testing.T) {
 		t.Fatalf("want the leg half way to the destination: %+v", task)
 	}
 }
+
+// DMW 15 Dec 18:36 and 20:30 (tank), 16 Dec 23:41-00:03 (all five, no pull
+// for 22 minutes): an own pose left client-written (positionEstimated) at
+// rest, revision frozen, refused every clear_area start anchor_not_witnessed
+// until a client restart. Khadgar, 17 Dec: it climbs the same never-stop pose
+// ladder (witness press, steps, walkable point) to a relog that reports it.
+func TestEstimatedStandingPoseClimbsThePoseLadder(t *testing.T) {
+	for _, tc := range []struct {
+		name, report string
+		set          func(o *actionsv1.EncounterObservationResponse)
+	}{
+		// As read live at 23:59: estimated, movement state unknown, not moving.
+		{"estimated", "estimated", func(o *actionsv1.EncounterObservationResponse) {
+			self := o.Players["4"]
+			self.PositionEstimated, self.MovementKnown, self.Moving = true, false, false
+		}},
+		// Gazlowe, 17 Dec: a MoveBody sent in melee left motionUnconfirmed
+		// set at rest; the pose itself reads received, not estimated.
+		{"motion unconfirmed", "motion unconfirmed", func(o *actionsv1.EncounterObservationResponse) {
+			self := o.Players["4"]
+			self.MovementKnown, self.Moving = true, false
+			o.Navigation.MotionUnconfirmed = true
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newFallbackPolicyTest(t, "")
+			o := leaderPlanObservation()
+			o.Players["4"].GroundRunSpeed = proto.Float32(7)
+			for _, q := range o.Players {
+				q.CombatKnown, q.InCombat = true, false
+			}
+			tc.set(o)
+			if d := p.decide(observeSparseEncounter(t, p, o)); d.Output["action"] != nil {
+				settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+			}
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "lad", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+			run := climbLadder(t, p, o, 400, func(int) bool { return false })
+			if len(run.relogs) != 1 || !strings.Contains(run.relogs[0], tc.report) {
+				t.Fatalf("want the pose ladder to reach a relog reporting %q: %+v", tc.report, run)
+			}
+			if run.witnessed == 0 && len(run.bearings) == 0 && run.walkable == 0 {
+				t.Fatalf("want the cheaper rungs before the relog: %+v", run)
+			}
+		})
+	}
+}
+
+// DMW 15 Dec 18:45 and 17 Dec 00:15-00:25: the never-stop ladder's step rung
+// (a regain_floor with a walkable point, not an unstick) wrote its step, the
+// step settled, and the body showed no evidence of moving. The child sat in
+// waiting_for_floor_step_evidence for good and held the plan: no other rung
+// could act and no pull came. Every floor step's evidence wait is bounded,
+// not only an unstick's.
+func TestLadderStepWithNoEvidenceEndsItsChild(t *testing.T) {
+	p, o := newFallbackPolicyTest(t, ""), leaderPlanObservation()
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	for _, q := range o.Players {
+		q.CombatKnown, q.InCombat = true, false
+	}
+	delete(o.Targets, fallbackGUID(fallbackNPC)) // nothing near: the step's point is safe
+	self := o.Players["4"]
+	self.MovementKnown, self.Moving = true, false
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "ns-n1", "walkable": map[string]any{"radius": 8}})
+	var phase any
+	stepped := false
+	for tick := 0; tick < 80; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		phase = task["phase"]
+		a, _ := d.Output["action"].(map[string]any)
+		if task["id"] != "ns-n1" || phase == "complete" {
+			if !stepped {
+				t.Fatalf("fixture: the child ended before writing its step (phase %v)", phase)
+			}
+			return // the child ended
+		}
+		switch {
+		case a == nil:
+		case a["capability"] == "movement_owner":
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		case a["capability"] == "walkable_points":
+			settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"points": []any{
+				map[string]any{"x": float64(self.X) + 4, "y": float64(self.Y), "z": float64(self.Z)}}})
+		case a["capability"] == "move_body":
+			// Written and settled, but the body never shows it moved.
+			stepped = true
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		default:
+			t.Fatalf("unexpected action %+v", a)
+		}
+	}
+	t.Fatalf("the ladder's step child still holds the plan after 80 decisions: phase %v", phase)
+}
+
+// Khadgar, 17 Dec 00:26: a never-stop ladder child that never gets its
+// evidence is abandoned within ladder_child_ms (30 s) on the frame clock,
+// and another rung acts within 60 s of it starting. The evidence-wait bound
+// is switched off here so only the deadline can end the child.
+func TestLadderChildDeadlineLetsAnotherRungAct(t *testing.T) {
+	// Grommash, review of 970: also a step press that stays pending.
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no evidence", true: "press pending"}[pending], func(t *testing.T) { ladderChildDeadline(t, pending) })
+	}
+}
+
+func ladderChildDeadline(t *testing.T, pending bool) {
+	src := rangedRouteSource(t, "")
+	src = strings.Replace(src, "M.tuning.unstick_evidence_waits=20", "M.tuning.unstick_evidence_waits=100000", 1)
+	// The plan stays idle with nothing to pull, as live (see TestNeverStopStepRungDoesNotRepeatForever).
+	src = strings.Replace(src, "body_pull_reasons={", "body_pull_reasons={},unused_body_pull_reasons={", 1)
+	src = strings.Replace(src, "        if not target then plan_end(plan,reason);return end",
+		"        if not target then return wait(reason) end", 1)
+	src = strings.Replace(src, "local function decide(frame)",
+		"local test_skew=0\nlocal function decide(frame)\ntest_skew=test_skew+4000\n"+
+			"if frame.clock and frame.clock.monotonicMs then frame.clock.monotonicMs=frame.clock.monotonicMs+test_skew end", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	for _, q := range o.Players {
+		q.AliveKnown, q.Alive, q.CombatKnown, q.InCombat = true, proto.Bool(true), true, false
+	}
+	self := o.Players["4"]
+	self.MovementKnown, self.Moving = true, false
+	self.GroundRunSpeed = proto.Float32(7)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "dl", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	var deadlineIdle float64 = -1
+	var childStartIdle float64 = -1
+	var late func() // the pending press, settled only after the deadline
+	for i := 0; i < 120; i++ {
+		if late != nil && deadlineIdle >= 0 {
+			late()
+			late = func() {}
+		}
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "walkable_points":
+				settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"points": []any{
+					map[string]any{"x": float64(self.X) + 4, "y": float64(self.Y), "z": float64(self.Z)}}})
+			case "movement_owner":
+				settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+			case "move_body":
+				// Written and settled with the body never shown moving, or
+				// left pending at the host.
+				if !pending {
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				} else if late == nil {
+					// Reserved at the host (in flight), its result held back.
+					id, err := p.host.ReserveAction(d)
+					if err != nil {
+						t.Fatal(err)
+					}
+					capability, reqID := a["capability"], d.Output["actionRequestId"]
+					late = func() {
+						if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+							Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": capability, "policy_request_id": reqID, "transport_written": true}}}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			case "send_party_message", "set_raid_mark":
+				settleSignal(t, p, d, behavior.ActionSettledUnverified)
+			case "ground_layers", "line_of_sight", "instance_entry_status":
+				t.Fatalf("fixture: unexpected read %v", a["capability"])
+			}
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		plan, _ := task["plan"].(map[string]any)
+		hist, _ := plan["history"].([]any)
+		for _, h := range hist {
+			m, _ := h.(map[string]any)
+			idle, _ := m["idleMs"].(float64)
+			switch {
+			case m["event"] == "never_stop" && m["rung"] == "step" && childStartIdle < 0:
+				childStartIdle = idle
+			case m["event"] == "ladder_child_deadline" && deadlineIdle < 0:
+				deadlineIdle = idle
+			case m["event"] == "never_stop" && deadlineIdle >= 0 && idle >= deadlineIdle && idle > childStartIdle:
+				if idle-childStartIdle > 60000 {
+					t.Fatalf("another rung acted %v ms after the child started, want within 60 s", idle-childStartIdle)
+				}
+				if deadlineIdle-childStartIdle > 34000 {
+					t.Fatalf("the child was abandoned %v ms after it started, want within ladder_child_ms", deadlineIdle-childStartIdle)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("want ladder_child_deadline and then another rung (child started at idle %v, deadline at %v)", childStartIdle, deadlineIdle)
+}

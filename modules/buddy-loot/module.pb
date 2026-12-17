@@ -1057,7 +1057,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-Þ¹
+ÿ¹
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2317,7 +2317,7 @@ candidates"ö
 group (2.warcraftbuddy.party.v1.GroupRgroupJ
 raid_targets (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargets
 revision (RrevisionG
-messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"Ñ
+messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"ò
 EncounterPlayer
 guid (Rguid
 present (Rpresent
@@ -2372,7 +2372,9 @@ comboKnown*
 selected_target_guid* (HRselectedTargetGuidˆ
 swimming+ (RswimmingB
 detected_range_aura_base_yards, (RdetectedRangeAuraBaseYards:
-written_position_revision- (RwrittenPositionRevisionB	
+written_position_revision- (RwrittenPositionRevision
+melee_ready. (R
+meleeReadyB	
 _map_idB
 _aliveB
 _ground_run_speedB
