@@ -947,3 +947,23 @@ func TestPoseLadderContinuesAcrossAReissuedOrder(t *testing.T) {
 		t.Fatalf("want a new frozen pose to start the ladder again at the witness press: %+v", d.Output["task"])
 	}
 }
+
+// Grommash, review of 979: a relog restarts the session's monotonic clock but
+// the relog record survives it. Here the clock runs 1e9 ms ahead until the
+// first relog, then restarts low while the wall clock keeps advancing 5 s per
+// decision; the body stays frozen and must relog again after the 120 s
+// spacing (main deferred it for the old session's age).
+func TestPoseLadderSpacesRelogsOnTheWallClock(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "local function decide(frame)",
+		"local test_unix,test_shift=0,1e9\nlocal function decide(frame)\n"+
+			"if frame.input and frame.input.kind==\"self_relog\" then test_shift=0 end\n"+
+			"if frame.clock then test_unix=test_unix+5000\n"+
+			"if frame.clock.unixMs then frame.clock.unixMs=frame.clock.unixMs+test_unix end\n"+
+			"if frame.clock.monotonicMs then frame.clock.monotonicMs=frame.clock.monotonicMs+test_shift end end", 1)
+	p, o := ladderPolicy(t, false, source)
+	run := climbLadder(t, p, o, 600, func(n int) bool { relogCompleted(t, p); return n < 2 })
+	// Main: one relog, then relog_deferred_interval on every later climb.
+	if len(run.relogs) != 2 {
+		t.Fatalf("want a second relog after the wall-clock spacing: relogs=%d deferrals=%v", len(run.relogs), run.deferrals)
+	}
+}
