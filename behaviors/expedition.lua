@@ -226,18 +226,28 @@ end
 local function travel_blocked(context,reason)
     tasks.pop(context,{status="blocked",reason=reason})
 end
--- A quest-map approach has only a horizontal bearing. Recheck the actual
--- leader and visit before movement, including after the lease round trip.
-local function approach_current(context,frame)
-    if not frame.data.toward then return true end
-    local group=(context.observations.party or {}).group or {}
+-- Recheck turn-in ownership before planning, on the plan response and
+-- after acquisition. Never interrupt settlement of an already-sent call.
+local function turnin_current(context,frame,plan)
+    local binding=frame.data.turnin
+    if not binding then return not frame.data.toward end
+    local obs=context.observations
+    local group=(obs.party or {}).group or {}
+    if not group.known or (group.inGroup==true)~=binding.grouped
+       or number(binding.visitId)<=0 or not equal((obs.encounter or {}).visitId,binding.visitId)
+       or (plan and not equal(plan.visitId,binding.visitId))
+       or (frame.token and not same_point(position(context),frame.planStart)) then return false end
+    if binding.grouped and (number(binding.groupGuid)<=0 or not equal(group.groupGuid,binding.groupGuid)
+       or not equal(group.leaderGuid,context.state.body.selfGuid)) then return false end
+    if binding.member then
+        for _,member in ipairs(group.members or {}) do
+            if binding.grouped and equal(member.guid,binding.member) and member.online then return true end
+        end
+        return false
+    end
     local _,log=journal(context)
     local own=log and log[tostring(frame.data.questId)]
-    return own and own.complete and not own.failed and group.known
-        and equal(group.groupGuid,frame.data.groupGuid)
-        and (not group.inGroup or equal(group.leaderGuid,context.state.body.selfGuid))
-        and equal((context.observations.encounter or {}).visitId,frame.data.visitId)
-        and (not frame.token or same_point(position(context),frame.planStart))
+    return own and own.complete and not own.failed
 end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
@@ -269,7 +279,7 @@ handlers.travel=function(context,frame)
     if frame.stage=="start" then
         if opportunity(context,frame) then return end
         if not frame.waiting then
-            if not approach_current(context,frame) then travel_blocked(context,"turnin_changed");return end
+            if not turnin_current(context,frame) then travel_blocked(context,"turnin_changed");return end
             if not quiet(context,false) then return tasks.await(context,"travel_waiting_for_safe_idle") end
             local p=position(context)
             if not equal(p.mapId or 0,frame.data.mapId or 0) then travel_blocked(context,"travel_map_change_required");return end
@@ -319,13 +329,11 @@ handlers.travel=function(context,frame)
            or distance(start,endpoint)>180 or distance(start,endpoint)<=1 then
             travel_blocked(context,"travel_route_plan_binding_invalid");return
         end
+        if not turnin_current(context,frame,reply) then travel_blocked(context,"turnin_changed");return end
         if frame.data.toward then
             local goal=frame.data.toward
             local function remaining(point)
                 return math.sqrt((number(point.x)-goal.x)^2+(number(point.y)-goal.y)^2)
-            end
-            if not equal(reply.visitId,frame.data.visitId) or not approach_current(context,frame) then
-                travel_blocked(context,"turnin_changed");return
             end
             if remaining(start)-remaining(endpoint)<3 then
                 travel_blocked(context,"travel_leg_not_closer");return
@@ -346,7 +354,7 @@ handlers.travel=function(context,frame)
     end
     if frame.stage=="move" then
         if not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
-           or not approach_current(context,frame)) then
+           or not turnin_current(context,frame)) then
             frame.blocked="travel_guard_changed";frame.stage="release"
         else
             local to=frame.destination

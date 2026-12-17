@@ -29,6 +29,7 @@ class Endpoint(expedition_test.Endpoint):
         self.quest['questLog'] = [dict(questId=7)] + [{} for _ in range(24)]
         self.events, self.lead_phase, self.readiness, self.visible_below = [], 'waiting_for_objective_candidates', None, 50
         self.leader, self.party_messages, self.sent_messages, self.have_messages = None, [], [], []
+        self.group_guid, self.visit_id = '900', '5'
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-quests.journal':
@@ -39,8 +40,10 @@ class Endpoint(expedition_test.Endpoint):
                 targets=copy.deepcopy(targets))])
         if method == 'buddy-party.state':
             self.calls.append((method, copy.deepcopy(params)))
-            return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.leader or self.guid,
-                members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=True)]
+            if self.group_guid is None:
+                return dict(sessionId=self.sid, group=dict(known=True, inGroup=False))
+            return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid=self.group_guid, leaderGuid=self.leader or self.guid,
+                members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=not getattr(self, 'member_offline', False))]
                         + [dict(guid=g, online=True) for g in getattr(self, 'extra_members', [])]))
         if method == 'buddy-world.snapshot':
             value = super().call(method, params, timeout)
@@ -51,7 +54,7 @@ class Endpoint(expedition_test.Endpoint):
             return value
         if method == 'buddy-actions.encounter_observation':
             self.calls.append((method, copy.deepcopy(params)))
-            return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=0,
+            return dict(sessionId=self.sid, selfGuid=self.guid, visitId=self.visit_id, mapId=0,
                         party=dict(messages=copy.deepcopy(self.party_messages)), targets=copy.deepcopy(getattr(self, 'targets', {})))
         if method == 'buddy-actions.send_party_message':
             self.calls.append((method, copy.deepcopy(params)))
@@ -78,6 +81,8 @@ class Endpoint(expedition_test.Endpoint):
             blocks = getattr(self, 'poi_blocks', [])
             return dict(sessionId=self.sid, summary={}, quests=[dict(questId=i, known=True, blocks=copy.deepcopy(blocks))
                                                                 for i in params['questIds']])
+        if method == 'buddy-actions.plan_route_leg':
+            return dict(super().call(method, params, timeout), visitId=self.visit_id)
         if method == 'buddy-actions.ground_layers':
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, selfGuid=self.guid, mapId=params.get('mapId', 0),
@@ -207,6 +212,52 @@ class QuestingTests(unittest.TestCase):
             runner = self.runner(store)
             self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (-60, 0), limit=40)
             self.assertEqual(self.rpc.events, [])  # No objective lead for a complete quest.
+
+    def final_turnin(self, source):
+        self.rpc = Endpoint()
+        self.auto_goal()
+        if source == 'reported':
+            self.rpc.quest['questLog'] = [{} for _ in range(25)]
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=0,
+                fields=['TURNIN', '54', '0', '-60', '0', '5'])]
+        else:
+            self.rpc.quest['questLog'][0] = dict(questId=7, complete=True)
+            if source == 'solo':
+                self.rpc.group_guid = None
+
+    def test_final_turnin_rechecks_party_and_visit_after_acquire(self):
+        for source in ('own', 'reported'):
+            for change in ('leader', 'disband', 'regroup', 'visit', 'source'):
+                with self.subTest(source=source, change=change), host.Store(self.folder / (source + change)) as store:
+                    self.final_turnin(source)
+                    runner = self.runner(store)
+                    self.until(runner, lambda: self.rpc.lease, limit=30)
+                    token = self.rpc.lease
+                    if change == 'leader':
+                        self.rpc.leader = '88'
+                    elif change == 'disband':
+                        self.rpc.group_guid = None
+                    elif change == 'regroup':
+                        self.rpc.group_guid = '901'  # Still the leader, different party.
+                    elif change == 'visit':
+                        self.rpc.visit_id = '6'
+                    elif source == 'reported':
+                        self.rpc.member_offline = True
+                    else:
+                        self.rpc.quest['questLog'][0]['complete'] = False
+                    self.until(runner, lambda: not self.rpc.lease)
+                    self.assertEqual([p['token'] for m,p in self.rpc.calls if m == 'buddy-actions.release_interaction'], [token])
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                    self.assertFalse(runner.data['pending'])
+
+    def test_final_turnin_solo_and_another_members_quest_still_travel(self):
+        for source in ('solo', 'reported'):
+            with self.subTest(source=source), host.Store(self.folder / source) as store:
+                self.final_turnin(source)
+                runner = self.runner(store)
+                self.until(runner, lambda: self.rpc.pose['x'] == -60 and not self.rpc.lease, limit=35)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
 
     def distant_turnin(self):
         self.rpc = Endpoint()
