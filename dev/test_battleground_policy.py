@@ -970,19 +970,51 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('in_match', phases)                             # on the sortie
         self.assertTrue(set(phases[-3:]) <= guard, phases)            # then back on guard
 
-    def test_a_defender_on_sortie_engages_an_enemy_outside_its_guard_area(self):
+    def fighting_on_sortie(self, enemy_x=165.):
         # Malvor, WSG 17 Dec 04:09-05:03: on every sortie the guard-area rule
         # still refused enemies away from the flag room, so he engaged nothing.
-        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
+        runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
                              rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90)
         for _ in range(7): self.tick(runner, seconds=10)
         self.assertNotIn(self.tick(runner, seconds=10)['phase'], {'guarding_flag_room', 'returning_to_guard'})
-        me = self.rpc.players['97']
-        me['x'] = 150.
-        self.rpc.hostile = {'201': body(201, x=165.)}  # 165 yd from the guard point, 15 yd from the body
+        self.rpc.players['97']['x'] = enemy_x + 15.
+        self.rpc.hostile = {'201': body(201, x=enemy_x)}
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertIn('fighting_enemy', phases)
-        self.assertIn('201', self.engaged())
+        self.assertEqual(self.engaged(), ['201'])
+        return runner
+
+    def test_a_defender_on_sortie_engages_an_enemy_outside_its_guard_area(self):
+        runner = self.fighting_on_sortie()
+        self.assertEqual(self.tick(runner, seconds=90)['phase'], 'ending_engagement')
+        self.assertIn(self.tick(runner)['phase'], {'returning_to_guard', 'patrolling_flag_room'})
+
+    def test_a_sortie_fight_yields_immediately_when_our_flag_is_taken(self):
+        runner = self.fighting_on_sortie()
+        self.rpc.world_states = {'2339': 2}
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.events()[-1], dict(task='engage', enabled=False))
+        for _ in range(2):
+            self.assertIn(self.tick(runner)['phase'], {'returning_to_guard', 'patrolling_flag_room'})
+        self.assertLessEqual(self.rpc.did('travel_to')[-1].get('x', 0.), 40)
+        self.assertEqual(self.engaged(), ['201'])
+
+    def test_a_sortie_fight_yields_to_a_dropped_flag_or_a_guard_room_enemy(self):
+        for threat in ('dropped_object', 'dropped_state', 'enemy'):
+            with self.subTest(threat=threat):
+                self.setUp()
+                # Just outside the room, even within the normal extra chase leash.
+                runner = self.fighting_on_sortie(enemy_x=50.)
+                if threat == 'dropped_object':
+                    self.rpc.objects[179785] = [dict(guid=FLAG, present=True, positionKnown=True, x=5., y=0., z=0.)]
+                elif threat == 'dropped_state':
+                    self.rpc.world_states = {'2339': 3}
+                else:
+                    self.rpc.hostile['202'] = body(202, x=10.)
+                self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+                self.assertEqual(self.events()[-1], dict(task='engage', enabled=False))
+                self.assertIn(self.tick(runner)['phase'], {'returning_to_guard', 'patrolling_flag_room',
+                                                          'returning_own_flag', 'defending_flag_room'})
 
     def test_a_defender_on_sortie_comes_back_when_our_flag_is_taken(self):
         runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.), guardYards=40,

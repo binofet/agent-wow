@@ -171,6 +171,7 @@ class BattlegroundGoalsTests(unittest.TestCase):
             self.assertEqual(goal['kind'], 'battleground_cycle', fixture['name'])
             params = goal['params']
             self.assertEqual(params['bgTypeId'], 2, fixture['name'])
+            self.assertIn('worldStates', goal['observations']['bg']['select'], fixture['name'])
             self.assertTrue(params.get('route'), '%s has no route' % fixture['name'])
             self.assertIn('capturePoint', params, fixture['name'])
             self.assertIn('captureTrigger', params, fixture['name'])
