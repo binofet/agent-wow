@@ -1728,14 +1728,20 @@ local stale_press_ms=5000
 -- success, not failure, never replayed; Lua may decide a distinct new press.
 -- The host ledger row itself is untouched, so a late result still settles it.
 local accepted_ceiling_ms=20000
-local short_control_capabilities={fear_break=true,control_break=true,cleanse=true,interrupt=true,resurrect=true,
+local short_control_capabilities={fear_break=true,control_break=true,cleanse=true,interrupt=true,
     sap=true,polymorph=true,banish=true,control=true,shackle=true,hibernate=true,fear=true,trap=true}
 local function accepted_bound_ms(action,obs)
     local cap=action.capability
     local override=type(intent.acceptedExpiryMs)=="table" and tonumber(intent.acceptedExpiryMs[cap])
     if override and override>0 then return override end
     if spell_press_capabilities[cap] then return stale_press_ms end
-    if short_control_capabilities[cap] then return 6000 end
+    -- A cast never stops gating mid-cast: the observed cast time of the
+    -- pressed spell plus slack, when the spell row reports one (Tyrande,
+    -- review of 964: Resurrection, Redemption and Ancestral Spirit are 10 s).
+    local row=action.spellId~=nil and (obs.spells or {})[tostring(action.spellId)]
+    local cast=type(row)=="table" and tonumber(row.castTimeMs) or 0
+    if cap=="resurrect" then return math.min(accepted_ceiling_ms,math.max(13000,cast+3000)) end
+    if short_control_capabilities[cap] then return math.min(accepted_ceiling_ms,math.max(6000,cast+3000)) end
     if cap=="melee_start" then return 5000 end
     if cap=="move_body" then
         local planned=tonumber(action.maxMs)
@@ -2053,7 +2059,11 @@ local function decide_interval(frame,o,out)
     if type(o)~="table" then return nil,"no_observation" end
     if out.action then return nil,"action" end
     if not empty(frame.pending) then return nil,"pending_press" end
-    if not empty(frame.retainedUnknownActions) then return nil,"retained_unknown" end
+    -- An expired accepted row waits only for a late result; it does not keep
+    -- the body deciding every tick (Tyrande, review of 964).
+    for _,row in ipairs(frame.retainedUnknownActions or {}) do
+        if row.custody~="expired_unverified" then return nil,"retained_unknown" end
+    end
     if not host_can_decide(o) then return nil,"host_not_deciding" end
     if o.sessionId~=frame.session_id then return nil,"other_session" end
     local self=(o.players or {})[o.selfGuid]
