@@ -5334,11 +5334,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.current=nil;plan_end(plan,"dry_run");return
         end
         -- DMW 16 Dec 20:24: a shot pulled a pack of five home to the
-        -- anchor; two went to the healer and killed her. A pack above
+        -- anchor; two went to the healer and killed her. A crowd above
         -- max_pack has its extra members crowd-controlled first by learned
-        -- controls in the party; without enough, a pack of at most
-        -- body_pull_max_pack is pulled only with the party ready at the
-        -- anchor; a larger one is skipped as a pack fault.
+        -- controls in the party; without enough, it is shot with the party
+        -- ready at the anchor. The crowd is a proximity guess, not an
+        -- observed pack (AGENTS.md): skipping it as too big left the
+        -- Highborne room unpulled for 80 minutes (DMW 16 Dec 21:49-23:10).
+        -- The shot pulls the target and whatever the server sends with it.
         local size=cur.limits and cur.limits.packSize or 1
         if size>T.max_pack then
             local control=pack_control_plan(plan,obs,target,size)
@@ -5350,16 +5352,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 next_signal(plan,"pack_control","send_party_message",{body=body})
                 return plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
-            local reason=size>(T.body_pull_max_pack or T.max_pack) and "pack_too_big" or plan_unready(plan,obs) and "pack_waits_for_party"
-            if reason=="pack_waits_for_party" and body_pull_wait(plan,target,reason) then
+            if plan_unready(plan,obs) and body_pull_wait(plan,target,"pack_waits_for_party") then
                 plan.current=nil;plan.stage="gather";return wait("pack_waits_for_party")
             end
-            if reason then
-                if reason=="pack_too_big" then pack_fault(plan,obs,target,size,reason) end
-                plan.skipped[target]=reason;plan_note(plan,{event="target_skipped",targetGuid=target,reason=reason,pack=size});plan.current=nil
-                if plan.targetGuid then plan.endReason=reason;plan.stage="end";return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
-                plan.stage="gather";return wait(reason)
-            end
+            plan_note(plan,{event="crowd_unconfirmed",targetGuid=target,pack=size,partyReady=not plan_unready(plan,obs)})
             plan.bodyPullWait=nil
         end
         plan_note(plan,{event="pull_planned",targetGuid=target,points=#points,pack=cur.limits and cur.limits.packSize or nil})
