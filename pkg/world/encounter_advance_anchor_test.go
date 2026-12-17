@@ -496,6 +496,56 @@ func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
 	}
 }
 
+// DMW 16 Dec 13:59: the party stood beside a ledge step, already inside an
+// unpullable pack's radius across a wall and unaggroed. Every advance was
+// refused on its first step (aggro_range), so no advance could leave the
+// spot. A route that walks away from that pack advances.
+func TestLeaderPlanAdvancesAwayFromAPackItAlreadyStandsBeside(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 160 // the frontier, far east
+	o.Players["3"].X = 12
+	other := uint64(0xf130002c37000002)
+	addFallbackTarget(o, other, 0, 1000)
+	pack := o.Targets[fallbackGUID(other)]
+	pack.X, pack.Y, pack.Z = 10, -15, 10 // 25 yd south, inside its radius
+	pack.FactionTemplateHostileToSelf = proto.Bool(true)
+	pack.LevelKnown, pack.Level = true, proto.Uint32(60)
+	pack.Protected = true // not a frontier, not pullable from here
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{160, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) < 60 {
+		t.Fatalf("want an advance east, away from the pack it stands beside: %+v", plan)
+	}
+}
+
+// Grommash, review of 939: the exemption is for walking away. A route that
+// keeps inside the pack's radius while circling it (getting closer again)
+// is refused where it turns back toward the pack.
+func TestLeaderPlanAdvanceBesideAPackMustKeepLeaving(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 160
+	o.Players["3"].X = 12
+	other := uint64(0xf130002c37000002)
+	addFallbackTarget(o, other, 0, 1000)
+	pack := o.Targets[fallbackGUID(other)]
+	pack.X, pack.Y, pack.Z = 10, -15, 10
+	pack.FactionTemplateHostileToSelf = proto.Bool(true)
+	pack.LevelKnown, pack.Level = true, proto.Uint32(60)
+	pack.Protected = true
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	// North 10 yd (leaving), then back south-east past the pack's side.
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 20, 10}, [3]float64{30, -5, 10}, [3]float64{160, -5, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to != nil && to["x"].(float64) > 14 {
+		t.Fatalf("want the advance to stop before the route turns back toward the pack: %+v", plan)
+	}
+}
+
 // Khadgar, DMW 16 Dec 13:33: a plan whose observed targets are all skipped
 // as unreachable goes back to a known-safe anchor, once per plan: the latest
 // other anchor where the party fought, else the nearest anchor it reached
