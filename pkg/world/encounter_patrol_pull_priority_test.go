@@ -19,11 +19,16 @@ const patrolPullIntent = `return {role="tank",patrol={id="patrol-first",groupGui
 
 func patrolPullFixture(t *testing.T, freshness ...string) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "intent.lua")
 	intent := patrolPullIntent
 	if len(freshness) == 1 {
 		intent = strings.Replace(intent, "freshnessMs=1000", "freshnessMs="+freshness[0], 1)
 	}
+	return patrolPullFixtureIntent(t, intent)
+}
+
+func patrolPullFixtureIntent(t *testing.T, intent string) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "intent.lua")
 	if err := os.WriteFile(path, []byte(intent), 0600); err != nil {
 		t.Fatal(err)
 	}

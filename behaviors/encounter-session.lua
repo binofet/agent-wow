@@ -1497,7 +1497,7 @@ local function patrol_response(frame,current,out)
     -- This automatic reposition producer must not repeat its own uncertain
     -- finite step. It can keep observing while independent defense/tasks run.
     for _,row in ipairs(frame.retainedUnknownActions or {}) do
-        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId then
+        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId and row.custody~="expired_unverified" then
             spatial.phase="waiting_for_owned_movement_receipt"
             spatial.actionId=row.action_id
             return
@@ -1663,7 +1663,7 @@ local function proximity_guard(frame,current,out)
         end
     end
     for _,row in ipairs(frame.retainedUnknownActions or {}) do
-        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId then view.phase="awaiting_move_receipt";return end
+        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId and row.custody~="expired_unverified" then view.phase="awaiting_move_receipt";return end
     end
     local goal
     -- Rooted owner and an enemy loose on the party: everyone to the owner.
@@ -1722,6 +1722,36 @@ local function proximity_guard(frame,current,out)
 end
 local spell_press_capabilities={heal=true,cast_self=true,cast_spell=true,cast_heal=true,offense=true,buff=true,dispel=true}
 local stale_press_ms=5000
+-- Khadgar, 16 Dec (943's stuck-heal lesson): no own transport_accepted row
+-- may gate this body forever. Each capability's written press stops gating
+-- after a bound and is retained as custody "expired_unverified": not
+-- success, not failure, never replayed; Lua may decide a distinct new press.
+-- The host ledger row itself is untouched, so a late result still settles it.
+local accepted_ceiling_ms=20000
+local short_control_capabilities={fear_break=true,control_break=true,cleanse=true,interrupt=true,resurrect=true,
+    sap=true,polymorph=true,banish=true,control=true,shackle=true,hibernate=true,fear=true,trap=true}
+local function accepted_bound_ms(action,obs)
+    local cap=action.capability
+    local override=type(intent.acceptedExpiryMs)=="table" and tonumber(intent.acceptedExpiryMs[cap])
+    if override and override>0 then return override end
+    if spell_press_capabilities[cap] then return stale_press_ms end
+    if short_control_capabilities[cap] then return 6000 end
+    if cap=="melee_start" then return 5000 end
+    if cap=="move_body" then
+        local planned=tonumber(action.maxMs)
+        return math.min(accepted_ceiling_ms,(planned and planned>0 and planned or 2500)+2000)
+    end
+    if cap=="approach_target" then
+        -- Its own route: the observed straight distance at run speed, plus
+        -- slack for a routed path; never past the ceiling.
+        local players,targets=obs.players or {},obs.targets or {}
+        local me,to=players[obs.selfGuid],targets[action.targetGuid] or players[action.targetGuid]
+        local d=me and to and tonumber(me.x) and tonumber(to.x) and tonumber(me.y) and tonumber(to.y) and
+            math.sqrt((me.x-to.x)^2+(me.y-to.y)^2)
+        return math.min(accepted_ceiling_ms,math.max(4000,(d or 60)/7*1000*1.5+3000))
+    end
+    return accepted_ceiling_ms
+end
 local function pending_for_current_goals(frame)
     local obs=observation
     if not obs or obs.sessionId~=frame.session_id or not current_visit(obs) or
@@ -1742,9 +1772,15 @@ local function pending_for_current_goals(frame)
         -- presses of one spell on one target cannot all be correlated) is
         -- the same: after any cast could have finished it stops locking
         -- following, healing and new presses, and stays retained.
-        local stale_press=row.outcome=="transport_accepted" and spell_press_capabilities[action.capability] and
-            id and type(now)=="number" and now-kept[id]>=stale_press_ms
-        if own and (row.outcome=="unknown" or stale_press) and type(action.capability)=="string" and #action.capability>0 then retained[#retained+1]=row
+        local age=row.outcome=="transport_accepted" and id and type(now)=="number" and now-kept[id]
+        local expired=age and type(action.capability)=="string" and age>=accepted_bound_ms(action,obs)
+        if own and (row.outcome=="unknown" or expired) and type(action.capability)=="string" and #action.capability>0 then
+            if expired then
+                local held={}
+                for key,value in pairs(row) do held[key]=value end
+                held.custody,held.acceptedAgeMs="expired_unverified",age
+                retained[#retained+1]=held
+            else retained[#retained+1]=row end
         else pending[#pending+1]=row end
     end
     state.pendingSeenAt=kept
