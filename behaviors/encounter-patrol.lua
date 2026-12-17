@@ -826,8 +826,10 @@ function M.monitor(input)
                 end
             end
             if best then for k,v in pairs(best) do e[k]=v end;e.reason=nil end
+            -- An enemy player (encounter-players admits it to targets with
+            -- player=true) is fought, never a patrol that holds a new pull.
             if row.kind=="creature" and unit and unit.present==true and unit.alive==true and unit.attackable==true and
-               unit.factionTemplateHostileToSelf==true and not e.engaged then
+               unit.factionTemplateHostileToSelf==true and unit.player~=true and not e.engaged then
                 if e.timeToDangerMs~=nil then out.holdNewPull=true;out.threats[#out.threats+1]=e end
                 if spec and point(spec.laneStart) and point(spec.laneEnd) and predicted.velocity and number((input.clearances or {})[id]) then
                     local width=number(spec.laneWidthYards) and spec.laneWidthYards or 0
@@ -845,7 +847,7 @@ function M.monitor(input)
         -- A cached movement flag cannot make an expired pose spatially current.
         -- Keep its unknown evidence above, but require a usable source position.
         if row.kind=="creature" and unit and unit.present==true and unit.alive==true and unit.attackable==true and
-           unit.factionTemplateHostileToSelf==true and not e.engaged and e.direction=="unknown" and current(row) and motion_hint(unit) and
+           unit.factionTemplateHostileToSelf==true and unit.player~=true and not e.engaged and e.direction=="unknown" and current(row) and motion_hint(unit) and
            unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and point(copy(unit)) then
             local radius=(input.clearances or {})[id]
             if number(radius) then
