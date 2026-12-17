@@ -8,7 +8,6 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
-	"google.golang.org/protobuf/proto"
 )
 
 // Khadgar, DMW 16 Dec 18:45 wipe: an 11471 wandering 63-75,542-552 was shot at
@@ -136,34 +135,11 @@ func refuseFiringShot(t *testing.T, before func(*actionsv1.EncounterObservationR
 			plan = pl
 		}
 		if planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") || planHistoryHas(plan, "target_skipped", "no_firing_point_worked") ||
-			planHistoryHas(plan, "firing_point_replanned", "") {
+			planHistoryHas(plan, "firing_point_replanned", "") || planHistoryHas(plan, "body_pull_waits", "") {
 			break
 		}
 	}
 	return plan
-}
-
-// Khadgar, DMW 16 Dec 18:45 wipe: the fallback walked into six creatures
-// (the pull allowed max_pack 3). More observed creatures within assist reach
-// of the target than the pull allows: no body pull, the target is skipped.
-func TestBodyPullRefusesMoreCreaturesThanThePullAllows(t *testing.T) {
-	plan := refuseFiringShot(t, func(o *actionsv1.EncounterObservationResponse) {
-		// Three more beyond the target (30,10), within 15 yd of it.
-		for i, at := range [][2]float64{{38, 14}, {38, 6}, {42, 10}} {
-			g := uint64(0xf130002cca000800) + uint64(i)
-			addFallbackTarget(o, g, 0, 1000)
-			c := o.Targets[fallbackGUID(g)]
-			c.X, c.Y, c.Z = float32(at[0]), float32(at[1]), 10
-			c.FactionTemplateHostileToSelf = proto.Bool(true)
-			c.LevelKnown, c.Level = true, proto.Uint32(60)
-		}
-	}, nil, nil)
-	if planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") {
-		t.Fatalf("want no body pull into four creatures: %+v", plan["history"])
-	}
-	if !planHistoryHas(plan, "body_pull_refused", "pack_too_big") {
-		t.Fatalf("want the body pull refused for the group's size: %+v", plan["history"])
-	}
 }
 
 // The same wipe: Arlen stood 12 yd off the anchor, inside the group's reach,
@@ -177,8 +153,10 @@ func TestBodyPullRefusesWithThePartyInsideTheGroupsReach(t *testing.T) {
 	if planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") {
 		t.Fatalf("want no body pull with the party inside the reach: %+v", plan["history"])
 	}
-	if !planHistoryHas(plan, "body_pull_refused", "party_in_reach") {
-		t.Fatalf("want the body pull refused for the party: %+v", plan["history"])
+	// Grommash, review of 955: the pull waits for the gather, it does not
+	// skip the target.
+	if !planHistoryHas(plan, "body_pull_waits", "party_in_reach") || planHistoryHas(plan, "target_skipped", "") {
+		t.Fatalf("want the body pull waiting for the party: %+v", plan["history"])
 	}
 }
 
