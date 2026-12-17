@@ -3,6 +3,7 @@ package modrt
 import (
 	"context"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -128,16 +129,61 @@ func (m *Manager) CapturePolicy(ctx context.Context) (capture PolicyCapture, ok 
 		return PolicyCapture{}, false, nil
 	}
 	host.advance.Lock()
-	source := host.source
-	host.advance.Unlock()
+	defer host.advance.Unlock()
+	capture, err = host.captureLocked(ctx)
+	return capture, err == nil, err
+}
+
+// BeginPolicyRelog closes ingress on the outgoing policy before draining
+// acknowledged events. A command either precedes the fence and is committed
+// to the captured VM state, or receives an explicit refusal. No Decide,
+// reservation or send is needed to apply the events. A nil resume function
+// means no policy was attached. Call resume only if logout fails in place.
+func (m *Manager) BeginPolicyRelog(ctx context.Context) (PolicyCapture, func(), error) {
+	m.mu.Lock()
+	host := m.policy
+	m.mu.Unlock()
+	if host == nil {
+		return PolicyCapture{}, nil, nil
+	}
+	host.advance.Lock()
+	defer host.advance.Unlock()
+	if host.relogFenced {
+		return PolicyCapture{}, nil, behavior.ErrFenced
+	}
+	// SessionPolicy.Enqueue already serializes all event admissions here.
+	// Never hold that lock across a Lua callback or wait for a sender.
+	setFence := func(fenced bool) {
+		m.policySpells.mu.Lock()
+		host.relogFenced = fenced
+		m.policySpells.mu.Unlock()
+	}
+	setFence(true)
+	if err := host.vm.Drain(ctx); err != nil {
+		setFence(false)
+		return PolicyCapture{}, nil, err
+	}
+	capture, err := host.captureLocked(ctx)
+	if err != nil {
+		setFence(false)
+		return PolicyCapture{}, nil, err
+	}
+	return capture, sync.OnceFunc(func() {
+		host.advance.Lock()
+		defer host.advance.Unlock()
+		setFence(false)
+	}), nil
+}
+
+func (host *SessionPolicy) captureLocked(ctx context.Context) (PolicyCapture, error) {
 	state, err := host.vm.State(ctx)
 	if err != nil {
-		return PolicyCapture{}, false, err
+		return PolicyCapture{}, err
 	}
 	options := host.vm.Options()
 	options.Restore = nil
-	return PolicyCapture{SessionID: state.Status.SessionID, Source: source, Options: options, Checkpoint: state.Checkpoint, Clock: state.Clock,
-		Outstanding: state.Pending}, true, nil
+	return PolicyCapture{SessionID: state.Status.SessionID, Source: host.source, Options: options, Checkpoint: state.Checkpoint, Clock: state.Clock,
+		Outstanding: state.Pending}, nil
 }
 
 // SetPolicyStartEvent holds one event for the next policy this manager

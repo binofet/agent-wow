@@ -1351,6 +1351,7 @@ local restored_clear
 local function completed_clear_relog(r,e)
     if type(e)~="table" or e.requestedBy~="lua" or e.reason~="never_stop_ladder" or e.outcome~="completed" or
        e.phase~="policy_restored" or e.logoutConfirmed~=true or e.stateRestored~=true or e.previousSessionId~=r.from or
+       e.policyCommandsCommitted~=true or
        not guid(e.requestActionId) or not key_task_id(e.relogId) or e.actionsRetained or e.abandonedActionsTruncated~=false or
        type(e.abandonedActions)~="table" or #e.abandonedActions~=e.abandonedActionsTotal then return end
     -- Capture can precede application of the admission receipt. In that

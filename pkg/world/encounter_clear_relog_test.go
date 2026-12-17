@@ -65,6 +65,12 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 		t.Fatal(err)
 	}
 	admitted := capture()
+	waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "owner-hold"})
+	if err := old.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replaced := capture()
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "owner-hold"})
 	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "clear-old"})
 	if err := old.Drain(ctx); err != nil {
 		t.Fatal(err)
@@ -72,9 +78,9 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 	cancelled := capture()
 	for _, tc := range []string{
 		"captured reservation", "admission applied", "new session pending", "retained history", "same visit number",
-		"missing event", "wrong request", "wrong reason", "wrong relog", "unknown relog", "other active", "truncated", "manual",
+		"missing event", "legacy host", "wrong request", "wrong reason", "wrong relog", "unknown relog", "other active", "truncated", "manual",
 		"failed", "unconfirmed logout", "no restore", "other session", "other body", "other map", "other leader", "other group",
-		"death", "gm hold", "active recovery", "cancel before capture", "cancel", "replacement", "replaced visit", "unrelated cancel",
+		"death", "gm hold", "active recovery", "cancel before capture", "hold before capture", "cancel", "replacement", "replaced visit", "unrelated cancel",
 		"witness", "cancel during witness", "owner regain", "frozen", "witness still inferred", "uncertain step",
 	} {
 		t.Run(tc, func(t *testing.T) {
@@ -82,6 +88,9 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 			row := map[string]any{"actionId": fallbackGUID(id), "outcome": "reserved", "capability": "self_relog", "transport_written": false}
 			abandoned := []any{row}
 			switch tc {
+			case "hold before capture":
+				checkpoint = replaced
+				abandoned = []any{}
 			case "cancel before capture":
 				checkpoint = cancelled
 				abandoned = []any{}
@@ -106,9 +115,11 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 			ob.SessionId = nextID
 			ob.VisitId++
 			ob.Players["4"].X = 14
-			e := map[string]any{"relogId": relog, "outcome": "completed", "phase": "policy_restored", "reason": "never_stop_ladder", "stateRestored": true, "requestedBy": "lua",
+			e := map[string]any{"relogId": relog, "outcome": "completed", "phase": "policy_restored", "reason": "never_stop_ladder", "stateRestored": true, "requestedBy": "lua", "policyCommandsCommitted": true,
 				"logoutConfirmed": true, "requestActionId": fallbackGUID(id), "previousSessionId": fallbackSession, "abandonedActions": abandoned, "abandonedActionsTotal": float64(len(abandoned)), "abandonedActionsTruncated": false}
 			switch tc {
+			case "legacy host":
+				delete(e, "policyCommandsCommitted")
 			case "same visit number":
 				ob.VisitId = o.VisitId
 			case "wrong reason":

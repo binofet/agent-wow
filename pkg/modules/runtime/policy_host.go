@@ -49,6 +49,9 @@ type SessionPolicy struct {
 	builtin             string
 	lifetime            context.Context
 	advance             sync.Mutex
+	// Reads require advance (decisions/reloads) or policySpells.mu
+	// (ordered event ingress). A transition holds both, in that order.
+	relogFenced         bool
 	dispatchDone        chan struct{}             // closed after all admitted sends have returned
 	dispatches          int                       // guarded by advance; each reservation still sends exactly once
 	dispatchAwaiting    atomic.Int32              // admitted Send calls awaiting transport completion
@@ -238,6 +241,10 @@ func (p *SessionPolicy) step(ctx context.Context, input map[string]any, resolve 
 		p.advance.Unlock()
 		return nil, nil, behavior.ErrSessionClosed
 	}
+	if p.relogFenced {
+		p.advance.Unlock()
+		return nil, nil, behavior.ErrFenced
+	}
 	if err := p.recoverDecisionLocked(ctx); err != nil {
 		p.advance.Unlock()
 		return nil, nil, err
@@ -410,6 +417,11 @@ func (p *SessionPolicy) Enqueue(event behavior.Event) (uint64, error) {
 	spells := &p.manager.policySpells
 	spells.mu.Lock()
 	defer spells.mu.Unlock()
+	// Existing reservations still own their receipts, including the
+	// relog's own admission. No other event can join the captured prefix.
+	if p.relogFenced && event.Receipt == nil {
+		return 0, status.Error(codes.FailedPrecondition, "policy session is handing off for relog")
+	}
 	if err := spells.flush(p.vm); err != nil {
 		return 0, err
 	}
@@ -422,6 +434,9 @@ func (p *SessionPolicy) Reload(ctx context.Context, source, expectedRevision str
 	defer p.advance.Unlock()
 	if p.lifetime.Err() != nil {
 		return "", behavior.ErrSessionClosed
+	}
+	if p.relogFenced {
+		return "", behavior.ErrFenced
 	}
 	// A faulted VM may need a replacement to consume an ingress batch.
 	// Keep backpressured receipts intact for the recovered VM.
