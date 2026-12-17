@@ -24,7 +24,7 @@ type Intent struct {
 	Kind          string       `json:"kind"`
 	Title         string       `json:"title"`
 	StartedAt     time.Time    `json:"startedAt"`
-	ExpiresAt     time.Time    `json:"expiresAt"`
+	ExpiresAt     *time.Time   `json:"expiresAt,omitempty"` // nil only for an ongoing public run
 	Audience      string       `json:"audience"`
 	DelaySeconds  int          `json:"delaySeconds"`
 	Views         []IntentView `json:"views"`
@@ -50,8 +50,10 @@ var (
 	runIDPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 	viewIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 	sourcePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{1,31}$`)
-	intentKinds   = map[string]bool{"dungeon": true, "pvp": true, "experiment": true}
-	audiences     = map[string]bool{"private": true, "public": true}
+	// time.Time checks calendar values but can normalize invalid offsets such as +01:60.
+	timestampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+	intentKinds      = map[string]bool{"dungeon": true, "pvp": true, "experiment": true}
+	audiences        = map[string]bool{"private": true, "public": true}
 )
 
 // readRegular reads a small regular file without following a symlink at
@@ -94,6 +96,47 @@ func plainLine(text string, limit int) bool {
 	return true
 }
 
+// JSON decoding normally treats null like an omitted pointer and lets a
+// repeated field replace an earlier one. Neither is an unambiguous approval.
+// Walk the already decoded intent and its views using the decoder's case folding.
+func checkIntentFields(d *json.Decoder, field string) error {
+	tok, err := d.Token()
+	if err != nil {
+		return err
+	}
+	switch value := tok.(type) {
+	case nil:
+		return errors.New("null is not allowed")
+	case string:
+		if (strings.EqualFold(field, "startedAt") || strings.EqualFold(field, "expiresAt")) && !timestampPattern.MatchString(value) {
+			return errors.New("timestamps must use RFC 3339 with a valid timezone")
+		}
+	case json.Delim:
+		var names []string
+		for d.More() {
+			var name string
+			if value == '{' {
+				key, err := d.Token()
+				if err != nil {
+					return err
+				}
+				name = key.(string)
+				for _, prior := range names {
+					if strings.EqualFold(prior, name) {
+						return errors.New("duplicate field")
+					}
+				}
+				names = append(names, name)
+			}
+			if err := checkIntentFields(d, name); err != nil {
+				return err
+			}
+		}
+		_, err = d.Token()
+	}
+	return err
+}
+
 // LoadIntent reads and validates the intent. Any failure, including an
 // expired intent, means nothing is published.
 func LoadIntent(path string, now time.Time) (Intent, error) {
@@ -107,8 +150,11 @@ func LoadIntent(path string, now time.Time) (Intent, error) {
 	if err := decoder.Decode(&intent); err != nil {
 		return Intent{}, fmt.Errorf("intent: %w", err)
 	}
-	if decoder.More() {
+	if decoder.Decode(&struct{}{}) != io.EOF {
 		return Intent{}, errors.New("intent: trailing data")
+	}
+	if err := checkIntentFields(json.NewDecoder(bytes.NewReader(data)), ""); err != nil {
+		return Intent{}, fmt.Errorf("intent: %w", err)
 	}
 	sum := sha256.Sum256(data)
 	intent.digest = hex.EncodeToString(sum[:])
@@ -129,13 +175,15 @@ func (i Intent) validate(now time.Time) error {
 		return errors.New("intent: audience must be private or public")
 	case i.DelaySeconds < 30 || i.DelaySeconds > 600:
 		return errors.New("intent: delaySeconds must be between 30 and 600")
-	case i.StartedAt.IsZero() || i.ExpiresAt.IsZero():
-		return errors.New("intent: startedAt and expiresAt are required")
+	case i.StartedAt.IsZero():
+		return errors.New("intent: startedAt is required")
 	case i.StartedAt.After(now.Add(time.Minute)):
 		return errors.New("intent: startedAt is in the future")
-	case !i.ExpiresAt.After(i.StartedAt) || i.ExpiresAt.Sub(i.StartedAt) > maxRunLifetime:
+	case i.ExpiresAt == nil && i.Audience != "public":
+		return errors.New("intent: expiresAt is required for private runs")
+	case i.ExpiresAt != nil && (i.ExpiresAt.IsZero() || !i.ExpiresAt.After(i.StartedAt) || i.ExpiresAt.Sub(i.StartedAt) > maxRunLifetime):
 		return errors.New("intent: expiresAt must be within 24 hours after startedAt")
-	case !now.Before(i.ExpiresAt):
+	case i.ExpiresAt != nil && !now.Before(*i.ExpiresAt):
 		return errors.New("intent: expired")
 	case len(i.Views) == 0 || len(i.Views) > maxViews:
 		return fmt.Errorf("intent: between 1 and %d views are required", maxViews)
