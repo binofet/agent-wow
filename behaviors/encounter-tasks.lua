@@ -59,6 +59,26 @@ local function frozen_moving(self)
     local age=type(self)=="table" and self.moving==true and tonumber(self.positionAgeMs)
     return age and age>=(M.tuning.frozen_moving_ms or 5000) or false
 end
+-- Grommash, review of 945: a new copy of an instance gets the same creature
+-- guids on AzerothCore (each InstanceMap's guid generator starts at 1 and
+-- loads the same spawns), so what was learned in the old copy must not carry
+-- into a fresh one. Entering a map from a different known map forgets that
+-- map's remembered skips, dead anchors, blocked spots and fight anchors. A
+-- relog inside the instance only passes through an unknown map: it keeps them.
+local function forget_map_memory(mapId)
+    local function keep(list)
+        if type(list)~="table" then return list end
+        local kept={}
+        for _,e in ipairs(list) do if type(e)=="table" and e.mapId~=mapId then kept[#kept+1]=e end end
+        return kept
+    end
+    if type(state.unreachable)=="table" then
+        local kept={}
+        for g,e in pairs(state.unreachable) do if type(e)=="table" and e.mapId~=mapId then kept[g]=e end end
+        state.unreachable=kept
+    end
+    state.deadAnchors=keep(state.deadAnchors);state.blockedAnchors=keep(state.blockedAnchors);state.fightAnchors=keep(state.fightAnchors)
+end
 -- Grommash, review of 922 (the 04:21 lesson): a relog only with the self
 -- and every observed member alive and out of combat, and no recovery.
 local function relog_party_safe(o)
@@ -924,6 +944,10 @@ function M.on_event(event)
     end
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
+        if number(o.mapId) then
+            if number(state.lastMapId) and state.lastMapId~=o.mapId then forget_map_memory(o.mapId) end
+            state.lastMapId=o.mapId
+        end
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
@@ -2425,7 +2449,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,straggler_block_ms=1200000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2607,6 +2631,56 @@ local function boss_step_release(p,obs)
         encounter_commands.on_event({kind="command",sequence=seq,value={task="boss_script",id=p.id,cancel=true}},obs)
     end
 end
+-- Khadgar, DMW 16 Dec 15:06-15:20: drive2 cancels a plan after 5 min with
+-- no pull, and each new plan started in the ledge pocket with empty skips:
+-- it re-failed the same ~8 unreachable packs and never lived to see "all
+-- skipped", so it never advanced out. What a plan learned at its anchor is
+-- kept in state for later plans on this map. Keyed to the map, not the visit:
+-- drive2 relogs the tank after two idle plans, and a relog starts a new
+-- visitId in the same instance. unreachable_memory_ms bounds it, and after
+-- an instance reset the creature guids differ.
+-- * state.unreachable: each target it skipped, with the anchor it was
+--   skipped from. A later plan at that anchor (within gather_yards) starts
+--   with it skipped. An entry lapses once an advance has been tried after
+--   it (state.lastAdvanceTriedAt) or after unreachable_memory_ms.
+-- * state.deadAnchors: an anchor where a plan ran dead_anchor_ms with no
+--   pull, no advance and no way back, with nothing left to pull there
+--   (no target, every one skipped) for that long. A later plan starting there advances
+--   first; the way back never picks it.
+local function memory_live(e,now)
+    if type(e)~="table" or not number(e.at) then return false end
+    if number(now) and (now<e.at or now-e.at>=(M.plan_tuning.unreachable_memory_ms or 1200000)) then return false end
+    if number(state.lastAdvanceTriedAt) and state.lastAdvanceTriedAt>e.at then return false end
+    return true
+end
+local function remember_unreachable(plan)
+    local now=number(plan.lastNow) and plan.lastNow or number(state.clockMs) and state.clockMs
+    if plan.kind~="clear_area" or not now or not plan.anchor or not plan.mapId then return end
+    local book=type(state.unreachable)=="table" and state.unreachable or {}
+    local kept,n={},0
+    for g,e in pairs(book) do if memory_live(e,now) then kept[g]=e;n=n+1 end end
+    for g,why in pairs(plan.skipped or {}) do
+        if n<32 and not kept[g] then
+            kept[g]={mapId=plan.mapId,visitId=plan.visitId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,at=now,reason=why};n=n+1
+        end
+    end
+    state.unreachable=kept
+    if (plan.pulls or 0)==0 and (plan.advances or 0)==0 and not plan.anchorBack and number(plan.noTargetSince) and
+       now-plan.noTargetSince>=(M.plan_tuning.dead_anchor_ms or 120000) then
+        local list={}
+        for _,e in ipairs(type(state.deadAnchors)=="table" and state.deadAnchors or {}) do
+            if memory_live(e,now) and not near(e,plan.anchor,M.plan_tuning.gather_yards) then list[#list+1]=e end
+        end
+        list[#list+1]={mapId=plan.mapId,visitId=plan.visitId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,at=now}
+        while #list>8 do local k2={};for i=2,#list do k2[#k2+1]=list[i] end;list=k2 end
+        state.deadAnchors=list
+    end
+end
+local function dead_anchor_at(plan,q,now)
+    for _,e in ipairs(type(state.deadAnchors)=="table" and state.deadAnchors or {}) do
+        if e.mapId==plan.mapId and memory_live(e,now) and near(e,q,M.plan_tuning.gather_yards) then return e end
+    end
+end
 -- Ending a sub plan pops it: its parent reads the result and resumes.
 local function plan_end(plan,reason)
     plan.result=reason;plan.stage="ended"
@@ -2623,6 +2697,7 @@ local function plan_end(plan,reason)
     local sub=plan.sub
     while sub do boss_step_release(sub);sub=sub.sub end
     plan.sub=nil
+    remember_unreachable(plan)
     state.lastPlan=plan;state.plan=nil
 end
 -- An owner's cancel (or travel order) ends the whole chain: each plan sends
@@ -3423,6 +3498,7 @@ function fallback_anchor(plan,obs)
     local function ok(q)
         if type(q)~="table" or not number(q.x) or not number(q.y) or not number(q.z) then return false end
         if plan.anchor and near(q,plan.anchor,T.gather_yards) then return false end
+        if dead_anchor_at(plan,q,state.clockMs) then return false end
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
         for _,b in ipairs(state.blockedAnchors or {}) do
             if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards and map_block_live(b) then return false end
@@ -3452,6 +3528,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
     local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
+    if number(now) then plan.lastNow=now end
     if in_combat or party_fighting(obs) then
         -- Remember where the party fights (an anchor with pulls that worked),
         -- across plans: an area whose targets all prove unreachable sends the
@@ -4285,7 +4362,29 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         -- A boss that patrols near this area is started before clearing near its path.
         local pboss=patrol_boss_near(plan,obs)
         if pboss then return push_boss_step(plan,obs,pboss,"patrol_path",frame,sequence,in_combat,can_act) end
+        -- What earlier plans learned at this anchor (remember_unreachable):
+        -- once per plan, its unreachable targets start skipped, and a dead
+        -- anchor sends the plan straight to its advance.
+        if plan.kind=="clear_area" and not plan.memoryRead then
+            plan.memoryRead=true
+            local n=0
+            for g,e in pairs(type(state.unreachable)=="table" and state.unreachable or {}) do
+                if e.mapId==plan.mapId and memory_live(e,now) and near(e,plan.anchor,T.gather_yards) and
+                   not plan.skipped[g] and alive((obs.targets or {})[g]) then plan.skipped[g]=e.reason or "remembered";n=n+1 end
+            end
+            local dead=dead_anchor_at(plan,plan.anchor,now)
+            if n>0 or dead then plan_note(plan,{event="anchor_memory_read",skipped=n,deadAnchor=dead and true or nil}) end
+            if dead and (plan.maxAdvances or 0)>(plan.advances or 0) then plan.deadStart=true end
+        end
         local target,reason=choose_target(plan,obs)
+        if plan.deadStart then
+            -- Nothing pulled from here last time: advance before trying again.
+            plan.deadStart=nil;target=nil;reason="no_observed_target_in_area"
+            plan_note(plan,{event="dead_anchor_advance"})
+        end
+        -- Grommash, review of 945: "dead" counts only time with nothing left
+        -- to pull here, never time spent gathering, resting or waiting.
+        if target then plan.noTargetSince=nil elseif number(now) then plan.noTargetSince=plan.noTargetSince or now end
         -- Khadgar, DMW 16 Dec 13:33: after a regroup the party stood beside a
         -- ledge step; every pack near it proved unreachable (shot routes
         -- 150 yd around, walks off the ground mesh) and was skipped, and no
@@ -4322,7 +4421,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- its exact revision.
             plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z},otherFloor=other}
             plan.advanceToward=toward;plan.advanceGroup=group;plan.advanceOtherFloor=other
-            plan.advanceTriedAt=number(now) and now or nil
+            plan.advanceTriedAt=number(now) and now or nil;state.lastAdvanceTriedAt=plan.advanceTriedAt
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
