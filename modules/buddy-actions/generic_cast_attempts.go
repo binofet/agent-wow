@@ -257,7 +257,7 @@ func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
 		}
 		op.effectDeadlineClosed = true
 		if !hadGo {
-			s.retireRejectedResurrectionBindingLocked(op)
+			s.retireResurrectionBindingLocked(op)
 		}
 		if s.starterSpells.uncertainStrike == op {
 			s.starterSpells.uncertainStrike = nil
@@ -366,6 +366,7 @@ func (s *Service) reportPolledCastPressesLocked(ctx context.Context) {
 // socket owner still enforces authenticated transport and packet integrity.
 func (s *Service) sendCastPressPacketLocked(ctx context.Context, code uint32, body []byte) error {
 	s.transportSequence++
+	s.notePoseNeutralSendLocked(code, body)
 	s.lastTransportError = nil
 	_, err := s.session.SendPacket(modcb.ForwardPolicySpell(ctx), &modv1.SendPacketRequest{Opcode: code, Payload: append([]byte(nil), body...)})
 	if err != nil {

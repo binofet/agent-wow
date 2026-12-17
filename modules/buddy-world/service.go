@@ -35,15 +35,17 @@ type observed struct {
 	lastRateCounter                                              uint32
 	rateCounterKnown                                             bool
 	positionInferred, stationaryPosition                         bool
-	positionAt, vitalsAt, observedAt                             time.Time
-	groundEffectFirstSeen                                        time.Time
-	corpseLivingOwner                                            uint64
-	passenger                                                    *receivedPassenger
-	transport                                                    *receivedHull
-	transportFraction                                            *receivedPathFraction
-	transportBirth                                               uint64
-	routeHullPackets                                             uint64
-	shipQuery                                                    *shipTemplateQuery
+	// The source of an inferred pose (see PlayerState.position_inference).
+	inference                        string
+	positionAt, vitalsAt, observedAt time.Time
+	groundEffectFirstSeen            time.Time
+	corpseLivingOwner                uint64
+	passenger                        *receivedPassenger
+	transport                        *receivedHull
+	transportFraction                *receivedPathFraction
+	transportBirth                   uint64
+	routeHullPackets                 uint64
+	shipQuery                        *shipTemplateQuery
 	// This bounded field prefix includes the public player customization bytes.
 	fields                      [playerFacialStyle + 1]uint32
 	known                       [playerFacialStyle + 1]bool
@@ -163,7 +165,7 @@ func (p *observed) life() (healthKnown, aliveKnown, alive bool) {
 func snapshot(p observed, now time.Time) *worldv1.PlayerState {
 	r := &worldv1.PlayerState{
 		Guid: p.guid, Present: p.present, MapKnown: p.mapKnown, MapId: p.mapID,
-		PositionKnown: p.positionKnown, PositionInferred: p.positionInferred, X: p.x, Y: p.y, Z: p.z, Orientation: p.orientation,
+		PositionKnown: p.positionKnown, PositionInferred: p.positionInferred, PositionInference: inferenceOf(p), X: p.x, Y: p.y, Z: p.z, Orientation: p.orientation,
 		PositionAgeMs: age(now, p.positionAt), PositionRevision: p.positionRevision,
 		MovementFlagsKnown: p.movementKnown, MovementFlags: p.movementFlags,
 		PassengerMovement:  p.passengerSnapshot(now),
@@ -471,4 +473,11 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		s.ignored++
 	}
 	return &emptypb.Empty{}, nil
+}
+
+func inferenceOf(p observed) string {
+	if !p.positionInferred {
+		return ""
+	}
+	return p.inference
 }

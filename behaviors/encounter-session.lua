@@ -25,6 +25,7 @@ local transient_tasks = encounter_tasks
 local patrol_policy = encounter_patrol
 local flightpoint = encounter_flightpoint
 local goal_intent=encounter_goal_intent
+local players_policy=encounter_players
 local intent = encounter_intent or {}
 if encounter_priors and encounter_priors.set_role then encounter_priors.set_role(intent.role) end
 local state = {bindings={}, defeated={}, controls={}, engaged={}}
@@ -77,6 +78,9 @@ local function goal_child_kind(command)
     if transient_tasks and transient_tasks.supports and transient_tasks.supports(command.task) then return "task" end
 end
 local function on_event(event)
+    -- Enemy players join the targets before any module reads the observation,
+    -- so every module sees one picture (Tyrande, 16 Dec).
+    if players_policy and event.kind=="encounter_observation" then event.value=players_policy.admit(event.value) end
     local value=event.kind=="command" and event.value
     if type(value)=="table" and value.task=="engage" and value.expectedCommandSequence~=nil and
        (value.cancel==true or value.enabled==false) then
@@ -249,6 +253,111 @@ local function usable_spell(obs, spell, capability)
         (not obs.worldObservationRevision or observed.capability == capability)
 end
 
+-- A clear spot at spell reach of a patient standing inside a creature
+-- clearance. Candidates: a ring of reach-3 yd around the patient, outside
+-- every clearance region (the same level-adjusted regions the routes use).
+-- Grommash, review of 932: each is validated first (heal_reach: floor at
+-- the patient's height, sight to him), then walked to one at a time; a walk
+-- is re-sent only after the last one ended, and a point whose walk was
+-- refused, ended short or still left him out of reach is excluded. With
+-- every point excluded the healer holds and reports it. The set restarts
+-- when the patient moves moved_yards.
+local heal_fallback_tuning={margin_yards=3,directions=16,moved_yards=5,arrive_yards=3}
+local function heal_point_key(q) return math.floor(q.x*2+.5)..":"..math.floor(q.y*2+.5) end
+local function heal_clearance_fallback(obs, frame, support)
+    local players=obs.players or {}
+    local me,pat=players[obs.selfGuid],players[support.targetGuid]
+    local function num(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
+    if not (me and pat and num(me.x) and num(me.y) and num(me.z) and num(pat.x) and num(pat.y) and num(pat.z)) then
+        return {reason="position_unknown"}
+    end
+    local tuning=heal_fallback_tuning
+    local rank=(obs.spells or {})[tostring(support.spellId)]
+    local reach=rank and num(rank.maxRange) and rank.maxRange or 40
+    local d=math.sqrt((me.x-pat.x)^2+(me.y-pat.y)^2+(me.z-pat.z)^2)
+    if d<=reach then return {reason="heal_from_here",yards=math.floor(d+.5)} end
+    if not (transient_tasks and transient_tasks.outcome) then return {reason="heal_reach_unavailable"} end
+    -- Grommash, review of 932: a command finishes the body's current task
+    -- (and a go_to can end a plan the body owns). Under a hold (wait_for_pull,
+    -- wait_here) the fallback sends nothing: heal from here or hold. Otherwise
+    -- it acts only when no other task runs or waits; its own read or walk may.
+    local A=transient_tasks.active and transient_tasks.active()
+    if A then
+        local h=type(state.healReach)=="table" and state.healReach or {}
+        for _,t in ipairs({A.current or false,A.next or false}) do
+            if t and (t.kind=="wait_for_pull" or t.kind=="wait_here") then
+                return {reason="hold_out_of_reach",task=t.id,yards=math.floor(d+.5)}
+            end
+        end
+        for _,t in ipairs({A.current or false,A.next or false}) do
+            if t and t.id~=h.readId and t.id~=h.walkId then return {reason="task_busy",task=t.id} end
+        end
+        if A.plan then return {reason="task_busy",task=A.plan} end
+    end
+    local H=state.healReach
+    if type(H)~="table" or H.patient~=support.targetGuid or H.visitId~=obs.visitId or
+       (H.origin.x-pat.x)^2+(H.origin.y-pat.y)^2>tuning.moved_yards^2 then
+        H={patient=support.targetGuid,visitId=obs.visitId,origin={x=pat.x,y=pat.y,z=pat.z},excluded={},serial=(type(H)=="table" and H.serial or 0)}
+        state.healReach=H
+    end
+    if H.walkId then
+        local o=transient_tasks.outcome(H.walkId)
+        if o=="running" then return {reason="walk_to_clear_reach",to=H.walkTo,id=H.walkId} end
+        -- Reached or not, this point is spent: we stand there now (still
+        -- out of reach, or the next tick heals from here) or it failed.
+        H.excluded[H.walkKey]=o or "walk_ended"
+        H.walkId=nil
+    end
+    if H.readId then
+        local o,last=transient_tasks.outcome(H.readId)
+        if o=="running" then return {reason="validating_reach_points",id=H.readId} end
+        H.readId=nil;H.readReason=o
+        H.valid=type(last)=="table" and type(last.points)=="table" and last.points or {}
+    end
+    if not H.valid then
+        local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
+            encounter_movement_points.creature_clearances(obs,{}) or {}
+        local ring=reach-tuning.margin_yards
+        local cands={}
+        for i=0,tuning.directions-1 do
+            local a=i*6.283185307179586/tuning.directions
+            local c={x=pat.x+ring*math.cos(a),y=pat.y+ring*math.sin(a),z=pat.z}
+            local clear=not H.excluded[heal_point_key(c)]
+            for g,radius in pairs(cl) do
+                local u=(obs.targets or {})[g]
+                if not clear then break end
+                if u and num(u.x) and num(u.y) and num(u.z) and num(radius) and math.abs(u.z-c.z)<=10 and
+                   (u.x-c.x)^2+(u.y-c.y)^2<radius*radius then clear=false end
+            end
+            if clear then c.d=(c.x-me.x)^2+(c.y-me.y)^2;cands[#cands+1]=c end
+        end
+        -- Nearest first (insertion sort: no table library in the sandbox).
+        for i=2,#cands do local v=cands[i];local j=i-1
+            while j>=1 and cands[j].d>v.d do cands[j+1]=cands[j];j=j-1 end
+            cands[j+1]=v end
+        if #cands==0 then H.valid={};return {reason="no_clear_reach_hold",yards=math.floor(d+.5)} end
+        local pts={}
+        for _,c in ipairs(cands) do pts[#pts+1]={x=c.x,y=c.y,z=c.z} end
+        H.serial=H.serial+1
+        local rid="heal-read-"..tostring(obs.selfGuid).."-"..H.serial
+        transient_tasks.on_event({kind="command",value={task="heal_reach",id=rid,patientGuid=support.targetGuid,
+            patient={x=pat.x,y=pat.y,z=pat.z},points=pts}})
+        if transient_tasks.outcome(rid)~="running" then return {reason="heal_reach_not_admitted"} end
+        H.readId=rid
+        return {reason="validating_reach_points",id=rid}
+    end
+    local best
+    for _,q in ipairs(H.valid) do
+        if not H.excluded[heal_point_key(q)] then best=q;break end
+    end
+    if not best then return {reason="no_clear_reach_hold",yards=math.floor(d+.5),excluded=H.excluded,read=H.readReason} end
+    H.serial=H.serial+1
+    local wid="heal-reach-"..tostring(obs.selfGuid).."-"..H.serial
+    transient_tasks.on_event({kind="command",value={task="go_to",id=wid,mapId=obs.mapId,x=best.x,y=best.y,z=best.z,arrivalDistance=2}})
+    if transient_tasks.outcome(wid)~="running" then H.excluded[heal_point_key(best)]="walk_not_admitted";return {reason="walk_not_admitted"} end
+    H.walkId,H.walkTo,H.walkKey=wid,{x=best.x,y=best.y,z=best.z},heal_point_key(best)
+    return {reason="walk_to_clear_reach",to=H.walkTo,id=wid}
+end
 local function proposal(obs, kind, target, spell)
     return {capability=kind, sessionId=obs.sessionId, selfGuid=obs.selfGuid,
             targetGuid=target, spellId=spell, visitId=obs.visitId, observationSequence=state.sequence}
@@ -800,6 +909,43 @@ local function decide_encounter(frame)
             local needs_position = support.targetGuid ~= obs.selfGuid and
                 (support.needsApproach or not support.rangeUnknown and movement and movement.needs_position(support.targetGuid))
             local ready = true
+            -- Khadgar, 16 Dec (pull-back rule): a body holding for the
+            -- leader's pull steps toward an out-of-reach patient only inside
+            -- the cleared area, at most hold_heal_step_yards from its hold
+            -- anchor. Farther, it holds: the tank brings the pull back to it
+            -- (DMW 16 Dec 11:33, the healer walked into the packs).
+            -- The hold's anchor once captured; until then, where the body holds.
+            local held = task_view and type(task_view.status)=="table" and task_view.status
+            local hold = held and held.kind=="wait_for_pull" and
+                (type(held.anchor)=="table" and held.anchor or players[obs.selfGuid])
+            local patient = hold and needs_position and players[support.targetGuid]
+            local rank = patient and (obs.spells or {})[tostring(support.spellId)]
+            local function num(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
+            local reach = rank and num(rank.maxRange) and rank.maxRange or 40
+            if patient and num(patient.x) and num(patient.y) and num(hold.x) and num(hold.y) and
+               math.sqrt((patient.x-hold.x)^2+(patient.y-hold.y)^2)>reach+(intent.holdHealStepYards or 10) then
+                out.healHold = {targetGuid=support.targetGuid, reason="patient_beyond_cleared_area"}
+                needs_position, ready = false, false
+            end
+            -- Gazlowe, 931 follow-up: the approach routes around the creature
+            -- clearances, so with the patient (a tank fighting at a pack)
+            -- inside one it is refused. Never stand idle while he dies: heal
+            -- from here if he is in reach, else walk to a clear spot at spell
+            -- reach, else hold for him to come back (reported).
+            local tm = obs.targetMovement
+            if needs_position and type(tm)=="table" and tostring(tm.targetGuid)==tostring(support.targetGuid) and
+               (tm.phase=="creature_clearance_route_unavailable" or tm.clearanceBlock=="goal_inside_clearance") then
+                local fallback = heal_clearance_fallback(obs, frame, support)
+                out.healFallback = fallback
+                if fallback.reason=="heal_from_here" then
+                    out.action = proposal(obs, "heal", support.targetGuid, support.spellId)
+                elseif fallback.reason=="hold_out_of_reach" then
+                    out.healHold = {targetGuid=support.targetGuid, reason="hold_out_of_reach", task=fallback.task}
+                elseif task_view and task_view.action then
+                    out.action = task_view.action -- the walk to the clear spot
+                end
+                return out
+            end
             if needs_position then out.action, ready = position_for(support.targetGuid, support.spellId) end
             if (ready or out.rangedSpellPosition) and not support.needsApproach then out.action = proposal(obs, "heal", support.targetGuid, support.spellId) end
         end
@@ -1351,7 +1497,7 @@ local function patrol_response(frame,current,out)
     -- This automatic reposition producer must not repeat its own uncertain
     -- finite step. It can keep observing while independent defense/tasks run.
     for _,row in ipairs(frame.retainedUnknownActions or {}) do
-        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId then
+        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId and row.custody~="expired_unverified" then
             spatial.phase="waiting_for_owned_movement_receipt"
             spatial.actionId=row.action_id
             return
@@ -1517,7 +1663,7 @@ local function proximity_guard(frame,current,out)
         end
     end
     for _,row in ipairs(frame.retainedUnknownActions or {}) do
-        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId then view.phase="awaiting_move_receipt";return end
+        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId and row.custody~="expired_unverified" then view.phase="awaiting_move_receipt";return end
     end
     local goal
     -- Rooted owner and an enemy loose on the party: everyone to the owner.
@@ -1576,6 +1722,42 @@ local function proximity_guard(frame,current,out)
 end
 local spell_press_capabilities={heal=true,cast_self=true,cast_spell=true,cast_heal=true,offense=true,buff=true,dispel=true}
 local stale_press_ms=5000
+-- Khadgar, 16 Dec (943's stuck-heal lesson): no own transport_accepted row
+-- may gate this body forever. Each capability's written press stops gating
+-- after a bound and is retained as custody "expired_unverified": not
+-- success, not failure, never replayed; Lua may decide a distinct new press.
+-- The host ledger row itself is untouched, so a late result still settles it.
+local accepted_ceiling_ms=20000
+local short_control_capabilities={fear_break=true,control_break=true,cleanse=true,interrupt=true,
+    sap=true,polymorph=true,banish=true,control=true,shackle=true,hibernate=true,fear=true,trap=true}
+local function accepted_bound_ms(action,obs)
+    local cap=action.capability
+    local override=type(intent.acceptedExpiryMs)=="table" and tonumber(intent.acceptedExpiryMs[cap])
+    if override and override>0 then return override end
+    if spell_press_capabilities[cap] then return stale_press_ms end
+    -- A cast never stops gating mid-cast: the observed cast time of the
+    -- pressed spell plus slack, when the spell row reports one (Tyrande,
+    -- review of 964: Resurrection, Redemption and Ancestral Spirit are 10 s).
+    local row=action.spellId~=nil and (obs.spells or {})[tostring(action.spellId)]
+    local cast=type(row)=="table" and tonumber(row.castTimeMs) or 0
+    if cap=="resurrect" then return math.min(accepted_ceiling_ms,math.max(13000,cast+3000)) end
+    if short_control_capabilities[cap] then return math.min(accepted_ceiling_ms,math.max(6000,cast+3000)) end
+    if cap=="melee_start" then return 5000 end
+    if cap=="move_body" then
+        local planned=tonumber(action.maxMs)
+        return math.min(accepted_ceiling_ms,(planned and planned>0 and planned or 2500)+2000)
+    end
+    if cap=="approach_target" then
+        -- Its own route: the observed straight distance at run speed, plus
+        -- slack for a routed path; never past the ceiling.
+        local players,targets=obs.players or {},obs.targets or {}
+        local me,to=players[obs.selfGuid],targets[action.targetGuid] or players[action.targetGuid]
+        local d=me and to and tonumber(me.x) and tonumber(to.x) and tonumber(me.y) and tonumber(to.y) and
+            math.sqrt((me.x-to.x)^2+(me.y-to.y)^2)
+        return math.min(accepted_ceiling_ms,math.max(4000,(d or 60)/7*1000*1.5+3000))
+    end
+    return accepted_ceiling_ms
+end
 local function pending_for_current_goals(frame)
     local obs=observation
     if not obs or obs.sessionId~=frame.session_id or not current_visit(obs) or
@@ -1596,9 +1778,15 @@ local function pending_for_current_goals(frame)
         -- presses of one spell on one target cannot all be correlated) is
         -- the same: after any cast could have finished it stops locking
         -- following, healing and new presses, and stays retained.
-        local stale_press=row.outcome=="transport_accepted" and spell_press_capabilities[action.capability] and
-            id and type(now)=="number" and now-kept[id]>=stale_press_ms
-        if own and (row.outcome=="unknown" or stale_press) and type(action.capability)=="string" and #action.capability>0 then retained[#retained+1]=row
+        local age=row.outcome=="transport_accepted" and id and type(now)=="number" and now-kept[id]
+        local expired=age and type(action.capability)=="string" and age>=accepted_bound_ms(action,obs)
+        if own and (row.outcome=="unknown" or expired) and type(action.capability)=="string" and #action.capability>0 then
+            if expired then
+                local held={}
+                for key,value in pairs(row) do held[key]=value end
+                held.custody,held.acceptedAgeMs="expired_unverified",age
+                retained[#retained+1]=held
+            else retained[#retained+1]=row end
         else pending[#pending+1]=row end
     end
     state.pendingSeenAt=kept
@@ -1871,7 +2059,11 @@ local function decide_interval(frame,o,out)
     if type(o)~="table" then return nil,"no_observation" end
     if out.action then return nil,"action" end
     if not empty(frame.pending) then return nil,"pending_press" end
-    if not empty(frame.retainedUnknownActions) then return nil,"retained_unknown" end
+    -- An expired accepted row waits only for a late result; it does not keep
+    -- the body deciding every tick (Tyrande, review of 964).
+    for _,row in ipairs(frame.retainedUnknownActions or {}) do
+        if row.custody~="expired_unverified" then return nil,"retained_unknown" end
+    end
     if not host_can_decide(o) then return nil,"host_not_deciding" end
     if o.sessionId~=frame.session_id then return nil,"other_session" end
     local self=(o.players or {})[o.selfGuid]

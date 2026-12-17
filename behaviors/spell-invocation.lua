@@ -158,7 +158,8 @@ function M.on_event(event)
                           grpcMessage=p.grpc_message,admissionPhase=p.admissionPhase,error=p.error,
                           prerequisiteOutcomeUnverified=p.prerequisiteOutcomeUnverified,
                           targetGuid=p.target_guid,transportWritten=p.transport_written,
-                          serverCastGo=p.server_cast_go,effectObserved=p.effect_observed}
+                          serverCastGo=p.server_cast_go,effectObserved=p.effect_observed,
+                          serverFailure=p.server_failure_known==true and p.server_failure or nil}
             if receipt.outcome=="confirmed" or receipt.outcome=="failed" or
                receipt.outcome=="not_dispatched" or receipt.outcome=="settled_unverified" then
                 -- A receipt outcome is not an invented damage/aura/channel

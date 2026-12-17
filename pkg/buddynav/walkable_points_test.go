@@ -57,19 +57,19 @@ func TestNearestWalkableFindsTheFloorAtTheRequestedHeight(t *testing.T) {
 	p := testMesh(t) // ground | water | ground strips at z 90
 	// Inside the water strip: the nearest ground lies at the strip edge.
 	at := Point{-8895, -92.5, 90.3}
-	q, ok, err := p.nearestWalkable(at, 6, 2)
+	q, ok, _, err := p.nearestWalkable(at, 6, 2)
 	if err != nil || !ok {
 		t.Fatal(q, ok, err)
 	}
 	if math.Abs(float64(q.Z-90)) > 0.05 || math.Hypot(float64(q.X-at.X), float64(q.Y-at.Y)) > 2.6 {
 		t.Fatalf("nearest ground %v for %v", q, at)
 	}
-	if _, ok, _ := p.nearestWalkable(Point{-8895, -92.5, 99}, 6, 2); ok {
+	if _, ok, _, _ := p.nearestWalkable(Point{-8895, -92.5, 99}, 6, 2); ok {
 		t.Fatal("no floor near z 99 should be reported")
 	}
 	s := detailHillMesh(t, true)
-	up, ok, err := s.nearestWalkable(Point{-8890, -90, 99.5}, 4, 2)
-	if err != nil || !ok || math.Abs(float64(up.Z-100)) > 0.05 {
+	up, ok, truncated, err := s.nearestWalkable(Point{-8890, -90, 99.5}, 4, 2)
+	if err != nil || !ok || truncated || math.Abs(float64(up.Z-100)) > 0.05 {
 		t.Fatal("upper floor at its own height", up, ok, err)
 	}
 }

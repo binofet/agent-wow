@@ -5,15 +5,14 @@ columns, no account names) this runs the REAL behaviors/battleground.lua through
 the real Lua bridge (the same fake Endpoint as test_battleground_policy.py, reused,
 not reimplemented) and asserts, per goal:
 
-  * a healer class heals a hurt ally with one of its own healSpells;
-  * every class presses an offense spell it actually has on an enemy in range;
+  * every class hands an enemy in range to the shared encounter session and
+    presses no combat itself;
   * the body walks toward the enemy flag for its own side and, while carrying,
     toward its own capture point;
-  * a class with no heal still attacks;
   * no goal makes the policy raise.
 
 The 30 roster-shaped rows collapse to 18 unique (class, faction) behavior
-profiles: a goal is built purely from goal.params (class -> healSpells/offenseSpells,
+profiles: a goal is built purely from goal.params (class -> role,
 faction -> capture point/trigger/route) and the policy reads those params, never
 goal.id, so two rows with the same class and faction behave identically. The
 per-behavior harness therefore runs once per profile (behavior_profiles); the cheap
@@ -103,8 +102,8 @@ def behavior_profiles():
     """One representative fixture per unique (class, faction) profile.
 
     The 30 roster-shaped rows collapse to 18 unique (class, faction) behavior
-    profiles. A goal is built purely from goal.params (class -> healSpells /
-    offenseSpells, faction -> capture point / trigger / route); the policy reads
+    profiles. A goal is built purely from goal.params (class -> role, faction ->
+    capture point / trigger / route); the policy reads
     those params, never goal.id. Two rows with the same class and faction produce
     byte-identical params, so the policy behavior is identical. Running the
     expensive per-behavior harness once per profile proves the behavior for every
@@ -164,11 +163,8 @@ class BattlegroundGoalsTests(unittest.TestCase):
         # All 30 roster-shaped rows generate a well-formed goal carrying the params
         # the policy needs. The expensive per-behavior harness below runs once per
         # unique (class, faction) profile; this cheap check covers every one of the
-        # 30 rows at the generation level. A class the level-19 table cannot arm
-        # (paladin: no school-damage spell) is reported as a gap, never emitted as a
-        # silently empty offense list.
-        paladins = {f['name'] for f in FIXTURE_ROWS if f['cls'] == 'paladin'}
-        offense_gaps = set()
+        # 30 rows at the generation level. No goal carries a spell or melee
+        # list: combat is the attached encounter session's shared class library.
         for fixture in FIXTURE_ROWS:
             missing = []
             goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing)
@@ -179,17 +175,8 @@ class BattlegroundGoalsTests(unittest.TestCase):
             self.assertIn('capturePoint', params, fixture['name'])
             self.assertIn('captureTrigger', params, fixture['name'])
             self.assertIn('rallyPoint', params, fixture['name'])
-            self.assertIsInstance(params['healSpells'], list, fixture['name'])
-            self.assertIsInstance(params['offenseSpells'], list, fixture['name'])
-            if not params['offenseSpells']:
-                offense_gaps.add(fixture['name'])
-                self.assertTrue(any('offense' in m for m in missing),
-                                '%s has no offense but no gap was reported' % fixture['name'])
-        # The level-19 table has no paladin offense spell, so exactly the paladin
-        # rows are reported as gaps.
-        self.assertEqual(offense_gaps, paladins,
-                         'offense gaps %r should be exactly the paladins %r'
-                         % (sorted(offense_gaps), sorted(paladins)))
+            self.assertEqual([k for k in params if k.endswith('Spells') or k.startswith('melee')], [], fixture['name'])
+            self.assertEqual(missing, [], fixture['name'])
 
     # --- roles -------------------------------------------------------------
     def fixture_roles(self):
@@ -239,8 +226,8 @@ class BattlegroundGoalsTests(unittest.TestCase):
 
     def test_live_match_params_are_emitted_from_data(self):
         # The generator emits the full live goal param set (bg.py match_goal):
-        # melee flag + chase range, raider overlay, own-flag world state, enemy
-        # base, and raid-gather tuning. All read from the checked-in data.
+        # raider overlay, own-flag world state, enemy base, and raid-gather
+        # tuning. All read from the checked-in data.
         roles = self.fixture_roles()
         raiders = self.fixture_raiders()
         for fixture in FIXTURE_ROWS:
@@ -263,13 +250,10 @@ class BattlegroundGoalsTests(unittest.TestCase):
                 self.assertEqual(params.get('returners'), self.wsg['match']['returners'], fixture['name'])
                 self.assertEqual(params.get('raidGroup'), self.wsg['match']['raidGroup'], fixture['name'])
                 self.assertEqual(params.get('gatherSeconds'), self.wsg['match']['gatherSeconds'], fixture['name'])
-                # melee flag + chase range for the melee classes only.
-                is_melee = fixture['cls'] in self.wsg['match']['meleeClasses']
-                self.assertEqual(params.get('melee', False), is_melee, fixture['name'])
-                if is_melee:
-                    self.assertEqual(params['meleeChaseYards'], self.wsg['match']['meleeChaseYards'], fixture['name'])
-                # buddy-actions.melee is in the allow list (needed by melee bodies).
-                self.assertIn('buddy-actions.melee', goal['allow'], fixture['name'])
+                # The goal may hand enemies to the session, never press combat itself.
+                self.assertIn('session.send_event', goal['allow'], fixture['name'])
+                for method in ('buddy-actions.cast_spell', 'buddy-actions.melee'):
+                    self.assertNotIn(method, goal['allow'], fixture['name'])
                 # No missing values for the new params.
                 for key in ('ownFlagState', 'enemyBase', 'returners', 'raidGroup', 'gatherSeconds'):
                     self.assertNotIn(key, str(missing), '%s: missing %s' % (fixture['name'], missing))
@@ -349,65 +333,26 @@ class BattlegroundGoalsTests(unittest.TestCase):
                                  '%s escort pressed a game object' % fixture['name'])
 
     # --- per-goal behaviour assertions -------------------------------------
-    def test_healer_heals_hurt_ally_with_own_spell(self):
+    def test_every_class_hands_an_enemy_in_range_to_the_shared_session(self):
+        # Every class -- healer, caster or melee -- fights the same way: the
+        # policy sends the encounter session an engage for the enemy, and the
+        # session's class library chooses and presses the spells. The policy
+        # itself presses no combat (Joel, 16 Dec: one combat code).
         for fixture in behavior_profiles():
             with self.subTest(character=fixture['name']):
                 goal, _ = self.make_goal(fixture)
-                heal_spells = goal['params']['healSpells']
-                if not heal_spells:
-                    continue  # non-healer: covered by the attack test below
-                rpc = GoalEndpoint()
-                # An ally at 30% health in range; the healer's own spell must be pressed.
-                rpc.players.update({'98': body(98, x=8., health=300)})
-                rpc.spells = {str(s): dict(known=True, ready=True, maxRange=40.) for s in heal_spells}
-                # The healing fake builds heal ranks from heal_spell_ids; point it at
-                # this goal's own heal spells (the default 2050 is not in every class).
-                rpc.heal_spell_ids = list(heal_spells)
-                runner = self.runner_for(goal, rpc)
-                phase = self.tick(runner)['phase']
-                self.assertIn(phase, ('healing_ally', 'healing_focused_ally'),
-                              '%s expected to heal, got %s' % (fixture['name'], phase))
-                cast = rpc.did('cast_spell')[-1]
-                self.assertIn(cast['spellId'], heal_spells,
-                              '%s healed with a spell outside its goal: %r' % (fixture['name'], cast['spellId']))
-                self.assertEqual(cast['targets']['objectGuid'], '98')
-
-    def test_every_class_attacks_with_an_offense_spell_it_has(self):
-        for fixture in behavior_profiles():
-            with self.subTest(character=fixture['name']):
-                goal, _ = self.make_goal(fixture)
-                offense = goal['params']['offenseSpells']
-                if not offense:
-                    # A class the level-19 table cannot arm with an offense spell.
-                    # Reported as an expected limitation, not a policy fault.
-                    continue
-                if goal['params'].get('melee'):
-                    # Melee bodies engage with closing_for_melee, not a spell cast.
-                    continue
-                rpc = GoalEndpoint()
-                rpc.hostile = {'201': body(201, x=15.)}  # enemy in range
-                rpc.spells = {str(s): dict(known=True, ready=True, maxRange=30.) for s in offense}
-                runner = self.runner_for(goal, rpc)
-                phase = self.tick(runner)['phase']
-                self.assertEqual(phase, 'attacking_enemy',
-                                 '%s expected to attack, got %s' % (fixture['name'], phase))
-                cast = rpc.did('cast_spell')[-1]
-                self.assertIn(cast['spellId'], offense,
-                              '%s attacked with a spell outside its goal: %r' % (fixture['name'], cast['spellId']))
-
-    def test_no_heal_class_still_attacks(self):
-        # A class with no heal must not be blocked from attacking.
-        for fixture in behavior_profiles():
-            with self.subTest(character=fixture['name']):
-                goal, _ = self.make_goal(fixture)
-                if goal['params']['healSpells'] or not goal['params']['offenseSpells'] or goal['params'].get('melee'):
-                    continue  # healer, no offense, or a melee body (closes for melee, not a cast)
                 rpc = GoalEndpoint()
                 rpc.hostile = {'201': body(201, x=15.)}
-                rpc.spells = {str(s): dict(known=True, ready=True, maxRange=30.) for s in goal['params']['offenseSpells']}
+                rpc.players.update({'98': body(98, x=8., health=300)})  # a hurt ally: still not ours to heal
                 runner = self.runner_for(goal, rpc)
-                phase = self.tick(runner)['phase']
-                self.assertEqual(phase, 'attacking_enemy')
+                phases = [self.tick(runner)['phase'] for _ in range(2)]
+                self.assertIn('fighting_enemy', phases, '%s: %s' % (fixture['name'], phases))
+                engaged = [p['value'].get('targetGuid') for m, p in rpc.calls
+                           if m == 'session.send_event' and p['value'].get('task') == 'engage']
+                self.assertEqual(engaged, ['201'], fixture['name'])
+                pressed = [m for m, _ in rpc.calls if m.split('.')[-1] in
+                           ('cast_spell', 'cast_heal', 'melee', 'approach_target', 'break_control', 'use_item')]
+                self.assertEqual(pressed, [], fixture['name'])
 
     def test_body_walks_toward_enemy_flag_while_not_carrying(self):
         for fixture in behavior_profiles():
