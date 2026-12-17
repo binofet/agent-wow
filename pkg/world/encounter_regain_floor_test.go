@@ -920,6 +920,13 @@ func TestLadderStepWithNoEvidenceEndsItsChild(t *testing.T) {
 // and another rung acts within 60 s of it starting. The evidence-wait bound
 // is switched off here so only the deadline can end the child.
 func TestLadderChildDeadlineLetsAnotherRungAct(t *testing.T) {
+	// Grommash, review of 970: also a step press that stays pending.
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no evidence", true: "press pending"}[pending], func(t *testing.T) { ladderChildDeadline(t, pending) })
+	}
+}
+
+func ladderChildDeadline(t *testing.T, pending bool) {
 	src := rangedRouteSource(t, "")
 	src = strings.Replace(src, "M.tuning.unstick_evidence_waits=20", "M.tuning.unstick_evidence_waits=100000", 1)
 	// The plan stays idle with nothing to pull, as live (see TestNeverStopStepRungDoesNotRepeatForever).
@@ -947,16 +954,39 @@ func TestLadderChildDeadlineLetsAnotherRungAct(t *testing.T) {
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "dl", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
 	var deadlineIdle float64 = -1
 	var childStartIdle float64 = -1
+	var late func() // the pending press, settled only after the deadline
 	for i := 0; i < 120; i++ {
+		if late != nil && deadlineIdle >= 0 {
+			late()
+			late = func() {}
+		}
 		d := p.decide(observeSparseEncounter(t, p, o))
 		if a, _ := d.Output["action"].(map[string]any); a != nil {
 			switch a["capability"] {
 			case "walkable_points":
 				settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"points": []any{
 					map[string]any{"x": float64(self.X) + 4, "y": float64(self.Y), "z": float64(self.Z)}}})
-			case "move_body", "movement_owner":
-				// Written and settled; the body never shows it moved.
+			case "movement_owner":
 				settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+			case "move_body":
+				// Written and settled with the body never shown moving, or
+				// left pending at the host.
+				if !pending {
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				} else if late == nil {
+					// Reserved at the host (in flight), its result held back.
+					id, err := p.host.ReserveAction(d)
+					if err != nil {
+						t.Fatal(err)
+					}
+					capability, reqID := a["capability"], d.Output["actionRequestId"]
+					late = func() {
+						if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+							Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": capability, "policy_request_id": reqID, "transport_written": true}}}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
 			case "send_party_message", "set_raid_mark":
 				settleSignal(t, p, d, behavior.ActionSettledUnverified)
 			case "ground_layers", "line_of_sight", "instance_entry_status":
