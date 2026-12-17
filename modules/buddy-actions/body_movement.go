@@ -306,7 +306,19 @@ func (s *Service) moveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 			fresh.Self.PositionRevision != revision || fresh.Self.MapId != mapID ||
 			!ownFalling && s.bodyInputPaceLocked(fresh.Self) != pace || safeSelfMovementFlags(fresh, s.selfGUID, compatible, pace.unitFlags(fresh.Self)) != "" || s.clientControlLost || s.clientControlRestoring {
 			if s.state.Moving && (e != nil || fresh.GetSelf().GetPositionRevision() == revision) {
+				// This module's own check refused the next frame before any
+				// send attempt. With a current World read, no earlier UNKNOWN
+				// and no failed transport, every written frame's outcome is
+				// known: the realm holds the last written pose, which it never
+				// echoes back. Owe exactly one fresh STOP there (knownMotionStop)
+				// instead of waiting forever for a fresh pose (live DMW 16 Dec
+				// 23:41:44: 18 minutes of anchor_not_witnessed).
+				known := e == nil && motion == nil && view.TransportWritten && !s.state.MotionUnconfirmed &&
+					(s.state.LastTransportFailure == nil || !s.state.LastTransportFailure.OutcomeUnknown)
 				s.state.MotionUnconfirmed = true
+				if known {
+					s.markKnownMotionStopLocked()
+				}
 			}
 			if e == nil {
 				s.refreshPositionLocked(fresh)
