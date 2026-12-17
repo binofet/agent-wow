@@ -724,6 +724,12 @@ local function party_signal(o)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
         end
+    elseif f[1]=="release" and #f==3 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
+        -- The leader orders this dead body's release (see release_due). The
+        -- death policy honours a release instruction from the party leader.
+        if encounter_death_recovery and encounter_death_recovery.on_event then
+            encounter_death_recovery.on_event({kind="release_spirit_request",value={requestedBy=leader}})
+        end
     elseif f[1]=="ccp" and #f>=5 then
         -- A pack's crowd control, one message for the whole pack (a second
         -- message in the same poll would be lost): target|technique|member
@@ -794,6 +800,9 @@ local function patrol_sample(row,p,T)
         row.samples=kept
     end
     row.samples[#row.samples+1]={x=p.x,y=p.y,z=p.z}
+    -- Counts every sample ever added (the list itself is capped), so caches
+    -- keyed on it change whenever the samples do.
+    row.serial=(number(row.serial) and row.serial or 0)+1
 end
 local function patrol_observe(o)
     if not guid(o.visitId) or not number(o.mapId) or type(o.targets)~="table" then return end
@@ -894,7 +903,8 @@ local function is_patrol(row)
     local T=M.plan_tuning
     if not patrol_moving(row) then return false end
     local r=type(row.route)=="table" and row.route
-    local key=#row.samples..":"..(r and type(r.samples)=="table" and #r.samples or 0)..":"..tostring(r and r.packets or 0)..":"..tostring(T.patrol_min_span_yards)
+    local key=(row.serial or #row.samples)..":"..(r and (r.serial or (type(r.samples)=="table" and #r.samples)) or 0)..
+        ":"..tostring(r and r.packets or 0)..":"..tostring(T.patrol_min_span_yards)..":"..tostring(T.patrol_route_min_packets)
     if row.isPatrolKey==key then return row.isPatrol==true end
     row.isPatrolKey=key;row.isPatrol=false
     local need=T.patrol_min_span_yards or 35
@@ -911,7 +921,29 @@ local function is_patrol(row)
     end end
     return false
 end
--- level is the observer's level (aggro range is level relative).
+-- The widest distance between two of a patrol row's samples, squared.
+-- O(n^2) over the samples, so cached per row until a sample is added
+-- (Grommash, 880: every patrol_hit recomputed it, within the 50 ms decide).
+local function patrol_span2(row)
+    local key=(number(row.serial) and row.serial or 0)..":"..#row.samples
+    if row.spanKey==key and number(row.span2) then return row.span2 end
+    local span=0
+    for i=1,#row.samples do for j=i+1,#row.samples do
+        local a,c=row.samples[i],row.samples[j];local d=(a.x-c.x)^2+(a.y-c.y)^2
+        if d>span then span=d end
+    end end
+    row.spanKey=key;row.span2=span
+    return span
+end
+-- A short walk alone can be a wanderer. Distinct movement packets may
+-- already have established a longer route before the walk reaches 20 yd.
+local function patrol_wanderer(row,T)
+    return patrol_span2(row)<(T.patrol_zone_min_span_yards or 20)^2 and not is_patrol(row)
+end
+local function patrol_point_in_range(s,q,r,floor)
+    local dz=math.abs(s.z-q.z)
+    return dz<=floor and dz<r and (s.x-q.x)^2+(s.y-q.y)^2<r*r-dz*dz
+end
 -- Recorded patrols an advance may route past after its hold expired
 -- (plan.patrolPassed); set only while that advance is planned.
 local patrol_skip
@@ -924,11 +956,107 @@ local function patrol_hit(obs,q,level)
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
         if not dead and not (patrol_skip and patrol_skip[g]) and patrol_moving(row) then
             local l=number(row.level) and row.level or level
-            local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
-            for _,s in ipairs(row.samples) do
-                local dz=math.abs(s.z-q.z)
-                if dz<r and (s.x-q.x)^2+(s.y-q.y)^2<r*r-dz*dz then return g,row,s end
+            local aggro=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin
+            local floor=T.patrol_floor_yards or 10
+            local cp=type(npc)=="table" and alive(npc) and position(npc,obs.mapId)
+            local wanderer=cp and patrol_wanderer(row,T)
+            local r=aggro+(wanderer and 0 or T.patrol_margin_yards)
+            if cp and patrol_point_in_range(cp,q,r,floor) then return g,row,cp end
+            -- A distant end of a loop cannot block the whole advance. Without
+            -- a current position keep the full observed path on this floor.
+            if not wanderer then
+                local h=T.patrol_horizon_yards or 45
+                for _,s in ipairs(row.samples) do
+                    if patrol_point_in_range(s,q,r,floor) and
+                       (not cp or (s.x-cp.x)^2+(s.y-cp.y)^2+(s.z-cp.z)^2<=h*h) then return g,row,s end
+                end
             end
+        end
+    end
+end
+-- A patrol can cross the advance before any of its walked samples reach
+-- the lane. Build the remaining ground segments once per route. A received
+-- turn takes precedence over continuing the old heading through that turn.
+local function patrol_legs(obs,level)
+    local book=state.patrols
+    if type(book)~="table" or book.visitId~=obs.visitId or book.mapId~=obs.mapId or type(book.creatures)~="table" then return end
+    local T=M.plan_tuning
+    local legs={}
+    local function add(g,r,a,b,from)
+        local dx,dy,dz=b.x-a.x,b.y-a.y,b.z-a.z
+        local dd=dx*dx+dy*dy+dz*dz
+        if dd>0 then legs[#legs+1]={g=g,r2=r*r,a=a,dx=dx,dy=dy,dz=dz,dd=dd,from=from or 0} end
+    end
+    for g,row in pairs(book.creatures) do
+        local npc=(obs.targets or {})[g]
+        local at=alive(npc) and position(npc,obs.mapId)
+        if at and not (patrol_skip and patrol_skip[g]) and not patrol_in_combat(obs,g,npc) and is_patrol(row) then
+            local l=number(row.level) and row.level or level
+            local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
+            local t,h=npc.trajectory,row.heading
+            local d=T.patrol_leg_yards or 60
+            local heading=type(h)=="table" and number(h.x) and number(h.y)
+            if type(t)~="table" or t.known~=true then
+                if heading then
+                    add(g,r,at,{x=at.x+h.x*d,y=at.y+h.y*d,z=at.z})
+                end
+            elseif t.linearPathKnown==true and type(t.linearPath)=="table" and t.stopped~=true and
+                   t.cyclic~=true and t.transportRelative~=true and number(t.durationMs) and t.durationMs>0 then
+                local age=tonumber(t.ageMs or 0)
+                if age and age>=0 and age<t.durationMs then
+                    -- The received path includes its start. Discard elapsed
+                    -- distance along the polyline, never draw a chord back.
+                    local pts,total={},0
+                    for i,w in ipairs(t.linearPath) do
+                        if type(w)~="table" or not number(w.x or 0) or not number(w.y or 0) or not number(w.z or 0) then break end
+                        local p={x=w.x or 0,y=w.y or 0,z=w.z or 0}
+                        if i>1 then
+                            local a=pts[i-1]
+                            p.length=math.sqrt((p.x-a.x)^2+(p.y-a.y)^2+(p.z-a.z)^2)
+                            total=total+p.length
+                        end
+                        pts[i]=p
+                    end
+                    local elapsed=total*age/t.durationMs
+                    -- A long straight patrol arrives in separate short
+                    -- moves. The packet ending short of our lane is not a
+                    -- stop. Keep only the unused part of the heading horizon
+                    -- and only while the path agrees with that heading.
+                    local extra=d-(total-elapsed)
+                    local straight=heading and extra>0 and total>0
+                    for i=2,#pts do
+                        if straight then
+                            local dx,dy=pts[i].x-pts[i-1].x,pts[i].y-pts[i-1].y
+                            if dx*h.x+dy*h.y<0.9*pts[i].length then straight=false end
+                        end
+                        local len=pts[i].length
+                        if len>elapsed then add(g,r,pts[i-1],pts[i],elapsed/len) end
+                        elapsed=math.max(0,elapsed-len)
+                    end
+                    if straight then
+                        local last=pts[#pts]
+                        add(g,r,last,{x=last.x+h.x*extra,y=last.y+h.y*extra,z=last.z})
+                    end
+                end
+            end
+        end
+    end
+    return legs
+end
+local function patrol_leg_hit(legs,q)
+    local floor=M.plan_tuning.patrol_floor_yards or 10
+    for _,s in ipairs(legs or {}) do
+        local x,y,z=q.x-s.a.x,q.y-s.a.y,q.z-s.a.z
+        -- Clip a sloping segment to the route's floor before measuring its
+        -- closest approach. An upper balcony alone cannot block the lane.
+        local lo,hi=s.from,1
+        if s.dz~=0 then
+            local a,b=(z-floor)/s.dz,(z+floor)/s.dz
+            lo=math.max(lo,math.min(a,b));hi=math.min(hi,math.max(a,b))
+        end
+        if lo<=hi and (s.dz~=0 or math.abs(z)<=floor) then
+            local t=math.max(lo,math.min(hi,(x*s.dx+y*s.dy+z*s.dz)/s.dd))
+            if (x-t*s.dx)^2+(y-t*s.dy)^2+(z-t*s.dz)^2<s.r2 then return s.g end
         end
     end
 end
@@ -999,16 +1127,29 @@ end
 -- report and a self relog, after which the restored policy resumes the
 -- order. Past half the 60 s budget it goes straight to the report and relog.
 -- A relog needs a safe party (relog_party_safe), at least 120 s since the
--- last one, and fewer than 3 without a witnessed pose; otherwise the ladder
--- keeps cycling the step and walkable rungs and reports why.
-M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8,relog_min_interval_ms=120000,max_relogs=3,relog_gap_ms=600000}
+-- last one and fewer than three in the rolling window. While deferred,
+-- the ladder keeps cycling the step and walkable rungs and reports why.
+M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8,relog_min_interval_ms=120000,max_relogs=3,relog_window_ms=1800000,relog_gap_ms=600000}
 local pose_rungs={"witness","step","step","step","step","walkable","relog"}
 local function relog_blocked(ob,gapMs)
     if ob.partySafe~=true then return "relog_deferred_party_unsafe" end
     local R=state.poseRelogs
     if type(R)=="table" and R.selfGuid==ob.selfGuid then
-        if (number(R.count) and R.count or 0)>=M.pose_ladder_tuning.max_relogs then return "relog_limit_reached" end
-        if number(R.lastMs) and number(state.clockMs) and state.clockMs-R.lastMs<M.pose_ladder_tuning.relog_min_interval_ms then
+        -- The monotonic clock restarts on login. For older checkpoints,
+        -- conservatively age all prior attempts from the last known relog
+        -- (or the first wall time we can observe). Migrate only once.
+        local n,now=0,state.clockUnixMs
+        if type(R.times)~="table" and number(now) then
+            local at=number(state.relogAtUnixMs) and state.relogAtUnixMs or now
+            R.times={}
+            for i=1,math.min(number(R.count) and R.count or 0,M.pose_ladder_tuning.max_relogs) do R.times[i]=at end
+        end
+        if type(R.times)=="table" and number(now) then
+            for _,at in ipairs(R.times) do if number(at) and now-at<M.pose_ladder_tuning.relog_window_ms then n=n+1 end end
+        else n=number(R.count) and R.count or 0 end
+        if n>=M.pose_ladder_tuning.max_relogs then return "relog_limit_reached" end
+        local last=type(R.times)=="table" and R.times[#R.times]
+        if number(last) and number(now) and now-last<M.pose_ladder_tuning.relog_min_interval_ms then
             return "relog_deferred_interval"
         end
     end
@@ -1045,8 +1186,13 @@ pose_escalate=function(v)
         return
     end
     local L=state.poseLadder
-    if type(L)~="table" or L.sessionId~=ob.sessionId or L.selfGuid~=ob.selfGuid or L.visitId~=ob.visitId then
-        L={sessionId=ob.sessionId,selfGuid=ob.selfGuid,visitId=ob.visitId,rung=0,startMs=state.clockMs,startSequence=ob.sequence}
+    -- Khadgar, 17 Dec 02:5x: keyed on the frozen pose (session, body, visit
+    -- and the pose revision), so a re-issued order continues the same
+    -- ladder at its next rung, and only a new freeze starts it again.
+    if type(L)~="table" or L.sessionId~=ob.sessionId or L.selfGuid~=ob.selfGuid or L.visitId~=ob.visitId or
+       L.positionRevision~=stuck.positionRevision then
+        L={sessionId=ob.sessionId,selfGuid=ob.selfGuid,visitId=ob.visitId,positionRevision=stuck.positionRevision,rung=0,
+           startMs=state.clockMs,startSequence=ob.sequence}
         state.poseLadder=L
     end
     local now,budget=state.clockMs,M.pose_ladder_tuning.budget_ms
@@ -2156,6 +2302,14 @@ local function floor_step(task,obs,sequence,frame,can_act)
         if not task.relogCounted then
             local R=type(state.poseRelogs)=="table" and state.poseRelogs.selfGuid==obs.selfGuid and state.poseRelogs or {selfGuid=obs.selfGuid,count=0}
             R.count,R.lastMs=(number(R.count) and R.count or 0)+1,state.clockMs
+            -- Wall-clock times for relog_blocked's rolling window (the last
+            -- max_relogs kept).
+            local kept={}
+            if type(R.times)=="table" then
+                for i=math.max(1,#R.times-M.pose_ladder_tuning.max_relogs+2),#R.times do kept[#kept+1]=R.times[i] end
+            end
+            if number(state.clockUnixMs) then kept[#kept+1]=state.clockUnixMs end
+            R.times=kept
             R.x,R.y=p.x,p.y
             state.poseRelogs,task.relogCounted=R,true
             state.relogAtUnixMs=state.clockUnixMs
@@ -2743,6 +2897,10 @@ M.plan_tuning={
     idle_budget_ms=60000,
     idle_reserve_ms=15000,
     rest_cap_ms=30000,
+    release_order_ms=60000,
+    release_unseen_ms=120000,
+    rez_check_ms=30000,
+    rez_check_area_yards=30,
     ladder_start_ms=30000,
     ladder_rung_ms=15000,
     ladder_repeat_max=3,
@@ -2828,13 +2986,14 @@ M.plan_tuning={
     -- samples patrol_sample_yards apart, at most
     -- patrol_samples per creature and patrol_creatures creatures. No anchor,
     -- rest spot or advance point lies within its aggro range plus
-    -- patrol_margin_yards of any sample. A patrol registered as a boss step
+    -- patrol_margin_yards of nearby samples on this floor. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
     patrol_evade_yards=20,
     patrol_evade_retry_ms=4000,
     patrol_evade_regroup_yards=8,
     patrol_move_yards=2,
+    patrol_leg_yards=60,
     patrol_min_samples=3,
     patrol_min_span_yards=35,
     patrol_sample_yards=4,
@@ -2842,6 +3001,9 @@ M.plan_tuning={
     patrol_route_samples=160,
     patrol_creatures=16,
     patrol_margin_yards=10,
+    patrol_horizon_yards=45,
+    patrol_floor_yards=10,
+    patrol_zone_min_span_yards=20,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -3520,6 +3682,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local legs=patrol_legs(obs,level)
     local to,walked,prev,stop,blocker=nil,0,nil,nil,nil
     local z0=points[1] and points[1].z
     local leftAt
@@ -3538,6 +3701,8 @@ local function advance_along_route(plan,obs,points,otherFloor)
         -- Never across, or into, an observed patrol's path.
         local pg=i>1 and patrol_hit(obs,q,level)
         if pg then stop="patrol_path";blocker=pg;break end
+        local lg=i>1 and patrol_leg_hit(legs,q)
+        if lg then stop="patrol_leg";blocker=lg;break end
         -- An explore walk stops before unwalked ground near the arrival point
         -- (the entrance's area trigger is there).
         local mem=plan.current and plan.current.explore and type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
@@ -3787,13 +3952,16 @@ local function patrol_due_at(obs,q,level,skip)
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
         local engaged=type(npc)=="table" and npc.engaged==true
-        if not (type(skip)=="table" and skip[g] or g==skip) and not dead and not engaged and patrol_moving(row) then
+        if not (type(skip)=="table" and skip[g] or g==skip) and not dead and not engaged and
+           patrol_moving(row) and not patrol_wanderer(row,T) then
             local l=number(row.level) and row.level or level
             local reach=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+(T.body_pull_patrol_path_yards or 20)
-            local crosses
-            for _,smp in ipairs(row.samples) do if flat(smp,q)<=reach then crosses=true;break end end
             local now=position(npc,obs.mapId) or row.samples[#row.samples]
-            if crosses and now and flat(now,q)<(T.body_pull_patrol_clear_yards or 80) then return g end
+            if now and flat(now,q)<(T.body_pull_patrol_clear_yards or 80) then
+                for _,smp in ipairs(row.samples) do
+                    if math.abs(smp.z-q.z)<=(T.patrol_floor_yards or 10) and flat(smp,q)<=reach then return g end
+                end
+            end
         end
     end
 end
@@ -3998,7 +4166,12 @@ local function patrol_boss_near(plan,obs)
         local close=false
         local samples=type(row)=="table" and type(row.samples)=="table" and row.samples or {}
         if not is_patrol(row) then samples={} end
-        for _,s in ipairs(samples) do if number(reach) and dist3(s,plan.anchor)<=reach then close=true end end
+        -- A patrol on another floor (DMW 15 Dec 22:52: Ironbark 4041 at z 29
+        -- over an anchor at z -4) does not walk into this one's fights.
+        local floor=M.plan_tuning.patrol_floor_yards or 10
+        for _,s in ipairs(samples) do
+            if number(reach) and math.abs(s.z-plan.anchor.z)<=floor and dist3(s,plan.anchor)<=reach then close=true end
+        end
         local npc=(obs.targets or {})[g]
         if close and alive(npc) and position(npc,obs.mapId) then
             local bstep=boss_step_for(plan,obs,g,"patrol_path")
@@ -4021,6 +4194,88 @@ function plan_status(plan)
         advances=plan.advances,advanceTo=plan.advanceTo,frontierPull=plan.frontierPull,entry=plan.entry,script=plan.script,parentId=plan.parentId,
         patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
+end
+-- Joel, 15 Dec: companions never stop. DMW 16 Dec 06:11-06:55: the healer
+-- died with nobody alive able to resurrect; by the party-healer rule she waits
+-- for recovery until the leader instructs a release, nobody did, and every
+-- plan waited in gather for 44 min. The leader orders the release of a member
+-- dead release_order_ms while no online resurrector is known to be alive.
+local function release_due(plan,obs,now)
+    local T=M.plan_tuning
+    if not number(now) or not number(T.release_order_ms) then return end
+    local players=obs.players or {};local group=(obs.party or {}).group or {}
+    if group.known~=true or group.inGroup~=true or group.leaderGuid~=obs.selfGuid or not guid(group.groupGuid) then return end
+    if state.releaseGroup~=group.groupGuid or state.releaseMap~=obs.mapId or state.releaseVisit~=obs.visitId then
+        state.releaseVisit=obs.visitId
+        state.rezzerSeenAt,state.rezUnseen,state.rezChecked=nil,nil,nil
+        state.releaseGroup,state.releaseMap=group.groupGuid,obs.mapId
+        state.deadSince,state.releaseOrdered,state.rezzers=nil,nil,nil
+    end
+    local ds=type(state.deadSince)=="table" and state.deadSince or {};state.deadSince=ds
+    local ro=type(state.releaseOrdered)=="table" and state.releaseOrdered or {};state.releaseOrdered=ro
+    local rz=type(state.rezzers)=="table" and state.rezzers or {};state.rezzers=rz
+    -- Where each resurrector was last observed, and since when it is unseen.
+    local seenAt=type(state.rezzerSeenAt)=="table" and state.rezzerSeenAt or {};state.rezzerSeenAt=seenAt
+    local unseen=type(state.rezUnseen)=="table" and state.rezUnseen or {};state.rezUnseen=unseen
+    local checked=type(state.rezChecked)=="table" and state.rezChecked or {};state.rezChecked=checked
+    -- Grommash, review of 924: the clock is the client process's. After a
+    -- relog with restored state it starts again below the stored times; keep
+    -- the elapsed time, as death-recovery does.
+    if number(state.releaseClock) and now<state.releaseClock then
+        for g,t in pairs(ds) do if number(t) then ds[g]=now-math.max(0,state.releaseClock-t) end end
+        for g,t in pairs(ro) do if number(t) then ro[g]=now-math.max(0,state.releaseClock-t) end end
+        for g,t in pairs(unseen) do if number(t) then unseen[g]=now-math.max(0,state.releaseClock-t) end end
+    end
+    state.releaseClock=now
+    local online={[obs.selfGuid]=true}
+    for _,m in ipairs(group.members or {}) do if guid(m.guid) and m.guid~=obs.selfGuid then online[m.guid]=m.online==true end end
+    for g in pairs(ds) do if online[g]==nil then ds[g]=nil;ro[g]=nil end end
+    for g in pairs(rz) do
+        if online[g]==nil then rz[g],seenAt[g],unseen[g],checked[g]=nil,nil,nil,nil end
+    end
+    local rescuer=false;local candidates={};local check
+    for g,on in pairs(online) do
+        local q=players[g]
+        -- Match death-recovery's class policy, including druid Revive.
+        local c=encounter_classes and encounter_classes.for_player(q)
+        if c then rz[g]=c.can_resurrect==true or nil end
+        local seen=type(q)=="table" and q.present==true and q.aliveKnown==true
+        local dead=seen and q.alive~=true
+        if seen and q.alive==true then ds[g]=nil;ro[g]=nil end
+        -- A sighting resets the wait even when the ally's position is
+        -- missing. Preserve only a position observed on this map and visit.
+        if rz[g] and seen then
+            unseen[g],checked[g]=nil,nil
+            local qp=position(q,obs.mapId)
+            if qp then seenAt[g]={x=qp.x,y=qp.y,z=qp.z} end
+        end
+        if rz[g] and on and not dead then
+            if not seen then unseen[g]=unseen[g] or now end
+            if seen or now-unseen[g]<(T.release_unseen_ms or 120000) then
+                rescuer=true
+            elseif seenAt[g] and not checked[g] and (not check or g<check) then
+                -- A missing position for one member cannot bypass another
+                -- member's outstanding check. Visit one known spot at a time.
+                check=g
+            end
+        end
+        if dead then
+            ds[g]=ds[g] or now
+            -- Re-sent while still dead and unrescued, at most once per
+            -- release_order_ms: a message that never arrived is not a stall.
+            if on and g~=obs.selfGuid and now-ds[g]>=T.release_order_ms and (not number(ro[g]) or now-ro[g]>=T.release_order_ms) then
+                candidates[#candidates+1]=g
+            end
+        end
+    end
+    if rescuer then return end
+    local best
+    for _,g in ipairs(candidates) do if not best or g<best then best=g end end
+    if best and check then
+        local at=seenAt[check]
+        return nil,{guid=check,x=at.x,y=at.y,z=at.z}
+    end
+    return best
 end
 local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
@@ -4635,6 +4890,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
+        elseif plan.childKind=="rez_check" then
+            plan_note(plan,{event="rezzer_check_ended",reason=report.reason})
         elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" or plan.childKind=="boss_return" then
             -- The boss step reads where the body is; the walk's report is history.
             plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
@@ -4721,6 +4978,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if plan.child then return end
     -- Pending signal presses.
     local ps=plan.pendingSignal
+    -- A higher-priority action can replace an uncommitted proposal. Never
+    -- deliver a deferred release order after a rescuer returns.
+    if ps and ps.releasePatient and (in_combat or party_fighting(obs) or release_due(plan,obs,now)~=ps.releasePatient) then
+        ps=nil;plan.pendingSignal=nil
+    end
     if ps then
         if not can_act then return wait("waiting_to_signal") end
         local group=(obs.party or {}).group or {}
@@ -5259,6 +5521,38 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         if who=="party_unknown" then return wait("party_unknown") end
+        local rel,look=release_due(plan,obs,now)
+        if look and can_act and not plan.child then
+            state.rezChecked[look.guid]=now
+            -- Grommash, review of 930: the look walks only inside the cleared
+            -- area (near an anchor the party reached) and only on a way clear
+            -- of every unengaged pack; otherwise it counts as checked unwalked.
+            local p=position(self,obs.mapId)
+            local inside=false
+            for _,a in ipairs(plan.anchors or {plan.anchor}) do
+                if flat(a,look)<=(T.rez_check_area_yards or 30) and math.abs(a.z-look.z)<=10 then inside=true;break end
+            end
+            local clear,blocker=false,nil
+            if p and inside then clear,blocker=way_clear(obs,p,look) end
+            if not (p and inside and clear) then
+                plan_note(plan,{event="rezzer_check_skipped",rezzerGuid=look.guid,blockerGuid=blocker,
+                    reason=not p and "own_position_unknown" or not inside and "outside_cleared_area" or "way_blocked"})
+                look=nil
+            end
+        end
+        if look and can_act and not plan.child then
+            plan.serial=plan.serial+1;plan.child=plan.id.."-k"..plan.serial;plan.childKind="rez_check"
+            M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=look.x,y=look.y,z=look.z,arrivalDistance=2}})
+            if state.next and state.next.id==plan.child then
+                plan_note(plan,{event="rezzer_check_walk",rezzerGuid=look.guid,to={x=look.x,y=look.y,z=look.z}})
+                return wait("checking_unseen_resurrector")
+            end
+            plan_note(plan,{event="rezzer_check_not_admitted",rezzerGuid=look.guid,error=state.inputError});plan.child=nil
+        end
+        if rel and can_act then
+            next_signal(plan,"gather","send_party_message",{body="release|"..plan.id.."|"..rel},{releasePatient=rel})
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
         -- A dead member whose healer cannot reach the corpse: every pull
         -- waits for that member, so the named blocker is pulled first. Only
         -- when nobody else is dead, fighting or away; the blocker must be
@@ -5573,6 +5867,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints,cur.otherFloor)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
+        -- A patrol's leg ahead blocks the walk as its walked path does: the
+        -- same pull, ambush or wait follows.
+        if stop=="patrol_leg" then stop="patrol_path" end
         if not to and (stop=="aggro_range" or stop=="patrol_path") and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
             -- The walk enters this observed creature's range, or the observed
             -- path of this live patrol, before any clear step: pull it from
@@ -6008,6 +6305,22 @@ end
 -- plan then fights what came or tries its next firing point.
 local function plan_child_watchdog(plan,frame,obs)
     local now=frame.clock and frame.clock.monotonicMs
+    -- Grommash, review of 930: the look for an unseen resurrector is bounded
+    -- by rez_check_ms. It is cancelled there and counts as checked (the
+    -- resurrector was marked checked when the walk started).
+    if plan and plan.child and plan.childKind=="rez_check" and number(now) then
+        plan.rezSince=plan.rezSince and plan.rezSince.id==plan.child and plan.rezSince or {id=plan.child,at=now}
+        local timer=plan.rezSince
+        if now<(timer.last or timer.at) then timer.at=now-math.max(0,(timer.last or timer.at)-timer.at) end
+        timer.last=now
+        if now-timer.at>=(M.plan_tuning.rez_check_ms or 30000) then
+            local child=plan.child
+            plan_note(plan,{event="rezzer_check_timed_out",child=child})
+            plan.child=nil;plan.childKind=nil
+            M.on_event({kind="command",value={task="cancel_task",id=child}})
+            return
+        end
+    end
     -- Grommash, review of 928: the intercept's go-get bound holds while a meet
     -- walk runs. At goGetMs the walk is cancelled; the next tick ends the step
     -- intercept_timed_out.
@@ -6123,7 +6436,7 @@ end
 -- policy can put the tank on the attackers. DMW run 4, 15 Dec 15:58: Joel
 -- kept walking home to the entrance anchor while a second pack killed the
 -- four others 40 yd behind him.
-local defend_yields={go_to=true,regain_floor=true,script_walk=true}
+local defend_yields={go_to=true,regain_floor=true,script_walk=true,rez_check=true}
 local function plan_child_defend(plan,obs)
     if not plan or not plan.child or plan.childDefended==plan.child then return end
     -- A body pull's walk out ends as soon as the pull is engaged: it returns home with it.
@@ -6355,6 +6668,10 @@ function M.commit(view,chosen)
     local top=plan_top(state.plan)
     if view and view.planSignal and chosen and chosen==view.action and top and top.pendingSignal==view.planSignal then
         local plan,ps=top,view.planSignal
+        if ps.releasePatient then
+            state.releaseOrdered[ps.releasePatient]=plan.lastNow
+            plan_note(plan,{event="release_ordered",patientGuid=ps.releasePatient})
+        end
         plan.serial=plan.serial+1
         plan.signal={requestId="plan:"..plan.id..":"..plan.serial,capability=ps.capability,body=ps.fields.body,
             icon=ps.fields.icon,targetGuid=ps.fields.targetGuid,announce=ps.announce,pullId=ps.pullId,

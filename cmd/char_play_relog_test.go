@@ -285,6 +285,9 @@ func TestSelfRelogLogsOutReentersAndRestoresThePolicy(t *testing.T) {
 	if logins, _ := w.counts(); len(logins) != 1 {
 		t.Fatal("re-entered before the logout completed", logins)
 	}
+	served.mu.Lock()
+	relogDone := served.relogDone
+	served.mu.Unlock()
 	close(w.release)
 
 	restored := waitHost(t, w)
@@ -333,6 +336,13 @@ func TestSelfRelogLogsOutReentersAndRestoresThePolicy(t *testing.T) {
 	logins, logouts := w.counts()
 	if len(logins) != 2 || logins[0] != relogGUID || logins[1] != relogGUID || len(logouts) != 1 {
 		t.Fatal("expected one confirmed logout and two logins of the same GUID", logins, logouts)
+	}
+	// The attach hook publishes the new host before returning to the
+	// relog goroutine that commits the final RPC status.
+	select {
+	case <-relogDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relog did not finish after policy attachment")
 	}
 	if body := postParams(t, url, "session.relog_status", `{}`); !bytes.Contains(body, []byte(`"outcome":"completed"`)) || !bytes.Contains(body, []byte(`"inFlight":null`)) {
 		t.Fatal(string(body))
