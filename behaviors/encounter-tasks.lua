@@ -2588,7 +2588,11 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- A target skipped for a body_pull_reasons reason is body pulled; each
     -- boss step is tried at most boss_step_attempts times per visit.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
-    boss_stop_yards=5,boss_step_attempts=2,refused_shot_limit=2,body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true},
+    boss_stop_yards=5,boss_step_attempts=2,refused_shot_limit=2,-- DMW 16 Dec 20:57-21:07: ten minutes with no fight in the courtyard,
+    -- every target skipped for want of a floor firing point; those reasons
+    -- body pull too, guarded by body_pull_unsafe (pack size, party reach).
+    body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true,
+        no_floor_firing_point=true,no_floor_point_in_shot_range_outside_aggro=true},
     -- A pack larger than max_pack: a learned crowd control in the party takes
     -- the extra members first; without one, a pack of at most
     -- body_pull_max_pack is pulled only with the party ready at the anchor,

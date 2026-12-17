@@ -149,3 +149,58 @@ func TestFollowerTakesOnlyItsOwnPackControl(t *testing.T) {
 		t.Fatalf("the control outlived the pull's abort: %+v", out)
 	}
 }
+
+// DMW 16 Dec 20:57-21:07: ten minutes with no fight in the courtyard, every
+// target skipped for want of a floor firing point. A target skipped for
+// either floor reason is body pulled, guarded like any body pull (the party
+// ready at the anchor, a pack within body_pull_max_pack).
+func TestClearAreaBodyPullsATargetWithNoFloorFiringPoint(t *testing.T) {
+	for _, c := range []struct {
+		reason string
+		level  uint32
+		floor  func(float64, float64) []any
+	}{
+		// No walkable floor near the anchor's height anywhere in range.
+		{"no_floor_firing_point", 60, func(float64, float64) []any { return []any{float64(-20)} }},
+		// The target's aggro reaches past the shot on this floor.
+		{"no_floor_point_in_shot_range_outside_aggro", 80, anchorFloor},
+	} {
+		t.Run(c.reason, func(t *testing.T) {
+			p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+			p.decide(observeSparseEncounter(t, p, o)) // own stopped anchor witness
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+			o.Players["3"].X = 12
+			npc := o.Targets[fallbackGUID(fallbackNPC)]
+			npc.Entry = 4242
+			npc.X, npc.Y = 55, 10
+			npc.Level = proto.Uint32(c.level)
+			packAround(o, [][2]float64{{62, 14}, {62, 6}})
+			var plan map[string]any
+			for i := 0; i < 10; i++ {
+				d := p.decide(observeSparseEncounter(t, p, o))
+				if a, _ := d.Output["action"].(map[string]any); a != nil {
+					switch a["capability"] {
+					case "ground_layers":
+						settleSurvey(t, p, d, c.floor)
+						continue
+					case "line_of_sight":
+						settleSight(t, p, d, func(int) bool { return false })
+						continue
+					case "send_party_message":
+						settleSignal(t, p, d, behavior.ActionSettledUnverified)
+					}
+				}
+				task, _ := d.Output["task"].(map[string]any)
+				if pl, _ := task["plan"].(map[string]any); pl != nil {
+					plan = pl
+				}
+				if planHistoryHas(plan, "boss_step_started", "") || planHistoryHas(plan, "target_skipped", "") {
+					break
+				}
+			}
+			if !planHistoryHas(plan, "boss_step_started", c.reason) || planHistoryHas(plan, "target_skipped", "") {
+				t.Fatalf("want a body pull for %s, not a skip: %+v", c.reason, plan["history"])
+			}
+		})
+	}
+}
