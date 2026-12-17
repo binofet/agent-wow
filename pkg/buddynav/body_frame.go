@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
@@ -44,7 +45,11 @@ func RouteBodyFrame(op uint32, payload []byte, self uint64) bool {
 			BodyFlightInRange(time.Duration(i.FallTime)*time.Millisecond, float64(j.XYSpeed), float64(j.Velocity))
 	}
 	switch op {
-	case opcode.MSGMoveSetFacing, opcode.MSGMoveStop:
+	case opcode.MSGMoveStop:
+		// Actions retains observed passive modes such as Safe Fall on STOP.
+		// No directional, walking or other movement bits belong on this frame.
+		return i.Flags & ^movementflags.PassiveModifiers == 0 && i.FallTime == 0
+	case opcode.MSGMoveSetFacing:
 		return i.Flags == 0 && i.FallTime == 0
 	case opcode.MSGMoveStartForward, opcode.MSGMoveStopSwim, opcode.MSGMoveHeartbeat:
 		return i.Flags == 1 && i.FallTime == 0

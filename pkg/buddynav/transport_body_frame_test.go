@@ -4,9 +4,41 @@ import (
 	"math"
 	"testing"
 
+	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
+
+func TestGroundRouteStopPreservesOnlyStationaryPassiveFlags(t *testing.T) {
+	frame := func(info movementinfo.Info) []byte {
+		t.Helper()
+		wire, err := movementinfo.MoverFrame(11, info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+	for _, flags := range []uint32{0, 0x10000000, 0x20000000, 0x40000000, movementflags.PassiveModifiers} {
+		wire := frame(movementinfo.Info{Flags: flags})
+		if !RouteBodyFrame(opcode.MSGMoveStop, wire, 11) || RouteBodyFrame(opcode.MSGMoveStop, wire, 12) ||
+			RouteBodyFrame(opcode.MSGMoveStop, wire[:len(wire)-1], 11) || RouteBodyFrame(opcode.MSGMoveStop, append(wire, 0), 11) {
+			t.Fatalf("unexpected ground STOP admission for flags %#x", flags)
+		}
+		if flags != 0 && RouteBodyFrame(opcode.MSGMoveSetFacing, wire, 11) {
+			t.Fatal("STOP modifiers admitted for facing")
+		}
+	}
+	const safeFall = 0x20000000
+	for _, bad := range []movementinfo.Info{
+		{Flags: safeFall | 1}, {Flags: safeFall | 0x100}, {Flags: safeFall | movementflags.Rooted},
+		{Flags: safeFall | movementflags.Falling, JumpPresent: true}, {Flags: safeFall | 0x80000000},
+		{Flags: safeFall, ExtraFlags: 1}, {Flags: safeFall, FallTime: 1},
+	} {
+		if RouteBodyFrame(opcode.MSGMoveStop, frame(bad), 11) {
+			t.Fatalf("non-stationary or unsupported STOP admitted: %+v", bad)
+		}
+	}
+}
 
 func TestTransportBodyFramesKeepTheActualPassengerTail(t *testing.T) {
 	base := movementinfo.Info{Flags: 0x201, X: -3900, Y: -600, Z: 6, TransportPresent: true,

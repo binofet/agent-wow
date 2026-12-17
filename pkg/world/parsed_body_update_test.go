@@ -412,11 +412,15 @@ func TestParsedWorldUpdateRetainsOnlyExactQualifiedPhysicalSource(t *testing.T) 
 }
 
 func bodyPlayerCreate(guid byte, x, y, z, o float32) []byte {
+	return bodyPlayerCreateWithFlags(guid, x, y, z, o, 0)
+}
+
+func bodyPlayerCreateWithFlags(guid byte, x, y, z, o float32, flags uint32) []byte {
 	// Real 3.3.5 CREATE_PLAYER with living movement, nine speeds and the
 	// positive health/max-health and unit flags used by the normal follow guard.
 	b := binary.LittleEndian.AppendUint32(nil, 1)
 	b = append(b, 3, 1, guid, 4, 0x20, 0)
-	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, flags)
 	b = append(b, 0, 0)
 	b = binary.LittleEndian.AppendUint32(b, 123)
 	for _, v := range []float32{x, y, z, o} {
@@ -834,7 +838,7 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 	}
 	for _, timing := range []string{
 		"before_start", "after_start", "own_death_before_start",
-		"before_stop", "own_death_before_stop", "spline_before_stop", "visit_before_stop", "writer_before_stop",
+		"before_stop", "before_stop_safe_fall", "own_death_before_stop", "spline_before_stop", "visit_before_stop", "writer_before_stop",
 		"settled_swim_rate", "settled_run_rate", "settled_mounted_run_rate",
 	} {
 		t.Run(timing, func(t *testing.T) {
@@ -845,11 +849,15 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 			a.SetNavigationDataDir(root)
 			ctx := context.Background()
 			const x, y, z, o = -5421.91, -2920.91, 347.645, 1
+			var passive uint32
+			if timing == "before_stop_safe_fall" {
+				passive = 0x20000000 // Safe Fall on the observed player, retained throughout the walk.
+			}
 			for _, p := range []struct {
 				op   uint16
 				body []byte
 			}{
-				{opcode.SMSGLoginVerifyWorld, positionBody(0, x, y, z, o)}, {opcode.SMSGUpdateObject, bodyPlayerCreate(99, x, y, z, o)},
+				{opcode.SMSGLoginVerifyWorld, positionBody(0, x, y, z, o)}, {opcode.SMSGUpdateObject, bodyPlayerCreateWithFlags(99, x, y, z, o, passive)},
 				{opcode.SMSGUpdateObject, bodyPlayerCreate(23, x, y+12, z, o)},
 			} {
 				_, p := c.observe(p.op, p.body)
@@ -868,7 +876,7 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 			switch timing {
 			case "before_start":
 				c.beforeStart = bystander
-			case "before_stop":
+			case "before_stop", "before_stop_safe_fall":
 				c.beforeStop = func() {
 					checkpoint = c.e.ownMovementReport
 					bystander()
@@ -919,14 +927,18 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 				}
 				return
 			}
-			if timing == "before_stop" {
+			if timing == "before_stop" || timing == "before_stop_safe_fall" {
 				stop := c.e.ownMovementReport
 				from, moving := movementinfo.OwnFrame(checkpoint.GetPayload(), 99)
 				to, stationary := movementinfo.OwnFrame(stop.GetPayload(), 99)
 				if state.GetMotionUnconfirmed() || !moving || !stationary || checkpoint.GetOpcode() != opcode.MSGMoveHeartbeat ||
-					stop.GetOpcode() != opcode.MSGMoveStop || from.Flags != 1 || to.Flags != 0 || from.X != to.X || from.Y != to.Y || from.Z != to.Z ||
+					stop.GetOpcode() != opcode.MSGMoveStop || from.Flags != passive|1 || to.Flags != passive || from.X != to.X || from.Y != to.Y || from.Z != to.Z ||
 					stop.TransportScope.MotionRevision != checkpoint.TransportScope.MotionRevision+2 || slices.Index(conn.opcodes, uint32(opcode.MSGMoveStop)) != len(conn.opcodes)-1 {
-					t.Fatalf("STOP not confirmed at last checkpoint: reason=%s moving=%t unconfirmed=%t frames=%v", state.GetReason(), state.GetMoving(), state.GetMotionUnconfirmed(), conn.opcodes)
+					t.Fatalf("STOP not confirmed at last checkpoint: reason=%s flags=%#x/%#x unconfirmed=%t frames=%v", state.GetReason(), from.Flags, to.Flags, state.GetMotionUnconfirmed(), conn.opcodes)
+				}
+				report, reason := c.e.s.bodyInputReport(modsession.WithSelfBodyInput(ctx), c.e.ownMovementAttempt)
+				if c.e.ownMovementAttempt == "" || reason != "" || !proto.Equal(report, stop) {
+					t.Fatal("missing exact terminal STOP receipt", reason)
 				}
 			}
 			if timing == "own_death_before_start" {
