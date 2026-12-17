@@ -75,6 +75,17 @@ def press_reference(row, buttons="all"):
     return castlabels.label_press(row) == castlabels.STARTED
 
 
+def button_accuracy(true, choice, baseline):
+    """A shared 'other' class is an abstention, never a correct button."""
+    known = baseline[baseline > 1]
+    majority = int(np.bincount(known).argmax()) if len(known) else -1
+    return {
+        "accuracy": round(float(((choice == true) & (true > 1)).mean()), 4) if len(true) else 0.0,
+        "baseline_most_frequent": round(float((true == majority).mean()), 4) if len(true) else 0.0,
+        "unrepresented": int((true == 1).sum()),
+    }
+
+
 def common_reference_scores(ref, raw_button, true_target, lowest, predicted_press,
                             spaced_press, press_choice, target_given_true, tick, episode):
     """Score one model's held-out predictions against the common reference.
@@ -94,10 +105,10 @@ def common_reference_scores(ref, raw_button, true_target, lowest, predicted_pres
     spaced_tp = int((ref & spaced_press).sum())
     spaced_near_predicted, spaced_near_true = within(spaced_press, ref, tick, episode, 2)
     ref_rows = np.flatnonzero(ref)
-    targeted = ref_rows[true_target[ref_rows] >= 0]
-    majority_raw = int(np.bincount(raw_button[ref_rows]).argmax()) if len(ref_rows) else 0
+    targeted = np.flatnonzero(ref & (true_target >= 0) & (raw_button > 1))
     majority_target = int(np.bincount(true_target[targeted]).argmax()) if len(targeted) else 0
     return {
+        "timing_scope": "pre-decoding",
         "definition": "held-out rows whose recorded press is labelled started by castlabels; "
                       "the same reference set for every model, curated or not",
         "presses": int(ref.sum()),
@@ -110,8 +121,8 @@ def common_reference_scores(ref, raw_button, true_target, lowest, predicted_pres
                                         "recall": round(share(spaced_near_true, ref.sum()), 4)},
         "press_spaced_exact_tick": {"precision": round(share(spaced_tp, spaced_press.sum()), 4),
                                     "recall": round(share(spaced_tp, ref.sum()), 4)},
-        "which_button_given_a_press": {"accuracy": round(share((press_choice[ref_rows] == raw_button[ref_rows]).sum(), len(ref_rows)), 4),
-                                       "baseline_most_frequent": round(share((raw_button[ref_rows] == majority_raw).sum(), len(ref_rows)), 4)},
+        "which_button_given_a_press": button_accuracy(raw_button[ref_rows], press_choice[ref_rows],
+                                                       raw_button[ref_rows]),
         "which_target_given_the_button": {"rows": int(len(targeted)),
                                           "accuracy": round(share((target_given_true[targeted] == true_target[targeted]).sum(), len(targeted)), 4),
                                           "baseline_most_frequent_candidate": round(share((true_target[targeted] == majority_target).sum(), len(targeted)), 4),
@@ -194,8 +205,13 @@ def aura_vocabulary(root, holdout, top, skip_episodes=None, sources=None):
                 with rowfile.open_segment(segment) as lines:
                     for number, line in enumerate(lines):
                         if number % 10 == 0 and line.startswith(b'{"t":"row"'):
-                            if sources and not json.loads(line).get("source", "").startswith(tuple(sources)):
-                                continue
+                            if sources:
+                                try:
+                                    source = json.loads(line).get("source", "")
+                                except ValueError:
+                                    break  # the segment ended mid-row, as in rows.records()
+                                if not source.startswith(tuple(sources)):
+                                    continue
                             when = ROW_TIME.search(line)
                             if when:
                                 seen.append((int(when.group(1)), set(AURA.findall(line))))
@@ -416,6 +432,17 @@ def main():
     index = {label: i for i, label in enumerate(vocabulary)}
     button = np.asarray([index.get(label, 1) for label in data["labels"]], np.int64)
     pressed = button != 0
+    if args.spell_key == "family":
+        # Reconstructed observers may know only the slot and rank ID. Neither
+        # 'other' nor an unrelated aux action can supervise a family model.
+        families = [i for i, label in enumerate(vocabulary) if label.startswith("spell:")]
+        if not families:
+            sys.exit("no spell family survived --min-presses on training rows; "
+                     "use --spell-key id or a complete recording with family metadata")
+        supported = train & np.isin(button, families)
+        if not (supported & (data["targets"] >= 0)).any():
+            sys.exit("no usable target labels for retained spell families on training rows; "
+                     "use a recording with observed unit or self targets")
 
     keep = train & (pressed | (np.random.rand(total) < args.none_keep))
     weight = np.where(pressed, 1.0, 1.0 / args.none_keep).astype(np.float32)
@@ -505,23 +532,24 @@ def main():
     matched_near_predicted, matched_near_true = within(matched_press, true_press, data["tick"][rows], data["episode"][rows], 2)
     share = lambda a, b: float(a) / float(b) if b else 0.0  # noqa: E731
     press_rows = np.flatnonzero(true_press)
-    targeted = press_rows[true_target[press_rows] >= 0]
+    targeted = np.flatnonzero((true > 1) & (true_target >= 0))
     train_presses = button[train & pressed]
-    majority_button = int(np.bincount(train_presses).argmax()) if len(train_presses) else 0
-    train_targets = data["targets"][train & pressed]
+    train_targets = data["targets"][train & (button > 1)]
     train_targets = train_targets[train_targets >= 0]
     majority_target = int(np.bincount(train_targets).argmax()) if len(train_targets) else 0
+    correct_button = (predicted == true) & (true != 1)
     per_button = {}
     for i, label in enumerate(vocabulary):
         mine = true == i
-        if i and mine.any():
+        if i > 1 and mine.any():
             per_button[label] = {"held_out_presses": int(mine.sum()), "chosen_when_pressing": round(share((press_choice[mine] == i).sum(), mine.sum()), 4)}
     metrics = {
         "rows": {"total": int(total), "train": int(train.sum()), "train_used": int(keep.sum()), "held_out": int(test.sum())},
         "presses": {"train": int((train & pressed).sum()), "held_out": int(true_press.sum())},
         "buttons": vocabulary,
         "held_out": {
-            "all_rows_button_accuracy": round(share((predicted == true).sum(), len(rows)), 4),
+            "timing_scope": "pre-decoding",
+            "all_rows_button_accuracy": round(share(correct_button.sum(), len(rows)), 4),
             "all_rows_baseline_always_none": round(share((~true_press).sum(), len(rows)), 4),
             "press_this_exact_tick": {"precision": round(share(tp, predicted_press.sum()), 4), "recall": round(share(tp, true_press.sum()), 4),
                                       "predicted_presses": int(predicted_press.sum())},
@@ -536,13 +564,12 @@ def main():
                 "exact_tick": {"precision": round(share(spaced_tp, spaced_press.sum()), 4), "recall": round(share(spaced_tp, true_press.sum()), 4)},
                 "within_2_ticks": {"precision": round(share(spaced_near_predicted, spaced_press.sum()), 4), "recall": round(share(spaced_near_true, true_press.sum()), 4)},
             },
-            "which_button_given_a_press": {"accuracy": round(share((press_choice[press_rows] == true[press_rows]).sum(), len(press_rows)), 4),
-                                           "baseline_most_frequent": round(share((true[press_rows] == majority_button).sum(), len(press_rows)), 4)},
+            "which_button_given_a_press": button_accuracy(true[press_rows], press_choice[press_rows], train_presses),
             "which_target_given_the_button": {"rows": int(len(targeted)),
                                               "accuracy": round(share((target_given_true[targeted] == true_target[targeted]).sum(), len(targeted)), 4),
                                               "baseline_most_frequent_candidate": round(share((true_target[targeted] == majority_target).sum(), len(targeted)), 4),
                                               "baseline_most_hurt_player": round(share((data["lowest"][rows][targeted] == true_target[targeted]).sum(), len(targeted)), 4)},
-            "button_and_target_exact_tick": round(share(((predicted == true) & ((true_target < 0) | (target_free == true_target)))[press_rows].sum(), len(press_rows)), 4),
+            "button_and_target_exact_tick": round(share((correct_button & ((true_target < 0) | (target_free == true_target)))[press_rows].sum(), len(press_rows)), 4),
             "per_button": per_button,
         },
         "split": {"by": args.holdout_mode, "held_out_share_of_time": args.holdout if args.holdout_mode == "time" else None,
@@ -556,6 +583,10 @@ def main():
             ("Every fifth episode in start order is held out." if args.holdout_mode == "episodes"
              else "The held-out part is the last of the recorded period."),
             "On reconstructed rows a press is one the server accepted: rejected presses are invisible, and the press is dated by the server's packet.",
+            "Timing counts pre-decoding decisions. Serving can abstain on other or an unresolved family "
+            "and then space later presses differently. Use act-eval to measure emitted actions.",
+            "Within-window coverage permits repeated presses to share a nearby prediction.",
+            "Unrepresented buttons count as misses for button choice and have no conditional target score.",
             "Presses whose target is not among the candidates (out of the nearest %d units) have no target label and are left out of target accuracy." % features.MAX_UNITS,
         ],
     }

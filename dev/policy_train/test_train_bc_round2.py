@@ -82,7 +82,7 @@ def spell(sid, rank):
     return {"id": sid, "ext": {"familyId": 2061, "rank": rank}}
 
 
-def write_episode(root, name, start, source="lua:test"):
+def write_episode(root, name, start, source="lua:test", metadata=True, targeted=True):
     ep = os.path.join(root, name)
     os.makedirs(ep)
     with gzip.open(os.path.join(ep, "seg-000000.ndjson.gz"), "wt") as fh:
@@ -91,9 +91,12 @@ def write_episode(root, name, start, source="lua:test"):
         emit({"t": "header", "format": "policy-rows-v1", "schema_version": 1, "episode": name})
         for tick, kind in enumerate(("spell", "attack", "aux", "none") * 3):
             button = {"kind": kind, "id": 10916, "aux": "movement_owner"}
-            obs = {"tick": tick, "spells": [spell(10916, 6)], "self": {}}
+            entry = spell(10916, 6) if metadata else {"slot": 0, "id": 10916}
+            obs = {"tick": tick, "spells": [entry], "self": {},
+                   "known": {"spellbook": "full" if metadata else "partial"}}
+            target = {"kind": "self"} if targeted or kind != "spell" else {"kind": "keep"}
             emit({"t": "row", "unix_ms": start + tick, "source": source, "tick": tick,
-                  "obs": obs, "act": {"button": button, "target": {"kind": "self"}}})
+                  "obs": obs, "act": {"button": button, "target": target}})
 
 
 class FamilyTest(unittest.TestCase):
@@ -117,6 +120,36 @@ class FamilyTest(unittest.TestCase):
         obs["known"]["spellbook"] = "partial"
         self.assertIsNone(serve_bc.family_rank(obs, 2061))
 
+    def test_unusable_family_supervision_stops_before_fit_or_export(self):
+        cases = [
+            (False, True, 1, "--spell-key id"),   # observer slot and ID only
+            (True, True, 13, "no spell family"),  # 12 training presses, 3 held out
+            (True, False, 1, "no usable target labels"),
+        ]
+        for metadata, targeted, minimum, reason in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as root:
+                for i in range(5):
+                    # In the last case only the held-out episode supplies spell targets.
+                    write_episode(root, str(i), i * 1000, metadata=metadata, targeted=targeted or i == 4)
+                out = os.path.join(root, "out")
+                argv = ["train_bc", "--rows", root, "--out", out, "--spell-key", "family",
+                        "--min-presses", str(minimum), "--device", "cpu"]
+                with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"), \
+                        mock.patch.object(train_bc, "ButtonTarget") as fit:
+                    with self.assertRaisesRegex(SystemExit, reason):
+                        train_bc.main()
+                    fit.assert_not_called()
+                for name in ("model.pt", "model.json", "metrics.json"):
+                    self.assertFalse(os.path.exists(os.path.join(out, name)))
+
+    def test_other_does_not_score_as_a_correct_press(self):
+        labels = np.array([1, 1, 2])
+        score = train_bc.button_accuracy(labels, labels, labels)
+        self.assertEqual(score["accuracy"], 0.3333)
+        self.assertEqual(score["baseline_most_frequent"], 0.3333)
+        self.assertEqual(score["unrepresented"], 2)
+        self.assertEqual(train_bc.button_accuracy(labels[:2], labels[:2], labels[:2])["accuracy"], 0)
+
     def test_train_reload_and_serve_family(self):
         with tempfile.TemporaryDirectory() as root:
             for i in range(5):
@@ -138,6 +171,8 @@ class FamilyTest(unittest.TestCase):
                 metrics = json.load(fh)
             self.assertEqual(metrics["buttons"], ["none", "other", "spell:2061"])
             self.assertEqual(metrics["button_mode"], "spells")
+            for section in ("held_out", "common_reference"):
+                self.assertEqual(metrics[section]["timing_scope"], "pre-decoding")
             with self.assertRaises(SystemExit):
                 train_bc.load(root, None, cache, 0.2, 24, buttons="spells", holdout_mode="episodes")
             policy = serve_bc.Policy(os.path.join(out, "model.pt"), "test")
@@ -194,6 +229,18 @@ class AuraVocabularySkipTest(unittest.TestCase):
         with gzip.open(os.path.join(ep, "seg-000000.ndjson.gz"), "wb") as fh:
             fh.write(line + b"\n")
         return ep
+
+    def test_source_filter_tolerates_a_truncated_sampled_row(self):
+        with tempfile.TemporaryDirectory() as root:
+            ep = self._write_episode(root, 1000, 7)
+            with gzip.open(os.path.join(ep, "seg-000000.ndjson.gz"), "wb") as fh:
+                fh.write(b'{"t":"header","format":"policy-rows-v1","schema_version":1}\n')
+                fh.write(b'{"t":"slot"}\n' * 9)
+                fh.write(b'{"t":"row","source":"lua:test","unix_ms":999,"spell":7,"caster":0}\n')
+                fh.write(b'{"t":"slot"}\n' * 9)
+                fh.write(b'{"t":"row","source":"lua:test","unix_ms":1000,"spell":9,"caster":')
+            got = train_bc.aura_vocabulary(root, 0.2, 10, skip_episodes=set(), sources=["lua:"])
+            self.assertEqual(got, [7])
 
     def test_skip_excludes_held_out_auras(self):
         with tempfile.TemporaryDirectory() as root:
