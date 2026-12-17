@@ -1355,6 +1355,10 @@ message EncounterPlayer {
   // Actions' monotonic counter for the actual scoped client-written pose.
   // Does not replace/refresh the separate raw World position_revision.
   uint64 written_position_revision = 45;
+  // On enemy player rows (hostile_players): admission to start autoattack on
+  // that player, the same rule as EncounterCreature.melee_ready. The realm
+  // decides whether the swing is legal (faction, duel, battleground).
+  bool melee_ready = 46;
 }
 // Static tooltip facts from SMSG_CREATURE_QUERY_RESPONSE, never a sighting or a level.
 message EncounterCreatureTemplate {

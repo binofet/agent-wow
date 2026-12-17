@@ -199,6 +199,7 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 		out.ActiveMeleeTargetGuid = s.state.AutoAttackTargetGuid
 	}
 	s.encounterCreatures(w, out)
+	s.encounterHostilePlayerMeleeLocked(w, out)
 	if out.Flightpath == nil && (s.flightpath.operation != nil || s.flightpathActivation.operation.GetPending()) {
 		out.Flightpath = s.flightpathObservationLocked()
 	}
@@ -362,6 +363,28 @@ func (s *Service) encounterHostilePlayers(w *worldv1.SnapshotResponse, out *acti
 	}
 }
 
+// meleeStartReadyLocked is the one readiness rule for every melee row: an
+// autoattack start would be admitted and no earlier swing or press is open.
+// Movement and an ongoing cast are not part of it (AGENTS.md, 6 Dec): the realm
+// admits CMSG_ATTACKSWING regardless of motion, and Lua owns the press.
+func (s *Service) meleeStartReadyLocked(meleeCaster bool, target uint64) bool {
+	return meleeCaster && !s.autoStopping && !s.state.AutoAttackUnconfirmed && s.pendingMeleeOperationLocked() == nil &&
+		s.exactMeleeStartAvailableLocked(target)
+}
+
+// Enemy player rows carry the same readiness as creature rows. Before this,
+// Go set it for creatures only, and a warrior at 0 rage never started a swing
+// on a player (WSG 17 Dec 01:24-01:51, Grukmar and Tinkwyn 0 damage).
+func (s *Service) encounterHostilePlayerMeleeLocked(w *worldv1.SnapshotResponse, out *actionsv1.EncounterObservationResponse) {
+	if len(out.HostilePlayers) == 0 {
+		return
+	}
+	meleeCaster := out.MeleeKnown && s.exactMeleeCasterObservedLocked(w)
+	for _, view := range out.HostilePlayers {
+		view.MeleeReady = s.meleeStartReadyLocked(meleeCaster, view.Guid) && exactOffensePlayer(w, view.Guid)
+	}
+}
+
 func (s *Service) encounterCreatures(w *worldv1.SnapshotResponse, out *actionsv1.EncounterObservationResponse) {
 	out.NearbyCreaturesComplete = w.NearbyCreaturesComplete
 	// This advertises admission to start autoattack, not physical hit readiness.
@@ -456,9 +479,7 @@ func (s *Service) encounterCreatures(w *worldv1.SnapshotResponse, out *actionsv1
 			if c.AliveKnown {
 				view.Alive = proto.Bool(c.Alive)
 			}
-			view.MeleeReady = view.Attackable && meleeCaster && !s.autoStopping &&
-				!s.state.AutoAttackUnconfirmed && s.pendingMeleeOperationLocked() == nil &&
-				s.exactMeleeStartAvailableLocked(c.Guid) && exactOffenseTarget(w, c, c.Guid, nil)
+			view.MeleeReady = view.Attackable && s.meleeStartReadyLocked(meleeCaster, c.Guid) && exactOffenseTarget(w, c, c.Guid, nil)
 			out.Targets[key] = view
 		}
 	}
