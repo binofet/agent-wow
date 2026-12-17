@@ -1515,7 +1515,8 @@ function M.on_event(event,poseOwner)
         -- pressed again, after 20 observations.
         local again=type(last)=="table" and (last.outcome=="refused" or last.outcome==nil and last.ended) and seq-(tonumber(last.sequence) or 0)>=20
         local uncertain=state.clearResume and state.clearResume.uncertainPose
-        if wr and (not uncertain or newer_revision(wr,uncertain.revision)) and not state.current and not state.next and
+        if wr and (not state.clearResume or me.movementKnown==true and position(me,o.mapId) and guid(wr)) and
+           (not uncertain or newer_revision(wr,uncertain.revision)) and not state.current and not state.next and
            (type(last)~="table" or last.revision~=wr or last.sessionId~=o.sessionId or again) then
             state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
             local wid="witness"..state.poseSerial
@@ -7019,6 +7020,22 @@ local function member_unrouted(obs,frame,in_combat)
     M.on_event({kind="command",value=cmd})
 end
 
+-- Encounter observations keep arriving while a restored goal waits. Report
+-- one fault per stalled wait. Time alone never proves a pose or a write.
+local function resume_pose_wait(r,w,reason,frame,me)
+    local now=frame.clock and frame.clock.monotonicMs
+    if w.fault or not number(now) then return end
+    w.since=w.since or now
+    local elapsed=now-w.since
+    if elapsed<M.pose_ladder_tuning.budget_ms then return end
+    local o=state.observed or {}
+    local q=w==r.uncertainPose and o.stuckPose or {}
+    local fault=pose_fault(o,q,r.command,state.poseLadder or {rung=0},elapsed).last
+    fault.positionKnown,fault.movementKnown=me.positionKnown==true,me.movementKnown==true
+    fault.reason,fault.positionRevision,fault.actionId,fault.phase=reason,w.revision,w.actionId,w.phase
+    w.fault=fault
+end
+
 local function resume_clear(obs,frame,sequence,in_combat,can_act)
     local r=state.clearResume
     local c=state.current or state.next
@@ -7033,25 +7050,13 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
         obs.sessionId==r.session and obs.selfGuid==r.body and obs.mapId==r.map and guid(obs.visitId) and obs.visitId==r.visit and
         o and o.sequence==sequence and g.known==true and g.inGroup==true and g.leaderGuid==r.body and g.groupGuid==r.group and
         relog_party_safe(obs) and (obs.interaction or {}).active~=true
+    local me=(obs.players or {})[r.body] or {}
     local u=r.uncertainPose
     if u then
-        local me=(obs.players or {})[r.body] or {}
         local fresh=ready and position(me,r.map) and (newer_revision(me.positionRevision,u.revision) or
             me.positionEstimated==true and newer_revision(me.writtenPositionRevision,u.written))
         if not fresh then
-            -- The ladder can report a fault without performing another
-            -- movement or a relog. A timeout never settles the original.
-            local now=frame.clock and frame.clock.monotonicMs
-            if number(now) then
-                u.since=u.since or now
-                local elapsed=now-u.since
-                if not u.fault and elapsed>=M.pose_ladder_tuning.budget_ms then
-                    local q=(o or {}).stuckPose or {positionRevision=u.revision}
-                    local fault=pose_fault(o or {},q,r.command,state.poseLadder or {rung=0},elapsed)
-                    fault.last.reason,fault.last.actionId,fault.last.phase="floor_outcome_unknown",u.actionId,u.phase
-                    u.fault=fault.last
-                end
-            end
+            resume_pose_wait(r,u,"floor_outcome_unknown",frame,me)
             return
         end
         r.uncertainPose=nil
@@ -7063,11 +7068,17 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
         return
     end
     if not ready or not can_act or not host_ledger_idle(frame) then return end
-    if not o.anchor then
-        local q=o.stuckPose
-        if q and guid(q.positionRevision) then pose_escalate(r.command,r) end
+    local q=o.stuckPose
+    if not o.anchor and not (me.movementKnown==true and q and guid(q.positionRevision)) then
+        -- Missing movement flags cannot establish that the body is at rest.
+        -- Alternating gaps still belong to the same unavailable anchor.
+        local why=me.positionKnown~=true and "position_unknown" or me.movementKnown~=true and "movement_unknown" or "anchor_not_witnessed"
+        r.missingPose=r.missingPose or {}
+        resume_pose_wait(r,r.missingPose,why,frame,me)
         return
     end
+    r.missingPose=nil
+    if not o.anchor then pose_escalate(r.command,r);return end
     if o.anchor.sessionId~=r.session or o.anchor.visitId~=r.visit then return end
     -- Rebuild from the new witnessed anchor. No old child, route, signal,
     -- engagement, lease or receipt can become an action in this session.
@@ -7100,9 +7111,11 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         return recovery
     end
     local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
-    local uncertain=state.clearResume and state.clearResume.uncertainPose
-    if uncertain and uncertain.fault and not state.current and not state.next then
-        view.status={kind="regain_floor",id=state.clearResume.pose,phase="floor_outcome_unknown",poseFault=uncertain.fault}
+    local r=state.clearResume
+    local wait=r and (r.uncertainPose or r.missingPose)
+    if wait and wait.fault and not state.current and not state.next then
+        view.status={kind=r.uncertainPose and "regain_floor" or "clear_area",id=r.uncertainPose and r.pose or r.command.id,
+            phase=wait.fault.reason,poseFault=wait.fault}
     end
     local plan=state.plan
     local top=plan_top(plan)

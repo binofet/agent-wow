@@ -85,6 +85,7 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 		"death", "gm hold", "active recovery", "cancel before capture", "hold before capture", "cancel", "replacement", "replaced visit", "unrelated cancel",
 		"witness", "cancel during witness", "owner regain", "frozen", "witness still inferred", "uncertain step",
 		"native step", "native prefix", "native witness", "missing dispatch",
+		"missing position", "missing movement", "missing movement inferred", "changing gaps", "cancel while missing",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			checkpoint := pending
@@ -189,6 +190,74 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 			if tc == "owner regain" {
 				waitTaskCommand(t, q, map[string]any{"task": "regain_floor", "id": "owner-witness", "witness": true})
 			}
+			at := func(ms int) map[string]any {
+				t.Helper()
+				if ms == 61000 {
+					if _, err := next.Reload(ctx, src+"\n-- waiting for pose", next.Status().Revision); err != nil {
+						t.Fatal(err)
+					}
+				}
+				seq := observeSparseEncounter(t, q, ob)
+				d, err := next.Decide(ctx, map[string]any{"kind": "encounter", "observationSequence": seq, "poseTestMs": float64(ms)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return d.Output
+			}
+			switch tc {
+			case "missing position", "missing movement", "missing movement inferred", "changing gaps", "cancel while missing":
+				me := ob.Players["4"]
+				me.PositionKnown = tc != "missing position" && tc != "changing gaps"
+				me.MovementKnown = !me.PositionKnown
+				me.PositionInferred = tc == "missing movement inferred"
+				for _, ms := range []int{1000, 60999, 61000, 121000} {
+					if tc == "changing gaps" && ms == 60999 {
+						me.PositionKnown, me.MovementKnown = true, false
+					}
+					out := at(ms)
+					s := data()
+					if out["action"] != nil || s["plan"] != nil || s["clearResume"] == nil || s["current"] != nil || s["next"] != nil {
+						t.Fatal("missing observations must not authorize a pose press or lose the goal", out["action"], out["task"])
+					}
+					task, _ := out["task"].(map[string]any)
+					fault, _ := task["poseFault"].(map[string]any)
+					if ms < 61000 {
+						if fault != nil || s["poseFault"] != nil {
+							t.Fatal("early pose diagnostic", task)
+						}
+						continue
+					}
+					reason := "movement_unknown"
+					if !me.PositionKnown {
+						reason = "position_unknown"
+					}
+					log, _ := s["poseFault"].(map[string]any)
+					if task["id"] != "c-"+relog || fault["reason"] != reason || fault["elapsedMs"] != float64(60000) ||
+						fault["positionKnown"] != me.PositionKnown || fault["movementKnown"] != me.MovementKnown ||
+						fault["actionId"] != nil || fault["positionRevision"] != nil || log["count"] != float64(1) {
+						t.Fatal("missing, repeated or fabricated pose diagnostic", task)
+					}
+				}
+				if tc == "cancel while missing" {
+					waitTaskCommand(t, q, map[string]any{"task": "cancel_plan", "id": "clear-old"})
+				}
+				me.PositionKnown, me.MovementKnown, me.PositionInferred = true, true, false
+				me.X, me.PositionRevision = 15, me.PositionRevision+1
+				out := at(121001)
+				s := data()
+				if tc == "cancel while missing" {
+					if s["plan"] != nil || s["clearResume"] != nil || out["action"] != nil {
+						t.Fatal("resumed a canceled wait", out["action"], out["task"])
+					}
+					return
+				}
+				plan, _ := s["plan"].(map[string]any)
+				anchor, _ := plan["anchor"].(map[string]any)
+				if plan["goalId"] != "clear-old" || anchor["x"] != float64(15) || s["clearResume"] != nil {
+					t.Fatal("no fresh clear from the first real anchor", plan)
+				}
+				return
+			}
 			// Plain body input settles its ledger row even when the native
 			// phase says the write is unconfirmed. There is no reconciliation flag.
 			var phase string
@@ -254,21 +323,7 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 						press(false, behavior.ActionUnknown)
 						retained = 1
 					}
-					at := func(ms int) map[string]any {
-						t.Helper()
-						seq := observeSparseEncounter(t, q, ob)
-						d, err := next.Decide(ctx, map[string]any{"kind": "encounter", "observationSequence": seq, "poseTestMs": float64(ms)})
-						if err != nil {
-							t.Fatal(err)
-						}
-						return d.Output
-					}
 					for _, ms := range []int{1000, 60999, 61000, 121000} {
-						if ms == 61000 {
-							if _, err := next.Reload(ctx, src+"\n-- uncertain step", next.Status().Revision); err != nil {
-								t.Fatal(err)
-							}
-						}
 						out := at(ms)
 						if out["action"] != nil || data()["plan"] != nil {
 							t.Fatal("replayed uncertain recovery", out["action"])
