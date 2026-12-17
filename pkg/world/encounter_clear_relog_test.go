@@ -84,7 +84,7 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 		"failed", "unconfirmed logout", "no restore", "other session", "other body", "other map", "other leader", "other group",
 		"death", "gm hold", "active recovery", "cancel before capture", "hold before capture", "cancel", "replacement", "replaced visit", "unrelated cancel",
 		"witness", "cancel during witness", "owner regain", "frozen", "witness still inferred", "uncertain step",
-		"native step", "native prefix", "native witness", "missing dispatch",
+		"native step", "native prefix", "native witness", "native witness patrol", "missing dispatch",
 		"missing position", "missing movement", "missing movement inferred", "changing gaps", "cancel while missing",
 	} {
 		t.Run(tc, func(t *testing.T) {
@@ -264,7 +264,7 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 			switch tc {
 			case "native step", "native prefix":
 				phase = "transport_unconfirmed_no_retry"
-			case "native witness":
+			case "native witness", "native witness patrol":
 				phase = "witness_pose_unconfirmed_no_retry"
 			case "missing dispatch":
 				phase = "dispatch_unconfirmed_no_retry"
@@ -272,7 +272,7 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 			if tc == "witness" || tc == "cancel during witness" || tc == "frozen" || tc == "witness still inferred" || tc == "uncertain step" || phase != "" {
 				me := ob.Players["4"]
 				me.GroundRunSpeed = proto.Float32(7)
-				me.PositionInferred = tc == "witness" || tc == "cancel during witness" || tc == "witness still inferred" || tc == "native witness"
+				me.PositionInferred = tc == "witness" || tc == "cancel during witness" || tc == "witness still inferred" || phase == "witness_pose_unconfirmed_no_retry"
 				var actionID uint64
 				me.Moving, me.PositionAgeMs = !me.PositionInferred, 9000
 				press := func(witness bool, outcome behavior.ActionOutcome) {
@@ -370,6 +370,53 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 						if proximity["phase"] != "awaiting_pose_evidence" || proximity["actionId"] != fallbackGUID(actionID) {
 							t.Fatal("automatic step lost the uncertain witness", proximity)
 						}
+					}
+					if tc == "native witness patrol" {
+						// The same observed loop that makes a free leader evade
+						// must not install an internal go_to over the waiting goal.
+						ob.Targets[fallbackGUID(fallbackNPC)].X = 110
+						c := addPatrol(ob, 30, 70)
+						c.MapId = ob.MapId
+						for i, y := range append(patrolLoop(), 40, 30, 20) {
+							c.Y = y
+							out = at(121023 + i)
+							task, _ := out["task"].(map[string]any)
+							if task["kind"] == "go_to" || out["action"] != nil {
+								t.Fatal("automatic evasion took over an unresolved pose", task, out["action"])
+							}
+						}
+						checkWait := func() {
+							t.Helper()
+							s := data()
+							r, _ := s["clearResume"].(map[string]any)
+							u, _ := r["uncertainPose"].(map[string]any)
+							if s["evaded"] != nil || r["goalId"] != "clear-old" || u["actionId"] != fallbackGUID(actionID) ||
+								u["revision"] != fallbackGUID(me.PositionRevision) || u["phase"] != phase {
+								t.Fatal("lost the waiting clear or its original witness", s["evaded"], u)
+							}
+						}
+						checkWait()
+						// A real attack on the leader still gets a response.
+						c.X, c.Y, c.Engaged, c.MeleeReady = me.X+2, me.Y, true, true
+						me.InCombat = true
+						key := fallbackGUID(clearPatrolNPC)
+						ob.Engagement = map[string]*actionsv1.EncounterEngagement{key: {VictimGuid: fallbackSelf}}
+						out = at(121200)
+						a, _ := out["action"].(map[string]any)
+						t.Logf("response to the engaged patrol: %v", a["capability"])
+						if a["targetGuid"] != key || a["capability"] != "offense" && a["capability"] != "melee_start" {
+							t.Fatal("waiting clear suppressed defense", a, out["focusGuid"], out["task"])
+						}
+						checkWait()
+						waitTaskCommand(t, q, map[string]any{"task": "cancel_plan", "id": "clear-old"})
+						me.InCombat, c.Engaged, c.Alive = false, false, proto.Bool(false)
+						delete(ob.Engagement, key)
+						me.PositionRevision++
+						at(121201)
+						if s := data(); s["clearResume"] != nil || s["plan"] != nil {
+							t.Fatal("ignored the owner's cancellation after a patrol", s["plan"])
+						}
+						return
 					}
 					me.PositionRevision++
 					at(121023)

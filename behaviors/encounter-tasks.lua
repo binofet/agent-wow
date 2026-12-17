@@ -6863,7 +6863,10 @@ local function standing_reach(obs,c,level)
 end
 local function patrol_evade(obs,frame,in_combat,can_act)
     local T=M.plan_tuning
-    if not number(T.patrol_evade_yards) or in_combat or not can_act or state.current or state.next or state.plan then return end
+    -- A restored clear still owns its goal between pose checks. An idle
+    -- evade go_to would supersede it and discard an uncertain witness.
+    if not number(T.patrol_evade_yards) or in_combat or not can_act or
+       state.current or state.next or state.plan or state.clearResume then return end
     local now=frame and frame.clock and frame.clock.monotonicMs
     if number(now) and number(state.evadeAt) and now-state.evadeAt<(T.patrol_evade_retry_ms or 4000) then return end
     local self=(obs.players or {})[obs.selfGuid]
