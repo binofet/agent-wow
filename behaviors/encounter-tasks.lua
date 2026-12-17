@@ -1332,7 +1332,60 @@ pose_escalate=function(v)
     u.last={orderId=v.id,sequence=ob.sequence,positionAgeMs=stuck.positionAgeMs,moving=stuck.moving,inferred=stuck.inferred,rung=rung,kind=kind}
     state.frozenUnsticks=u
 end
+-- A self relog starts another host session. The first event alone can
+-- attest that the old policy's own request actually completed.
+local restored_clear
+local function completed_clear_relog(r,e)
+    if type(e)~="table" or e.requestedBy~="lua" or e.reason~="never_stop_ladder" or e.outcome~="completed" or
+       e.phase~="policy_restored" or e.logoutConfirmed~=true or e.stateRestored~=true or e.previousSessionId~=r.from or
+       not guid(e.requestActionId) or not key_task_id(e.relogId) or e.actionsRetained or e.abandonedActionsTruncated~=false or
+       type(e.abandonedActions)~="table" or #e.abandonedActions~=e.abandonedActionsTotal then return end
+    -- Capture can precede application of the admission receipt. In that
+    -- case the old ledger must identify the exact reserved relog. Retained
+    -- UNKNOWN history is never an admission or an instruction to replay.
+    local reserved=false
+    for _,row in ipairs(e.abandonedActions) do
+        if type(row)~="table" then return end
+        if row.actionId==e.requestActionId then
+            if reserved or row.capability~="self_relog" or row.outcome~="reserved" then return end
+            reserved=true
+        elseif row.outcome~="unknown" then return end
+    end
+    if r.actionId then
+        if reserved or e.requestActionId~=r.actionId or e.relogId~=r.relogId then return end
+    elseif not reserved then return end
+    local fresh="c-"..e.relogId
+    if #fresh>32 or fresh==r.previous or fresh==r.goalId or state.retired[fresh] then return end
+    r.command.id=fresh
+    r.from,r.actionId,r.relogId=nil,nil,nil
+    return r
+end
+local function clear_resume_event(event)
+    if restored_clear then
+        local r=restored_clear;restored_clear=nil
+        if event.sequence=="1" and event.kind=="self_relog" then state.clearResume=completed_clear_relog(r,event.value) end
+    end
+    local r=state.clearResume
+    if not r or type(event.value)~="table" then return end
+    local v=event.value
+    if event.kind=="command" then
+        local cancel=v.task=="cancel_plan" or v.task=="cancel_task"
+        if cancel and (not v.id or v.id==r.goalId or v.id==r.previous or v.id==r.command.id or v.id==r.child) or
+           M.supports(v.task) or v.task=="resume_follow" or v.supersedes==r.previous or v.supersedes==r.goalId then state.clearResume=nil end
+    elseif event.kind=="encounter_observation" then
+        local me=(v.players or {})[r.body]
+        local g=(v.party or {}).group or {}
+        -- A witnessed replacement or recovery ends the old order. Missing
+        -- observations while zoning in cannot establish a new leader.
+        if v.sessionId and v.sessionId~=r.session or v.selfGuid and v.selfGuid~=r.body or number(v.mapId) and v.mapId~=r.map or
+           me and me.aliveKnown==true and me.alive~=true or (v.interaction or {}).owner=="recovery" or (v.recovery or {}).active==true or
+           g.known==true and (g.inGroup~=true or guid(g.leaderGuid) and g.leaderGuid~=r.body or guid(g.groupGuid) and g.groupGuid~=r.group) then
+            state.clearResume=nil
+        end
+    end
+end
 function M.on_event(event)
+    clear_resume_event(event)
     if event.kind=="self_relog" and type(event.value)=="table" then
         -- The relog's own receipt settled in the old VM; the restored task
         -- would wait on it forever.
@@ -1581,7 +1634,7 @@ function M.on_event(event)
     elseif v.task=="cancel_task" or v.task=="wait_for_pull" and v.cancel==true then
         -- Naming the leader plan or its boss step cancels both, as cancel_plan.
         local named=v.task=="cancel_task" and v.id~=nil and state.plan
-        while named and named.id~=v.id do named=named.sub end
+        while named and named.id~=v.id and named.goalId~=v.id and named.resumedFrom~=v.id do named=named.sub end
         if named then owner_end_chain("canceled",true) end
         if task and (v.id==nil or v.id==task.id or v.id==task.parentId) then
             finish(task,"canceled")
@@ -1603,7 +1656,7 @@ function M.on_event(event)
         end
     elseif v.task=="cancel_plan" then
         local named=state.plan
-        while named and v.id~=nil and named.id~=v.id do named=named.sub end
+        while named and v.id~=nil and named.id~=v.id and named.goalId~=v.id and named.resumedFrom~=v.id do named=named.sub end
         if named then owner_end_chain("canceled",true) end
     elseif M.supports(v.task) then
         local next_task
@@ -2392,6 +2445,10 @@ local function floor_step(task,obs,sequence,frame,can_act)
         local why=relog_blocked({partySafe=relog_party_safe(obs) or nil,selfGuid=obs.selfGuid},long and M.pose_ladder_tuning.relog_gap_ms or nil)
         if why then finish(task,why);return view end
         a={capability="self_relog",sessionId=obs.sessionId,selfGuid=obs.selfGuid,reason=task.relogReason}
+        local group=(obs.party or {}).group or {}
+        if task.relogReason=="never_stop_ladder" and group.known==true and group.inGroup==true and group.leaderGuid==obs.selfGuid then
+            task.relogGroup=guid(group.groupGuid)
+        end
         view.floorOp={capability="self_relog"}
         -- Counted when pressed (the press settles in a VM the relog ends).
         if not task.relogCounted then
@@ -4404,7 +4461,7 @@ local function plan_signal(plan,obs,capability,fields)
 end
 local plan_status
 function plan_status(plan)
-    return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
+    return {id=plan.id,kind=plan.kind,goalId=plan.goalId,resumedFrom=plan.resumedFrom,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
         unready=plan.unready,rezBlocked=plan.rezBlocked,ladder=plan.ladder,pulls=plan.pulls,idleSince=plan.idleSince,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
         advances=plan.advances,advanceTo=plan.advanceTo,frontierPull=plan.frontierPull,entry=plan.entry,script=plan.script,parentId=plan.parentId,
@@ -6933,7 +6990,30 @@ local function member_unrouted(obs,frame,in_combat)
     M.on_event({kind="command",value=cmd})
 end
 
+local function resume_clear(obs,frame,sequence,in_combat,can_act)
+    local r=state.clearResume
+    if not r then return end
+    if state.plan or state.current or state.next then state.clearResume=nil;return end
+    local g=(obs.party or {}).group or {}
+    local o=state.observed
+    if not can_act or in_combat or not host_ledger_idle(frame) or obs.hostOwned~=true or frame.session_id~=r.session or
+       obs.sessionId~=r.session or obs.selfGuid~=r.body or obs.mapId~=r.map or not guid(obs.visitId) or
+       not o or o.sequence~=sequence or not o.anchor or o.anchor.sessionId~=r.session or o.anchor.visitId~=obs.visitId or
+       g.known~=true or g.inGroup~=true or g.leaderGuid~=r.body or g.groupGuid~=r.group or not relog_party_safe(obs) or
+       (obs.interaction or {}).active==true then return end
+    -- Rebuild from the new witnessed anchor. No old child, route, signal,
+    -- engagement, lease or receipt can become an action in this session.
+    state.clearResume=nil
+    local plan=plan_request(r.command)
+    if not plan then return end
+    plan.pulls,plan.advances,plan.explores=r.pulls,r.advances,r.explores
+    plan.goalId,plan.resumedFrom=r.goalId,r.previous
+    plan_note(plan,{event="clear_resumed",previous=r.previous,advances=r.advances})
+    state.plan=plan
+end
+
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    resume_clear(obs,frame,sequence,in_combat,can_act)
     -- Evasion can record a retry before a movement stop returns early.
     local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
     if clock then state.clockMs=clock end
@@ -7232,7 +7312,39 @@ local function restore_pull_cooldowns(s,restored)
     if restored then s.clockMs=0 end
 end
 
-function M.import_state(checkpoint,restored)
+-- Detach only the old clear's own relog child. The restored VM cannot
+-- receive its predecessor's action receipts. Keep just a one-shot candidate
+-- until the host's start event arrives, never the old execution state.
+local function detach_relogging_clear(from,session)
+    state.clearResume=nil
+    local p,c=state.plan,state.current
+    if not p or p.kind~="clear_area" or not c or c.kind~="regain_floor" or c.floorStage~="relog" or
+       c.relogReason~="never_stop_ladder" or p.child~=c.id or p.ladderChild~=c.id or p.childKind~="regain_floor" then return end
+    state.retired[c.id]="body_changed"
+    state.current,state.plan=nil,nil
+    state.lastPlan={id=p.id,kind=p.kind,stage="ended",result="body_changed",pulls=p.pulls,advances=p.advances}
+    if not id(from) or not id(session) or from==session or p.sessionId~=from or c.sessionId~=from or
+       type(p.ladderSince)~="table" or p.ladderSince.id~=c.id or p.ladderSince.relog~=true or c.relogCounted~=true or
+       not guid(p.selfGuid) or p.selfGuid~=c.selfGuid or p.visitId~=c.visitId or p.mapId~=c.mapId or not guid(c.relogGroup) or
+       p.stage~="gather" or p.ownerEnded or p.abortReason or p.endReason or p.dryRun or p.sub or p.current or
+       p.pendingSignal or p.signal and not p.signal.settled or state.next or c.floorUnknown or not uint32(c.floorSerial) or
+       not number(p.pulls) or not number(p.maxPulls) or p.pulls>=p.maxPulls or not number(p.advances) or not number(p.maxAdvances) or p.advances>p.maxAdvances then return end
+    local request="floor:"..c.id..":"..tostring(c.floorSerial)
+    local op,receipt=c.floorPending,c.floorReceipt
+    local payload=type(receipt)=="table" and receipt.payload
+    if op then
+        if type(op)~="table" or op.capability~="self_relog" or op.id~=request or c.finishing or receipt then return end
+    elseif c.finishing~="relog_requested" or type(payload)~="table" or payload.policy_request_id~=request or payload.capability~="self_relog" or
+           receipt.outcome~="settled_unverified" or payload.phase~="relog_requested" or payload.reason~=c.relogReason or
+           not guid(receipt.action_id) or not id(payload.relogId) then return end
+    restored_clear={from=from,session=session,body=p.selfGuid,map=p.mapId,group=c.relogGroup,child=c.id,
+        actionId=receipt and receipt.action_id,relogId=payload and payload.relogId,previous=p.id,goalId=p.goalId or p.id,
+        pulls=p.pulls,advances=p.advances,explores=p.explores,
+        command={task="clear_area",spellId=p.spellId,areaYards=p.areaYards,maxPulls=p.maxPulls,maxAdvances=p.maxAdvances,
+            markIcon=p.icon,responseYards=p.responseYards,settleMs=p.settleMs,bossUnseenMs=p.bossUnseenMs,excludeEntries=p.exclude}}
+end
+
+function M.import_state(checkpoint,restored,session)
     if type(checkpoint)~="table" or checkpoint.version~=1 or type(checkpoint.data)~="table" or
        type(checkpoint.data.retired)~="table" then return false end
     for _,task in pairs({checkpoint.data.current,checkpoint.data.next}) do
@@ -7301,6 +7413,7 @@ function M.import_state(checkpoint,restored)
     end
     state=checkpoint.data
     restore_pull_cooldowns(state,restored)
+    if restored then detach_relogging_clear(restored,session) end
     return true
 end
 return M

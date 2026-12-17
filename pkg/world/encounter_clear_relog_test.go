@@ -1,0 +1,252 @@
+package world
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
+)
+
+// Exercise the real ladder press and capture both sides of the admission
+// receipt. A completed relog starts another session with an empty ledger.
+func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
+	ctx := context.Background()
+	src := strings.NewReplacer("ladder_start_ms=30000", "ladder_start_ms=0", "ladder_relog_ms=300000", "ladder_relog_ms=0",
+		`local ladder_rungs={"retry","flank","intercept","step","relog"}`, `local ladder_rungs={"relog"}`).Replace(rangedRouteSource(t, ""))
+	old, err := behavior.NewSession(ctx, fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	p, o := &fallbackPolicyTest{t: t, host: old}, leaderPlanObservation()
+	o.MapId = proto.Uint32(429)
+	o.Players["3"].X = 12
+	for _, q := range o.Players {
+		q.MapId = o.MapId
+		q.CombatKnown = true
+	}
+	o.Targets[fallbackGUID(fallbackNPC)].MapId = o.MapId
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear-old", "spellId": 3018, "areaYards": 50, "maxPulls": 40, "maxAdvances": 20, "markIcon": 0, "settleMs": 0, "excludeEntries": []any{777}})
+	var d behavior.Decision
+	for i := 0; i < 4; i++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if d.Output["action"] != nil {
+			break
+		}
+	}
+	a, _ := d.Output["action"].(map[string]any)
+	if a["capability"] != "self_relog" || a["reason"] != "never_stop_ladder" {
+		t.Fatalf("expected the last rung: %v, task=%v", a, d.Output["task"])
+	}
+	id, err := old.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := func() map[string]any {
+		c, err := old.State(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := c.Checkpoint["data"].(map[string]any)["tasks"].(map[string]any)["data"].(map[string]any)["plan"].(map[string]any)
+		plan["pulls"], plan["advances"] = float64(9), float64(10)
+		return c.Checkpoint
+	}
+	pending := capture()
+	const relog = "relog-1797536621000-1"
+	if _, err := old.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "self_relog", "policy_request_id": d.Output["actionRequestId"], "phase": "relog_requested", "reason": "never_stop_ladder", "relogId": relog}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	admitted := capture()
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "clear-old"})
+	if err := old.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := capture()
+	for _, tc := range []string{
+		"captured reservation", "admission applied", "new session pending", "retained history", "same visit number",
+		"missing event", "wrong request", "wrong reason", "wrong relog", "unknown relog", "other active", "truncated", "manual",
+		"failed", "unconfirmed logout", "no restore", "other session", "other body", "other map", "other leader", "other group",
+		"death", "gm hold", "active recovery", "cancel before capture", "cancel", "replacement",
+	} {
+		t.Run(tc, func(t *testing.T) {
+			checkpoint := pending
+			row := map[string]any{"actionId": fallbackGUID(id), "outcome": "reserved", "capability": "self_relog", "transport_written": false}
+			abandoned := []any{row}
+			switch tc {
+			case "cancel before capture":
+				checkpoint = cancelled
+				abandoned = []any{}
+			case "retained history":
+				abandoned = append(abandoned, map[string]any{"actionId": "71", "capability": "travel_to", "outcome": "unknown", "transport_written": "unknown"})
+			case "admission applied", "wrong relog":
+				checkpoint = admitted
+				abandoned = []any{}
+			case "other active":
+				abandoned = append(abandoned, map[string]any{"actionId": "70", "capability": "travel_to", "outcome": "transport_accepted"})
+			case "unknown relog":
+				row["outcome"] = "unknown"
+			}
+			const nextID = "next-session"
+			next, err := behavior.NewSessionWithOptions(ctx, nextID, src, behavior.SessionOptions{Restore: &behavior.SessionRestore{Checkpoint: checkpoint, FromSessionID: fallbackSession}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer next.Close()
+			q := &fallbackPolicyTest{t: t, host: next}
+			ob := proto.Clone(o).(*actionsv1.EncounterObservationResponse)
+			ob.SessionId = nextID
+			ob.VisitId++
+			ob.Players["4"].X = 14
+			e := map[string]any{"relogId": relog, "outcome": "completed", "phase": "policy_restored", "reason": "never_stop_ladder", "stateRestored": true, "requestedBy": "lua",
+				"logoutConfirmed": true, "requestActionId": fallbackGUID(id), "previousSessionId": fallbackSession, "abandonedActions": abandoned, "abandonedActionsTotal": float64(len(abandoned)), "abandonedActionsTruncated": false}
+			switch tc {
+			case "same visit number":
+				ob.VisitId = o.VisitId
+			case "wrong reason":
+				e["reason"] = "unroutable_to_leader"
+			case "wrong relog":
+				e["relogId"] = "another"
+			case "other body":
+				ob.SelfGuid = 3
+				ob.Party.Group.LeaderGuid = 3
+			case "no restore":
+				e["stateRestored"] = false
+			case "active recovery":
+				ob.Recovery = &actionsv1.RecoveryState{Active: true}
+			case "truncated":
+				e["abandonedActionsTruncated"] = true
+			case "wrong request":
+				e["requestActionId"] = "100"
+			case "manual":
+				e["requestedBy"] = "rpc"
+			case "failed":
+				e["outcome"] = "failed"
+			case "unconfirmed logout":
+				e["logoutConfirmed"] = false
+			case "other session":
+				e["previousSessionId"] = "other"
+			case "other map":
+				ob.MapId = proto.Uint32(189)
+			case "other leader":
+				ob.Party.Group.LeaderGuid = 3
+			case "other group":
+				ob.Party.Group.GroupGuid++
+			case "death":
+				ob.Players["4"].Alive = proto.Bool(false)
+			case "gm hold":
+				ob.Interaction = &actionsv1.InteractionObservation{Owner: "recovery"}
+			}
+			if tc != "missing event" {
+				if _, err := next.Enqueue(behavior.Event{Kind: "self_relog", Value: e}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "cancel" {
+				waitTaskCommand(t, q, map[string]any{"task": "cancel_plan", "id": "clear-old"})
+			}
+			if tc == "replacement" {
+				waitTaskCommand(t, q, map[string]any{"task": "wait_here", "id": "owner-hold"})
+			}
+			data := func() map[string]any {
+				s, err := next.State(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s.Checkpoint["data"].(map[string]any)["tasks"].(map[string]any)["data"].(map[string]any)
+			}
+			var latest behavior.Decision
+			tick := func() {
+				t.Helper()
+				latest = q.decide(observeSparseEncounter(t, q, ob))
+				if a, _ := latest.Output["action"].(map[string]any); a["capability"] == "self_relog" || a["capability"] == "travel_to" {
+					t.Fatal("replayed the old relog", a)
+				}
+			}
+			ok := tc == "captured reservation" || tc == "admission applied" || tc == "new session pending" || tc == "retained history" || tc == "same visit number"
+			if ok {
+				ob.Party.Group.Known = false
+				tick()
+				if plan, _ := data()["plan"].(map[string]any); plan["sessionId"] == nextID {
+					t.Fatal("started before leadership observed")
+				}
+				ob.Party.Group.Known = true
+				if tc == "new session pending" {
+					substitute, err := next.AdmitSubstitute(latest, map[string]any{"action": map[string]any{"capability": "instance_entry_status"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					active, err := next.ReserveAction(substitute)
+					if err != nil {
+						t.Fatal(err)
+					}
+					tick()
+					if data()["plan"] != nil || next.Status().PendingActive != 1 {
+						t.Fatal("resumed over active operation")
+					}
+					if _, err := next.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: nextID, ActionID: active, Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": "instance_entry_status"}}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			tick()
+			if !ok {
+				ob = proto.Clone(o).(*actionsv1.EncounterObservationResponse)
+				ob.SessionId = nextID
+				ob.VisitId++
+				tick()
+				if s := data(); s["plan"] != nil || s["clearResume"] != nil {
+					t.Fatalf("stale clear survived %s: %v", tc, s["plan"])
+				}
+				return
+			}
+			s := data()
+			plan, _ := s["plan"].(map[string]any)
+			anchor, _ := plan["anchor"].(map[string]any)
+			if plan["kind"] != "clear_area" || plan["id"] != "c-"+relog || plan["goalId"] != "clear-old" || plan["resumedFrom"] != "clear-old" ||
+				!planHistoryHas(plan, "clear_resumed", "") || plan["sessionId"] != nextID || plan["visitId"] != fallbackGUID(ob.VisitId) || anchor["x"] != float64(14) ||
+				plan["pulls"] != float64(9) || plan["advances"] != float64(10) || plan["maxPulls"] != float64(40) || plan["maxAdvances"] != float64(20) ||
+				plan["spellId"] != float64(3018) || plan["icon"] != float64(0) || plan["exclude"].([]any)[0] != float64(777) || s["clearResume"] != nil || s["current"] != nil || s["next"] != nil || next.Status().Pending != 0 {
+				t.Fatalf("want one fresh goal at the new anchor with remaining budgets: %v, last=%v", plan, s["lastPlan"])
+			}
+			if tc == "captured reservation" {
+				a, _ := latest.Output["action"].(map[string]any)
+				body, _ := a["body"].(string)
+				if a["capability"] != "send_party_message" || a["sessionId"] != nextID || !strings.HasPrefix(body, "pull|c-"+relog+"-1|") || latest.Output["actionRequestId"] != "plan:c-"+relog+":1" {
+					t.Fatal("expected a fresh pull announcement", a)
+				}
+				settle := func() {
+					t.Helper()
+					op, err := next.ReserveAction(latest)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := next.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+						SessionID: nextID, ActionID: op, Outcome: behavior.ActionSettledUnverified,
+						Payload: map[string]any{"capability": a["capability"], "policy_request_id": latest.Output["actionRequestId"], "transport_written": true}}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				settle()
+				waitTaskCommand(t, q, map[string]any{"task": "cancel_plan", "id": "clear-old"})
+				tick()
+				abort, _ := latest.Output["action"].(map[string]any)
+				if abort["body"] != "abort|c-"+relog+"-1" {
+					t.Fatal("missing abort for the new pull", abort)
+				}
+				settle()
+				tick()
+				if data()["plan"] != nil || data()["lastPlan"].(map[string]any)["result"] != "canceled" {
+					t.Fatal("the original owner could not cancel the resumed clear")
+				}
+			}
+		})
+	}
+}

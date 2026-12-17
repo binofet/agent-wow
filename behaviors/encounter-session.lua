@@ -206,7 +206,7 @@ local function import_state(checkpoint)
     })) then return false end
     if checkpoint.data.commands and (not commands or not commands.import_state(checkpoint.data.commands)) then return false end
     if checkpoint.data.tasks and (not transient_tasks or
-       not transient_tasks.import_state(checkpoint.data.tasks,checkpoint.restored_from~=nil)) then return false end
+       not transient_tasks.import_state(checkpoint.data.tasks,checkpoint.restored_from,checkpoint.session_id)) then return false end
     if checkpoint.data.flightpoint and (not flightpoint or not flightpoint.import_state(checkpoint.data.flightpoint)) then return false end
     if checkpoint.data.spellInvocation and (not spell_invocation or not spell_invocation.import_state(checkpoint.data.spellInvocation)) then return false end
     -- A retired control-recovery checkpoint (checkpoint.data.controlRecovery)
