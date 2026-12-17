@@ -112,6 +112,7 @@ local function host_ledger_idle(frame)
         tostring(frame.pending_total or "0")=="0" and frame.pending_truncated~=true
 end
 local pose_escalate -- never-stop ladder for an unwitnessed own pose, defined before on_event
+local go_to_leg -- a refused go_to walks in legs, defined before step
 local plan_request,plan_receipt -- leader pull plan, defined with the plan below
 -- The authored slot stays fixed across the exploration release and the fresh
 -- movement lease. Accept a current own written pose and reject inferred splines.
@@ -1921,7 +1922,12 @@ local function floor_step(task,obs,sequence,frame,can_act)
         local wt=state.witnessTry
         if type(wt)=="table" and wt.taskId==task.id then wt.ended=true end
         local climb=task.unstick and why~="body_or_visit_changed" and why~="dead" and why~="canceled" and why~="relog_requested" and why~="floor_outcome_unknown"
-        if type(after)=="table" and (why=="on_floor" and (task.floorSteps or 0)>0 or climb) and not state.next then
+        -- DMW 16 Dec 20:31-20:44: Arlen, revived at the entrance, stood for
+        -- 13 min: her go_to's route was refused, the floor survey found her
+        -- already on the floor (0 steps), and the retry was dropped. On the
+        -- floor, the go_to still resumes; a refused retry walks in legs
+        -- (go_to_leg below).
+        if type(after)=="table" and (why=="on_floor" and ((task.floorSteps or 0)>0 or after.task=="go_to") or climb) and not state.next then
             M.on_event({kind="command",value=after})
             if state.next and state.next.id==after.id then state.next.floorRetry=true end
         end
@@ -2139,6 +2145,12 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
                     state.next.after={task="go_to",id=task.id..".retry",mapId=task.mapId,x=g.x,y=g.y,z=g.z,arrivalDistance=task.arrivalDistance}
                     return step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
                 end
+            end
+            -- A retry refused again, or a leg that ended: go_to_leg keeps the
+            -- body walking toward the same destination.
+            if task.kind=="go_to" and not task.holdId and not state.next and not plan_owns_child(task.id) and
+               (task.legGoal or task.floorRetry and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg") then
+                if go_to_leg(task,obs,view.status) then return step(obs,frame,sequence,targets,in_combat,can_act,pause_rally) end
             end
             if task.holdId and view.status.phase=="complete" and view.status.position and not state.next and
                not state.retired[task.holdId] and not arrival_slot_problem(task,obs) then
@@ -3305,6 +3317,52 @@ local function firing_points(plan,obs,target,laneYards)
     end
     if #out==0 then return nil,"no_safe_firing_point" end
     return out,nil,all,{shot=shot,aggro=rt,target=tp,pack=pack,packSize=mates+1,lane=laneYards}
+end
+-- A go_to whose route the planner refused from where the body stands walks
+-- in legs: a point on the straight line toward the destination at most
+-- leg_yards[depth] away (80, 40, 20), then the same destination again from
+-- the leg's end. A refused leg tries the next shorter one; a leg that ends
+-- resumes the destination at depth 0. At most max_legs legs per go_to, so a
+-- destination no leg gets nearer to ends blocked (and the never-stop ladder
+-- takes over) instead of looping.
+M.go_to_leg_tuning={leg_yards={80,40,20},max_legs=12}
+go_to_leg=function(task,obs,st)
+    local T=M.go_to_leg_tuning
+    local self=(obs.players or {})[obs.selfGuid]
+    local p=alive(self) and position(self,obs.mapId)
+    local g=task.legGoal or task.routeGoal
+    if not p or type(g)~="table" or not number(g.x) then return false end
+    local legs=(task.legs or 0)+1
+    if legs>T.max_legs then return false end
+    local base=task.legBase or task.id
+    local cmd
+    if task.legGoal and st.phase=="complete" then
+        -- The leg ended: the destination again, from here.
+        cmd={task="go_to",id=base..".r"..legs,mapId=task.mapId,x=g.x,y=g.y,z=g.z,arrivalDistance=task.legArrival}
+        M.on_event({kind="command",value=cmd})
+        if state.next and state.next.id==cmd.id then
+            state.next.floorRetry,state.next.legBase,state.next.legs=true,base,legs
+            return true
+        end
+        return false
+    end
+    if st.phase~="blocked" or st.blockedBy~="plan_route_leg" then return false end
+    local depth=(task.legGoal and task.legDepth or 0)+1
+    local cap=T.leg_yards[depth]
+    if not cap then return false end
+    local d=math.sqrt((g.x-p.x)^2+(g.y-p.y)^2)
+    local len=math.min(cap,d/2)
+    if len<2 then return false end
+    local f=len/d
+    cmd={task="go_to",id=base..".l"..legs,mapId=task.mapId,x=p.x+(g.x-p.x)*f,y=p.y+(g.y-p.y)*f,z=p.z+(g.z-p.z)*f,arrivalDistance=3}
+    M.on_event({kind="command",value=cmd})
+    if state.next and state.next.id==cmd.id then
+        state.next.floorRetry,state.next.legBase,state.next.legs=true,base,legs
+        state.next.legGoal,state.next.legDepth={x=g.x,y=g.y,z=g.z},depth
+        state.next.legArrival=task.legArrival or task.arrivalDistance
+        return true
+    end
+    return false
 end
 -- Keep the anchor and each surveyed column with real floor near the anchor's
 -- height, rechecked in 3D at that floor, nearest first, at most
