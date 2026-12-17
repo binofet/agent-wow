@@ -167,6 +167,7 @@ def body(guid, x=0., health=1000, **more):
 
 class MatchEndpoint(Endpoint):
     """Adds the fight a body observes. Presses change nothing unless a test changes it."""
+    visit = '5'
     def __init__(self):
         super().__init__()
         self.players, self.hostile, self.auras, self.recovery = {'97': body(97)}, {}, [], {}
@@ -176,7 +177,7 @@ class MatchEndpoint(Endpoint):
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-actions.encounter_observation':
-            out = dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=489, players=copy.deepcopy(self.players),
+            out = dict(sessionId=self.sid, selfGuid=self.guid, visitId=self.visit, mapId=489, players=copy.deepcopy(self.players),
                        spells=self.spells, support=dict(playerAuras=copy.deepcopy(self.auras)), recovery=dict(self.recovery))
             if self.hostile: out['hostilePlayers'] = copy.deepcopy(self.hostile)
             if self.healing_enabled: out['healing'] = self.healing_view()
@@ -287,8 +288,8 @@ class BattlegroundMatchTests(unittest.TestCase):
         # The session keeps fighting it: the same engage is not re-sent each tick.
         self.tick(runner); self.tick(runner)
         self.assertEqual(self.engaged(), ['202'])
-        self.tick(runner, seconds=10)
-        self.assertEqual(self.engaged(), ['202', '202'])
+        self.tick(runner, seconds=60)
+        self.assertEqual(self.engaged(), ['202'])
         del self.rpc.hostile['202']
         self.tick(runner)
         self.assertEqual(self.engaged()[-1], '201')
@@ -318,6 +319,101 @@ class BattlegroundMatchTests(unittest.TestCase):
         for _ in range(3): self.tick(runner)
         self.assertEqual(self.engaged()[0], '201')
         self.assertEqual([m for m, _ in self.rpc.calls if m.split('.')[-1] in self.COMBAT], [])
+
+    # Khadgar, 16 Dec: 27 min of 5v5 with no deaths and 563-853 damage per
+    # player. An engage every 10 s restarted the session's pull, and an enemy
+    # past engageYards ended the fight: lease, walk, unlease, engage again.
+    def test_an_engaged_enemy_is_fought_until_it_dies_or_leaves_the_leash(self):
+        self.rpc.hostile = {'201': body(201, x=20.)}
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        # It backs off past engageYards (30) but stays inside leashYards (45).
+        self.rpc.hostile['201']['x'] = 40.
+        phases = [self.tick(runner, seconds=4)['phase'] for _ in range(3)]
+        self.assertEqual(set(phases), {'fighting_enemy'})
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(self.rpc.did('acquire_interaction'), [])
+        # Back within reach, a closer, ordinary enemy does not take it over.
+        # (Beyond reach it would: an enemy in reach beats one held 40 yd off.)
+        self.rpc.hostile['201']['x'] = 25.
+        self.rpc.hostile['202'] = body(202, x=5.)
+        self.tick(runner)
+        self.assertEqual(self.engaged(), ['201'])
+        # It dies: the next enemy is engaged.
+        self.rpc.hostile['201'].update(alive=False, health=0)
+        self.tick(runner)
+        self.assertEqual(self.engaged(), ['201', '202'])
+        # It runs out of the leash: the fight ends.
+        del self.rpc.hostile['201']
+        self.rpc.hostile['202']['x'] = 50.
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+
+    # Gazlowe, review of 960: a held enemy beyond engageYards must not pin a
+    # body away from the objectives.
+    def held_at_40(self, **params):
+        self.rpc.hostile = {'201': body(201, x=20.)}
+        runner = self.runner(**params)
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.rpc.hostile['201']['x'] = 40.
+        return runner
+
+    def test_a_held_enemy_beyond_reach_yields_to_a_peel_on_our_carrier(self):
+        runner = self.held_at_40()
+        self.rpc.players['98'] = body(98, x=-30.)  # our flag carrier
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.hostile['203'] = body(203, x=-34., selectedTargetGuid='98')
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('closing_on_enemy', phases)
+
+    def test_a_held_enemy_beyond_reach_yields_to_our_dropped_flag(self):
+        runner = self.held_at_40()
+        self.rpc.objects[179785] = [dict(guid=FLAG, present=True, positionKnown=True, x=-10., y=0., z=0.)]
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('returning_own_flag', phases)
+
+    def test_a_held_enemy_beyond_reach_yields_to_a_raid_while_our_flag_is_carried(self):
+        runner = self.held_at_40(raider=True, ownFlagState=2339, enemyBase=dict(x=-300., y=0., z=0.))
+        self.rpc.world_states = {'2339': 2}
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('raiding_enemy_base', phases)
+
+    def test_a_held_enemy_beyond_reach_is_let_go_after_leash_seconds(self):
+        runner = self.held_at_40()
+        phases = [self.tick(runner, seconds=5)['phase'] for _ in range(3)]
+        self.assertEqual(set(phases), {'fighting_enemy'})
+        phases = [self.tick(runner, seconds=5)['phase'] for _ in range(2)]
+        self.assertIn('ending_engagement', phases)
+        # Back within reach, it is a new fight.
+        self.rpc.hostile['201']['x'] = 20.
+        self.tick(runner); self.tick(runner)
+        self.assertEqual(self.engaged(), ['201', '201'])
+
+    def test_the_enemy_carrier_in_reach_takes_over_a_held_fight(self):
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        runner = self.runner()
+        self.tick(runner)
+        self.rpc.hostile['202'] = body(202, x=25.)
+        self.rpc.auras = [dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_flag_carrier')
+        self.assertEqual(self.engaged(), ['201', '202'])
+
+    def test_the_engage_is_sent_again_only_for_a_new_visit_or_after_death(self):
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        runner = self.runner()
+        for _ in range(5): self.tick(runner, seconds=10)
+        self.assertEqual(self.engaged(), ['201'])
+        self.rpc.visit = '6'  # a relogged body: its session dropped the engage
+        self.tick(runner)
+        self.assertEqual(self.engaged(), ['201', '201'])
+        self.rpc.players['97'].update(alive=False, health=0)
+        self.rpc.recovery = dict(deathEpoch='3')
+        self.tick(runner)
+        self.rpc.players['97'].update(alive=True, health=1000)
+        self.tick(runner)
+        self.assertEqual(self.engaged(), ['201', '201', '201'])
 
     def test_a_held_movement_lease_is_handed_back_before_the_hand_off(self):
         # The lease blocks the session's casts and approach.
@@ -678,13 +774,17 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertNotEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
 
     def test_a_body_hands_over_an_enemy_in_reach_and_walks_toward_one_beyond_it(self):
-        # Within engageYards the session fights (and approaches) the enemy; a
-        # visible enemy beyond it in combat is walked toward, not waited for.
+        # Within engageYards the session fights (and approaches) the enemy,
+        # and keeps it as it backs off inside leashYards. Once it is dead, a
+        # visible enemy beyond reach in combat is walked toward, not waited for.
         self.rpc.players['97']['inCombat'] = True
         self.rpc.hostile = {'201': body(201, x=15.)}
         runner = self.runner()
         self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
-        self.rpc.hostile = {'201': body(201, x=35.)}
+        self.rpc.hostile = {'201': body(201, x=35.), '202': body(202, x=35.)}
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertEqual(set(phases), {'fighting_enemy'})
+        del self.rpc.hostile['201']
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertIn('ending_engagement', phases)
         self.assertIn('closing_on_enemy', phases)
