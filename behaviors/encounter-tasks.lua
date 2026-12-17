@@ -138,6 +138,7 @@ local function pop(task,status)
         standRefused=task.standRefused}
     if task.kind=="enter_instance" or task.kind=="go_to" and task.travelCleanup or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
+    if task.lastMotionRecovery then state.lastMotionRecovery=task.lastMotionRecovery end
     state.current=nil
 end
 -- Patrol ambush: the tank holds at its cubby anchor until the named patrol
@@ -4072,7 +4073,7 @@ go_to_leg=function(task,obs,st)
         end
         return false
     end
-    if st.phase~="blocked" or st.blockedBy~="plan_route_leg" then return false end
+    if st.phase~="blocked" or st.blockedBy~="plan_route_leg" and st.blockedBy~="stopped_no_progress" then return false end
     local depth=(task.legGoal and task.legDepth or 0)+1
     local cap=T.leg_yards[depth]
     if not cap then return false end
@@ -6704,32 +6705,59 @@ local function plan_child_watchdog(plan,frame,obs)
         M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
     end
 end
--- Stale uncertain motion: the host reports motionUnconfirmed while the body is
--- observed standing, nothing is pending at the host, and that has lasted
--- motion_stop_after_ms. Live, the Dire Maul tank sat like this until an
--- operator sent a stop. Nothing will settle it by itself, and every travel or
--- pull step is refused meanwhile, so Lua presses one distinct stop of its own
--- (never a replay of the uncertain write), at most motion_stop_max times per
--- episode and motion_stop_retry_ms apart.
+-- A successful last position write does not prove the character stopped.
+-- When a STOP is refused, the native projection deliberately withdraws
+-- movementKnown until a new input settles it. Time a lack of progress on
+-- this body instead of requiring that missing proof to issue the input.
 M.tuning.motion_stop_after_ms=5000
 M.tuning.motion_stop_retry_ms=5000
 M.tuning.motion_stop_max=3
-local motion_watch={}
 local function stale_motion_stop(obs,frame,sequence,can_act)
     local nav=obs.navigation or {};local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
-    local key=tostring(obs.sessionId)..":"..tostring(obs.selfGuid)..":"..tostring(obs.visitId)
-    if nav.motionUnconfirmed~=true or not number(now) or not alive(self) or self.movementKnown~=true or self.moving==true or
-       not guid(obs.selfGuid) or not guid(obs.visitId) then
-        motion_watch={};return
+    if nav.motionUnconfirmed~=true or not number(now) or not alive(self) or
+       not guid(obs.selfGuid) or not guid(obs.visitId) or obs.sessionId~=frame.session_id then
+        state.motionWatch=nil;return
     end
-    -- A press of its own still pending is the same episode, not a new one.
-    if type(frame.pending)~="table" or #frame.pending~=0 then return end
-    if motion_watch.key~=key then motion_watch={key=key,since=now,count=0} end
-    local w=motion_watch
-    if not can_act or w.count>=M.tuning.motion_stop_max or now-w.since<M.tuning.motion_stop_after_ms or
-       w.lastAt and now-w.lastAt<M.tuning.motion_stop_retry_ms then return end
-    return {motionStop=true,now=now,status={phase="stopping_stale_unconfirmed_motion",attempt=w.count+1},
+    local w=state.motionWatch
+    if type(w)~="table" or not number(w.since) or not number(w.count) or
+       w.lastAt~=nil and not number(w.lastAt) or w.point and (type(w.point)~="table" or not number(w.point.x) or not number(w.point.y) or not number(w.point.z)) or
+       w.session~=obs.sessionId or w.guid~=obs.selfGuid or w.visit~=obs.visitId or
+       w.map~=obs.mapId or now<w.since then
+        w={session=obs.sessionId,guid=obs.selfGuid,visit=obs.visitId,map=obs.mapId,since=now,count=0}
+        state.motionWatch=w
+    end
+    -- Never compete with the walk's own cancellation STOP, a live host
+    -- operation, a vehicle or a server-controlled spline. A retained unknown
+    -- in history is not an active write.
+    local task=state.current
+    local p=position(self,obs.mapId)
+    local hidden=self.movementKnown~=true
+    local surface=nav.movingSurface or {}
+    local recovery=obs.recovery or {}
+    local held=(obs.interaction or {}).owner=="recovery"
+    local cancel=task and task.kind=="go_to" and task.finishing and task.uncertain
+    if not (host_ledger_idle(frame) or frame.motionLedgerIdle) or self.moving==true or
+       cancel and not (task.travelCleanup or {}).entered or
+       self.guid~=obs.selfGuid or self.positionInferred==true or
+       (nav.movementOwner or {}).active==true or guid(surface.selfTransportGuid) or guid(surface.selfWrittenTransportGuid) or
+       hidden and (not p or self.positionEstimated~=true or
+          held and not (recovery.reason=="waiting_for_owned_stop" and recovery.motionPending==true)) then
+        w.since,w.point,w.observed=now,nil,nil
+        return
+    end
+    if not w.observed or w.hidden~=hidden or p and not near(w.point,p,.05) or not p and w.point then
+        w.since,w.point,w.observed,w.hidden=now,p,sequence,hidden
+        return
+    end
+    -- Back off after the first burst. Exhausting an attempt counter must
+    -- never turn a refused STOP into a permanent idle state.
+    local retry=M.tuning.motion_stop_retry_ms
+    if w.count>=M.tuning.motion_stop_max then retry=math.max(retry,20000) end
+    if not can_act or now-w.since<M.tuning.motion_stop_after_ms or
+       not newer_revision(sequence,w.observed) or w.lastAt and now-w.lastAt<retry then return end
+    return {motionStop=true,now=now,status={phase="stopping_stale_unconfirmed_motion",attempt=w.count+1,
+        stalledMs=now-w.since,movementKnown=not hidden},
         action={capability="stop_movement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
             observationSequence=sequence,targetGuid=obs.selfGuid,rangeYards=0}}
 end
@@ -6972,7 +7000,17 @@ end
 
 function M.commit(view,chosen)
     if view and view.motionStop then
-        if chosen and chosen==view.action then motion_watch.count=(motion_watch.count or 0)+1;motion_watch.lastAt=view.now end
+        local w=state.motionWatch
+        if w and chosen and chosen==view.action then
+            w.count,w.lastAt,w.observed=w.count+1,view.now,chosen.observationSequence
+            local request="motion-stop:"..w.visit..":"..chosen.observationSequence..":"..w.count
+            local task=state.current
+            if task and task.kind=="go_to" and task.uncertain and task.uncertain.capability=="travel_to" and
+               task.sessionId==chosen.sessionId and task.visitId==chosen.visitId and task.selfGuid==chosen.selfGuid then
+                task.motionStop={request=request,sequence=chosen.observationSequence}
+            end
+            return request
+        end
         return
     end
     local top=plan_top(state.plan)

@@ -1804,6 +1804,13 @@ local function pending_for_current_goals(frame)
     for key,value in pairs(frame) do current[key]=value end
     current.pending=pending
     current.retainedUnknownActions=retained
+    -- Only motion cleanup may proceed when every outstanding host row
+    -- has an explicit expiry. A hidden, newer reservation still wins.
+    local expired=0
+    for _,row in ipairs(retained) do
+        if row.custody=="expired_unverified" and row.outcome=="transport_accepted" then expired=expired+1 end
+    end
+    current.motionLedgerIdle=expired>0 and #pending==0 and tostring(expired)==frame.pending_active
     return current
 end
 
@@ -1832,7 +1839,7 @@ local function decide_core(frame)
         -- waiting for a stop. Press it; everything else stays yielded.
         local stop=transient_tasks and transient_tasks.stale_motion_stop and observation.sessionId==frame.session_id and
             frame.input.observationSequence==state.sequence and transient_tasks.stale_motion_stop(observation,frame,state.sequence)
-        if stop then out.action=stop.action;out.task=stop.status;transient_tasks.commit(stop,stop.action) end
+        if stop then out.action=stop.action;out.task=stop.status;out.actionRequestId=transient_tasks.commit(stop,stop.action) end
         -- A ghost's corpse run holds this same custody for its own movement.
         -- Yielding here silenced the death policy until each movement lease
         -- ran out, so the ghost stopped every few seconds to be pressed on.
