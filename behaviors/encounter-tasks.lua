@@ -718,6 +718,12 @@ local function party_signal(o)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
         end
+    elseif f[1]=="release" and #f==3 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
+        -- The leader orders this dead body's release (see release_due). The
+        -- death policy honours a release instruction from the party leader.
+        if encounter_death_recovery and encounter_death_recovery.on_event then
+            encounter_death_recovery.on_event({kind="release_spirit_request",value={requestedBy=leader}})
+        end
     elseif f[1]=="ccp" and #f>=5 then
         -- A pack's crowd control, one message for the whole pack (a second
         -- message in the same poll would be lost): target|technique|member
@@ -2885,6 +2891,7 @@ M.plan_tuning={
     idle_budget_ms=60000,
     idle_reserve_ms=15000,
     rest_cap_ms=30000,
+    release_order_ms=60000,
     ladder_start_ms=30000,
     ladder_rung_ms=15000,
     ladder_repeat_max=3,
@@ -4172,6 +4179,61 @@ function plan_status(plan)
         patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
 end
+-- Joel, 15 Dec: companions never stop. DMW 16 Dec 06:11-06:55: the healer
+-- died with nobody alive able to resurrect; by the party-healer rule she waits
+-- for recovery until the leader instructs a release, nobody did, and every
+-- plan waited in gather for 44 min. The leader orders the release of a member
+-- dead release_order_ms while no online resurrector is known to be alive.
+local function release_due(plan,obs,now)
+    local T=M.plan_tuning
+    if not number(now) or not number(T.release_order_ms) then return end
+    local players=obs.players or {};local group=(obs.party or {}).group or {}
+    if group.known~=true or group.inGroup~=true or group.leaderGuid~=obs.selfGuid or not guid(group.groupGuid) then return end
+    if state.releaseGroup~=group.groupGuid or state.releaseMap~=obs.mapId then
+        state.releaseGroup,state.releaseMap=group.groupGuid,obs.mapId
+        state.deadSince,state.releaseOrdered,state.rezzers=nil,nil,nil
+    end
+    local ds=type(state.deadSince)=="table" and state.deadSince or {};state.deadSince=ds
+    local ro=type(state.releaseOrdered)=="table" and state.releaseOrdered or {};state.releaseOrdered=ro
+    local rz=type(state.rezzers)=="table" and state.rezzers or {};state.rezzers=rz
+    -- Grommash, review of 924: the clock is the client process's. After a
+    -- relog with restored state it starts again below the stored times; keep
+    -- the elapsed time, as death-recovery does.
+    if number(state.releaseClock) and now<state.releaseClock then
+        for g,t in pairs(ds) do if number(t) then ds[g]=now-math.max(0,state.releaseClock-t) end end
+        for g,t in pairs(ro) do if number(t) then ro[g]=now-math.max(0,state.releaseClock-t) end end
+    end
+    state.releaseClock=now
+    local online={[obs.selfGuid]=true}
+    for _,m in ipairs(group.members or {}) do if guid(m.guid) and m.guid~=obs.selfGuid then online[m.guid]=m.online==true end end
+    for g in pairs(ds) do if online[g]==nil then ds[g]=nil;ro[g]=nil end end
+    for g in pairs(rz) do if online[g]==nil then rz[g]=nil end end
+    local rescuer=false;local candidates={}
+    for g,on in pairs(online) do
+        local q=players[g]
+        -- Match death-recovery's class policy, including druid Revive.
+        local c=encounter_classes and encounter_classes.for_player(q)
+        if c then rz[g]=c.can_resurrect==true or nil end
+        local seen=type(q)=="table" and q.present==true and q.aliveKnown==true
+        local dead=seen and q.alive~=true
+        if seen and q.alive==true then ds[g]=nil;ro[g]=nil end
+        -- Grommash, review of 924: an online resurrector the leader does not
+        -- observe dead blocks the order; unobserved is not dead.
+        if rz[g] and on and not dead then rescuer=true end
+        if dead then
+            ds[g]=ds[g] or now
+            -- Re-sent while still dead and unrescued, at most once per
+            -- release_order_ms: a message that never arrived is not a stall.
+            if on and g~=obs.selfGuid and now-ds[g]>=T.release_order_ms and (not number(ro[g]) or now-ro[g]>=T.release_order_ms) then
+                candidates[#candidates+1]=g
+            end
+        end
+    end
+    if rescuer then return end
+    local best
+    for _,g in ipairs(candidates) do if not best or g<best then best=g end end
+    return best
+end
 local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
     for k,v in pairs(extra or {}) do plan.pendingSignal[k]=v end
@@ -4858,6 +4920,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if plan.child then return end
     -- Pending signal presses.
     local ps=plan.pendingSignal
+    -- A higher-priority action can replace an uncommitted proposal. Never
+    -- deliver a deferred release order after a rescuer returns.
+    if ps and ps.releasePatient and (in_combat or party_fighting(obs) or release_due(plan,obs,now)~=ps.releasePatient) then
+        ps=nil;plan.pendingSignal=nil
+    end
     if ps then
         if not can_act then return wait("waiting_to_signal") end
         local group=(obs.party or {}).group or {}
@@ -5396,6 +5463,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         if who=="party_unknown" then return wait("party_unknown") end
+        local rel=release_due(plan,obs,now)
+        if rel and can_act then
+            next_signal(plan,"gather","send_party_message",{body="release|"..plan.id.."|"..rel},{releasePatient=rel})
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
         -- A dead member whose healer cannot reach the corpse: every pull
         -- waits for that member, so the named blocker is pulled first. Only
         -- when nobody else is dead, fighting or away; the blocker must be
@@ -6495,6 +6567,10 @@ function M.commit(view,chosen)
     local top=plan_top(state.plan)
     if view and view.planSignal and chosen and chosen==view.action and top and top.pendingSignal==view.planSignal then
         local plan,ps=top,view.planSignal
+        if ps.releasePatient then
+            state.releaseOrdered[ps.releasePatient]=plan.lastNow
+            plan_note(plan,{event="release_ordered",patientGuid=ps.releasePatient})
+        end
         plan.serial=plan.serial+1
         plan.signal={requestId="plan:"..plan.id..":"..plan.serial,capability=ps.capability,body=ps.fields.body,
             icon=ps.fields.icon,targetGuid=ps.fields.targetGuid,announce=ps.announce,pullId=ps.pullId,
