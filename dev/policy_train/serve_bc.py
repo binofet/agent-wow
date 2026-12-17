@@ -22,6 +22,27 @@ from model import ButtonTarget  # noqa: E402
 KEEP = {"button": {"kind": "none"}, "target": {"kind": "keep"}, "move": {"intent": {"kind": "keep"}}}
 
 
+def family_rank(observation, family):
+    """Resolve the highest learned rank in this tick's complete book.
+
+    Readiness, cooldowns and affordability never select or suppress a rank.
+    Ambiguous or missing identity means abstention, never a guessed spell ID.
+    """
+    if (observation.get("known") or {}).get("spellbook") != "full":
+        return None
+    ranks = {}
+    for spell in observation.get("spells") or ():
+        ext = spell.get("ext") or {}
+        if ext.get("familyId") != family:
+            continue
+        rank, sid = ext.get("rank"), spell.get("id")
+        if not isinstance(rank, int) or rank <= 0 or not isinstance(sid, int) or sid <= 0:
+            return None
+        ranks.setdefault(rank, set()).add(sid)
+    highest = ranks[max(ranks)] if ranks else set()
+    return next(iter(highest)) if len(highest) == 1 else None
+
+
 class Policy:
     """One loaded checkpoint, shared by every connection. It keeps no state
     of its own between ticks; each connection brings its History."""
@@ -34,6 +55,16 @@ class Policy:
                 or about["max_units"] != features.MAX_UNITS or about["history_ticks"] != features.HISTORY_TICKS):
             raise SystemExit("the checkpoint was trained with different features than this code computes")
         self.buttons = about["buttons"]
+        self.spell_key = about.get("spell_key", "id")
+        if self.spell_key not in ("family", "id"):
+            raise SystemExit("unsupported checkpoint spell_key")
+        # Early experimental family checkpoints omitted spell_key. Refuse
+        # clearly identified ones rather than interpreting family IDs as ranks.
+        metrics = os.path.join(os.path.dirname(path), "metrics.json")
+        if "spell_key" not in about and os.path.isfile(metrics):
+            with open(metrics) as f:
+                if json.load(f).get("spell_key") == "family":
+                    raise SystemExit("family checkpoint missing spell_key; re-export model.json")
         self.model = ButtonTarget(features.SELF_WIDTH, len(about["unit_names"]), len(self.buttons), about["hidden"])
         # Tensors only: nothing in the file is executed on load.
         self.model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
@@ -65,8 +96,6 @@ class Policy:
                 last = getattr(history, "pressed", None)
                 if last is not None and 0 <= tick - last <= self.wait:
                     pressing = False
-                else:
-                    history.pressed = tick
             choice = int(logits[0, 1:].argmax(-1)) + 1 if pressing else 0
             if pressing:
                 # The target head is conditioned on the button actually chosen.
@@ -80,8 +109,17 @@ class Policy:
         slot = example["slots"][int(targets.argmax(-1))]
         target = {"kind": "self"} if slot == 0 else {"kind": "unit", "slot": slot}
         if label.startswith("spell:"):
-            return {"button": {"kind": "spell", "id": int(label[6:])}, "target": target, "move": {"intent": {"kind": "keep"}}}
+            sid = int(label[6:])
+            if self.spell_key == "family":
+                sid = family_rank(observation, sid)
+                if sid is None:
+                    return None
+            if self.wait:
+                history.pressed = tick
+            return {"button": {"kind": "spell", "id": sid}, "target": target, "move": {"intent": {"kind": "keep"}}}
         if label in ("attack", "stop_attack"):
+            if self.wait:
+                history.pressed = tick
             return {"button": {"kind": label}, "target": target if label == "attack" else {"kind": "keep"}, "move": {"intent": {"kind": "keep"}}}
         return None
 

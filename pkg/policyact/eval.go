@@ -23,6 +23,24 @@ type Evaluation struct {
 	SamePressed uint64 // of those, rows where button and target agree
 	MsMedian    int64
 	MsMax       int64
+
+	// Three-way split by the recorded action kind (task step 4: report agreement
+	// separately for rows where the recording cast a spell, did an aux action,
+	// and did nothing). Each bucket tracks total rows, answered rows, and
+	// agreement (button+target match). "Other" holds any remaining button kind
+	// (attack, stop_attack, cancel, …) so the buckets sum to Rows.
+	SpellRows     uint64
+	SpellAnswered uint64
+	SpellSame     uint64
+	AuxRows       uint64
+	AuxAnswered   uint64
+	AuxSame       uint64
+	NoneRows      uint64
+	NoneAnswered  uint64
+	NoneSame      uint64
+	OtherRows     uint64
+	OtherAnswered uint64
+	OtherSame     uint64
 }
 
 // Evaluate replays every recorded row under root to the policy at address, in
@@ -68,6 +86,30 @@ func Evaluate(root, address string, wait time.Duration) (*Evaluation, error) {
 			if pressed {
 				result.Pressed++
 			}
+			// Classify the recorded action for the three-way split. Pointers to
+			// the bucket counters let the answered/same increments below land in
+			// the right bucket without repeating the switch.
+			recordedKind := "none"
+			if button, ok := recorded["button"].(map[string]any); ok {
+				if k, _ := button["kind"].(string); k != "" {
+					recordedKind = k
+				}
+			}
+			var bucketAnswered, bucketSame *uint64
+			switch recordedKind {
+			case "spell":
+				result.SpellRows++
+				bucketAnswered, bucketSame = &result.SpellAnswered, &result.SpellSame
+			case "aux":
+				result.AuxRows++
+				bucketAnswered, bucketSame = &result.AuxAnswered, &result.AuxSame
+			case "none":
+				result.NoneRows++
+				bucketAnswered, bucketSame = &result.NoneAnswered, &result.NoneSame
+			default:
+				result.OtherRows++
+				bucketAnswered, bucketSame = &result.OtherAnswered, &result.OtherSame
+			}
 			reply, ok := client.Ask(Obs{Episode: dir, Tick: observation.Tick, Obs: observation}, wait)
 			switch {
 			case !ok || reply.Invalid != "":
@@ -78,6 +120,7 @@ func Evaluate(root, address string, wait time.Duration) (*Evaluation, error) {
 				return nil
 			}
 			result.Answered++
+			*bucketAnswered++
 			latencies = append(latencies, reply.Latency.Milliseconds())
 			observation.Normalize(reply.Act.Act)
 			encoded, _ = json.Marshal(reply.Act.Act)
@@ -89,6 +132,7 @@ func Evaluate(root, address string, wait time.Duration) (*Evaluation, error) {
 			}
 			if got == want {
 				result.SameAction++
+				*bucketSame++
 				if pressed {
 					result.SamePressed++
 				}
@@ -117,5 +161,14 @@ func (e *Evaluation) Print(w io.Writer) {
 	fmt.Fprintf(w, "policy %s  rows %d  answered %d  abstained %d  unanswered %d\n", e.Source, e.Rows, e.Answered, e.Abstained, e.Unanswered)
 	fmt.Fprintf(w, "same button %.1f%%  same button and target %.1f%% (of answered rows)\n", share(e.SameButton, e.Answered), share(e.SameAction, e.Answered))
 	fmt.Fprintf(w, "rows where the recorded policy pressed something %d: same button and target %.1f%%\n", e.Pressed, share(e.SamePressed, e.Pressed))
+	// Three-way split by recorded action kind (task step 4). Agreement is
+	// reported over answered rows in each bucket; the model can only emit
+	// spells, so aux and none rows mostly abstain or disagree by construction.
+	fmt.Fprintf(w, "recorded spell rows %d: answered %d, same button and target %.1f%% (of answered)\n", e.SpellRows, e.SpellAnswered, share(e.SpellSame, e.SpellAnswered))
+	fmt.Fprintf(w, "recorded aux rows %d: answered %d, same button and target %.1f%% (of answered)\n", e.AuxRows, e.AuxAnswered, share(e.AuxSame, e.AuxAnswered))
+	fmt.Fprintf(w, "recorded none rows %d: answered %d, same button and target %.1f%% (of answered)\n", e.NoneRows, e.NoneAnswered, share(e.NoneSame, e.NoneAnswered))
+	if e.OtherRows > 0 {
+		fmt.Fprintf(w, "recorded other rows %d: answered %d, same button and target %.1f%% (of answered)\n", e.OtherRows, e.OtherAnswered, share(e.OtherSame, e.OtherAnswered))
+	}
 	fmt.Fprintf(w, "latency ms: median %d, max %d\n", e.MsMedian, e.MsMax)
 }
