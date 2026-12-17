@@ -2718,6 +2718,7 @@ M.plan_tuning={
     survey_columns=32,
     overhead_yards=3,
     max_attempts=2,
+    retry_skip_limit=1,
     mark_icon=8,
     response_yards=30,
     area_yards=50,
@@ -4129,9 +4130,27 @@ local function ladder_rung(plan,obs,rung,now)
         if not any then return end
         -- Remember what this retry cleared: the flank rung acts on a target
         -- the next pass skips again.
+        -- Khadgar, DMW 17 Dec 03:54-04:12 (c1504, c1505): Eldreth with no
+        -- navmesh within 60 yd and no sight firing point were skipped, the
+        -- retry cleared the skips, and the same survey skipped them again,
+        -- for 17 min with no pull. From one anchor a target is retried at
+        -- most retry_skip_limit times; after that it stays skipped (and is
+        -- remembered as unreachable at the plan's end), and a retry with
+        -- nothing else to clear falls through to the next rung.
+        local T=M.plan_tuning
+        local key=plan.anchor and number(plan.anchor.x) and number(plan.anchor.y) and
+            (math.floor(plan.anchor.x+.5)..":"..math.floor(plan.anchor.y+.5)) or "none"
+        if plan.retryAnchor~=key or type(plan.retryCounts)~="table" then plan.retryAnchor,plan.retryCounts=key,{} end
+        local keep,cleared={},false
+        for g,why in pairs(plan.skipped or {}) do
+            local n=(plan.retryCounts[g] or 0)+1
+            if n>(T.retry_skip_limit or 1) then keep[g]=why else plan.retryCounts[g]=n;cleared=true end
+        end
+        if not cleared and next(plan.frontierSkipped or {})==nil and
+           not (type(plan.ambushFailures)=="table" and next(plan.ambushFailures)~=nil) and plan.patrolWait==nil then return end
         plan.retried={}
         for g in pairs(plan.skipped or {}) do plan.retried[g]=true end
-        plan.skipped={};plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
+        plan.skipped=keep;plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
         return "retry"
     elseif rung=="flank" then
         -- Khadgar, DMW 16 Dec 20:57-21:07: retry, step and intercept were
@@ -6369,6 +6388,7 @@ local function engaged_npc(obs,g,npc)
     return type(a)=="table" and a.victimKnown==true and guid(a.victimGuid) or false
 end
 M.engaged_npc=engaged_npc
+M.ladder_rung=ladder_rung
 -- Healing and actual attacks on a player at the anchor remain ordinary
 -- encounter decisions. A distant pull is allowed to come to the held area.
 function M.allow(view,obs,proposed,ordered_control)
