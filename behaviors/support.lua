@@ -58,6 +58,7 @@ local function party_online(obs, patient)
   return true
 end
 
+local function number_or_nil(v) return type(v)=="number" and v or nil end
 local function resurrection_ready(option,frame)
   local prior=state.resurrections[option.patientGuid]
   if not prior then return true end
@@ -66,15 +67,24 @@ local function resurrection_ready(option,frame)
     -- DMW 16 Dec 16:20: a resurrect the transport accepted never reached the
     -- tank as an offer (it waited at waiting_for_resurrection_offer), and the
     -- healer held "blocked" for good. A patient still dead offer_wait_ms after
-    -- the press gets a fresh press, with a reposition first.
+    -- the press gets one new, distinct press (its own action and receipt; the
+    -- old press is never replayed), with a reposition first. Gazlowe's #950
+    -- keeps the harness publishing the option meanwhile. AzerothCore repops an
+    -- unreleased corpse after 6 min, so the new press must come well inside
+    -- that. The client's own re-offer of a declined rez comes after about 31 s;
+    -- the 30 s wait is about the same. A late receipt of the old press can
+    -- re-arm the hold: a delay only.
     if type(now)~="number" then return false end
-    prior.blockedAt=prior.blockedAt or now
+    -- Grommash, review of 949: the behavior clock restarts at 0 after a
+    -- watchdog restore, but this state survives it (it resets only on a new
+    -- game session). A stamp ahead of now restarts the wait from now.
+    if not number_or_nil(prior.blockedAt) or prior.blockedAt>now then prior.blockedAt=now end
     if now-prior.blockedAt<resurrection_tuning.offer_wait_ms then return false end
     prior.blocked=nil;prior.blockedAt=nil;prior.retry=true;prior.at=nil;prior.reposition=true;prior.checked=nil
   end
   if prior.retry then
     if type(now)~="number" then return false end
-    if not prior.at then prior.at=now+resurrection_tuning.retry_ms end
+    if type(prior.at)~="number" or prior.at>now+resurrection_tuning.retry_ms then prior.at=now+resurrection_tuning.retry_ms end
     if now<prior.at then return false end
   end
   return true
