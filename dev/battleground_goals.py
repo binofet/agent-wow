@@ -178,7 +178,7 @@ def build(row, spells, wsg, route, missing, role=None, raider=False):
                 allow=ALLOW,
                 observations=dict(
                     bg=dict(method='buddy-battleground.state', params={},
-                            select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer']),
+                            select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer', 'worldStates']),
                     enc=dict(method='buddy-actions.encounter_observation', params={},
                              select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers',
                                      'spells', 'support.playerAuras', 'recovery', 'healing']),
