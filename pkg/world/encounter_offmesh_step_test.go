@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
 )
 
 // Khadgar, DMW 17 Dec 01:52-02:03: eleven minutes with no pull. The tank
@@ -16,7 +17,7 @@ import (
 // refused; the ladder must send that jumping step itself, toward a teammate,
 // and no more than offmesh_steps (3) times at one pose.
 func TestNeverStopStepsOffTheMeshTowardATeammate(t *testing.T) {
-	jumps, caps, rung := offmeshRun(t, "complete recovery corridor: start: sample is outside ground polygon")
+	jumps, caps, rung := offmeshRun(t, "complete recovery corridor: start: sample is outside ground polygon", false)
 	// Grommash, review of 975: never_stop's caller reports plan.ladder.rung
 	// for a started child; the off-mesh step must set it (else a fault).
 	if !rung {
@@ -25,7 +26,7 @@ func TestNeverStopStepsOffTheMeshTowardATeammate(t *testing.T) {
 	if jumps == 0 {
 		t.Fatalf("want a jumping off-mesh step once reads are refused from this pose: %v", caps)
 	}
-	if jumps > 3*3 {
+	if jumps > 3 {
 		t.Fatalf("want at most offmesh_steps jumping tasks at one pose, got %d steps", jumps)
 	}
 }
@@ -33,14 +34,50 @@ func TestNeverStopStepsOffTheMeshTowardATeammate(t *testing.T) {
 // Grommash, review of 975: only the start-ground refusal is evidence. The
 // same refusals for an off-mesh destination send no jumping step.
 func TestNeverStopDoesNotJumpForADestinationRefusal(t *testing.T) {
-	if jumps, caps, _ := offmeshRun(t, "complete recovery corridor: destination: sample is outside ground polygon"); jumps != 0 {
+	if jumps, caps, _ := offmeshRun(t, "complete recovery corridor: destination: sample is outside ground polygon", false); jumps != 0 {
 		t.Fatalf("want no off-mesh step for destination refusals, got %d: %v", jumps, caps)
 	}
 }
 
-// offmeshRun refuses every read and step with errText and counts the plain
-// jumping steps (no clearance route) the plan presses.
-func offmeshRun(t *testing.T, errText string) (int, []any, bool) {
+func TestOffmeshLadderChildDeadline(t *testing.T) {
+	offmeshRun(t, "start: no nearby ground polygon", true)
+}
+
+// A witnessed step leaves the body several yards from the teammate. The
+// escape must return control to the plan instead of chasing the teammate.
+func TestOffmeshStepStopsAfterOneObservedJump(t *testing.T) {
+	p, o := newFallbackPolicyTest(t, ""), leaderPlanObservation()
+	self := o.Players["4"]
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "hop", "offmesh": true,
+		"toward": map[string]any{"x": 10, "y": 21, "z": 10}})
+	jumped := false
+	for i := 0; i < 12; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		if jumped && (task["id"] != "hop" || task["phase"] == "complete") {
+			return
+		}
+		a, _ := d.Output["action"].(map[string]any)
+		if a == nil {
+			continue
+		}
+		if a["capability"] == "move_body" {
+			if jumped || a["jump"] != true {
+				t.Fatalf("want one escape jump, got %+v", a)
+			}
+			jumped = true
+			self.Y += 3.5
+			self.PositionRevision++
+		}
+		settleSignal(t, p, d, behavior.ActionSettledUnverified)
+	}
+	t.Fatalf("off-mesh child did not complete after one jump, jumped=%v", jumped)
+}
+
+// Refuse the reads, and either refuse the step or hold it pending to
+// exercise the plan's deadline independently of its outcome.
+func offmeshRun(t *testing.T, errText string, pending bool) (int, []any, bool) {
 	t.Helper()
 	src := strings.Replace(rangedRouteSource(t, ""), "local function decide(frame)",
 		"local test_skew=0\nlocal function decide(frame)\ntest_skew=test_skew+4000\n"+
@@ -61,6 +98,24 @@ func offmeshRun(t *testing.T, errText string) (int, []any, bool) {
 	npc.X, npc.Y = 45, 10
 	mate, self := o.Players["3"], o.Players["4"]
 	mate.X, mate.Y, mate.Z = self.X, self.Y+8, self.Z // a teammate 8 yd north of the tank
+	if !pending {
+		// A closer bystander is not a teammate.
+		stranger := fallbackPlayer(9)
+		stranger.PositionKnown, stranger.X, stranger.Y, stranger.Z = true, self.X+4, self.Y, self.Z
+		o.Players["9"] = stranger
+		// A nearer teammate is to the west, but a 3.5-yard jump
+		// that way would enter a hostile's clearance.
+		member := proto.CloneOf(o.Party.Group.Members[1])
+		member.Guid = 8
+		o.Party.Group.Members = append(o.Party.Group.Members, member)
+		west := fallbackPlayer(8)
+		west.PositionKnown, west.X, west.Y, west.Z = true, self.X-6, self.Y, self.Z
+		o.Players["8"] = west
+		addFallbackTarget(o, 999, 0, 1000)
+		hazard := o.Targets["999"]
+		hazard.X, hazard.Y, hazard.Z = self.X-24, self.Y, self.Z
+		hazard.FactionTemplateHostileToSelf, hazard.Attackable = proto.Bool(true), false
+	}
 	p.decide(observeSparseEncounter(t, p, o))
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "om", "spellId": 3018, "settleMs": 0, "markIcon": 0, "maxAdvances": 0})
 	refuse := func(d behavior.Decision) {
@@ -77,8 +132,7 @@ func offmeshRun(t *testing.T, errText string) (int, []any, bool) {
 			t.Fatal(err)
 		}
 	}
-	jumps, plain, rung := 0, 0, false
-	_ = plain
+	jumps, rung := 0, false
 	var caps []any
 	for i := 0; i < 150; i++ {
 		d := p.decide(observeSparseEncounter(t, p, o))
@@ -86,6 +140,19 @@ func offmeshRun(t *testing.T, errText string) (int, []any, bool) {
 			if pl, _ := tk["plan"].(map[string]any); pl != nil {
 				if l, _ := pl["ladder"].(map[string]any); l != nil && l["rung"] == "offmesh_step" {
 					rung = true
+				}
+				if pending && jumps == 1 {
+					history, _ := pl["history"].([]any)
+					for _, row := range history {
+						note, _ := row.(map[string]any)
+						child, _ := note["child"].(string)
+						if note["event"] == "ladder_child_deadline" && strings.HasPrefix(child, "om-o") {
+							if ms, _ := note["ms"].(float64); ms < 30000 || ms > 34000 {
+								t.Fatalf("off-mesh step timeout %v ms, want 30 s plus at most one tick", ms)
+							}
+							return jumps, caps, rung
+						}
+					}
 				}
 			}
 		}
@@ -106,13 +173,20 @@ func offmeshRun(t *testing.T, errText string) (int, []any, bool) {
 				if b, _ := a["bearingRadians"].(float64); b < 1.2 || b > 1.9 {
 					t.Fatalf("want the step toward the teammate to the north: %v", a)
 				}
-			} else {
-				plain++
+				if pending {
+					if _, err := p.host.ReserveAction(d); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
 			}
 			refuse(d)
 		default:
 			refuse(d)
 		}
+	}
+	if pending {
+		t.Fatalf("missing ladder deadline for pending off-mesh jump, jumps=%d", jumps)
 	}
 	return jumps, caps, rung
 }

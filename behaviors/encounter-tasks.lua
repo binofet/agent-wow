@@ -2130,6 +2130,9 @@ local function floor_step(task,obs,sequence,frame,can_act)
         end
         task.evidenceWaits=nil
         task.floorSteps=task.floorSteps+1;task.floorStepFrom=nil
+        -- Recheck the route after one observed jump. A teammate supplies
+        -- a direction, not permission to chase it without a clearance route.
+        if task.offmesh then finish(task,"offmesh_step_observed");return view end
         if task.toward then
             local w=task.toward
             local d=math.sqrt((p.x-w.x)^2+(p.y-w.y)^2)
@@ -3032,14 +3035,17 @@ end
 -- pull's contact resets the count.
 local offmesh_errors={}
 for _,prefix in ipairs({"","complete recovery corridor: ","client navmesh planner: ","ground access at ",
-                        "rpc error: code = FailedPrecondition desc = complete recovery corridor: "}) do
-    for _,e in ipairs({"start: sample is outside ground polygon","start: no nearby ground polygon"}) do offmesh_errors[prefix..e]=true end
+                        "find navigation path: ","client navmesh planner: find navigation path: "}) do
+    for _,e in ipairs({"start: sample is outside ground polygon","start: no nearby ground polygon"}) do
+        offmesh_errors[prefix..e]=true
+        offmesh_errors["rpc error: code = FailedPrecondition desc = "..prefix..e]=true
+    end
 end
 local function plan_note(plan,entry)
     if offmesh_errors[entry.routeError] or offmesh_errors[entry.error] or offmesh_errors[entry.reason] then
         plan.offMeshEvidence=(plan.offMeshEvidence or 0)+1
     elseif entry.event=="advance_route" or entry.event=="anchor_advanced" or entry.contact==true or
-           entry.event=="floor_survey" and entry.error==nil then
+           entry.reason=="offmesh_step_observed" or entry.event=="floor_survey" and entry.error==nil then
         plan.offMeshEvidence=nil
     end
     -- A published pack fault ends with a kill, an anchor move or the pack's
@@ -4188,6 +4194,16 @@ local function start_flank(plan,obs,anySkipped)
     next_signal(plan,"flank_survey","ground_layers",{mapId=plan.mapId,points=pts})
     return true
 end
+-- Every floor recovery, including an off-mesh jump, shares the same
+-- watchdog. A pending press keeps its own receipt after the plan moves on.
+local function start_ladder_child(plan,cmd,now)
+    plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
+    plan.ladderChild=cmd.id
+    plan.ladderSince=number(now) and {id=cmd.id,at=now,relog=cmd.relog and true or nil} or nil
+    M.on_event({kind="command",value=cmd})
+    if not state.next or state.next.id~=plan.child then plan.child=nil;plan.ladderChild=nil;plan.ladderSince=nil;return end
+    return "child"
+end
 local function ladder_rung(plan,obs,rung,now)
     local T=M.plan_tuning
     if rung=="retry" then
@@ -4360,16 +4376,7 @@ local function ladder_rung(plan,obs,rung,now)
         state.ladderRelogAt=now
         cmd.relog="never_stop_ladder"
     end
-    plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
-    -- Khadgar, 17 Dec 00:26: a ladder child never holds the plan; see the
-    -- ladder_child_ms deadline in plan_child_watchdog. Grommash, review of
-    -- 970: the relog rung too, with ladder_relog_child_ms (a relog that
-    -- happens ends this VM first).
-    plan.ladderChild=cmd.id
-    plan.ladderSince=number(now) and {id=cmd.id,at=now,relog=cmd.relog and true or nil} or nil
-    M.on_event({kind="command",value=cmd})
-    if not state.next or state.next.id~=plan.child then plan.child=nil;plan.ladderChild=nil;return end
-    return "child"
+    return start_ladder_child(plan,cmd,now)
 end
 -- Khadgar, DMW 17 Dec 01:52-02:03: eleven minutes with no pull. The tank
 -- stood off the ground mesh: every pull's route read, the floor survey and
@@ -4391,18 +4398,29 @@ local function offmesh_step(plan,obs,now)
     if type(S)~="table" or S.visitId~=obs.visitId or flat(S,p)>2 then S={visitId=obs.visitId,x=p.x,y=p.y,n=0};state.offMesh=S end
     if S.n>=(T.offmesh_steps or 3) then return end
     if number(S.at) and number(now) and now>=S.at and now-S.at<(T.ladder_rung_ms or 15000) then return end
-    local best,bd
-    for g,pl in pairs(obs.players or {}) do
-        local q=g~=obs.selfGuid and alive(pl) and pl.positionInferred~=true and pl.positionEstimated~=true and position(pl,obs.mapId)
-        local d=q and flat(q,p)
-        if d and d>=3 and d<=40 and math.abs(q.z-p.z)<=(T.advance_floor_yards or 6) and (not bd or d<bd) then best,bd=q,d end
+    -- The navmesh cannot supply a route from here, but we still know the
+    -- observed danger zones. Check the jump segment, not a full chase.
+    local speed=number(self.groundRunSpeed) and self.groundRunSpeed>0 and self.groundRunSpeed or 7
+    local stride=speed*(T.offmesh_step_ms or 500)/1000
+    local function safe(q,d)
+        if math.abs(q.z-p.z)>(T.advance_floor_yards or 6) then return false end
+        local f=stride/d
+        return way_clear(obs,p,{x=p.x+(q.x-p.x)*f,y=p.y+(q.y-p.y)*f,z=p.z})
     end
-    if not best and plan.anchor and flat(plan.anchor,p)>=2 then best=plan.anchor end
+    local best,bd
+    for _,m in ipairs(((obs.party or {}).group or {}).members or {}) do
+        local pl=m.guid~=obs.selfGuid and (obs.players or {})[m.guid]
+        local q=alive(pl) and witnessed_position(pl,obs.mapId)
+        local d=q and flat(q,p)
+        if d and d>=3 and d<=40 and (not bd or d<bd) and safe(q,d) then best,bd=q,d end
+    end
+    if not best and plan.anchor then
+        local d=flat(plan.anchor,p)
+        if d>=2 and safe(plan.anchor,d) then best=plan.anchor end
+    end
     if not best then return end
     local cmd={task="regain_floor",id=plan.id.."-o"..(plan.serial+1),toward={x=best.x,y=best.y,z=best.z},offmesh=true}
-    plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
-    M.on_event({kind="command",value=cmd})
-    if not state.next or state.next.id~=plan.child then plan.child=nil;return end
+    if not start_ladder_child(plan,cmd,now) then return end
     S.n=S.n+1;S.at=now
     -- never_stop's caller reports plan.ladder.rung for a started child.
     plan.ladder={rung="offmesh_step",n=S.n,idleMs=number(now) and number(plan.idleSince) and now-plan.idleSince or nil}
