@@ -735,6 +735,18 @@ local function party_signal(o)
             end
             i=i+3
         end
+    elseif f[1]=="goto" and #f>=7 and f[3]==o.selfGuid and number(tonumber(f[4] or "")) and number(tonumber(f[5] or "")) and number(tonumber(f[6] or "")) then
+        -- Khadgar, DMW 16 Dec 14:18: a follower whose following stalled
+        -- (ready with a goal, no movement) stayed behind when the tank
+        -- advanced. The leader names it and the anchor; it walks there with
+        -- an ordinary go_to. A refused or short walk is answered once by a
+        -- party-safe self relog (see goto_outcome).
+        if busy then state.signalIgnored={id=sid,reason="owner_task_active"};return end
+        -- Grommash, review of 941: the anchor is on the leader's map; a
+        -- member elsewhere would walk to those coordinates on its own map.
+        if tonumber(f[7])~=o.mapId then state.signalIgnored={id=sid,reason="map_mismatch"};return end
+        state.signalGoto={id=sid,at=tonumber(state.clockMs)}
+        return {task="go_to",id=sid,mapId=o.mapId,x=tonumber(f[4]),y=tonumber(f[5]),z=tonumber(f[6]),arrivalDistance=3}
     elseif f[1]=="done" or f[1]=="abort" then
         if state.signalControl==sid then drop_signal_control(o,f[1]) end
         return {task="cancel_task",id=sid}
@@ -1205,6 +1217,24 @@ function M.on_event(event)
         rez_signal(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
+        local sg=state.signalGoto
+        if type(sg)=="table" and not sg.done then
+            local cur,nx=state.current,state.next
+            local ret=(state.retired or {})[sg.id]
+            local r=type(ret)=="table" and ret.reason or ret
+            if not (cur and cur.id==sg.id or nx and nx.id==sg.id) and (ret~=nil or number(sg.at) and number(state.clockMs) and state.clockMs-sg.at>5000) then
+                sg.done=true;sg.reason=r
+                local gap=number(state.ladderRelogAt) and number(state.clockMs) and state.clockMs>=state.ladderRelogAt and
+                    state.clockMs-state.ladderRelogAt<(M.plan_tuning.ladder_relog_gap_ms or 600000)
+                if gap then sg.relogDeferred="relog_gap" end
+                -- At most one relog per ladder_relog_gap_ms, shared with the
+                -- never-stop ladder: repeated nudges never chain relogs.
+                if r~="destination_observed" and r~="destination_at_client_estimate" and r~="canceled" and r~="superseded" and not gap and relog_party_safe(o) and not state.current and not state.next then
+                    sg.relog=true;state.ladderRelogAt=state.clockMs
+                    M.on_event({kind="command",value={task="regain_floor",id=sg.id..".relog",relog="leader_goto_"..tostring(r or "ended")}})
+                end
+            end
+        end
     end
     local task=state.current
     if task and (task.parentId or task.holdId and task.arrivalPending) and event.kind=="encounter_observation" and
@@ -2058,8 +2088,11 @@ local function floor_step(task,obs,sequence,frame,can_act)
             math.sqrt((p.x-t.x)^2+(p.y-t.y)^2)<=.5
         if sequence==op.sequence or not written and not received and not landed then
             -- An unstick never waits forever on a step that left no evidence:
-            -- the ladder climbs instead.
-            if task.unstick and sequence~=op.sequence then
+            -- the ladder climbs instead. DMW 15 Dec 18:45 and 17 Dec
+            -- 00:15-00:25: neither does the never-stop ladder's step child
+            -- (no unstick), which held its plan with no pull for ten minutes.
+            -- Every floor step's wait is bounded; the plan's ladder moves on.
+            if sequence~=op.sequence then
                 task.evidenceWaits=(task.evidenceWaits or 0)+1
                 if task.evidenceWaits>=M.tuning.unstick_evidence_waits then task.floorStepFrom=nil;finish(task,"floor_step_evidence_missing");return view end
             end
@@ -2673,18 +2706,99 @@ end
 -- point entering an observed creature's aggro range plus advance_clear_yards.
 -- A straight lane is not used: walls make it unwalkable, and the real route
 -- can detour past other packs. The party follows the tank there natively.
-M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
-    aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
-    mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,cycle_fail_limit=2,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,
-    boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
+M.plan_tuning={
+    gather_yards=10,
+    home_yards=3,
+    settle_ms=1500,
+    engage_wait_ms=8000,
+    shot_margin=.5,
+    lane_yards=29,
+    aggro_base=20,
+    aggro_margin=3,
+    pack_yards=15,
+    max_pack=3,
+    max_firing_points=5,
+    survey_columns=32,
+    overhead_yards=3,
+    max_attempts=2,
+    mark_icon=8,
+    response_yards=30,
+    area_yards=50,
+    eye_yards=1.6,
+    target_sight_yards=1.5,
+    max_pulls=40,
+    history=12,
+    advance_yards=100,
+    min_advance_yards=5,
+    pull_child_ms=45000,
+    ambush_child_ms=50000,
+    patrol_wait_ms=50000,
+    idle_budget_ms=60000,
+    idle_reserve_ms=15000,
+    rest_cap_ms=30000,
+    ladder_start_ms=30000,
+    ladder_rung_ms=15000,
+    ladder_repeat_max=3,
+    ladder_reset_ms=45000,
+    flank_candidates=6,
+    ladder_intercept_ms=20000,
+    ladder_go_get_ms=45000,
+    intercept_meet_yards=27,
+    intercept_walks=4,
+    intercept_miss_ms=180000,
+    way_step_yards=3,
+    ladder_relog_ms=300000,
+    ladder_relog_gap_ms=600000,
+    never_stop_step_yards=8,
+    patrol_ambush_first=true,
+    patrol_ambush_min_passes=2,
+    ambush_retries=1,
+    patrol_wait_retry_ms=5000,
+    patrol_ambush_yards=40,
+    patrol_ambush_max_yards=100,
+    patrol_ambush_avoid_yards=30,
+    straggler_ms=45000,
+    blocked_anchor_yards=5,
+    advance_clear_yards=8,
+    advance_floor_yards=6,
+    advance_floor_max_yards=300,
+    end_home_ms=30000,
+    advance_sample_yards=1,
+    advance_other_floors=true,
+    gather_walk_yps=5,
+    home_progress_yards=2,
+    timeout_skip_ms=120000,
+    regroup_unseen_ms=20000,
+    regroup_retry_ms=60000,
+    regroup_seen_max_ms=300000,
+    unreachable_memory_ms=1200000,
+    dead_anchor_ms=120000,
+    straggler_block_ms=1200000,
+    fight_anchor_reuse_ms=600000,
+    cycle_fail_limit=2,
+    explore_when_empty=true,
+    explore_yards=60,
+    explore_directions=12,
+    explore_max=12,
+    explore_entry_yards=30,
+    straggler_nudge_ms=20000,
+    straggler_nudge_grace_ms=150000,
+    straggler_nudges=3,
+    boss_control_wait_ms=12000,
+    boss_quiet_ms=15000,
+    boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
     -- of a boss_mana_classes class (or of unknown class) at boss_ready_mana.
     -- A target skipped for a body_pull_reasons reason is body pulled; each
     -- boss step is tried at most boss_step_attempts times per visit.
-    boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
-    boss_stop_yards=5,boss_step_attempts=2,refused_shot_limit=2,-- DMW 16 Dec 20:57-21:07: ten minutes with no fight in the courtyard,
+    boss_ready_health=90,
+    boss_ready_mana=90,
+    boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
+    boss_stop_yards=5,
+    boss_step_attempts=2,
+    refused_shot_limit=2,
+    -- DMW 16 Dec 20:57-21:07: ten minutes with no fight in the courtyard,
     -- every target skipped for want of a floor firing point; those reasons
     -- body pull too, guarded by body_pull_unsafe (pack size, party reach).
     body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true,
@@ -2694,9 +2808,12 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- body_pull_max_pack is pulled only with the party ready at the anchor,
     -- and a larger one is skipped with a pack fault. A pull waiting for the
     -- party to gather gives up after body_pull_gather_wait_ms.
-    body_pull_max_pack=4,body_pull_gather_wait_ms=45000,
+    body_pull_max_pack=4,
+    body_pull_gather_wait_ms=45000,
     pack_control_order={"sap","shackle","banish","polymorph","hibernate","hex","scare_beast","turn_evil"},
-    body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,boss_unseen_ms=20000,
+    body_pull_patrol_path_yards=20,
+    body_pull_patrol_clear_yards=80,
+    boss_unseen_ms=20000,
     -- Observed patrols (see patrol_observe): a creature observed
     -- patrol_move_yards from where it was first seen out of combat is a
     -- patrol once it has been observed at patrol_min_samples distinct
@@ -2707,7 +2824,17 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,
+    patrol_evade_yards=20,
+    patrol_evade_retry_ms=4000,
+    patrol_evade_regroup_yards=8,
+    patrol_move_yards=2,
+    patrol_min_samples=3,
+    patrol_min_span_yards=35,
+    patrol_sample_yards=4,
+    patrol_samples=48,
+    patrol_route_samples=160,
+    patrol_creatures=16,
+    patrol_margin_yards=10,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -2722,9 +2849,18 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
         {entry=11480,mapId=429}, -- Dire Maul West pylon guard: Arcane Aberration
         {entry=11483,mapId=429}, -- Dire Maul West pylon guard: Mana Remnant
     },
-    frontier_prefer_objectives=true,frontier_pull_blockers=true,patrol_pass_wait_ms=30000,
-    boss_wait_idle_ms=45000,boss_wait_min_ms=10000,boss_idle_cut_ms=120000,
-    boss_wait_progress_yards=2,boss_wait_cap_ms=30000,way_blocker_depth=3}
+    frontier_prefer_objectives=true,
+    frontier_pull_blockers=true,
+    patrol_pass_wait_ms=30000,
+    boss_wait_idle_ms=45000,
+    boss_wait_min_ms=10000,
+    boss_idle_cut_ms=120000,
+    boss_wait_progress_yards=2,
+    boss_wait_cap_ms=30000,
+    way_blocker_depth=3,
+    ladder_child_ms=30000,
+    ladder_relog_child_ms=60000,
+}
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
 -- engage order. Registered boss_scripts (encounter-commands) come first.
@@ -4145,8 +4281,14 @@ local function ladder_rung(plan,obs,rung,now)
         cmd.relog="never_stop_ladder"
     end
     plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
+    -- Khadgar, 17 Dec 00:26: a ladder child never holds the plan; see the
+    -- ladder_child_ms deadline in plan_child_watchdog. Grommash, review of
+    -- 970: the relog rung too, with ladder_relog_child_ms (a relog that
+    -- happens ends this VM first).
+    plan.ladderChild=cmd.id
+    plan.ladderSince=number(now) and {id=cmd.id,at=now,relog=cmd.relog and true or nil} or nil
     M.on_event({kind="command",value=cmd})
-    if not state.next or state.next.id~=plan.child then plan.child=nil;return end
+    if not state.next or state.next.id~=plan.child then plan.child=nil;plan.ladderChild=nil;return end
     return "child"
 end
 -- Returns "child" when a rung started a child, "retry" when the plan should
@@ -5121,6 +5263,33 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         -- planner refuses, say) is not waited for forever: after
         -- straggler_ms, go back to the anchor everyone reached and never
         -- advance to this spot again.
+        -- Khadgar, DMW 16 Dec 14:18: Arlen's following stalled (ready with a
+        -- goal, no movement) and she stayed in the pocket when the tank
+        -- advanced. After straggler_nudge_ms the leader names the straggler
+        -- (never the owner) and the anchor: it walks there itself, or
+        -- relogs. Once per straggler per anchor.
+        local wp=who and (obs.players or {})[who]
+        local onMap=type(wp)=="table" and wp.mapKnown==true and wp.mapId==obs.mapId
+        if who and why=="away_from_anchor" and onMap and number(now) and who~=guid((obs.navigation or {}).ownerGuid) then
+            plan.nudgeSince=type(plan.nudgeSince)=="table" and plan.nudgeSince.guid==who and plan.nudgeSince or {guid=who,at=now}
+            plan.nudged=type(plan.nudged)=="table" and plan.nudged or {}
+            local prior=plan.nudged[who]
+            local same=type(prior)=="table" and near(prior.to,plan.anchor,3)
+            -- The spot it would revert to may be a dead pocket (Khadgar, 16
+            -- Dec): the straggler is nudged again after each grace, up to
+            -- straggler_nudges times, before the party goes back for it.
+            local again=same and number(prior.at) and now-prior.at>=(T.straggler_nudge_grace_ms or 150000) and
+                (prior.count or 1)<(T.straggler_nudges or 3)
+            if now-plan.nudgeSince.at>=(T.straggler_nudge_ms or 20000) and (not same or again) then
+                plan.nudged[who]={at=now,to={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z},count=again and (prior.count or 1)+1 or 1}
+                plan.serial=plan.serial+1
+                local function r1(v) return math.floor(v*10+.5)/10 end
+                plan_note(plan,{event="straggler_nudged",guid=who,to=plan.anchor,count=plan.nudged[who].count})
+                next_signal(plan,"gather","send_party_message",{body="goto|"..plan.id.."-n"..plan.serial.."|"..who.."|"..
+                    tostring(r1(plan.anchor.x)).."|"..tostring(r1(plan.anchor.y)).."|"..tostring(r1(plan.anchor.z)).."|"..tostring(obs.mapId)})
+                return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            end
+        elseif not who then plan.nudgeSince=nil end
         local back=who and why=="away_from_anchor" and plan.prevAnchor
         if not back and who and why=="away_from_anchor" and (plan.advances or 0)>0 then
             for i=#plan.history,1,-1 do
@@ -5136,6 +5305,12 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- for the yards beyond it (gather_walk_yps yd/s) on top.
             local extra=number(plan.lastAdvanceYards) and math.max(0,plan.lastAdvanceYards-T.advance_yards) or 0
             local limit=T.straggler_ms+extra/(T.gather_walk_yps or 5)*1000
+            -- A nudged straggler is given time to walk or relog before the
+            -- party goes back for it (the old spot may be a dead pocket).
+            local nd=type(plan.nudged)=="table" and plan.nudged[who]
+            if type(nd)=="table" and number(nd.at) then
+                limit=math.max(limit,nd.at-plan.stragglerSince.at+(T.straggler_nudge_grace_ms or 150000))
+            end
             if now-plan.stragglerSince.at>=limit then
                 plan_note(plan,{event="straggler_revert",guid=who,from=plan.anchor,to=back,towards=plan.advancedToward})
                 plan.blockedAnchors=plan.blockedAnchors or {}
@@ -5798,6 +5973,23 @@ local function plan_child_watchdog(plan,frame,obs)
         plan_note(plan,{event="intercept_walk_cancelled",child=walk,elapsedMs=now-plan.meetSince})
         plan.meetCancel=walk
         M.on_event({kind="command",value={task="cancel_task",id=walk}})
+        return
+    end
+    -- Khadgar, 17 Dec 00:26 (DMW 00:15-00:25, and 15 Dec 18:45): the
+    -- never-stop ladder's step child sat in waiting_for_floor_step_evidence
+    -- and held the plan, so no other rung could act. Every ladder child has
+    -- a hard deadline, ladder_child_ms from its start on the frame clock: on
+    -- expiry the plan stops waiting on it (ladder_child_deadline), cancels
+    -- it, and the ladder moves on.
+    if plan and plan.child and plan.ladderChild==plan.child and number(now) then
+        plan.ladderSince=plan.ladderSince and plan.ladderSince.id==plan.child and plan.ladderSince or {id=plan.child,at=now}
+        local limit=plan.ladderSince.relog and (M.plan_tuning.ladder_relog_child_ms or 60000) or (M.plan_tuning.ladder_child_ms or 30000)
+        if now-plan.ladderSince.at>=limit then
+            local child=plan.child
+            plan_note(plan,{event="ladder_child_deadline",child=child,ms=now-plan.ladderSince.at,idleMs=number(plan.idleSince) and now-plan.idleSince or nil})
+            plan.child=nil;plan.childKind=nil;plan.ladderChild=nil;plan.ladderSince=nil
+            M.on_event({kind="command",value={task="cancel_task",id=child}})
+        end
         return
     end
     -- DMW 16 Dec 03:21-03:32: an ended plan's walk home whose body input was
