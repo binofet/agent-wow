@@ -1062,7 +1062,7 @@ local function pose_fault(ob,stuck,v,L,elapsed)
     local f=type(state.poseFault)=="table" and state.poseFault or {count=0}
     f.count=(number(f.count) and f.count or 0)+1
     f.last={orderId=v.id,sequence=ob.sequence,positionRevision=stuck.positionRevision,positionAgeMs=stuck.positionAgeMs,
-        inferred=stuck.inferred,estimated=stuck.estimated,moving=stuck.moving,rungsTried=L.rung,elapsedMs=elapsed}
+        inferred=stuck.inferred,estimated=stuck.estimated,unconfirmed=stuck.unconfirmed,moving=stuck.moving,rungsTried=L.rung,elapsedMs=elapsed}
     state.poseFault=f
     return f
 end
@@ -1116,7 +1116,7 @@ pose_escalate=function(v)
         cmd.walkable={radius=math.max(r,3)}
     else
         pose_fault(ob,stuck,v,L,elapsed)
-        cmd.relog="own pose never witnessed: "..(stuck.inferred and "inferred" or stuck.estimated and "estimated" or "frozen moving").." revision "..tostring(stuck.positionRevision)
+        cmd.relog="own pose never witnessed: "..(stuck.inferred and "inferred" or stuck.unconfirmed and "motion unconfirmed" or stuck.estimated and "estimated" or "frozen moving").." revision "..tostring(stuck.positionRevision)
     end
     M.on_event({kind="command",value=cmd})
     if not (state.next and state.next.id==cmd.id) then
@@ -1211,10 +1211,15 @@ function M.on_event(event)
         -- refused anchor_not_witnessed until a client restart. Khadgar
         -- (known-problems row, Joel's 60 s rule): it climbs the same pose
         -- ladder, whose relog rung clears it.
-        local ep=not mp and not ip and alive(me) and me.positionEstimated==true and me.moving~=true and me.inCombat~=true and position(me,o.mapId)
+        -- Gazlowe, 17 Dec 00:1x: on release 19 a MoveBody sent in melee
+        -- (23:41:44) left navigation.motionUnconfirmed set at rest, since the
+        -- realm never echoes the body's own move; witness_anchor refuses it.
+        -- Khadgar: that state climbs the ladder too, estimated or not.
+        local unconfirmed=(o.navigation or {}).motionUnconfirmed==true
+        local ep=not mp and not ip and alive(me) and (me.positionEstimated==true or unconfirmed) and me.moving~=true and me.inCombat~=true and position(me,o.mapId)
         local sp=mp or ip or ep
         state.observed.stuckPose=sp and {x=sp.x,y=sp.y,z=sp.z,face=face,moving=mp and true or nil,inferred=ip and true or nil,
-            estimated=ep and true or nil,positionRevision=me.positionRevision,positionAgeMs=tonumber(me.positionAgeMs)} or nil
+            estimated=ep and me.positionEstimated==true or nil,unconfirmed=ep and unconfirmed or nil,positionRevision=me.positionRevision,positionAgeMs=tonumber(me.positionAgeMs)} or nil
         -- Khadgar, 16 Dec: press witness_pose proactively whenever the own
         -- pose reads inferred while standing, alive and with control held,
         -- so no order is refused for it. Once per position revision; a
