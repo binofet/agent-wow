@@ -14,24 +14,33 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// The previous ordinary TravelTo request consists entirely of scalar fields.
-// An untagged call may use exactly that installed schema. A flightmaster leg
-// always requires the new descriptor, so no older server can ignore its guard.
+// Two previous TravelTo contracts predate move_in_combat. The oldest also
+// predates flightmaster. Match only the exact installed prefix, including
+// the nested target when present. Never discard a requested guard.
 func observedRequestMatches(got protoreflect.MessageDescriptor, request proto.Message) bool {
 	want := request.ProtoReflect().Descriptor()
 	if instanceEntryDescriptorMatches(got, want, map[protoreflect.FullName]bool{}) {
 		return true
 	}
 	travel, ok := request.(*actionsv1.TravelToRequest)
-	if !ok || travel.Flightmaster != nil || got.FullName() != want.FullName() || got.Fields().ByNumber(7) != nil {
+	if !ok || travel.MoveInCombat || got.FullName() != want.FullName() {
+		return false
+	}
+	n := got.Fields().Len()
+	if (n != 6 && n != 7) || (n == 6 && travel.Flightmaster != nil) {
 		return false
 	}
 	legacy := protodesc.ToDescriptorProto(want)
-	if len(legacy.Field) != 7 || legacy.Field[6].GetName() != "flightmaster" || legacy.Field[6].GetNumber() != 7 {
+	if len(legacy.Field) != 8 || legacy.Field[6].GetName() != "flightmaster" || legacy.Field[6].GetNumber() != 7 ||
+		legacy.Field[7].GetName() != "move_in_combat" || legacy.Field[7].GetNumber() != 8 {
 		return false
 	}
-	legacy.Field = legacy.Field[:6]
-	return proto.Equal(protodesc.ToDescriptorProto(got), legacy)
+	legacy.Field = legacy.Field[:n]
+	if !proto.Equal(protodesc.ToDescriptorProto(got), legacy) {
+		return false
+	}
+	return n == 6 || instanceEntryDescriptorMatches(got.Fields().ByNumber(7).Message(),
+		want.Fields().ByNumber(7).Message(), map[protoreflect.FullName]bool{})
 }
 
 // One authenticated Lua reservation may send only the free query it selected.

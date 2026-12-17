@@ -42,6 +42,41 @@ func TestFlightmasterTaggedTravelRequiresCurrentContractAndOldTravelStillWorks(t
 	}
 }
 
+func TestTravelToDescriptorKeepsOnlySupportedGuards(t *testing.T) {
+	travel := &actionsv1.TravelToRequest{}
+	current := travel.ProtoReflect().Descriptor()
+	for _, count := range []int{6, 7, 8} {
+		old := protodesc.ToDescriptorProto(current)
+		old.Field = old.Field[:count]
+		target := protodesc.ToDescriptorProto((&actionsv1.FlightmasterTarget{}).ProtoReflect().Descriptor())
+		spec := &descriptorpb.FileDescriptorProto{
+			Name: proto.String("installed_travel.proto"), Package: proto.String("warcraftbuddy.actions.v1"),
+			Syntax: proto.String("proto3"), MessageType: []*descriptorpb.DescriptorProto{old, target},
+		}
+		for _, changedTarget := range []bool{false, true} {
+			if changedTarget {
+				target.Field[1].Type = descriptorpb.FieldDescriptorProto_TYPE_UINT32.Enum()
+			}
+			file, err := protodesc.NewFile(spec, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tagged := range []bool{false, true} {
+				for _, combat := range []bool{false, true} {
+					req := &actionsv1.TravelToRequest{MoveInCombat: combat}
+					if tagged {
+						req.Flightmaster = &actionsv1.FlightmasterTarget{Guid: 123}
+					}
+					want := (!tagged || count >= 7) && (!combat || count == 8) && (count == 6 || !changedTarget)
+					if observedRequestMatches(file.Messages().Get(0), req) != want {
+						t.Errorf("fields=%d altered target=%t flightmaster=%t combat=%t want match=%t", count, changedTarget, tagged, combat, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestFreePolicyFlightmasterWriterConsumesOnlyTheSelectedPacket(t *testing.T) {
 	const npc = uint64(0xf130000625000045)
 	for _, mode := range []string{"status", "discover", "known_unwritten", "unknown"} {
