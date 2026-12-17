@@ -67,11 +67,18 @@ func check(args []string) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Printf("run %s (%s, %s) until %s:", intent.RunID, intent.Kind, intent.Audience, intent.ExpiresAt.Format(time.RFC3339))
+	fmt.Printf("run %s (%s, %s) %s:", intent.RunID, intent.Kind, intent.Audience, intent.expiryLabel())
 	for _, view := range intent.Views {
 		fmt.Printf(" %s<-%s", view.ID, view.Source)
 	}
 	fmt.Println()
+}
+
+func (i Intent) expiryLabel() string {
+	if i.ExpiresAt == nil {
+		return "ongoing"
+	}
+	return "until " + i.ExpiresAt.Format(time.RFC3339)
 }
 
 // lowPriority puts every current thread at the lowest CPU priority and in

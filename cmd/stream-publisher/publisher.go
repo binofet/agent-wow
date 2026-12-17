@@ -769,7 +769,7 @@ type sessionRequest struct {
 	Kind          string        `json:"kind"`
 	Title         string        `json:"title"`
 	StartedAt     string        `json:"startedAt"`
-	ExpiresAt     string        `json:"expiresAt"`
+	ExpiresAt     string        `json:"expiresAt,omitempty"`
 	Audience      string        `json:"audience"`
 	DelaySeconds  int           `json:"delaySeconds"`
 	Views         []sessionView `json:"views"`
@@ -784,8 +784,11 @@ type sessionView struct {
 // decides whether this run is armed; a refusal latches the run off.
 func (p *Publisher) open(ctx context.Context, intent Intent) (*session, error) {
 	request := sessionRequest{SchemaVersion: 1, RunID: intent.RunID, Kind: intent.Kind, Title: intent.Title,
-		StartedAt: intent.StartedAt.UTC().Format(time.RFC3339), ExpiresAt: intent.ExpiresAt.UTC().Format(time.RFC3339),
-		Audience: intent.Audience, DelaySeconds: intent.DelaySeconds}
+		StartedAt: intent.StartedAt.UTC().Format(time.RFC3339),
+		Audience:  intent.Audience, DelaySeconds: intent.DelaySeconds}
+	if intent.ExpiresAt != nil {
+		request.ExpiresAt = intent.ExpiresAt.UTC().Format(time.RFC3339)
+	}
 	opened := &session{intent: intent}
 	for _, view := range intent.Views {
 		request.Views = append(request.Views, sessionView{ID: view.ID, Label: view.Label})
