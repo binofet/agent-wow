@@ -174,6 +174,9 @@ class ExpeditionTests(unittest.TestCase):
     def member_hold_goal(self,refuse=0):
         self.configured_pickup_goal()
         self.rpc.giver_x=200;self.rpc.discover();self.goal['params']['pickups'][0]['x']=200
+        return self.movement_hold(refuse)
+
+    def movement_hold(self,refuse=0):
         self.goal['params']['holdMovementWhileBusy']=True
         self.goal['allow']+=['buddy-actions.acquire_movement','buddy-actions.release_movement']
         self.goal['observations']['actions']['select'].append('movementOwner')
@@ -380,12 +383,84 @@ class ExpeditionTests(unittest.TestCase):
                     members=[dict(guid='88', online=True), dict(guid=self.rpc.guid, self=True, online=True)]))
             value = call(method, params, timeout)
             if method == 'buddy-world.snapshot':
-                row = dict(guid='88', present=True, positionKnown=True, x=leader['x'], y=0, z=5)
+                row = dict(guid='88', present=leader.get('present', True), positionKnown=True, x=leader['x'], y=0, z=5)
                 if leader['as'] == 'owner': value['owner'], value['nearbyPlayers'] = row, []
                 else: value['nearbyPlayers'] = [row]
             return value
         self.rpc.call = fake
         return leader
+
+    def browsing_member(self):
+        leader = self.member_with_leader_at(12)
+        self.goal['params']['leaderNearYards'] = 20
+        self.rpc.giver_x = 16
+        self.rpc.discover()
+        return leader, self.movement_hold()
+
+    def test_browse_follows_leader_who_left_during_acquire(self):
+        leader, hold = self.browsing_member()
+        leader['as'] = 'owner'
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.lease)
+            self.assertTrue(hold['token'])
+            leader['x'] = 31
+            self.until(runner, lambda: not self.rpc.lease or self.count('buddy-actions.travel_to'))
+            self.assertEqual(self.count('buddy-actions.travel_to'), 0)
+            leader['x'] = 12  # Already back when the release reply is consumed.
+            self.until(runner, lambda: not hold['token'])
+            self.assertEqual(self.count('buddy-actions.release_interaction'), 1)
+            self.assertEqual(self.count('buddy-actions.release_movement'), 1)
+            self.assertFalse(runner.data['memory'].get('browsed'))
+            self.assertFalse(runner.data['pending'])
+
+    def test_browse_rechecks_leader_before_accepting_planned_leg(self):
+        leader, hold = self.browsing_member()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-actions.plan_route_leg'))
+            self.assertTrue(hold['token'])
+            leader['present'] = False
+            self.until(runner, lambda: not hold['token'])
+            self.assertEqual(self.count('buddy-actions.acquire_interaction'), 0)
+            self.assertEqual(self.count('buddy-actions.travel_to'), 0)
+            self.assertFalse(runner.data['memory'].get('browsed'))
+
+    def test_browse_drops_unissued_offer_on_leader_loss_then_can_revisit(self):
+        leader, hold = self.browsing_member()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: runner.data['phase'] == 'discovering_actual_giver', limit=18)
+            self.assertTrue(hold['token'])
+            leader['present'] = False
+            self.until(runner, lambda: not hold['token'] or self.count('buddy-quests.offer'))
+            self.assertEqual(self.count('buddy-quests.offer'), 0)
+            self.assertFalse(runner.data['memory'].get('browsed'))
+            leader['present'] = True
+            self.until(runner, lambda: self.count('buddy-quests.offer'))
+            leader['present'] = False  # An issued offer still has a result to consume.
+            self.until(runner, lambda: runner.data['memory'].get('autoTodo'))
+            self.assertEqual(self.count('buddy-quests.offer'), 1)
+            self.assertEqual(self.count('buddy-quests.turn_in'), 0)
+
+    def test_browse_leader_loss_preserves_uncertain_travel(self):
+        leader, hold = self.browsing_member()
+        call = self.rpc.call
+        def uncertain(method, params, timeout=5):
+            if method == 'buddy-actions.travel_to':
+                self.rpc.calls.append((method, copy.deepcopy(params)))
+                raise host.Error('rpc_result_unconfirmed')
+            return call(method, params, timeout)
+        self.rpc.call = uncertain
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: runner.data['pending'])
+            pending = copy.deepcopy(runner.data['pending'])
+            leader['present'] = False
+            for _ in range(3): runner.tick()
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count('buddy-actions.travel_to'), 1)
+            self.assertTrue(self.rpc.lease and hold['token'])
 
     def test_auto_member_reads_nearby_giver_hands_in_then_accepts_like_a_player(self):
         self.auto_goal()
