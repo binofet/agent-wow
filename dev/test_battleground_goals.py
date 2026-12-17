@@ -171,6 +171,7 @@ class BattlegroundGoalsTests(unittest.TestCase):
             self.assertEqual(goal['kind'], 'battleground_cycle', fixture['name'])
             params = goal['params']
             self.assertEqual(params['bgTypeId'], 2, fixture['name'])
+            self.assertIn('worldStates', goal['observations']['bg']['select'], fixture['name'])
             self.assertTrue(params.get('route'), '%s has no route' % fixture['name'])
             self.assertIn('capturePoint', params, fixture['name'])
             self.assertIn('captureTrigger', params, fixture['name'])
@@ -244,6 +245,7 @@ class BattlegroundGoalsTests(unittest.TestCase):
                     self.assertEqual(params['ownFlagState'], 2339)
                 # enemyBase: opposite faction's capture point.
                 enemy_fac = 'horde' if fac == 'alliance' else 'alliance'
+                self.assertEqual(params['enemyFlagState'], self.wsg['flag'][enemy_fac]['ownFlagState'])
                 self.assertEqual(params['enemyBase'],
                                  self.wsg['flag'][enemy_fac]['capturePoint'], fixture['name'])
                 # returners / raidGroup / gatherSeconds (from data).
@@ -297,6 +299,19 @@ class BattlegroundGoalsTests(unittest.TestCase):
                 # Holding the room is standing at the stand or patrolling it (PR 732).
                 self.assertTrue({'guarding_flag_room', 'patrolling_flag_room'} & set(phases),
                                 '%s defender did not hold the room: %s' % (fixture['name'], phases))
+
+    def test_a_generated_defender_goal_detects_a_standoff_outside_aura_range(self):
+        fixture = next(f for f in FIXTURE_ROWS if f['cls'] == 'warlock')
+        goal, missing = self.make_goal(fixture, role='defender')
+        self.assertEqual(missing, [])
+        rpc = GoalEndpoint()
+        guard = goal['params']['guardPoint']
+        rpc.players['97'].update(guard)
+        rpc.world_states = {'2338': 2, '2339': 2}
+        runner = self.runner_for(goal, rpc)
+        self.assertIn(self.tick(runner)['phase'], {'guarding_flag_room', 'patrolling_flag_room'})
+        rpc.world_states[str(goal['params']['enemyFlagState'])] = 1
+        self.assertIn(self.tick(runner)['phase'], {'gathering_raid', 'raiding_enemy_base'})
 
     def test_an_escort_goal_follows_its_carrier(self):
         # One representative per unique (class, faction) escort profile, per the
