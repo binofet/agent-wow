@@ -948,6 +948,33 @@ function explore_observe(o)
             if type(n)=="table" and finals[n.entry] and n.aliveKnown==true and n.alive~=true then m.finalBossDead=n.entry end
         end
     end
+    -- Khadgar, 17 Dec 00:41 (DMW: the Prince, seen earlier, was never
+    -- reached; every later plan ended nothing_left_to_advance_toward 220 yd
+    -- away): enemies actually observed alive and attackable on this visit to
+    -- the map, by guid, at their last observed position. Never an invented
+    -- spawn. Dropped on an observed death, or when this body stands within
+    -- remembered_gone_yards of the last-seen spot and the enemy is not there.
+    -- Leaving the map (a fresh instance) starts a new record.
+    m.enemies=type(m.enemies)=="table" and m.enemies or {}
+    for g,n in pairs(o.targets or {}) do
+        if type(n)=="table" and n.present==true then
+            if n.aliveKnown==true and n.alive~=true then m.enemies[g]=nil
+            elseif alive(n) and n.attackable==true and n.protected~=true and n.factionTemplateHostileToSelf==true then
+                local p=position(n,o.mapId)
+                if p then m.enemies[g]={entry=n.entry,templateEntry=n.templateEntry,x=p.x,y=p.y,z=p.z,visitId=o.visitId} end
+            end
+        end
+    end
+    do
+        local me=(o.players or {})[o.selfGuid]
+        local mp=alive(me) and me.positionInferred~=true and me.positionEstimated~=true and position(me,o.mapId)
+        local gone=(M.plan_tuning or {}).remembered_gone_yards or 20
+        if mp and o.nearbyCreaturesComplete~=false then
+            for g,e in pairs(m.enemies) do
+                if not alive((o.targets or {})[g]) and math.sqrt((e.x-mp.x)^2+(e.y-mp.y)^2)<=gone then m.enemies[g]=nil end
+            end
+        end
+    end
     if m.fromOtherMap and not m.arrival then
         local me=(o.players or {})[o.selfGuid]
         local p=alive(me) and me.positionInferred~=true and position(me,o.mapId)
@@ -2658,7 +2685,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,explore_when_empty=true,explore_new_yards=30,remembered_tries=3,remembered_gone_yards=20,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3140,6 +3167,8 @@ local function explore_goal(plan,obs)
         local q={x=a.x+math.cos(ang)*(T.explore_yards or 60),y=a.y+math.sin(ang)*(T.explore_yards or 60),z=a.z}
         local tried=false
         for _,t in ipairs(plan.exploreTried or {}) do if flat(t,q)<10 then tried=true;break end end
+        -- Tried by an earlier plan on this visit (Khadgar, 17 Dec).
+        for _,t in ipairs(type(mem.tried)=="table" and mem.tried or {}) do if flat(t,q)<10 then tried=true;break end end
         -- Never toward the entrance: no goal within explore_entry_yards of
         -- the arrival point.
         if arrival and entrance_side(arrival,q) then tried=true end
@@ -3152,7 +3181,63 @@ local function explore_goal(plan,obs)
             if not score or d>score then best,score=q,d end
         end
     end
-    return best
+    if best then return best end
+    -- Khadgar, 17 Dec: the anchor's ring exhausted is not explored out.
+    -- Explore from the frontier: rings of explore_yards and twice that around
+    -- every point the party reached on this visit, farthest from the arrival
+    -- point first, for a goal at least explore_new_yards from everywhere the
+    -- party has been.
+    local ny=T.explore_new_yards or 30
+    local centers={a}
+    for _,q in ipairs(seen) do if number(q.x) and number(q.y) then centers[#centers+1]=q end end
+    local ref=arrival or a
+    for i=2,#centers do
+        local c=centers[i];local j=i-1
+        while j>=1 and flat(centers[j],ref)<flat(c,ref) do centers[j+1]=centers[j];j=j-1 end
+        centers[j+1]=c
+    end
+    local tried=type(mem.tried)=="table" and mem.tried or {}
+    for _,c in ipairs(centers) do
+        for _,r in ipairs({T.explore_yards or 60,2*(T.explore_yards or 60)}) do
+            for k=0,(T.explore_directions or 12)-1 do
+                local ang=6.283185307179586*k/(T.explore_directions or 12)
+                local q={x=c.x+math.cos(ang)*r,y=c.y+math.sin(ang)*r,z=number(c.z) and c.z or a.z}
+                local skip=arrival and entrance_side(arrival,q)
+                for _,t in ipairs(plan.exploreTried or {}) do if flat(t,q)<10 then skip=true;break end end
+                for _,t in ipairs(tried) do if flat(t,q)<10 then skip=true;break end end
+                if not skip then
+                    local d
+                    for _,b in ipairs(been) do local e=flat(b,q);if not d or e<d then d=e end end
+                    if d>=ny and (not score or d>score) then best,score=q,d end
+                end
+            end
+            if best then best.frontier=true;return best end
+        end
+    end
+end
+-- Khadgar, 17 Dec: with nothing observed, the nearest enemy remembered alive
+-- on this visit (explore_observe), before exploring. Each is walked toward at
+-- most remembered_tries times a plan (a long way is several advances).
+local function remembered_goal(plan,obs)
+    local T=M.plan_tuning;local a=plan.anchor
+    local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
+    if not a or not mem or type(mem.enemies)~="table" then return end
+    plan.rememberTried=plan.rememberTried or {}
+    local best,bd
+    for g,e in pairs(mem.enemies) do
+        -- Only an enemy out of view: one in view is the frontier's to judge
+        -- (and a skipped or refused one stays skipped).
+        if number(e.x) and number(e.y) and not excluded(plan,e) and not (plan.skipped or {})[g] and
+           not (plan.frontierSkipped or {})[g] and not alive((obs.targets or {})[g]) and
+           (plan.rememberTried[g] or 0)<(T.remembered_tries or 3) then
+            local d=flat(e,a)
+            if not bd or d<bd then best,bd=g,d end
+        end
+    end
+    if best then
+        local e=mem.enemies[best]
+        return best,{x=e.x,y=e.y,z=number(e.z) and e.z or a.z}
+    end
 end
 -- The nearest anchor this plan's party already reached (or its start) that is
 -- outside every observed patrol zone and not a blocked anchor.
@@ -5132,13 +5217,34 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     plan_note(plan,{event="final_boss_dead",entry=mem.finalBossDead})
                     plan_end(plan,"instance_complete");return
                 end
-                local goal=T.explore_when_empty~=false and explore_goal(plan,obs)
-                if not goal then plan_end(plan,"nothing_left_to_advance_toward");return end
-                plan.explores=(plan.explores or 0)+1
-                plan.exploreTried=plan.exploreTried or {}
-                plan.exploreTried[#plan.exploreTried+1]=goal
-                toward="explore:"..plan.explores;tp=goal;other=false;group=nil
-                plan_note(plan,{event="explore",towards=toward,goal=goal})
+                local rg,rp=remembered_goal(plan,obs)
+                if rg then
+                    plan.rememberTried[rg]=(plan.rememberTried[rg] or 0)+1
+                    plan.explores=(plan.explores or 0)+1
+                    toward="remembered:"..rg;tp=rp;other=false;group=nil;plan.rememberWalk=toward
+                    plan_note(plan,{event="advance_to_remembered",guid=rg,entry=state.explored.enemies[rg].entry,goal=rp,n=plan.rememberTried[rg]})
+                else
+                    local goal=T.explore_when_empty~=false and explore_goal(plan,obs)
+                    if not goal then
+                        -- The plan's explore budget spent is not the wing
+                        -- explored out: the next plan explores on.
+                        plan_end(plan,(plan.explores or 0)>=(T.explore_max or 12) and "explore_budget_spent" or "nothing_left_to_advance_toward");return
+                    end
+                    plan.explores=(plan.explores or 0)+1
+                    plan.exploreTried=plan.exploreTried or {}
+                    plan.exploreTried[#plan.exploreTried+1]=goal
+                    -- Every explore goal is remembered for the map visit
+                    -- (mem.tried), so a later plan does not walk it again.
+                    local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
+                    if mem then
+                        local tried=type(mem.tried)=="table" and mem.tried or {}
+                        tried[#tried+1]={x=goal.x,y=goal.y}
+                        if #tried>128 then local kept={};for i=#tried-127,#tried do kept[#kept+1]=tried[i] end;tried=kept end
+                        mem.tried=tried
+                    end
+                    toward="explore:"..plan.explores;tp=goal;other=false;group=nil
+                    plan_note(plan,{event="explore",towards=toward,goal=goal,frontier=goal.frontier})
+                end
             end
             -- Read the body's current position first: a route leg binds to
             -- its exact revision.
@@ -5148,7 +5254,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- exploreTried, never in frontierSkipped (that turned on the
             -- walk back to a known anchor, and the plan ping-ponged between
             -- two anchors, DMW 16 Dec 05:04-05:07).
-            if plan.explores and toward=="explore:"..plan.explores then plan.advanceToward=nil;plan.current.explore=true end
+            if plan.explores and (toward=="explore:"..plan.explores or toward==plan.rememberWalk) then plan.advanceToward=nil;plan.current.explore=true end
             plan.advanceTriedAt=number(now) and now or nil;state.lastAdvanceTriedAt=plan.advanceTriedAt
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
