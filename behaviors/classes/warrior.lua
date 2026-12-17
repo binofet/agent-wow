@@ -443,10 +443,11 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   -- A warrior that is not the tank (a damage warrior in a party, a solo
   -- quester, a flag carrier) answers observed health while enemies are on it
   -- with learned spells: Victory Rush while it is usable, and with two or more
-  -- on it Intimidating Shout when badly hurt and Demoralizing Shout, both only
-  -- where the pack guard allows an area effect. Shield Wall and Last Stand stay
+  -- on it Intimidating Shout when badly hurt (not against creatures while the
+  -- group has a living tank) and Demoralizing Shout, both only where the pack
+  -- guard allows an area effect. Shield Wall and Last Stand stay
   -- the tank's. Grukmar (Warsong Gulch 17 Dec) pressed none of these.
-  local a=M.non_tank_survival(obs,self,focus,targets,current_pose,action)
+  local a=M.non_tank_survival(obs,self,focus,targets,current_pose,action,intent)
   if a then return a end
  end
  if not active_melee then return end -- begin ordinary autoswing first
@@ -489,17 +490,44 @@ M.tuning.victory_rush_health_fraction=0.90
 M.tuning.intimidating_shout_health_fraction=0.35
 -- Enemies observed attacking this body: the creature engagement victim, or an
 -- attack observation (an enemy player's selection while in combat).
+-- Also whether any of them is a creature (players carry no threat table).
 local function attackers_on(obs)
- local n=0
+ local n,creature=0,false
  for g,t in pairs(obs.targets or {}) do
   local e=(obs.engagement or {})[g]
   local a=type(t)=='table' and t.attackObservation
   if type(t)=='table' and t.alive~=false and (type(e)=='table' and e.victimGuid==obs.selfGuid or
-     type(a)=='table' and a.victimKnown==true and a.victimGuid==obs.selfGuid) then n=n+1 end
+     type(a)=='table' and a.victimKnown==true and a.victimGuid==obs.selfGuid) then
+   n=n+1
+   if t.player~=true then creature=true end
+  end
  end
- return n
+ return n,creature
 end
-function M.non_tank_survival(obs,self,focus,targets,current_pose,action)
+-- A living tank in this body's group: the intent's explicit tankGuid, else a
+-- living online member of a tanking class (warrior, paladin, death knight,
+-- druid), as warlock.lua reads the party. Party rows carry no role.
+local tank_classes={[1]=true,[2]=true,[6]=true,[11]=true}
+local function group_has_tank(obs,intent)
+ local group=(obs.party or {}).group or {}
+ if group.known~=true or group.inGroup~=true then return false end
+ local want=intent and intent.tankGuid and tostring(intent.tankGuid)
+ for _,m in ipairs(group.members or {}) do
+  local id=tostring(m.guid)
+  local row=(obs.players or {})[id]
+  if m.online==true and id~=tostring(obs.selfGuid) and row and row.alive~=false and
+     (want and id==want or not want and row.classKnown==true and tank_classes[row.classId]) then return true end
+ end
+ return false
+end
+-- Fear scatters creatures off a tank's threat and can run them into unpulled
+-- packs (Tyrande, review of 982): not while a living tank is in the group,
+-- unless everyone on this body is an enemy player (no threat table).
+function M.fear_allowed(obs,intent)
+ local _,creature=attackers_on(obs)
+ return not (creature and group_has_tank(obs,intent))
+end
+function M.non_tank_survival(obs,self,focus,targets,current_pose,action,intent)
  if self.healthKnown~=true or (self.maxHealth or 0)<=0 then return end
  local on_me=attackers_on(obs)
  if on_me==0 then return end
@@ -509,7 +537,9 @@ function M.non_tank_survival(obs,self,focus,targets,current_pose,action)
  if on_me>=2 then
   local _,_,_,aoe_safe=pack_choices(obs,self,focus,targets,current_pose)
   if aoe_safe then
-   if fraction<=M.tuning.intimidating_shout_health_fraction then a=action(5246,true);if a then return a end end
+   if fraction<=M.tuning.intimidating_shout_health_fraction and M.fear_allowed(obs,intent) then
+    a=action(5246,true);if a then return a end
+   end
    a=action(1160,true);if a then return a end
   end
  end

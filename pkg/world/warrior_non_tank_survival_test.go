@@ -1,6 +1,7 @@
 package world
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"reflect"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"google.golang.org/protobuf/proto"
 )
 
 // Grukmar (Warsong Gulch 17 Dec) and any warrior that is not the tank pressed
@@ -68,6 +70,29 @@ func TestNonTankWarriorPressesLearnedSurvivalMoves(t *testing.T) {
 			t.Fatal("want Intimidating Shout", got)
 		}
 	})
+	t.Run("no fear on creatures with a living tank in the group", func(t *testing.T) {
+		// warriorPack groups this body with the leader (3), a mage; make it a warrior.
+		p, obs := warriorSurvivalObs(t, dps, 30, 2)
+		obs.Players["3"].ClassId = 1
+		obs.Spells["5246"] = survivalSpell(5246)
+		if got := castFamily(p.decide(p.observe(obs)).Output); got == float64(5246) {
+			t.Fatal("Intimidating Shout scattered creatures off a living tank", got)
+		}
+		p, obs = warriorSurvivalObs(t, `{spec="leveling",role="damage",tankGuid="3"}`, 30, 2)
+		obs.Spells["5246"] = survivalSpell(5246)
+		if got := castFamily(p.decide(p.observe(obs)).Output); got == float64(5246) {
+			t.Fatal("Intimidating Shout with an explicit living tank", got)
+		}
+	})
+	t.Run("fear with a dead tank", func(t *testing.T) {
+		p, obs := warriorSurvivalObs(t, dps, 30, 2)
+		obs.Players["3"].ClassId = 1
+		obs.Players["3"].Alive = proto.Bool(false)
+		obs.Spells["5246"] = survivalSpell(5246)
+		if got := castFamily(p.decide(p.observe(obs)).Output); got != float64(5246) {
+			t.Fatal("want Intimidating Shout once the tank is dead", got)
+		}
+	})
 	t.Run("nothing while no enemy is on it", func(t *testing.T) {
 		p, obs := warriorSurvivalObs(t, dps, 30, 1)
 		obs.Engagement[fallbackGUID(fallbackNPC)].VictimGuid = 3
@@ -94,7 +119,7 @@ func TestTankWarriorChoicesUnchangedByNonTankSurvival(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := "local a=M.non_tank_survival(obs,self,focus,targets,current_pose,action)"
+	call := "local a=M.non_tank_survival(obs,self,focus,targets,current_pose,action,intent)"
 	if !strings.Contains(string(raw), call) {
 		t.Fatal("non-tank survival call not found")
 	}
@@ -117,6 +142,38 @@ func TestTankWarriorChoicesUnchangedByNonTankSurvival(t *testing.T) {
 			if a, b := decide(string(raw)), decide(without); !reflect.DeepEqual(a, b) {
 				t.Fatalf("%s: tank decision changed\nwith:    %v\nwithout: %v", name, a, b)
 			}
+		}
+	}
+}
+
+// Enemy players carry no threat table: with only players on this body a
+// non-tank fears them even with a living tank in the group; one creature on
+// it restores the tank rule.
+func TestWarriorFearAllowedOnlyWithoutATankOrAgainstPlayers(t *testing.T) {
+	host := urgencyModule(t, "classes/warrior.lua", `return {ok=module.fear_allowed(frame.input.obs,frame.input.intent)}`)
+	obs := func(tankAlive bool, playersOnly bool) map[string]any {
+		on := func(player bool) map[string]any {
+			r := map[string]any{"alive": true, "attackObservation": map[string]any{"victimKnown": true, "victimGuid": "4"}}
+			if player {
+				r["player"] = true
+			}
+			return r
+		}
+		targets := map[string]any{"9": on(true), "10": on(playersOnly)}
+		return map[string]any{"selfGuid": "4", "targets": targets,
+			"party": map[string]any{"group": map[string]any{"known": true, "inGroup": true,
+				"members": []any{map[string]any{"guid": "3", "online": true}, map[string]any{"guid": "4", "online": true}}}},
+			"players": map[string]any{"3": map[string]any{"classKnown": true, "classId": 1, "alive": tankAlive}}}
+	}
+	for _, c := range []struct {
+		tankAlive, playersOnly, want bool
+	}{{true, false, false}, {true, true, true}, {false, false, true}} {
+		out, err := host.Decide(context.Background(), map[string]any{"obs": obs(c.tankAlive, c.playersOnly), "intent": map[string]any{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Output["ok"] != c.want {
+			t.Fatalf("tank alive=%v players only=%v: fear_allowed=%v, want %v", c.tankAlive, c.playersOnly, out.Output["ok"], c.want)
 		}
 	}
 }
