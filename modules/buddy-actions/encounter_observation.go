@@ -315,11 +315,12 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 			// The body's own cast and global cooldown are read-only facts
 			// for Lua. An observed death clears them: a dead body is not
 			// casting and its cooldown facts do not survive the death.
-			if !(p.AliveKnown && !p.Alive) {
-				if casting := s.ownCastObservationLocked(p, s.now()); casting != nil {
-					view.Casting = casting
-				}
-				if remaining, known := s.ownGCDRemainingLocked(s.now()); known {
+			if p.AliveKnown && !p.Alive {
+				s.ownCastResetLocked()
+			} else {
+				now := s.now()
+				view.Casting = s.ownCastObservationLocked(p, now)
+				if remaining, known := s.ownGCDRemainingLocked(now); known {
 					view.GcdRemainingMs = proto.Uint32(remaining)
 				}
 			}
@@ -537,7 +538,7 @@ func (s *Service) encounterSpells(w *worldv1.SnapshotResponse, online map[uint64
 		// The spell's own cooldown deadline as the harness holds it, counting
 		// down to a real observed zero. Category cooldowns stay folded into
 		// ready/available. Observation only; Lua owns every press decision.
-		if until, held := s.spellReady[id]; held {
+		if until, held := s.ownSpellDeadlines[id]; held {
 			remaining := until.Sub(s.now()).Milliseconds()
 			if remaining < 0 {
 				remaining = 0

@@ -349,7 +349,7 @@ func TestOwnCastObservationAbsentNeutralAndReset(t *testing.T) {
 		t.Fatalf("a malformed packet became evidence: casting=%v gcd=%v", view.Casting, view.GcdRemainingMs)
 	}
 
-	// An observed death suppresses the facts; life restores them.
+	// An observed death retires the cast. Resurrection cannot bring it back.
 	s.applySpellbookLocked(map[uint32]bool{ownCastFlashHeal: true})
 	feedOwnCast(t, s, opcode.SMSGSpellStart, ownCastStart(s.selfGUID, 1, ownCastFlashHeal, 1500, ownerGUID))
 	view = ownPlayerView(t, s, f)
@@ -363,11 +363,12 @@ func TestOwnCastObservationAbsentNeutralAndReset(t *testing.T) {
 	}
 	f.world.Self.Alive = true
 	view = ownPlayerView(t, s, f)
-	if view.Casting == nil || view.GcdRemainingMs == nil {
-		t.Fatalf("the facts did not return with life: casting=%v gcd=%v", view.Casting, view.GcdRemainingMs)
+	if view.Casting != nil || view.GcdRemainingMs != nil {
+		t.Fatalf("pre-death facts returned with life: casting=%v gcd=%v", view.Casting, view.GcdRemainingMs)
 	}
 
 	// A superseded visit carries no evidence across the boundary.
+	feedOwnCast(t, s, opcode.SMSGSpellStart, ownCastStart(s.selfGUID, 2, ownCastFlashHeal, 1500, ownerGUID))
 	feedOwnCast(t, s, opcode.SMSGNewWorld, make([]byte, 20)) // valid world entry: finite coords
 	view = ownPlayerView(t, s, f)
 	if view.Casting != nil || view.GcdRemainingMs != nil {
@@ -730,4 +731,70 @@ func replayRig(t *testing.T, selfGUID uint64) (*Service, *fakeSession, func(time
 	now := time.Unix(1000, 0)
 	s.now = func() time.Time { return now }
 	return s, f, func(d time.Duration) { now = now.Add(d) }
+}
+
+func TestOwnCastObservationRejectsIncompleteEvidence(t *testing.T) {
+	s, f, _ := rig(t)
+	s.applySpellbookLocked(map[uint32]bool{ownCastFlashHeal: true, ownCastEvocation: true})
+	// The cast header is intact, but the required packed target is truncated.
+	start := ownCastStart(s.selfGUID, 5, ownCastFlashHeal, 1500, ownerGUID)
+	feedOwnCast(t, s, opcode.SMSGSpellStart, start[:len(start)-1])
+	if v := ownPlayerView(t, s, f); v.Casting != nil || v.GcdRemainingMs != nil {
+		t.Error("short target created a cast or GCD")
+	}
+	// Self-cast with no catalog entry has no known GCD duration.
+	feedOwnCast(t, s, opcode.SMSGSpellGo, ownCastGo(s.selfGUID, 9, 0xffffffff))
+	if v := ownPlayerView(t, s, f); v.GcdRemainingMs != nil {
+		t.Error("unknown GCD reported as known")
+	}
+	feedOwnCast(t, s, opcode.SMSGSpellStart, start)
+	fail := ownCastFailure(s.selfGUID, 5, ownCastFlashHeal, 40)
+	feedOwnCast(t, s, opcode.SMSGSpellFailure, fail[:len(fail)-1])
+	if v := ownPlayerView(t, s, f); v.Casting == nil {
+		t.Error("truncated failure cleared a cast")
+	}
+	goPacket := ownCastGo(s.selfGUID, 5, ownCastFlashHeal)
+	feedOwnCast(t, s, opcode.SMSGSpellGo, goPacket[:len(goPacket)-1])
+	if v := ownPlayerView(t, s, f); v.Casting == nil {
+		t.Error("truncated launch cleared a cast")
+	}
+}
+
+func TestOwnCastObservationExcludesLocalCooldownReservations(t *testing.T) {
+	s, f, _ := rig(t)
+	s.applySpellbookLocked(map[uint32]bool{ownCastEvocation: true})
+	spell := s.learnedContractsLocked()[ownCastEvocation]
+	s.reserveSpellCooldownLocked(spell)
+	if v := ownSpellViews(t, s, f)[encounterGUID(uint64(ownCastEvocation))]; v == nil || v.CooldownRemainingMs != nil {
+		t.Fatal("local reservation became observed cooldown")
+	}
+	feedOwnCast(t, s, opcode.SMSGSpellGo, ownCastGo(s.selfGUID, 3, ownCastEvocation))
+	if v := ownSpellViews(t, s, f)[encounterGUID(uint64(ownCastEvocation))]; v.GetCooldownRemainingMs() != 240000 {
+		t.Fatal("server launch missing")
+	}
+	feedOwnCast(t, s, opcode.SMSGNewWorld, make([]byte, 20))
+	if v := ownSpellViews(t, s, f)[encounterGUID(uint64(ownCastEvocation))]; v.CooldownRemainingMs != nil {
+		t.Error("previous visit cooldown survived")
+	}
+}
+
+func TestOwnCastObservationPushbackOnlyExtendsLiveSelfCast(t *testing.T) {
+	s, f, advance := rig(t)
+	s.applySpellbookLocked(map[uint32]bool{ownCastFlashHeal: true})
+	delay := func(caster uint64) {
+		feedOwnCast(t, s, opcode.SMSGSpellDelayed, binary.LittleEndian.AppendUint32(packedGUID(caster), 500))
+	}
+	feedOwnCast(t, s, opcode.SMSGSpellStart, ownCastStart(s.selfGUID, 5, ownCastFlashHeal, 1500, ownerGUID))
+	advance(500 * time.Millisecond)
+	delay(ownerGUID)
+	delay(s.selfGUID)
+	v := ownPlayerView(t, s, f)
+	if v.GetCasting().GetRemainingMs() != 1500 || v.GetGcdRemainingMs() != 1000 {
+		t.Fatalf("wrong cast or GCD after delay: %v", v)
+	}
+	advance(1500 * time.Millisecond)
+	delay(s.selfGUID)
+	if v := ownPlayerView(t, s, f); v.Casting != nil {
+		t.Fatal("late pushback resurrected cast")
+	}
 }

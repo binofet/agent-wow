@@ -152,6 +152,7 @@ type Service struct {
 	ownLaunch                                 observedOwnLaunch
 	ownGCDUntil                               time.Time
 	ownGCDObserved                            bool
+	ownSpellDeadlines                         map[uint32]time.Time
 	weaponCombo                               comboObservation
 	categoryReady                             map[uint32]time.Time
 	serverSpellReady, serverCategoryReady     map[uint32]time.Time
@@ -1914,13 +1915,6 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		return &emptypb.Empty{}, nil
 	}
 	malformed := false
-	// Mirror our own cooldown from every self GO before a press, support,
-	// buff or recovery handler consumes the GO it is bound to.
-	if packet.Opcode == opcode.SMSGSpellGo {
-		if guid, _, spell, _, err := castEvent(p); err == nil && guid == s.selfGUID {
-			s.observeOwnSpellGoCooldownLocked(p, spell)
-		}
-	}
 	// Own-cast and global-cooldown facts for Lua, decoded from the same
 	// server packets before any handler consumes them. Observation only:
 	// this never consults or changes a press, cast or movement decision.

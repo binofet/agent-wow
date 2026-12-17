@@ -12710,9 +12710,9 @@ type EncounterSpell struct {
 	AuraEffects             []*EncounterAuraEffect `protobuf:"bytes,36,rep,name=aura_effects,json=auraEffects,proto3" json:"aura_effects,omitempty"`
 	GroundMountSpeedPercent uint32                 `protobuf:"varint,37,opt,name=ground_mount_speed_percent,json=groundMountSpeedPercent,proto3" json:"ground_mount_speed_percent,omitempty"`
 	// Remaining milliseconds of this spell's own cooldown deadline as the
-	// harness holds it (login spellbook cooldowns, cast-GO mirrors, or a
-	// control-break reservation); 0 once the deadline has passed. Absent when
-	// no deadline is held. Category cooldowns stay folded into ready/available.
+	// server evidenced by a login cooldown or a successful launch plus a
+	// catalog duration. Absent without evidence, 0 after the deadline.
+	// Excludes local reservations and cooldowns of other spells in the category.
 	// Observation only.
 	CooldownRemainingMs *uint32 `protobuf:"varint,38,opt,name=cooldown_remaining_ms,json=cooldownRemainingMs,proto3,oneof" json:"cooldown_remaining_ms,omitempty"`
 	unknownFields       protoimpl.UnknownFields

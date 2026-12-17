@@ -1535,9 +1535,9 @@ message EncounterSpell {
   repeated EncounterAuraEffect aura_effects = 36;
   uint32 ground_mount_speed_percent = 37;
   // Remaining milliseconds of this spell's own cooldown deadline as the
-  // harness holds it (login spellbook cooldowns, cast-GO mirrors, or a
-  // control-break reservation); 0 once the deadline has passed. Absent when
-  // no deadline is held. Category cooldowns stay folded into ready/available.
+  // server evidenced by a login cooldown or a successful launch plus a
+  // catalog duration. Absent without evidence, 0 after the deadline.
+  // Excludes local reservations and cooldowns of other spells in the category.
   // Observation only.
   optional uint32 cooldown_remaining_ms = 38;
 }

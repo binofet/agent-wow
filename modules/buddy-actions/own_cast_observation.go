@@ -42,6 +42,45 @@ type observedOwnLaunch struct {
 	count byte
 }
 
+// Spell GO precedes its target mask with hit and miss lists. A cast header
+// alone cannot establish a start or launch. Validate the mandatory prefix,
+// including a packed object target if present, before changing the observation.
+func ownCastTarget(body []byte, launched bool) (uint64, bool) {
+	if launched {
+		if len(body) < 2 {
+			return 0, false
+		}
+		end := 1 + int(body[0])*8
+		if end >= len(body) {
+			return 0, false
+		}
+		misses := body[end]
+		body = body[end+1:]
+		for range misses {
+			if len(body) < 9 {
+				return 0, false
+			}
+			n := 9
+			if body[8] == 11 {
+				n++
+			} // SPELL_MISS_REFLECT has an extra result byte.
+			if n > len(body) {
+				return 0, false
+			}
+			body = body[n:]
+		}
+	}
+	if len(body) < 4 {
+		return 0, false
+	}
+	const objectMask = 0x2 | 0x200 | 0x800 | 0x8000 | 0x10000
+	if binary.LittleEndian.Uint32(body)&objectMask == 0 {
+		return 0, true
+	}
+	target, _, err := readGUID(body[4:])
+	return target, err == nil
+}
+
 // observeOwnCastPacketLocked records the body's own cast and global
 // cooldown facts from server packets. It runs before the press, support,
 // buff and recovery handlers consume a packet, and before any of them can
@@ -55,6 +94,10 @@ func (s *Service) observeOwnCastPacketLocked(op uint32, p []byte) {
 		if err != nil || guid != s.selfGUID || spell == 0 {
 			return
 		}
+		target, ok := ownCastTarget(p[offset+8:], false)
+		if !ok {
+			return
+		}
 		duration := binary.LittleEndian.Uint32(p[offset+4:])
 		if duration == 0 {
 			// An instant start: it sets no casting but does start the
@@ -63,12 +106,6 @@ func (s *Service) observeOwnCastPacketLocked(op uint32, p []byte) {
 			s.startOwnGCDLocked(spell)
 			return
 		}
-		var target uint64
-		if len(p) >= offset+12 && binary.LittleEndian.Uint32(p[offset+8:])&2 != 0 { // TARGET_FLAG_UNIT
-			if t, _, terr := readGUID(p[offset+12:]); terr == nil {
-				target = t
-			}
-		}
 		// The server serialises casts: a new evidenced start supersedes any
 		// earlier tracked cast of this body.
 		s.ownCast = observedOwnCast{spell: spell, count: count, target: target,
@@ -76,8 +113,15 @@ func (s *Service) observeOwnCastPacketLocked(op uint32, p []byte) {
 		s.ownLaunch = observedOwnLaunch{}
 		s.startOwnGCDLocked(spell)
 	case opcode.SMSGSpellGo:
-		guid, count, spell, _, err := castEvent(p)
+		guid, count, spell, offset, err := castEvent(p)
 		if err != nil || guid != s.selfGUID || spell == 0 {
+			return
+		}
+		// Keep the existing readiness mirror independent of the extra
+		// validation for the published deadline.
+		_, validTargets := ownCastTarget(p[offset+8:], true)
+		s.observeOwnSpellGoCooldownLocked(p, spell, validTargets)
+		if !validTargets {
 			return
 		}
 		if s.ownCast.spell == spell && s.ownCast.count == count {
@@ -93,10 +137,22 @@ func (s *Service) observeOwnCastPacketLocked(op uint32, p []byte) {
 		// A GO with no preceding start evidence is a launch on its own
 		// (servers or sessions that do not serialise an instant start).
 		s.startOwnGCDLocked(spell)
+	case opcode.SMSGSpellDelayed:
+		// Pushback names a caster and a delay, without a spell or cast count.
+		// Extend only a live cast of this body, never the GCD or an expired cast.
+		caster, n, err := readGUID(p)
+		now := s.now()
+		if err != nil || caster != s.selfGUID || len(p) != n+4 || !now.Before(s.ownCast.until) {
+			return
+		}
+		delay := time.Duration(binary.LittleEndian.Uint32(p[n:])) * time.Millisecond
+		if delay > 0 && s.ownCast.until.Sub(now)+delay <= maxOwnCastMs*time.Millisecond {
+			s.ownCast.until = s.ownCast.until.Add(delay)
+		}
 	case opcode.SMSGSpellFailure, opcode.SMSGSpellFailedOther:
 		// [caster GUID][cast count][spell][interruption result]
 		caster, n, err := readGUID(p)
-		if err != nil || caster != s.selfGUID || n+5 > len(p) {
+		if err != nil || caster != s.selfGUID || n+6 > len(p) {
 			return
 		}
 		count, spell := p[n], binary.LittleEndian.Uint32(p[n+1:])
@@ -138,9 +194,25 @@ func (s *Service) observeOwnCastPacketLocked(op uint32, p []byte) {
 // existing deadline untouched: the most recent window that covers the moment
 // is the honest one, and a missing value is never invented.
 func (s *Service) startOwnGCDLocked(spell uint32) {
+	r, ok := s.spellCatalogLocked().Lookup(spell)
+	if !ok {
+		// An unknown duration cannot supply evidence for zero.
+		return
+	}
 	s.ownGCDObserved = true
-	if r, ok := s.learnedContractsLocked()[spell]; ok && r.GcdMs > 0 {
+	if r.GcdMs > 0 {
 		s.ownGCDUntil = s.now().Add(time.Duration(r.GcdMs) * time.Millisecond)
+	}
+}
+
+// Keep published evidence separate from mutable local readiness estimates.
+// Only server login records and actual self launches populate this map.
+func (s *Service) noteOwnSpellDeadlineLocked(id uint32, until time.Time) {
+	if s.ownSpellDeadlines == nil {
+		s.ownSpellDeadlines = make(map[uint32]time.Time)
+	}
+	if until.After(s.ownSpellDeadlines[id]) {
+		s.ownSpellDeadlines[id] = until
 	}
 }
 
@@ -152,6 +224,7 @@ func (s *Service) ownCastResetLocked() {
 	s.ownLaunch = observedOwnLaunch{}
 	s.ownGCDUntil = time.Time{}
 	s.ownGCDObserved = false
+	s.ownSpellDeadlines = nil
 }
 
 // ownCastObservationLocked reports the body's own running cast or channel.
