@@ -20,7 +20,7 @@ func TestNeverStopFlankMovesTheAnchorAfterTheSameSkips(t *testing.T) {
 		"local test_skew=0\nlocal function decide(frame)\ntest_skew=test_skew+4000\n"+
 			"if frame.clock and frame.clock.monotonicMs then frame.clock.monotonicMs=frame.clock.monotonicMs+test_skew end", 1)
 	// No body pull and no return to an earlier anchor: this test is the ladder alone.
-	src = strings.Replace(src, "body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true}", "body_pull_reasons={}", 1)
+	src = strings.Replace(src, "body_pull_reasons={", "body_pull_reasons={},unused_body_pull_reasons={", 1)
 	src = strings.Replace(src, `if not target and reason=="no_observed_target_in_area" and not plan.anchorBack then`,
 		`if not target and reason=="no_observed_target_in_area" and false then`, 1)
 	// With every target skipped the plan idles (live it advanced back and
