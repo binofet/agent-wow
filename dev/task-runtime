@@ -636,11 +636,6 @@ class Runner:
         if reward_policy is None and self.source.resolve() == (ROOT / 'behaviors/expedition.lua').resolve():
             reward_policy = ROOT / 'behaviors/quest-rewards.lua'
         self.reward_policy = Path(reward_policy) if reward_policy is not None else None
-        # The battleground policy shares the encounter healing chooser: compose
-        # healing.lua as encounter_healing exactly as the encounter bundle does,
-        # so behaviors/battleground.lua reads the same shared library.
-        if healing_policy is None and self.source.resolve() == (ROOT / 'behaviors/battleground.lua').resolve():
-            healing_policy = ROOT / 'behaviors/healing.lua'
         self.healing_policy = Path(healing_policy) if healing_policy is not None else None
         require(type(rpc_timeout) in (int, float) and math.isfinite(rpc_timeout) and .1 <= rpc_timeout <= 40,
                 'rpc_timeout_bounds_required')

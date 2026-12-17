@@ -11,6 +11,15 @@ const (
 	maxSessionEvents     = 256
 	maxSessionEventBytes = 4 * DefaultSessionValueBytes
 	maxPendingActions    = 256
+	// The last slots of the ledger are kept for the never-stop recovery rungs
+	// (self_relog, stop_movement and the witness press): a ledger that fills
+	// with ordinary actions can never block them (DMW 16 Dec: Arlen's
+	// self_relog refused "behavior action ledger full").
+	recoveryReservedActions = 16
+	// Of that reserve, the last slots are self_relog's alone: stop_movement is
+	// an everyday press and its accepted stops must not fill the reserve and
+	// block the relog rung again (Grommash, review of 943).
+	relogReservedActions = 4
 )
 
 var (
