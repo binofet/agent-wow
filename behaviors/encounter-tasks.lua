@@ -2088,8 +2088,11 @@ local function floor_step(task,obs,sequence,frame,can_act)
             math.sqrt((p.x-t.x)^2+(p.y-t.y)^2)<=.5
         if sequence==op.sequence or not written and not received and not landed then
             -- An unstick never waits forever on a step that left no evidence:
-            -- the ladder climbs instead.
-            if task.unstick and sequence~=op.sequence then
+            -- the ladder climbs instead. DMW 15 Dec 18:45 and 17 Dec
+            -- 00:15-00:25: neither does the never-stop ladder's step child
+            -- (no unstick), which held its plan with no pull for ten minutes.
+            -- Every floor step's wait is bounded; the plan's ladder moves on.
+            if sequence~=op.sequence then
                 task.evidenceWaits=(task.evidenceWaits or 0)+1
                 if task.evidenceWaits>=M.tuning.unstick_evidence_waits then task.floorStepFrom=nil;finish(task,"floor_step_evidence_missing");return view end
             end
@@ -2855,6 +2858,8 @@ M.plan_tuning={
     boss_wait_progress_yards=2,
     boss_wait_cap_ms=30000,
     way_blocker_depth=3,
+    ladder_child_ms=30000,
+    ladder_relog_child_ms=60000,
 }
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
@@ -4276,8 +4281,14 @@ local function ladder_rung(plan,obs,rung,now)
         cmd.relog="never_stop_ladder"
     end
     plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
+    -- Khadgar, 17 Dec 00:26: a ladder child never holds the plan; see the
+    -- ladder_child_ms deadline in plan_child_watchdog. Grommash, review of
+    -- 970: the relog rung too, with ladder_relog_child_ms (a relog that
+    -- happens ends this VM first).
+    plan.ladderChild=cmd.id
+    plan.ladderSince=number(now) and {id=cmd.id,at=now,relog=cmd.relog and true or nil} or nil
     M.on_event({kind="command",value=cmd})
-    if not state.next or state.next.id~=plan.child then plan.child=nil;return end
+    if not state.next or state.next.id~=plan.child then plan.child=nil;plan.ladderChild=nil;return end
     return "child"
 end
 -- Returns "child" when a rung started a child, "retry" when the plan should
@@ -5962,6 +5973,23 @@ local function plan_child_watchdog(plan,frame,obs)
         plan_note(plan,{event="intercept_walk_cancelled",child=walk,elapsedMs=now-plan.meetSince})
         plan.meetCancel=walk
         M.on_event({kind="command",value={task="cancel_task",id=walk}})
+        return
+    end
+    -- Khadgar, 17 Dec 00:26 (DMW 00:15-00:25, and 15 Dec 18:45): the
+    -- never-stop ladder's step child sat in waiting_for_floor_step_evidence
+    -- and held the plan, so no other rung could act. Every ladder child has
+    -- a hard deadline, ladder_child_ms from its start on the frame clock: on
+    -- expiry the plan stops waiting on it (ladder_child_deadline), cancels
+    -- it, and the ladder moves on.
+    if plan and plan.child and plan.ladderChild==plan.child and number(now) then
+        plan.ladderSince=plan.ladderSince and plan.ladderSince.id==plan.child and plan.ladderSince or {id=plan.child,at=now}
+        local limit=plan.ladderSince.relog and (M.plan_tuning.ladder_relog_child_ms or 60000) or (M.plan_tuning.ladder_child_ms or 30000)
+        if now-plan.ladderSince.at>=limit then
+            local child=plan.child
+            plan_note(plan,{event="ladder_child_deadline",child=child,ms=now-plan.ladderSince.at,idleMs=number(plan.idleSince) and now-plan.idleSince or nil})
+            plan.child=nil;plan.childKind=nil;plan.ladderChild=nil;plan.ladderSince=nil
+            M.on_event({kind="command",value={task="cancel_task",id=child}})
+        end
         return
     end
     -- DMW 16 Dec 03:21-03:32: an ended plan's walk home whose body input was
