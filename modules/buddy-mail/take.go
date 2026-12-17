@@ -4,7 +4,7 @@ package buddymail
 // any listed mail to Lua policy. Which mail to take is a Lua decision; Go only
 // enforces the exact bindings (list revision, mailbox, expected amounts), refuses
 // COD mail, and keeps a per-request-id receipt so an uncertain write is never
-// auto-replayed. The legacy ClaimStipend and ClaimBagAttachment flows are unchanged.
+// auto-replayed. Legacy claims share the same evidence matching.
 
 import (
 	"context"
@@ -70,28 +70,61 @@ func (s *Service) validateTakeItemListLocked(r *mailv1.TakeItemRequest) error {
 	return status.Error(codes.FailedPrecondition, "attachment is not in the current list")
 }
 
-// applyTakeMoneyWalletLocked confirms a take once the server acknowledged it and
-// the wallet actually rose by the expected copper above the baseline revision.
-func (s *Service) applyTakeMoneyWalletLocked(w *worldv1.SnapshotResponse) {
+// A wallet revision carries no mail ID. Evaluate the stipend and every
+// pending take together before attributing a change. Even an unacknowledged
+// write could have supplied the increase. Never spend the same change twice.
+func (s *Service) applyWalletLocked(w *worldv1.SnapshotResponse) {
 	if !w.SelfCopperKnown {
 		return
 	}
+	stipend := s.state.LastClaim
+	var creditedThrough uint64
+	if stipend.GetStatus() == mailv1.ClaimStatus_CLAIM_CONFIRMED {
+		creditedThrough = stipend.ObservedCopperRevision
+	}
 	for _, r := range s.state.TakeMoneyReceipts {
-		if r.Reconciled || !takeOpen(r.Status) {
-			continue
+		if r.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED {
+			creditedThrough = max(creditedThrough, r.ObservedCopperRevision)
 		}
-		if w.SelfCopperRevision < r.ObservedCopperRevision {
+	}
+	matches := 0
+	if stipend != nil && takeOpen(stipend.Status) && w.SelfCopperRevision >= stipend.ObservedCopperRevision {
+		stipend.ObservedCopper = w.SelfCopper
+		stipend.ObservedCopperRevision = w.SelfCopperRevision
+		stipend.WalletIncreaseObserved = stipend.BaselineCopperRevision >= creditedThrough &&
+			w.SelfCopperRevision > stipend.BaselineCopperRevision && uint64(w.SelfCopper) >= uint64(stipend.BaselineCopper)+uint64(stipendCopper)
+		if stipend.WalletIncreaseObserved {
+			matches++
+		}
+	}
+	var candidate *mailv1.TakeMoneyReceipt
+	for _, r := range s.state.TakeMoneyReceipts {
+		if !takeOpen(r.Status) || (r.Reconciled && !r.ServerAcknowledged) || w.SelfCopperRevision < r.ObservedCopperRevision {
 			continue
 		}
 		r.ObservedCopper = w.SelfCopper
 		r.ObservedCopperRevision = w.SelfCopperRevision
-		r.WalletIncreaseObserved = w.SelfCopperRevision > r.BaselineCopperRevision && uint64(w.SelfCopper) == uint64(r.BaselineCopper)+uint64(r.ExpectedCopper)
-		if r.ServerAcknowledged && r.WalletIncreaseObserved {
-			r.Status = mailv1.ClaimStatus_CLAIM_CONFIRMED
-			r.ConfirmedCopper = r.ExpectedCopper
-			r.Reason = "take_money_confirmed_by_server_and_wallet"
-			s.state.Phase = "take_money_confirmed_by_server_and_wallet"
+		r.WalletIncreaseObserved = r.BaselineCopperRevision >= creditedThrough &&
+			w.SelfCopperRevision > r.BaselineCopperRevision && uint64(w.SelfCopper) == uint64(r.BaselineCopper)+uint64(r.ExpectedCopper)
+		if r.WalletIncreaseObserved {
+			matches++
+			candidate = r
 		}
+	}
+	if matches != 1 {
+		return
+	}
+	if candidate != nil {
+		if candidate.ServerAcknowledged {
+			candidate.Status = mailv1.ClaimStatus_CLAIM_CONFIRMED
+			candidate.ConfirmedCopper = candidate.ExpectedCopper
+			candidate.Reason = "take_money_confirmed_by_server_and_wallet"
+			s.state.Phase = candidate.Reason
+		}
+	} else if stipend.ServerAcknowledged {
+		stipend.Status = mailv1.ClaimStatus_CLAIM_CONFIRMED
+		stipend.ConfirmedCopper = stipendCopper
+		s.state.Phase = "stipend_confirmed_by_server_and_wallet"
 	}
 }
 
@@ -185,7 +218,7 @@ func carriedAttachment(w *worldv1.SnapshotResponse, low uint32) *worldv1.Backpac
 
 func (s *Service) applyTakeItemInventoryLocked(w *worldv1.SnapshotResponse) {
 	for _, r := range s.state.TakeItemReceipts {
-		if r.Reconciled || !takeOpen(r.Status) {
+		if (r.Reconciled && !r.ServerAcknowledged) || !takeOpen(r.Status) {
 			continue
 		}
 		if w.InventoryRevision < r.ObservedInventoryRevision {
@@ -242,6 +275,30 @@ func (s *Service) reconcileTakeReceiptsLocked(complete bool) {
 	}
 }
 
+// A mailbox lease covers validation and transport only. A slow or absent
+// reply must not keep a different request from getting its own receipt.
+func (s *Service) waitForTake(ctx context.Context, receiptStatus *mailv1.ClaimStatus, observe func(*worldv1.SnapshotResponse)) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		w, err := s.world(ctx)
+		s.mu.Lock()
+		if err == nil {
+			observe(w)
+		}
+		done := s.closed || !takeOpen(*receiptStatus)
+		s.mu.Unlock()
+		if done {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (out *mailv1.State, err error) {
 	if in == nil || len(in.RequestId) == 0 || len(in.RequestId) > 128 || in.SessionId == "" || len(in.SessionId) > 128 || in.MailId == 0 || in.MailboxGuid == 0 {
 		return nil, status.Error(codes.InvalidArgument, "take money request required")
@@ -263,13 +320,6 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 			return out, nil
 		}
 	}
-	// Preserve distinct requests, including earlier uncertain results.
-	var priorUnresolved []string
-	for _, prior := range s.state.TakeMoneyReceipts {
-		if prior.MailId == r.MailId && !prior.Reconciled && (prior.Status == mailv1.ClaimStatus_CLAIM_UNCONFIRMED || prior.Status == mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED) {
-			priorUnresolved = append(priorUnresolved, prior.RequestId)
-		}
-	}
 	if len(s.state.TakeMoneyReceipts) >= takeReceiptLimit {
 		s.mu.Unlock()
 		return nil, status.Error(codes.ResourceExhausted, "take money receipt history full")
@@ -284,9 +334,33 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 	}
 	s.state.OperationInFlight = true
 	s.mu.Unlock()
-	defer s.finish()
 	call, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
+	receipt, err := s.writeTakeMoney(call, r)
+	if err != nil {
+		return nil, err
+	}
+	if receipt.TransportWritten {
+		s.waitForTake(call, &receipt.Status, s.applyWalletLocked)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if receipt.Status == mailv1.ClaimStatus_CLAIM_REQUESTED {
+		receipt.Status = mailv1.ClaimStatus_CLAIM_UNCONFIRMED
+		if !receipt.Reconciled {
+			receipt.Reason = "take_money_unconfirmed_no_retry"
+			if !s.closed && !s.state.OperationInFlight && s.state.LastTakeMoney == receipt {
+				s.state.Phase = receipt.Reason
+			}
+		}
+	}
+	out = s.snapshotLocked()
+	out.LastTakeMoney = proto.Clone(receipt).(*mailv1.TakeMoneyReceipt)
+	return out, nil
+}
+
+func (s *Service) writeTakeMoney(call context.Context, r *mailv1.TakeMoneyRequest) (*mailv1.TakeMoneyReceipt, error) {
+	defer s.finish()
 	if _, _, err := s.gate(call, r.MailboxGuid); err != nil {
 		return nil, err
 	}
@@ -306,6 +380,13 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 	if err := s.validateTakeListLocked(r); err != nil {
 		s.mu.Unlock()
 		return nil, err
+	}
+	// Preserve distinct requests, including earlier uncertain results.
+	var priorUnresolved []string
+	for _, prior := range s.state.TakeMoneyReceipts {
+		if prior.MailId == r.MailId && (!prior.Reconciled || prior.ServerAcknowledged) && takeOpen(prior.Status) {
+			priorUnresolved = append(priorUnresolved, prior.RequestId)
+		}
 	}
 	receipt := &mailv1.TakeMoneyReceipt{
 		Request:                r,
@@ -336,40 +417,7 @@ func (s *Service) TakeMoney(ctx context.Context, in *mailv1.TakeMoneyRequest) (o
 		receipt.TransportWritten = true
 	}
 	s.mu.Unlock()
-	if err == nil {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if observed, e := s.world(call); e == nil {
-				s.mu.Lock()
-				s.applyTakeMoneyWalletLocked(observed)
-				s.mu.Unlock()
-			}
-			s.mu.Lock()
-			done := s.closed || receipt.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED || receipt.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED
-			s.mu.Unlock()
-			if done {
-				break
-			}
-			select {
-			case <-call.Done():
-				goto complete
-			case <-ticker.C:
-			}
-		}
-	}
-complete:
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if receipt.Status == mailv1.ClaimStatus_CLAIM_REQUESTED {
-		receipt.Status = mailv1.ClaimStatus_CLAIM_UNCONFIRMED
-		receipt.Reason = "take_money_unconfirmed_no_retry"
-		s.state.Phase = "take_money_unconfirmed_no_retry"
-	}
-	out = s.snapshotLocked()
-	out.OperationInFlight = false
-	out.LastTakeMoney = proto.Clone(receipt).(*mailv1.TakeMoneyReceipt)
-	return out, nil
+	return receipt, nil
 }
 
 func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out *mailv1.State, err error) {
@@ -393,13 +441,6 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 			return out, nil
 		}
 	}
-	// Preserve distinct requests, including earlier uncertain results.
-	var priorUnresolved []string
-	for _, prior := range s.state.TakeItemReceipts {
-		if prior.MailId == r.MailId && prior.AttachmentIndex == r.AttachmentIndex && prior.ItemGuidLow == r.ItemGuidLow && !prior.Reconciled && (prior.Status == mailv1.ClaimStatus_CLAIM_UNCONFIRMED || prior.Status == mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED) {
-			priorUnresolved = append(priorUnresolved, prior.RequestId)
-		}
-	}
 	if len(s.state.TakeItemReceipts) >= takeReceiptLimit {
 		s.mu.Unlock()
 		return nil, status.Error(codes.ResourceExhausted, "take item receipt history full")
@@ -414,9 +455,33 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 	}
 	s.state.OperationInFlight = true
 	s.mu.Unlock()
-	defer s.finish()
 	call, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
+	receipt, err := s.writeTakeItem(call, r)
+	if err != nil {
+		return nil, err
+	}
+	if receipt.TransportWritten {
+		s.waitForTake(call, &receipt.Status, s.applyTakeItemInventoryLocked)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if receipt.Status == mailv1.ClaimStatus_CLAIM_REQUESTED {
+		receipt.Status = mailv1.ClaimStatus_CLAIM_UNCONFIRMED
+		if !receipt.Reconciled {
+			receipt.Reason = "take_item_unconfirmed_no_retry"
+			if !s.closed && !s.state.OperationInFlight && s.state.LastTakeItem == receipt {
+				s.state.Phase = receipt.Reason
+			}
+		}
+	}
+	out = s.snapshotLocked()
+	out.LastTakeItem = proto.Clone(receipt).(*mailv1.TakeItemReceipt)
+	return out, nil
+}
+
+func (s *Service) writeTakeItem(call context.Context, r *mailv1.TakeItemRequest) (*mailv1.TakeItemReceipt, error) {
+	defer s.finish()
 	if _, _, err := s.gate(call, r.MailboxGuid); err != nil {
 		return nil, err
 	}
@@ -448,6 +513,13 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 			break
 		}
 	}
+	// Preserve distinct requests, including earlier uncertain results.
+	var priorUnresolved []string
+	for _, prior := range s.state.TakeItemReceipts {
+		if prior.MailId == r.MailId && prior.AttachmentIndex == r.AttachmentIndex && prior.ItemGuidLow == r.ItemGuidLow && (!prior.Reconciled || prior.ServerAcknowledged) && takeOpen(prior.Status) {
+			priorUnresolved = append(priorUnresolved, prior.RequestId)
+		}
+	}
 	receipt := &mailv1.TakeItemReceipt{
 		Request: r, Entry: entry,
 		RequestId:                 r.RequestId,
@@ -477,38 +549,5 @@ func (s *Service) TakeItem(ctx context.Context, in *mailv1.TakeItemRequest) (out
 		receipt.TransportWritten = true
 	}
 	s.mu.Unlock()
-	if err == nil {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if observed, e := s.world(call); e == nil {
-				s.mu.Lock()
-				s.applyTakeItemInventoryLocked(observed)
-				s.mu.Unlock()
-			}
-			s.mu.Lock()
-			done := s.closed || receipt.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED || receipt.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED
-			s.mu.Unlock()
-			if done {
-				break
-			}
-			select {
-			case <-call.Done():
-				goto complete
-			case <-ticker.C:
-			}
-		}
-	}
-complete:
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if receipt.Status == mailv1.ClaimStatus_CLAIM_REQUESTED {
-		receipt.Status = mailv1.ClaimStatus_CLAIM_UNCONFIRMED
-		receipt.Reason = "take_item_unconfirmed_no_retry"
-		s.state.Phase = "take_item_unconfirmed_no_retry"
-	}
-	out = s.snapshotLocked()
-	out.OperationInFlight = false
-	out.LastTakeItem = proto.Clone(receipt).(*mailv1.TakeItemReceipt)
-	return out, nil
+	return receipt, nil
 }

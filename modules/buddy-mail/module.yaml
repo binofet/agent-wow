@@ -15,7 +15,8 @@ rpc:
   take_item: /warcraftbuddy.mail.v1.BuddyMail/TakeItem
   state: /warcraftbuddy.mail.v1.BuddyMail/GetState
 script_api:
-  list: {effect: read, description: 'List nearby mailbox mail and return every listed entry with money, cod, stationery, sender, subject, expiry and attachments; which mail to take is a Lua decision'}
+  state: {effect: read, description: 'Observe the cached mailbox list and take receipts with current wallet and inventory evidence'}
+  list: {effect: mutation, description: 'List nearby mailbox mail and return every listed entry with money, cod, stationery, sender, subject, expiry and attachments; which mail to take is a Lua decision'}
   take_money: {effect: mutation, description: 'Take money from one listed mail only when its listed money equals expected_copper and cod is zero; COD mail is refused, never paid silently; bound to request id, list revision and mailbox; never auto-replays an uncertain write'}
   take_item: {effect: mutation, description: 'Take one attachment of any listed mail bound to request id, list revision, mailbox, mail id, attachment index, item guid low, expected count and inventory revision; confirmed by server ack and inventory observation; never auto-replays an uncertain write'}
 packets:

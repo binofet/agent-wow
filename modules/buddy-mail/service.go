@@ -261,20 +261,6 @@ func (s *Service) List(ctx context.Context, r *mailv1.ListRequest) (*mailv1.Stat
 	return out, nil
 }
 
-func (s *Service) applyWalletLocked(w *worldv1.SnapshotResponse) {
-	r := s.state.LastClaim
-	if r == nil || r.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED || !w.SelfCopperKnown || w.SelfCopperRevision < r.ObservedCopperRevision {
-		return
-	}
-	r.ObservedCopper = w.SelfCopper
-	r.ObservedCopperRevision = w.SelfCopperRevision
-	r.WalletIncreaseObserved = w.SelfCopperRevision > r.BaselineCopperRevision && uint64(w.SelfCopper) >= uint64(r.BaselineCopper)+uint64(stipendCopper)
-	if r.ServerAcknowledged && r.WalletIncreaseObserved && r.Status != mailv1.ClaimStatus_CLAIM_SERVER_REJECTED {
-		r.Status = mailv1.ClaimStatus_CLAIM_CONFIRMED
-		r.ConfirmedCopper = stipendCopper
-		s.state.Phase = "stipend_confirmed_by_server_and_wallet"
-	}
-}
 func (s *Service) ClaimStipend(ctx context.Context, r *mailv1.ClaimRequest) (*mailv1.State, error) {
 	if r == nil || r.MailId == 0 {
 		return nil, status.Error(codes.InvalidArgument, "exact stipend mail required")
@@ -376,7 +362,6 @@ func (s *Service) GetState(ctx context.Context, _ *emptypb.Empty) (*mailv1.State
 		s.mu.Lock()
 		s.applyWalletLocked(w)
 		s.applyBagInventoryLocked(w)
-		s.applyTakeMoneyWalletLocked(w)
 		s.applyTakeItemInventoryLocked(w)
 		s.mu.Unlock()
 	}
