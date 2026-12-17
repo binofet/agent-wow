@@ -240,6 +240,7 @@ end
 -- Expedition works first while it has a hand-in or pick-up it can start now.
 local function expedition_has_work(state, log)
     local params, memory = state.goal.params or {}, state.memory or {}
+    if expedition.has_auto_work(state, log) then return true end
     local function cooling(kind, id)
         local row = (memory.deferredQuests or {})[kind .. ":" .. tostring(id)]
         return row and number(state.now) < number(row.retryAfter)

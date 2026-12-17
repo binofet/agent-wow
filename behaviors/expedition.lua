@@ -263,6 +263,14 @@ local function turnin_current(context,frame,plan)
     local own=log and log[tostring(frame.data.questId)]
     return own and own.complete and not own.failed
 end
+local leader_near
+-- Only an optional giver browse yields its trip when the leader moves on.
+-- A hand-in or pickup that was already started still owns its own outcome.
+local function browse_leader_left(context)
+    local stack=context.memory.stack
+    local parent=stack[#stack-1]
+    return parent and parent.kind=="browse" and not leader_near(context)
+end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
@@ -291,6 +299,7 @@ handlers.travel=function(context,frame)
         return tasks.await(context,"route_read_replanning_from_fresh_pose")
     end
     if frame.stage=="start" then
+        if not frame.waiting and browse_leader_left(context) then travel_blocked(context,"leader_moved_on");return end
         if opportunity(context,frame) then return end
         if not frame.waiting then
             if not turnin_current(context,frame) then travel_blocked(context,"turnin_changed");return end
@@ -357,6 +366,7 @@ handlers.travel=function(context,frame)
         frame.stage="acquire"
     end
     if frame.stage=="acquire" then
+        if not frame.waiting and browse_leader_left(context) then travel_blocked(context,"leader_moved_on");return end
         if not frame.waiting and (not quiet(context,false) or not same_point(position(context),frame.planStart)) then
             travel_blocked(context,"travel_pose_changed_before_custody");return
         end
@@ -367,7 +377,9 @@ handlers.travel=function(context,frame)
         frame.token=reply.token;frame.stage="move"
     end
     if frame.stage=="move" then
-        if not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
+        if not frame.waiting and browse_leader_left(context) then
+            frame.blocked="leader_moved_on";frame.stage="release"
+        elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
            or not turnin_current(context,frame)) then
             frame.blocked="travel_guard_changed";frame.stage="release"
         else
@@ -962,7 +974,7 @@ local function giver_marks(q)
     return type(q.giverStatuses)=="table" and q.giverStatuses or {}
 end
 
-local function leader_near(context)
+leader_near=function(context)
     local yards=number(context.state.goal.params.leaderNearYards)
     if yards<=0 then yards=45 end
     yards=math.max(10,math.min(200,yards))
@@ -980,7 +992,33 @@ local function leader_near(context)
     end
     return false
 end
+-- Peek at the same work journal_sync will consume. A remote giver or a
+-- change in our own log must not keep the party from its next trip.
+local function next_auto_task(context,log)
+    for i,entry in ipairs(context.memory.autoTodo or {}) do
+        local data=entry.data
+        local own=log[tostring(data.questId)]
+        local wanted=entry.kind=="hand_in" and own and own.complete and not own.failed
+            or entry.kind=="followup" and not own and not rewarded(context,data.questId) and log_count(log)<25
+        if wanted and not deferred(context,entry.kind,data.questId) and giver_near(context,data.npcEntry) then return i end
+    end
+end
+local function has_auto_work(state,log)
+    if not state.memory.autoTodo or #state.memory.autoTodo==0 then return false end
+    local context={state=state,memory=state.memory,observations=state.observations or {}}
+    return auto_mode(context) and leader_near(context) and next_auto_task(context,log)~=nil
+end
 handlers.browse=function(context,frame)
+    if frame.stage=="start" and ((frame.child or {}).reason=="leader_moved_on" or not leader_near(context)) then
+        -- Consume an outstanding discovery. An already issued offer goes
+        -- through the ordinary read path below. Never mark a skipped read.
+        if frame.waiting then
+            local _,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_actual_giver")
+            if out then return out end
+        end
+        tasks.pop(context,{status="leader_moved_on"})
+        return tasks.await(context,"following_leader")
+    end
     local q,log=journal(context)
     if not q then return tasks.await(context,"own_quest_log_unknown") end
     local function done(result)
@@ -1172,15 +1210,12 @@ handlers.journal_sync=function(context,frame)
     if vendor_step(context,leader_near(context)) then return end
     if auto_mode(context) and leader_near(context) then
         local queue=context.memory.autoTodo or {}
-        while #queue>0 do
-            local entry=queue[1]
+        if #queue>0 then
+            local index=next_auto_task(context,log)
             local rest={}
-            for i=2,#queue do rest[#rest+1]=queue[i] end
-            context.memory.autoTodo=rest;queue=rest
-            local own=log[tostring(entry.data.questId)]
-            local wanted=entry.kind=="hand_in" and own and own.complete and not own.failed
-                or entry.kind=="followup" and not own
-            if wanted and giver_near(context,entry.data.npcEntry) then tasks.push(context,entry.kind,entry.data);return end
+            for i=(index or #queue)+1,#queue do rest[#rest+1]=queue[i] end
+            context.memory.autoTodo=rest
+            if index then tasks.push(context,queue[index].kind,queue[index].data);return end
         end
         local best,bestDistance
         local p=position(context)
@@ -1280,7 +1315,7 @@ handlers.journal_sync=function(context,frame)
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
-local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding}
+local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding,has_auto_work=has_auto_work}
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
