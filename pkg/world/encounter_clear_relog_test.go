@@ -17,7 +17,9 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 	src := strings.NewReplacer("ladder_start_ms=30000", "ladder_start_ms=0", "ladder_relog_ms=300000", "ladder_relog_ms=0",
 		`local ladder_rungs={"retry","flank","intercept","step","relog"}`, `local ladder_rungs={"relog"}`).Replace(rangedRouteSource(t, ""))
 	const fn = "local function decide(frame)\n"
-	src = strings.Replace(src, fn, fn+"    frame.clock.monotonicMs=frame.input.poseTestMs or frame.clock.monotonicMs\n", 1)
+	src = strings.Replace(src, fn, fn+`    frame.clock.monotonicMs=frame.input.poseTestMs or frame.clock.monotonicMs
+    if frame.input.trimPending and #frame.pending==2 then frame.pending[2]=nil;frame.pending_truncated=true end
+`, 1)
 	old, err := behavior.NewSession(ctx, fallbackSession, src)
 	if err != nil {
 		t.Fatal(err)
@@ -86,6 +88,9 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 		"witness", "cancel during witness", "owner regain", "frozen", "witness still inferred", "uncertain step",
 		"native step", "native prefix", "native witness", "native witness patrol", "missing dispatch",
 		"missing position", "missing movement", "missing movement inferred", "changing gaps", "cancel while missing",
+		"expired ability anchor", "expired ability witness", "expired ability step", "expired ability owner floor",
+		"expired ability reserved move", "expired ability unknown move", "expired ability accepted move",
+		"expired ability hidden move", "expired ability hidden unknown",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			checkpoint := pending
@@ -177,6 +182,10 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 					t.Fatal(err)
 				}
 				return s.Checkpoint["data"].(map[string]any)["tasks"].(map[string]any)["data"].(map[string]any)
+			}
+			if kind, ok := strings.CutPrefix(tc, "expired ability "); ok {
+				checkClearRelogExpiry(t, kind, q, ob, data)
+				return
 			}
 			var latest behavior.Decision
 			tick := func() {
@@ -519,5 +528,153 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A genuine defensive press in the new session can outlive its stun. Its
+// retained receipt cannot be mistaken for a fresh move or for a spell GO.
+func checkClearRelogExpiry(t *testing.T, kind string, q *fallbackPolicyTest, ob *actionsv1.EncounterObservationResponse, data func() map[string]any) {
+	t.Helper()
+	host := q.host
+	at := func(ms int) behavior.Decision {
+		t.Helper()
+		seq := observeSparseEncounter(t, q, ob)
+		d, err := host.Decide(t.Context(), map[string]any{"kind": "encounter", "observationSequence": seq,
+			"poseTestMs": float64(ms), "trimPending": strings.HasPrefix(kind, "hidden")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	settle := func(id uint64, outcome behavior.ActionOutcome, payload map[string]any) {
+		t.Helper()
+		if _, err := host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+			SessionID: ob.SessionId, ActionID: id, Outcome: outcome, Payload: payload}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ob.Party.Group.Known = false
+	selfControlAura(ob, 853, 12, 20000)
+	pvpTrinket(ob, true)
+	d := at(500)
+	a, _ := d.Output["action"].(map[string]any)
+	if a["capability"] != "fear_break" || a["spellId"] != float64(42292) {
+		t.Fatal("expected the defensive trinket", a, d.Output["task"])
+	}
+	id, err := host.ReserveButtonPress(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settle(id, behavior.ActionTransportAccepted, map[string]any{"capability": "fear_break", "self_guid": "4", "transport_written": true})
+	ob.Support = nil
+	d = at(1000) // first sight of the accepted row
+	if kind == "owner floor" {
+		// A superseding owner task cannot borrow the clear's exception.
+		waitTaskCommand(t, q, map[string]any{"task": "regain_floor", "id": "owner-floor", "witness": true})
+		ob.Party.Group.Known = true
+		out := at(7000).Output
+		s := data()
+		c, _ := s["current"].(map[string]any)
+		if s["clearResume"] != nil || c["id"] != "owner-floor" || out["action"] != nil {
+			t.Fatal("owner floor task borrowed the clear's expiry", out["task"], out["action"])
+		}
+		return
+	}
+	me := ob.Players["4"]
+	blocked := kind != "anchor" && kind != "step" && kind != "witness"
+	if blocked {
+		// A second real reservation tests both full and trimmed projections.
+		sub, err := host.AdmitSubstitute(d, map[string]any{"action": map[string]any{"capability": "move_body", "selfGuid": "4",
+			"sessionId": ob.SessionId, "visitId": fallbackGUID(ob.VisitId), "durationMs": float64(200)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, err := host.ReserveAction(sub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch kind {
+		case "unknown move", "hidden unknown":
+			settle(op, behavior.ActionUnknown, map[string]any{"capability": "move_body"})
+		case "accepted move":
+			settle(op, behavior.ActionTransportAccepted, map[string]any{"capability": "move_body", "transport_written": true})
+		}
+		at(1100)
+	}
+	ob.Party.Group.Known = kind != "witness"
+	me.PositionInferred = kind == "witness"
+	if kind == "step" {
+		me.Moving, me.PositionAgeMs, me.GroundRunSpeed = true, 9000, proto.Float32(7)
+	}
+	checkHeld := func(ms int) {
+		t.Helper()
+		d := at(ms)
+		if s := data(); d.Output["action"] != nil || s["plan"] != nil || s["clearResume"] == nil {
+			t.Fatal("released before the complete expiry proof", ms, d.Output["action"], d.Output["task"])
+		}
+	}
+	checkHeld(6999)
+	if blocked {
+		checkHeld(7000)
+		me.PositionInferred = true
+		checkHeld(31000)
+		if rows := host.Outstanding(); len(rows) != 2 || rows[0].ActionID != id || rows[0].Outcome != behavior.ActionTransportAccepted {
+			t.Fatal("changed original custody", rows)
+		}
+		return
+	}
+	if kind == "witness" {
+		checkHeld(7000) // the expiry alone cannot establish leadership
+		ob.Party.Group.Known = true
+	}
+	d = at(7000)
+	rows, _ := d.Output["retainedUnknownActions"].([]any)
+	if len(rows) != 1 {
+		t.Fatal("missing expired ability", rows)
+	}
+	row := rows[0].(map[string]any)
+	if row["action_id"] != fallbackGUID(id) || row["custody"] != "expired_unverified" || row["acceptedAgeMs"] != float64(6000) {
+		t.Fatal("incorrect expiry evidence", row)
+	}
+	if kind != "anchor" {
+		a, _ = d.Output["action"].(map[string]any)
+		if a["capability"] != "move_body" || (a["witnessPose"] == true) != (kind == "witness") || kind == "step" && a["respectCreatureClearances"] != true {
+			t.Fatal("pose child still waiting after expiry", a, d.Output["task"])
+		}
+		op, err := host.ReserveAction(d)
+		if err != nil || op == id {
+			t.Fatal("missing distinct pose operation", op, err)
+		}
+		checkHeld(7001)
+		settle(op, behavior.ActionSettledUnverified, map[string]any{"capability": "move_body", "policy_request_id": d.Output["actionRequestId"], "transport_written": true})
+		if kind == "step" {
+			me.X++
+			me.GroundRunSpeed = nil
+		}
+		me.Moving, me.PositionInferred = false, false
+		me.PositionRevision++
+		for ms := 7002; ms < 7007; ms++ {
+			d = at(ms)
+			if d.Output["action"] != nil || data()["plan"] != nil {
+				break
+			}
+		}
+	}
+	plan, _ := data()["plan"].(map[string]any)
+	a, _ = d.Output["action"].(map[string]any)
+	if plan["goalId"] != "clear-old" || a["capability"] != "send_party_message" || a["sessionId"] != ob.SessionId {
+		t.Fatal("expired ability still stranded the restored clear", a, d.Output["task"])
+	}
+	signal, err := host.ReserveAction(d)
+	if err != nil || signal == id {
+		t.Fatal("the new pull needs its own reservation", signal, err)
+	}
+	settle(signal, behavior.ActionSettledUnverified, map[string]any{"capability": "send_party_message",
+		"policy_request_id": d.Output["actionRequestId"], "transport_written": true})
+	if err := host.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if orig := host.Outstanding(); len(orig) != 1 || orig[0].ActionID != id || orig[0].Outcome != behavior.ActionTransportAccepted || orig[0].Action["capability"] != "fear_break" {
+		t.Fatal("changed expired ability custody", orig)
 	}
 }

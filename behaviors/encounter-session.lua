@@ -1816,13 +1816,22 @@ local function pending_for_current_goals(frame)
     for key,value in pairs(frame) do current[key]=value end
     current.pending=pending
     current.retainedUnknownActions=retained
-    -- Only motion cleanup may proceed when every outstanding host row
-    -- has an explicit expiry. A hidden, newer reservation still wins.
-    local expired=0
+    -- A hidden, newer reservation still wins over motion cleanup.
+    local expired,abilities=0,0
     for _,row in ipairs(retained) do
-        if row.custody=="expired_unverified" and row.outcome=="transport_accepted" then expired=expired+1 end
+        if row.custody=="expired_unverified" and row.outcome=="transport_accepted" then
+            expired=expired+1
+            local a=row.action or {};local cap=a.capability
+            if a.visitId==obs.visitId and (spell_press_capabilities[cap] or short_control_capabilities[cap] or cap=="resurrect") then
+                abilities=abilities+1
+            end
+        end
     end
     current.motionLedgerIdle=expired>0 and #pending==0 and tostring(expired)==frame.pending_active
+    -- A restored clear needs the stronger proof that every ledger row is
+    -- a visible, expired ability of this body and visit. No movement,
+    -- retained UNKNOWN or unentered reservation qualifies for this exception.
+    current.onlyExpiredAbilities=current.motionLedgerIdle and frame.pending_truncated==false and tostring(abilities)==frame.pending_total
     return current
 end
 
