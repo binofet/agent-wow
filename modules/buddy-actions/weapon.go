@@ -75,7 +75,17 @@ func decodeWeaponQuery(data []byte) (weaponProof, error) {
 	}
 	for i := 0; i < 2; i++ {
 		low, high := float64(math.Float32frombits(binary.LittleEndian.Uint32(data[at+i*12:]))), float64(math.Float32frombits(binary.LittleEndian.Uint32(data[at+i*12+4:])))
-		if math.IsNaN(low) || math.IsNaN(high) || math.IsInf(low, 0) || math.IsInf(high, 0) || low < 0 || high < low || high > 1e8 {
+		if math.IsNaN(low) || math.IsNaN(high) || math.IsInf(low, 0) || math.IsInf(high, 0) || low < 0 || high < 0 || high > 1e8 {
+			return weaponProof{}, bad
+		}
+		// A scaling (heirloom) weapon's damage comes from its ScalingStatValue;
+		// its template row can read min 1, max 0 (Bloodied Arcanite Reaper,
+		// 42943). A row with no maximum carries no damage information. It is
+		// not a malformed frame, and it must not void the weapon proof.
+		if high == 0 {
+			continue
+		}
+		if high < low {
 			return weaponProof{}, bad
 		}
 		p.damageMin, p.damageMax = p.damageMin+low, p.damageMax+high
