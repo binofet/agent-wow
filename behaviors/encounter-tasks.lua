@@ -753,6 +753,12 @@ local function patrol_observe(o)
         elseif npc.present==true and npc.aliveKnown==true and npc.alive==false then
             -- Observed dead: its zone is released.
             if row then b.creatures[g]=nil;count=count-1 end
+        elseif npc.player==true then
+            -- An enemy player (encounter-players admits them with player=true)
+            -- is fought, not walked around: it has no patrol route or aggro
+            -- radius. Live WSG 16 Dec: every body stepped away from every
+            -- moving enemy, so 27 minutes passed with no attack at all.
+            if row then b.creatures[g]=nil;count=count-1 end
         elseif alive(npc) and npc.factionTemplateHostileToSelf==true and npc.positionInferred~=true and
                npc.positionEstimated~=true and position(npc,o.mapId) then
             local p=position(npc,o.mapId);local old=b.seen[g]
@@ -5319,7 +5325,7 @@ end
 -- aggro reach (the session guard's check), not only out of patrol paths.
 local function standing_reach(obs,c,level)
     for g,npc in pairs(obs.targets or {}) do
-        if alive(npc) and npc.factionTemplateHostileToSelf==true and npc.engaged~=true then
+        if alive(npc) and npc.factionTemplateHostileToSelf==true and npc.engaged~=true and npc.player~=true then
             local q=position(npc,obs.mapId)
             if q and dist3(q,c)<plan_aggro(npc,level) then return g end
         end
