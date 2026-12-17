@@ -224,6 +224,7 @@ type Service struct {
 	buffOp                               *buffAttempt
 	transportSequence                    uint64
 	knownMotionStop                      knownMotionStop
+	poseNeutralSends                     uint64
 	lastTransportError                   error
 	gossip                               gossipTracker
 	flightpath                           flightpathTracker
@@ -941,6 +942,7 @@ func (s *Service) sendPacketLocked(ctx context.Context, op uint32, payload []byt
 		sendCtx = modcb.ForwardPolicySpell(ctx)
 	}
 	s.transportSequence++
+	s.notePoseNeutralSendLocked(op, payload)
 	s.lastTransportError = nil
 	request := &modv1.SendPacketRequest{Opcode: op, Payload: payload}
 	if len(scopes) != 0 && scopes[0] != nil {
@@ -1593,6 +1595,15 @@ func (s *Service) tickLocked(ctx context.Context) {
 	s.expirePendingCastLocked(ctx)
 	s.reconcileEncounterSwingLocked(ctx)
 	if s.encounterSwing.target != 0 {
+		// Settle an owed STOP before the swing return. Live DMW 17 Dec
+		// 02:03:43, release 21: a combat move_body's own check refused a frame
+		// mid-swing; the tick returned here and never wrote the owed STOP, so
+		// the tank waited for a fresh pose the realm never echoes. Control
+		// loss, death recovery and a pending crowd control returned above, as
+		// before; a dead body never writes it.
+		if s.state.MotionUnconfirmed && s.knownMotionStopCurrentLocked() && s.selfAliveForStopLocked(ctx) {
+			s.settleKnownMotionStopLocked(ctx)
+		}
 		s.lastStep = s.now()
 		return
 	}

@@ -131,14 +131,26 @@ func planLegRangeModeContext(ctx context.Context, dataDir string, mapID uint32, 
 	// fallback's own bounds instead of the one-step rule.
 	adjusted := false
 	ctx = context.WithValue(ctx, adjustedLegKey{}, &adjusted)
-	physical := func(goal Point) ([]Point, error) {
-		p.query = normal
-		defer func() { p.query = guide }()
-		path, err := p.groundRoute(ctx, w.contains, fmt.Sprintf("map %d recovery tile window", mapID), start, goal)
-		adjusted = adjusted || err == nil && p.adjusted
-		return path, err
+	legFrom := func(from Point) func(Point) ([]Point, error) {
+		return func(goal Point) ([]Point, error) {
+			p.query = normal
+			defer func() { p.query = guide }()
+			path, err := p.groundRoute(ctx, w.contains, fmt.Sprintf("map %d recovery tile window", mapID), from, goal)
+			adjusted = adjusted || err == nil && p.adjusted
+			return path, err
+		}
 	}
+	physical := legFrom(start)
 	points, err = recoveryLegMode(ctx, p, w, start, destination, physical, allowPartial)
+	if startOffGround(err) && ctx.Value(strictRouteKey{}) == nil {
+		refused := err.Error()
+		if legs, aerr, ok := startAccessLeg(ctx, p, w, start, destination, allowPartial, legFrom); ok {
+			points, err = legs, aerr
+			if r := routeReport(ctx); r != nil && r.Refused == "" {
+				r.Refused = refused
+			}
+		}
+	}
 	var ledge *physicalDiscontinuity
 	if reclaimDetour && errors.As(err, &ledge) {
 		if path := planRangeDetour(ctx, w, start, destination, arrival, physical); path != nil {
@@ -352,4 +364,42 @@ func validRecoveryLeg(path []Point, w mapWindow, start, goal, corpse Point, adju
 		}
 	}
 	return length <= RecoveryMaxLegLength
+}
+
+// StartAccessMaxDistance bounds how far a body standing off the ground polygon
+// may be from the polygon edge for a route to start with a connector onto it.
+const StartAccessMaxDistance = 1.0
+
+// startOffGround reports a corridor refused only because the body's own start
+// sample lies outside (or without) a ground polygon, not its destination.
+func startOffGround(err error) bool {
+	var dest destinationGroundError
+	return err != nil && !errors.As(err, &dest) && (errors.Is(err, errOutsideGroundPolygon) || errors.Is(err, errNoGroundPolygon))
+}
+
+// Live DMW 17 Dec 01:52-02:03: the tank stood at (90.4,432.4), 0.46 yd outside
+// the ground polygon edge; every route read was refused at its start, so the
+// party stalled at that anchor. A body can stand where the eroded mesh does
+// not reach. Project the start onto the nearest dry polygon within
+// StartAccessMaxDistance, prove the connector with the ordinary static body
+// walk (floor, collision, step), plan the unchanged leg from its end, and
+// report the fallback. Nothing is snapped silently or without a walked check.
+func startAccessLeg(ctx context.Context, p *planner, w mapWindow, start, destination Point, allowPartial bool, legFrom func(Point) func(Point) ([]Point, error)) ([]Point, error, bool) {
+	anchor, _, aerr := p.groundAccessPoint(start)
+	if aerr != nil || horizontalDistance(start, anchor) > StartAccessMaxDistance || !w.contains(anchor) {
+		return nil, nil, false
+	}
+	walk, werr := p.staticWalk(ctx, start, anchor)
+	if werr != nil || len(walk) < 2 {
+		return nil, nil, false
+	}
+	from := walk[len(walk)-1]
+	legs, err := recoveryLegMode(ctx, p, w, from, destination, legFrom(from), allowPartial)
+	var partial *PartialGuidance
+	if len(legs) == 0 || err != nil && !errors.As(err, &partial) || distance(legs[0], from) > .025 {
+		return nil, nil, false
+	}
+	routeReport(ctx).add(RouteFallback{Kind: FallbackStartAccess, At: from,
+		Detail: fmt.Sprintf("body %.2f yd off the ground polygon; walked connector onto it", horizontalDistance(start, from))})
+	return append(walk[:len(walk)-1:len(walk)-1], legs...), err, true
 }

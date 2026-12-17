@@ -123,3 +123,102 @@ func TestCheckWithUnreadableWorldOwesNoStop(t *testing.T) {
 		t.Fatal("a STOP was written over an unknown check outcome", s.stateLocked(), f.packets)
 	}
 }
+
+// Live DMW 17 Dec 02:03:43 (Eviljoel, release 21): the same check refusal
+// happened mid-swing. The tick returned at the active encounter swing before
+// settling, and the next Sunder Armor press advanced the transport sequence,
+// which invalidated the owed STOP: the body waited forever. A melee swing and
+// pose-neutral presses must not stop the owed STOP; a movement write still does.
+func TestCheckRefusedMidSwingSettlesThroughPresses(t *testing.T) {
+	for _, after := range []string{"cast_press", "movement_write", "charge_press", "control_lost", "death_recovery"} {
+		t.Run(after, func(t *testing.T) { checkRefusedMidSwing(t, after) })
+	}
+}
+
+func checkRefusedMidSwing(t *testing.T, after string) {
+	s, f, _, ctx, advance := targetMovementFixture(t)
+	s.bodyMotionPlan = func(_ context.Context, _ string, _ uint32, start buddynav.Point, _, _ float64, _ time.Duration, _ bool) ([]buddynav.BodyMotionSample, error) {
+		mid, end := start, start
+		mid.X += .7
+		end.X += 1.4
+		return []buddynav.BodyMotionSample{{Point: start}, {At: 100 * time.Millisecond, Point: mid}, {At: 200 * time.Millisecond, Point: end}}, nil
+	}
+	waits := 0
+	s.bodyMotionWait = func(_ context.Context, d time.Duration) error {
+		advance(d)
+		waits++
+		if waits == 2 {
+			f.world.Self.UnitFlags_2 |= movementflags.ForcedOrFeign
+		}
+		return nil
+	}
+	r := &actionsv1.BodyMovementRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, VisitId: 1, SequenceId: 7, DurationMs: 200}
+	if _, err := s.MoveBody(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if !s.state.MotionUnconfirmed || !s.knownMotionStop.valid {
+		t.Fatal("fixture: want an owed STOP after the check refusal", s.stateLocked())
+	}
+	f.world.Self.UnitFlags_2 &^= movementflags.ForcedOrFeign
+	// The tank keeps swinging and pressing between the refusal and the tick.
+	s.encounterSwing.target = enemyGUID
+	switch after {
+	case "cast_press":
+		// Sunder Armor (7386): no effect moves the caster.
+		if err := s.sendCastPressPacketLocked(ctx, opcode.CMSGCastSpell, []byte{1, 0xda, 0x1c, 0, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.sendPacketLocked(ctx, opcode.CMSGAttackswing, make([]byte, 8)); err != nil {
+			t.Fatal(err)
+		}
+	case "movement_write":
+		// A later movement frame has its own outcome; the old record no
+		// longer describes the realm's pose and must not authorize a STOP.
+		if err := s.sendPacketLocked(ctx, opcode.MSGMoveSetFacing, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	case "charge_press":
+		// Charge (100) moves the caster server-side (effect CHARGE). A tick
+		// before its self spline arrives must not write a STOP at the
+		// pre-Charge pose (Tyrande, review of 974).
+		if err := s.sendCastPressPacketLocked(ctx, opcode.CMSGCastSpell, []byte{1, 100, 0, 0, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+	case "control_lost":
+		// Fear, charm or stun: the server owns movement, so no STOP is written
+		// until control returns (Tyrande, review of 974).
+		s.clientControlLost = true
+	case "death_recovery":
+		// Death recovery owns the body: no STOP from this record.
+		s.recovery.state.Active = true
+	}
+	stops := countPackets(f, opcode.MSGMoveStop)
+	for range 3 {
+		advance(200 * time.Millisecond)
+		s.Tick(context.Background())
+	}
+	switch after {
+	case "movement_write", "charge_press", "death_recovery":
+		if countPackets(f, opcode.MSGMoveStop) != stops {
+			t.Fatal("a STOP was written after", after, f.packets)
+		}
+		return
+	case "control_lost":
+		if countPackets(f, opcode.MSGMoveStop) != stops {
+			t.Fatal("a STOP was written while client control was lost", f.packets)
+		}
+		s.clientControlLost = false
+		for range 2 {
+			advance(200 * time.Millisecond)
+			s.Tick(context.Background())
+		}
+	}
+	if s.state.MotionUnconfirmed || countPackets(f, opcode.MSGMoveStop) != stops+1 {
+		t.Fatal("owed STOP not settled during melee with presses", s.stateLocked(), f.packets)
+	}
+	projection := &actionsv1.EncounterObservationResponse{Players: map[string]*actionsv1.EncounterPlayer{}}
+	s.encounterPlayers(f.world, nil, projection)
+	if self := projection.Players["1"]; self == nil || !self.MovementKnown {
+		t.Fatal("self row not movementKnown after the settled STOP", self)
+	}
+}
