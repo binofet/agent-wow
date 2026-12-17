@@ -267,7 +267,10 @@ local function travel_arrived(context,frame)
     -- A visit can cover several members' requests for the same place.
     -- An intermediate approach point says nothing about the final giver.
     if frame.data.turnin and frame.data.turnin.grouped and not frame.data.toward then
-        context.memory.turninVisit={at=context.state.now,point=frame.data}
+        local p=position(context)
+        local visit={at=context.state.now,point=frame.data}
+        if geometry(p,frame.data.mapId) and number(p.revision)>0 then visit.pose=p end
+        context.memory.turninVisit=visit
     end
     tasks.pop(context,{status="arrived"})
 end

@@ -61,10 +61,10 @@ class Endpoint(expedition_test.Endpoint):
                         party=dict(messages=copy.deepcopy(self.party_messages)), targets=copy.deepcopy(getattr(self, 'targets', {})))
         if method == 'buddy-actions.send_party_message':
             self.calls.append((method, copy.deepcopy(params)))
-            assert (params['visitId'], params['expectedGroupGuid']) == ('5', '900') and len(params['body']) <= 200
+            assert (params['visitId'], params['expectedGroupGuid']) == (self.visit_id, self.group_guid) and len(params['body']) <= 200
             if params['body'].startswith('HAVE'): self.have_messages.append(params['body'])
             else: self.sent_messages.append(params['body'])
-            return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', transportWritten=True, phase='party_message_written')
+            return dict(sessionId=self.sid, selfGuid=self.guid, visitId=self.visit_id, transportWritten=True, phase='party_message_written')
         if method == 'buddy-loot.state':
             self.calls.append((method, copy.deepcopy(params)))
             return copy.deepcopy(getattr(self, 'loot_state',
@@ -363,6 +363,68 @@ class QuestingTests(unittest.TestCase):
             self.assertFalse(runner.data['memory'].get('completed'))
             self.assertFalse(runner.data['memory'].get('verifiedPartialLegs'))
 
+    def test_shared_turnin_checks_the_witness_and_the_latest_request(self):
+        # A is 2.9 yd west of the observed stop. B can be 2.9 yd from A
+        # but 5.8 yd from the body. A different report sends us north.
+        for case in ('opposite', 'vertical', 'inside', 'changed', 'missing', 'map', 'visit', 'group'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.road_turnins(at_giver=True)
+                first, north, other = self.rpc.party_messages[:3]
+                first['ageMs'], north['ageMs'] = 1000, 3000
+                self.rpc.party_messages = [first, north]
+                self.rpc.pose.update(x=-9460.1)
+                runner = self.runner(store)
+                self.until(runner, lambda: runner.data['memory'].get('turninVisit'))
+                # A new message can correct the same sender's quest destination.
+                if case in ('changed', 'visit', 'group'):
+                    other = copy.deepcopy(first)
+                other.update(sequence='9', ageMs=0)
+                if case in ('opposite', 'changed'):
+                    other['fields'][3] = '-9465.9'
+                elif case == 'vertical':
+                    other['fields'][5] = '66'
+                elif case == 'inside':
+                    other['fields'][3] = '-9457.2'
+                elif case == 'missing':
+                    runner.data['memory']['turninVisit'].pop('pose', None)
+                    other['fields'][3] = '-9462'
+                elif case == 'map':
+                    self.rpc.pose['mapId'] = 1
+                    other['fields'][2] = '1'
+                elif case == 'group':
+                    self.rpc.group_guid = '901'
+                else:
+                    self.rpc.visit_id = '6'
+                self.rpc.party_messages = [other, north]
+                if case != 'opposite':
+                    self.rpc.pose.update(x=-9440, revision='6')
+                self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg'))
+                plan = next(p for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg')
+                expected = north if case == 'inside' else other
+                self.assertEqual([plan.get(k, 0) for k in ('mapId', 'x', 'y', 'z')], list(map(float, expected['fields'][2:])))
+                self.assertFalse(runner.data['memory'].get('completed'))
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+
+    def test_turnin_ring_arrival_covers_only_identical_or_witnessed_stops(self):
+        self.final_turnin('reported')
+        self.rpc.extra_members = ['89', '90', '91']
+        for i, x in enumerate((-60, -62, -100), start=1):
+            self.rpc.party_messages.append(dict(senderGuid=str(88+i), sequence=str(i+1), ageMs=i*1000,
+                fields=['TURNIN', '54', '0', str(x), '0', '5']))
+        with host.Store(self.folder / 'ring') as store:
+            runner = self.runner(store)
+            self.rpc.plan_error = expedition_test.ExpeditionTests.OFF_GROUND
+            self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 1)
+            self.rpc.plan_error = None
+            # The actual floor beside the giver is 3.5 yd above the request.
+            self.rpc.plan_endpoints = [dict(x=-58, y=0, z=8.5)]
+            self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 3)
+            plans = [p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg']
+            self.assertEqual(plans, [-60, -58, -62])
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+            self.assertFalse(runner.data['memory'].get('completed'))
+
     def test_turnin_rebind_yields_to_nearby_own_hand_in(self):
         self.road_turnins()
         with host.Store(self.folder / 'nearby') as store:
@@ -414,13 +476,15 @@ class QuestingTests(unittest.TestCase):
             self.assertFalse(runner.data['pending'])
 
     def test_turnin_rebind_stops_on_withdrawal_or_handoff_and_keeps_unknown(self):
-        for change in ('done', 'handoff', 'unknown'):
+        for change in ('done', 'correction', 'handoff', 'unknown'):
             with self.subTest(change=change), host.Store(self.folder / change) as store:
                 self.road_turnins()
                 runner = self.runner(store)
                 self.until(runner, lambda: self.count_calls('buddy-actions.acquire_interaction') == 2)
                 if change == 'done':
                     self.rpc.party_messages.append(dict(senderGuid='91', sequence='8', ageMs=0, fields=['DONE', '18', '0']))
+                elif change == 'correction':
+                    self.rpc.party_messages[0].update(sequence='8', fields=['TURNIN', '18', '0', '-8935', '-137', '83.6'])
                 elif change == 'handoff':
                     self.rpc.leader = '88'
                 else:
@@ -443,6 +507,10 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
                 self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
                 self.assertFalse(runner.data['pending'])
+                if change == 'correction':
+                    self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 3)
+                    plans = [p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg']
+                    self.assertEqual(plans, [-8934, -8934, -8935])
 
     def test_final_turnin_rechecks_party_and_visit_after_acquire(self):
         for source in ('own', 'reported'):
