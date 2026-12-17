@@ -205,12 +205,12 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
     elseif kind == "travel" then
         d.travel = {reason = rejection or type(reply) == "table" and reply.reason or "no_reply", at = now, to = d.travelTo}
+        local navigationUnavailable = d.travel.reason == "exploration_navigation_unavailable"
         -- TravelTo can also refuse while a previous approach is finishing.
         -- Check ownership by renewing only if this tick still chooses to walk.
         if d.lease and rejection == precondition .. "exclusive owned exploration lease is required" then
             d.lease.check = "needed"
-        elseif d.travelTo and d.travelFrom and (rejection == tooFar or
-                d.detour and d.travel.reason == "exploration_navigation_unavailable") then
+        elseif d.travelTo and d.travelFrom and (rejection == tooFar or d.detour and navigationUnavailable) then
             -- TravelTo checks its own position before planning. Ask for that
             -- position on the held lease if we still want to walk this tick.
             -- Bound the history to route points and the last off-route goal,
@@ -220,7 +220,8 @@ local function match(context, frame, d, enc, bg, now, p, t)
             for i, r in ipairs(route) do
                 if same_point(d.travelTo, r) then key = tostring(i) break end
             end
-            d.detour.refused[key] = d.travelTo
+            local r = d.travelTo
+            d.detour.refused[key] = {x = r.x, y = r.y, z = r.z, transient = navigationUnavailable}
             if d.lease and rejection == tooFar then d.lease.check = "needed" end
         end
     elseif kind == "unlease" and reply then
@@ -288,7 +289,8 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
         -- Keep the last matching Actions position for this detour only.
         -- Flag use, capture and combat still require encounter observations.
-        local detour = d.detour
+        local detour, last = d.detour, d.travel
+        local walkAgain = num(p.walkAgainSeconds, t.walkAgainSeconds)
         if detour then
             local state = kind == "lease" and reply and reply.state or
                 (kind == "position" or kind == "travel" or kind == "unlease") and reply
@@ -298,6 +300,14 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 local previous = detour.position or kind == "position" and detour.origin
                 if previous and not same_point(previous, pos) then detour.refused = {} end
                 detour.position = {positionKnown = true, x = num(pos.x, 0), y = num(pos.y, 0), z = num(pos.z, 0)}
+            end
+            -- Try distinct legs while holding the lease. Once released, the
+            -- planner can recover without a position change. Only a new
+            -- position or context can invalidate the hard range refusal.
+            if not d.lease and last and now - last.at >= walkAgain then
+                for key, old in pairs(detour.refused) do
+                    if old.transient then detour.refused[key] = nil end
+                end
             end
             here = detour.position or here
             distance = range(here, point)
@@ -369,9 +379,8 @@ local function match(context, frame, d, enc, bg, now, p, t)
         -- words. Asking again every tick changes nothing: ask again after a
         -- pause, or at once for any other destination. Any other answer, or
         -- none, is no refusal and the next press goes out as usual.
-        local last = d.travel
         if last and last.to and last.reason == "exploration_navigation_unavailable"
-            and now - last.at < num(p.walkAgainSeconds, t.walkAgainSeconds)
+            and now - last.at < walkAgain
             and same_point(last.to, to) then
             return tasks.await(context, "walk_refused_waiting")
         end

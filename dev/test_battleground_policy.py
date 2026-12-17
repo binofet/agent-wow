@@ -543,32 +543,79 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual([p['objectGuid'] for p in self.rpc.did('use_game_object')], [FLAG])
         self.assertFalse(runner.data['pending'])
 
+    def travel_planner(self, origin, unavailable):
+        # Actions checks range before planning and moves only on success.
+        self.rpc.lease_state = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid,
+                                    position=dict(known=True, mapKnown=True, mapId=489, **origin))
+        call = self.rpc.call
+        def travel(method, params, timeout=5):
+            pos = self.rpc.lease_state['position']
+            if method == 'buddy-actions.travel_to':
+                if sum((params[k] - pos[k])**2 for k in 'xyz') > 200**2:
+                    self.rpc.reject = self.RANGE_REJECTION
+                else:
+                    self.rpc.refuse_walk = unavailable(params)
+            result = call(method, params, timeout)
+            if method == 'buddy-actions.status':
+                result['position'] = copy.deepcopy(pos)
+            if method == 'buddy-actions.travel_to' and not self.rpc.refuse_walk:
+                pos.update({k: params[k] for k in 'xyz'})
+            return result
+        return patch.object(self.rpc, 'call', travel)
+
     def test_range_recovery_skips_a_second_refused_route_leg(self):
         wsg = json.loads((ROOT/'dev/data/wsg_points.json').read_text())
         route, stand = wsg['route'], wsg['flag']['alliance']['capturePoint']
         self.rpc.players['97'].update(route[5])
-        self.rpc.lease_state = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid,
-                                    position=dict(known=True, mapKnown=True, mapId=489, **route[0]))
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, **stand)]
         runner = self.runner(route=route)
-        call = self.rpc.call
-        def travel(method, params, timeout=5):
-            if method == 'buddy-actions.travel_to':
-                pos = self.rpc.lease_state['position']
-                if sum((params[k] - pos[k])**2 for k in 'xyz') > 200**2:
-                    self.rpc.reject = self.RANGE_REJECTION
-                self.rpc.refuse_walk = abs(params['x'] - route[1]['x']) < .1
-            result = call(method, params, timeout)
-            if method == 'buddy-actions.travel_to' and not self.rpc.refuse_walk:
-                pos.update({k: params[k] for k in 'xyz'})
-            return result
-        with patch.object(self.rpc, 'call', travel):
+        with self.travel_planner(route[0], lambda p: abs(p['x'] - route[1]['x']) < .1):
             for _ in range(24):
                 self.tick(runner, seconds=2)
                 if self.rpc.did('use_game_object'): break
         walks = [round(r['x'], 2) for r in self.rpc.did('travel_to')]
         self.assertEqual(walks[:3], [route[i]['x'] for i in (6, 1, 2)])
         self.assertEqual([p['objectGuid'] for p in self.rpc.did('use_game_object')], [FLAG])
+
+    def test_range_recovery_replans_after_transient_forward_refusals(self):
+        wsg = json.loads((ROOT/'dev/data/wsg_points.json').read_text())
+        route, stand = wsg['route'], wsg['flag']['alliance']['capturePoint']
+        self.rpc.players['97'].update(route[10])
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, **stand)]
+        runner = self.runner(route=route)
+        start, phases, used_at = self.clock, [], None
+        def unavailable(p):
+            return p['x'] > route[5]['x'] and self.clock - start < 22
+        with self.travel_planner(route[5], unavailable):
+            for _ in range(70):
+                phases.append(self.tick(runner, seconds=2)['phase'])
+                if used_at is None and self.rpc.did('use_game_object'):
+                    used_at = self.clock - start
+                    self.rpc.objects.clear()
+        walks = self.rpc.did('travel_to')
+        self.assertEqual([round(r['x'], 2) for r in walks[:5]], [route[i]['x'] for i in (11, 6, 7, 8, 9)])
+        self.assertIn('replanning_out_of_range_walk', phases)
+        self.assertIsNotNone(used_at, f"No flag use after {phases.count('checking_route_position')} position checks")
+        self.assertLessEqual(used_at, 60)
+        self.assertNotEqual(walks[4]['token'], walks[5]['token'])
+        self.assertEqual([p['objectGuid'] for p in self.rpc.did('use_game_object')], [FLAG])
+        self.assertFalse(runner.data['pending'])
+
+    def test_range_recovery_reconsiders_only_planner_refusals_and_yields_to_combat(self):
+        # A stale position still puts the hard-refused 40 yd leg in reach.
+        route = [dict(x=x, y=0., z=0.) for x in (0., 40., 80.)]
+        runner = self.runner(route=route, enemyBase=route[-1])
+        self.tick(runner, seconds=2)
+        self.rpc.reject = self.RANGE_REJECTION
+        self.rpc.refuse_walk = True
+        for _ in range(9): self.tick(runner, seconds=2)
+        self.assertEqual([p['x'] for p in self.rpc.did('travel_to')], [40., 80., 80.])
+        self.assertEqual(len(self.rpc.did('release_interaction')), 2)
+        # On the very tick another planning pass is due, the session takes over.
+        self.rpc.hostile = {'201': body(201, x=2., selectedTargetGuid='97')}
+        self.assertEqual(self.tick(runner, seconds=2)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 3)
 
     def test_repeated_range_refusals_try_distinct_steps_toward_the_flag(self):
         route = [dict(x=x, y=0., z=0.) for x in (0., 40., 80., 120., 160., 200., 240.)]
