@@ -16,6 +16,27 @@ import (
 // refused; the ladder must send that jumping step itself, toward a teammate,
 // and no more than offmesh_steps (3) times at one pose.
 func TestNeverStopStepsOffTheMeshTowardATeammate(t *testing.T) {
+	jumps, caps := offmeshRun(t, "complete recovery corridor: start: sample is outside ground polygon")
+	if jumps == 0 {
+		t.Fatalf("want a jumping off-mesh step once reads are refused from this pose: %v", caps)
+	}
+	if jumps > 3*3 {
+		t.Fatalf("want at most offmesh_steps jumping tasks at one pose, got %d steps", jumps)
+	}
+}
+
+// Grommash, review of 975: only the start-ground refusal is evidence. The
+// same refusals for an off-mesh destination send no jumping step.
+func TestNeverStopDoesNotJumpForADestinationRefusal(t *testing.T) {
+	if jumps, caps := offmeshRun(t, "complete recovery corridor: destination: sample is outside ground polygon"); jumps != 0 {
+		t.Fatalf("want no off-mesh step for destination refusals, got %d: %v", jumps, caps)
+	}
+}
+
+// offmeshRun refuses every read and step with errText and counts the plain
+// jumping steps (no clearance route) the plan presses.
+func offmeshRun(t *testing.T, errText string) (int, []any) {
+	t.Helper()
 	src := strings.Replace(rangedRouteSource(t, ""), "local function decide(frame)",
 		"local test_skew=0\nlocal function decide(frame)\ntest_skew=test_skew+4000\n"+
 			"if frame.clock and frame.clock.monotonicMs then frame.clock.monotonicMs=frame.clock.monotonicMs+test_skew end", 1)
@@ -46,12 +67,13 @@ func TestNeverStopStepsOffTheMeshTowardATeammate(t *testing.T) {
 		a := d.Output["action"].(map[string]any)
 		_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionFailed,
 			Payload: map[string]any{"capability": a["capability"], "policy_request_id": d.Output["actionRequestId"], "transport_written": false,
-				"error": "complete recovery corridor: start: sample is outside ground polygon"}}})
+				"error": errText}}})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	jumps, plain := 0, 0
+	_ = plain
 	var caps []any
 	for i := 0; i < 150; i++ {
 		d := p.decide(observeSparseEncounter(t, p, o))
@@ -80,11 +102,5 @@ func TestNeverStopStepsOffTheMeshTowardATeammate(t *testing.T) {
 			refuse(d)
 		}
 	}
-	if jumps == 0 {
-		d := p.decide(observeSparseEncounter(t, p, o))
-		t.Fatalf("want a jumping off-mesh step once reads are refused from this pose: %v %+v", caps, d.Output["task"])
-	}
-	if jumps > 3*3 {
-		t.Fatalf("want at most offmesh_steps jumping tasks at one pose, got %d steps", jumps)
-	}
+	return jumps, caps
 }
