@@ -122,6 +122,7 @@ func (s *Service) observeTaxiBodyOrigin(ctx context.Context, packet *modv1.World
 			}
 			p.x, p.y, p.z, p.orientation = end[0], end[1], end[2], h.endBearing
 			p.positionKnown, p.positionInferred, p.movementKnown = true, true, true
+			p.inference = "realm_taxi_destination"
 			p.movementFlags, p.extraFlags, p.movementTime = 0, 0, 0
 			p.positionAt, p.observedAt = now, now
 			p.positionRevision++

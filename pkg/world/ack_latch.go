@@ -93,6 +93,7 @@ func (e *engine) observeAckLatches() (time.Duration, bool) {
 	if changed {
 		e.publishTransportScope()
 	}
+	e.publishMovementHealth(now)
 	var next time.Duration
 	wait := false
 	for _, l := range []*ackLatch{&e.latches.rate, &e.latches.canFly, &e.latches.waterWalk} {

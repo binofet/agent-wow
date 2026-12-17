@@ -231,3 +231,75 @@ func TestDiscoveryAuthoritativeEpochInvalidatesButForeignOrMalformedDoesNot(t *t
 		})
 	}
 }
+
+// DMW 16 Dec 20:24: Nixwick's imp kept the tank's creature coverage
+// incomplete for the whole visit, so the warrior never chose an area threat
+// (Thunder Clap, Demoralizing Shout, Cleave, Challenging Shout) and two of
+// five went to the healer. A pet whose CREATE names the self, the follow
+// owner or an observed player of our team is not a pullable NPC: neither it
+// nor its later updates deny coverage. An enemy's pet, a pet whose owner is
+// not yet observed, or a pet with no player owner still does.
+func TestFriendlyPlayerPetKeepsCreatureCoverage(t *testing.T) {
+	pet := uint64(0xf140)<<48 | 0x12300001a
+	withOwner := func(field int, owner uint64) map[int]uint32 {
+		f := npcFields(0)
+		f[field], f[field+1] = uint32(owner), uint32(owner>>32)
+		return f
+	}
+	// The fixture's self is a human (race 1); the follow owner is guid 3.
+	for name, fields := range map[string]map[int]uint32{"follow_owner_summoned": withOwner(0x0e, 3), "follow_owner_created": withOwner(0x10, 3), "self": withOwner(0x0e, 1)} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := discoveryRig(t)
+			if w := packet(t, s, opcode.SMSGUpdateObject, objectFixture(pet, 3, fields)); w.MalformedPackets != 0 || !w.NearbyCreaturesComplete {
+				t.Fatal("a friendly pet denied creature coverage", w.NearbyCreaturesComplete)
+			}
+			if w := packet(t, s, opcode.SMSGUpdateObject, deltaFixture(pet, map[int]uint32{0x18: 80})); !w.NearbyCreaturesComplete {
+				t.Fatal("a friendly pet's health update denied creature coverage", w.NearbyCreaturesComplete)
+			}
+			destroy := append(binary.LittleEndian.AppendUint64(nil, pet), 0)
+			packet(t, s, opcode.SMSGDestroyObject, destroy)
+			if w := packet(t, s, opcode.SMSGUpdateObject, deltaFixture(pet, map[int]uint32{0x18: 80})); w.NearbyCreaturesComplete {
+				t.Fatal("an update after the pet left was treated as its known CREATE", w.NearbyCreaturesComplete)
+			}
+		})
+	}
+	const other = uint64(7)
+	player := func(race uint32) []byte {
+		return objectFixture(other, 4, map[int]uint32{unitBytes0: race, unitHealth: 100, unitMaxHealth: 100})
+	}
+	t.Run("same_team_player", func(t *testing.T) {
+		s, _ := discoveryRig(t)
+		packet(t, s, opcode.SMSGUpdateObject, player(3)) // dwarf
+		if w := packet(t, s, opcode.SMSGUpdateObject, objectFixture(pet, 3, withOwner(0x0e, other))); !w.NearbyCreaturesComplete {
+			t.Fatal("a same-team player's pet denied creature coverage", w.NearbyCreaturesComplete)
+		}
+	})
+	t.Run("enemy_player", func(t *testing.T) {
+		// Warsong Gulch: an enemy hunter's pet is a threat to plan around.
+		s, _ := discoveryRig(t)
+		packet(t, s, opcode.SMSGUpdateObject, player(2)) // orc
+		if w := packet(t, s, opcode.SMSGUpdateObject, objectFixture(pet, 3, withOwner(0x0e, other))); w.NearbyCreaturesComplete {
+			t.Fatal("an enemy player's pet left coverage complete", w.NearbyCreaturesComplete)
+		}
+		if w := packet(t, s, opcode.SMSGUpdateObject, deltaFixture(pet, map[int]uint32{0x18: 80})); w.NearbyCreaturesComplete {
+			t.Fatal("an enemy pet's update left coverage complete", w.NearbyCreaturesComplete)
+		}
+	})
+	t.Run("owner_observed_after_the_pet", func(t *testing.T) {
+		s, _ := discoveryRig(t)
+		if w := packet(t, s, opcode.SMSGUpdateObject, objectFixture(pet, 3, withOwner(0x0e, other))); w.NearbyCreaturesComplete {
+			t.Fatal("a pet of an unobserved owner left coverage complete", w.NearbyCreaturesComplete)
+		}
+		if w := packet(t, s, opcode.SMSGUpdateObject, player(1)); !w.NearbyCreaturesComplete {
+			t.Fatal("the owner's same-team CREATE did not admit its pet", w.NearbyCreaturesComplete)
+		}
+	})
+	for name, fields := range map[string]map[int]uint32{"npc_owner": withOwner(0x0e, npcGUID), "no_owner": npcFields(0)} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := discoveryRig(t)
+			if w := packet(t, s, opcode.SMSGUpdateObject, objectFixture(pet, 3, fields)); w.NearbyCreaturesComplete {
+				t.Fatal("a pet without a player owner left coverage complete", w.NearbyCreaturesComplete)
+			}
+		})
+	}
+}

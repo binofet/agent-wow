@@ -10,15 +10,24 @@ import (
 
 // The Dire Maul West courtyard step (map 429, 2026-12-13): the planner now
 // returns a route across the 1.11 yd rise and reports the fallback. The
-// controller must accept that leg and carry the fact to NavReason.
+// controller must accept that leg and carry the fact to NavReason. Since the
+// one walking rule (routeWalkLip 1.2 yd) the strict check accepts this step
+// too; a 1.5 yd lip is what still needs the reported fallback.
 func TestAdjustedRouteLegIsAcceptedAndReported(t *testing.T) {
 	start, goal := position{x: 0.6, y: 834.3, z: -33.0618}, position{x: 8, y: 834.3, z: -31.9496}
 	path := []position{start, {x: 2, y: 834.3, z: -33.0618}, {x: 3.55, y: 834.3, z: -33.0618},
 		{x: 3.61, y: 834.3, z: -31.9496}, {x: 5.5, y: 834.3, z: -31.9496}, {x: 7, y: 834.3, z: -31.9496}, goal}
-	if _, ok := validRouteLeg(path, start, goal); ok {
-		t.Fatal("fixture does not contain the refused 1.11 yd rise")
+	if _, ok := validRouteLeg(path, start, goal); !ok {
+		t.Fatal("the strict check refused the 1.11 yd courtyard step under the 1.2 yd lip")
 	}
-	if length, ok := validRouteLeg(path, start, goal, true); !ok || length < 7 {
+	lip := append([]position{}, path...)
+	for i := 3; i < len(lip); i++ {
+		lip[i].z += 0.39 // a 1.5 yd lip from the same floor
+	}
+	if _, ok := validRouteLeg(lip, start, lip[len(lip)-1]); ok {
+		t.Fatal("fixture does not contain a refused 1.5 yd lip")
+	}
+	if length, ok := validRouteLeg(lip, start, lip[len(lip)-1], true); !ok || length < 7 {
 		t.Fatal("a leg with a reported fallback was rejected by the controller", length)
 	}
 	// A fall is never accepted, reported fallback or not.

@@ -81,8 +81,8 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-ùÞ
-modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"¤
+¨ß
+modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ó
 PlayerState
 guid (Rguid
 present (Rpresent
@@ -157,7 +157,8 @@ race_known9 (R	raceKnown
 aura_state_known; (RauraStateKnown
 
 aura_state< (R	auraState+
-position_inferred= (RpositionInferred]
+position_inferred= (RpositionInferred-
+position_inferenceA (	RpositionInference]
 passenger_movement> (2..warcraftbuddy.world.v1.PassengerMovementFactsRpassengerMovementH
 
 appearance? (2(.warcraftbuddy.world.v1.PlayerAppearanceR
@@ -903,7 +904,7 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-ðo
+Ô~
 !modules/buddy-quests/quests.protowarcraftbuddy.quests.v1api/module/v1/session.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"›
 Quest
 quest_id (RquestId
@@ -949,8 +950,7 @@ Acceptance
 server_reason	 (RserverReason"@
 GiverStatus
 npc_guid (RnpcGuid
-status (Rstatus"ò
-
+status (Rstatus"¬
 StateResponse
 
 session_id (	R	sessionId
@@ -976,7 +976,12 @@ lastRewardN
 quest_shares (2*.warcraftbuddy.quests.v1.QuestShareReceiptRquestShares:
 unattributed_push_results (RunattributedPushResultsZ
 completed_quests (2/.warcraftbuddy.quests.v1.CompletedQuestsSummaryRcompletedQuestsE
-	quest_poi (2(.warcraftbuddy.quests.v1.QuestPoiSummaryRquestPoi"—
+	quest_poi (2(.warcraftbuddy.quests.v1.QuestPoiSummaryRquestPoi`
+giver_statuses (29.warcraftbuddy.quests.v1.StateResponse.GiverStatusesEntryRgiverStatusesc
+giver_statuses_summary (2-.warcraftbuddy.quests.v1.GiverStatusesSummaryRgiverStatusesSummaryq
+GiverStatusesEntry
+key (RkeyE
+value (2/.warcraftbuddy.quests.v1.GiverStatusObservationRvalue:8"—
 ExploreRequest
 
 session_id (	R	sessionId
@@ -1275,7 +1280,51 @@ blockCount)
 
 session_id (	R	sessionIdB
 summary (2(.warcraftbuddy.quests.v1.QuestPoiSummaryRsummary9
-quests (2!.warcraftbuddy.quests.v1.QuestPoiRquests*Þ
+quests (2!.warcraftbuddy.quests.v1.QuestPoiRquests"Ï
+GiverStatusObservation
+npc_guid (RnpcGuid
+status (Rstatus
+status_name (	R
+statusName(
+received_unix_ms (RreceivedUnixMs
+source (	Rsource
+object_kind (	R
+objectKind"Ž
+GiverStatusQuery
+
+request_id (	R	requestId
+sequence (Rsequence+
+transport_written (RtransportWritten+
+write_unconfirmed (RwriteUnconfirmed
+failure (	Rfailure+
+response_received (RresponseReceived
+
+superseded (R
+superseded"ú
+GiverStatusesSummary
+revision (Rrevision
+known (Rknown-
+multiple_responses (RmultipleResponsesB
+last_multiple_received_unix_ms (RlastMultipleReceivedUnixMs.
+last_multiple_count (RlastMultipleCount)
+single_responses (RsingleResponses
+evicted (RevictedH
+
+last_query (2).warcraftbuddy.quests.v1.GiverStatusQueryR	lastQuery"Y
+QueryGiverStatusesRequest
+
+session_id (	R	sessionId
+
+request_id (	R	requestId"ï
+QueryGiverStatusesResult+
+transport_written (RtransportWritten8
+server_response_received (RserverResponseReceivedC
+receipt (2).warcraftbuddy.quests.v1.GiverStatusQueryRreceiptG
+summary (2-.warcraftbuddy.quests.v1.GiverStatusesSummaryRsummaryk
+giver_statuses (2D.warcraftbuddy.quests.v1.QueryGiverStatusesResult.GiverStatusesEntryRgiverStatusesq
+GiverStatusesEntry
+key (RkeyE
+value (2/.warcraftbuddy.quests.v1.GiverStatusObservationRvalue:8*Þ
 AcceptanceStatus
 NONE 
 	REQUESTED
@@ -1305,7 +1354,7 @@ session_id (	R	sessionIdB
 REWARD_CONFIRMED
 REWARD_UNCONFIRMED
 REWARD_REJECTED
-REWARD_WRITE_UNCONFIRMED2†
+REWARD_WRITE_UNCONFIRMED2ƒ
 BuddyQuestsJ
 Discover.google.protobuf.Empty&.warcraftbuddy.quests.v1.StateResponseG
 State.google.protobuf.Empty&.warcraftbuddy.quests.v1.StateResponseX
@@ -1322,5 +1371,6 @@ ShareQuest*.warcraftbuddy.quests.v1.ShareQuestRequest).warcraftbuddy.quests.v1
 QueryCompletedQuests4.warcraftbuddy.quests.v1.QueryCompletedQuestsRequest3.warcraftbuddy.quests.v1.QueryCompletedQuestsResultt
 CompletedQuests/.warcraftbuddy.quests.v1.CompletedQuestsRequest0.warcraftbuddy.quests.v1.CompletedQuestsResponsel
 QueryQuestPoi-.warcraftbuddy.quests.v1.QueryQuestPoiRequest,.warcraftbuddy.quests.v1.QueryQuestPoiResult_
-QuestPoi(.warcraftbuddy.quests.v1.QuestPoiRequest).warcraftbuddy.quests.v1.QuestPoiResponseC
+QuestPoi(.warcraftbuddy.quests.v1.QuestPoiRequest).warcraftbuddy.quests.v1.QuestPoiResponse{
+QueryGiverStatuses2.warcraftbuddy.quests.v1.QueryGiverStatusesRequest1.warcraftbuddy.quests.v1.QueryGiverStatusesResultC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyBBZ@github.com/agent-wow/agent-wow/modules/buddy-quests/api;questsv1bproto3

@@ -604,7 +604,7 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 	if !ok || !module.Requires("buddy-world") || !module.Requires("buddy-actions") {
 		t.Fatal("missing module/dependencies")
 	}
-	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "accept_shared", "journal", "turn_in", "claim_reward", "explore", "share_quest", "query_completed_quests", "completed_quests", "query_quest_poi", "quest_poi"} {
+	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "accept_shared", "journal", "turn_in", "claim_reward", "explore", "share_quest", "query_completed_quests", "completed_quests", "query_quest_poi", "quest_poi", "query_giver_statuses"} {
 		if _, ok := module.RPC(alias); !ok {
 			t.Error("missing alias", alias)
 		}
@@ -641,6 +641,28 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 	}
 	if module.Manifest().Packets["SMSG_QUEST_POI_QUERY_RESPONSE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
 		t.Fatal("quest poi response is not routed")
+	}
+	marks, ok := module.RPC("query_giver_statuses")
+	if !ok || marks.Descriptor().Input().Fields().ByName("request_id") == nil || marks.Descriptor().Output().Fields().ByName("giver_statuses") == nil ||
+		module.Manifest().ScriptAPI["query_giver_statuses"].Effect != "query" ||
+		module.Manifest().Packets["SMSG_QUESTGIVER_STATUS_MULTIPLE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
+		t.Fatal("query_giver_statuses manifest or descriptor is stale")
+	}
+	// The descriptor is not the server: every manifest RPC must also be in the
+	// generated gRPC registration, or the image advertises a method it cannot
+	// route (PR 821 shipped query_giver_statuses that way; the 16 Dec release
+	// route check caught it).
+	served := map[string]bool{}
+	for _, m := range questsv1.BuddyQuests_ServiceDesc.Methods {
+		served["/"+questsv1.BuddyQuests_ServiceDesc.ServiceName+"/"+m.MethodName] = true
+	}
+	for _, m := range questsv1.BuddyQuests_ServiceDesc.Streams {
+		served["/"+questsv1.BuddyQuests_ServiceDesc.ServiceName+"/"+m.StreamName] = true
+	}
+	for alias, path := range module.Manifest().RPC {
+		if !served[path] {
+			t.Errorf("manifest rpc %s (%s) is not in the generated gRPC service", alias, path)
+		}
 	}
 	if module.Manifest().Packets["SMSG_QUERY_QUESTS_COMPLETED_RESPONSE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
 		t.Fatal("completed quest response is not routed")

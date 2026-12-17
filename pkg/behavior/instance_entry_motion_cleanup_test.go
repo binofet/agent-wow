@@ -28,7 +28,7 @@ func TestUncertainDestinationExplicitCleanup(t *testing.T) {
             tasks.on_event({kind="command",sequence="12",value={task="go_to",id="new-walk",mapId=429,x=30,y=0,z=0}})
         else tasks.on_event({kind="command",sequence="12",value={task="cancel_task",id="old-walk"}}) end
     end
-    local function step() return tasks.step(obs,{pending={}},"13",{},false,true) end
+    local function step() return tasks.step(obs,{pending={},pending_total="0"},"13",{},false,true) end
     if input.case=="foreign body" then obs.sessionId="replacement"
     elseif input.case=="foreign visit" then obs.visitId="10"
     elseif input.case=="active" then

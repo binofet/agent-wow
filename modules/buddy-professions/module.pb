@@ -81,8 +81,8 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-ùÞ
-modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"¤
+¨ß
+modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ó
 PlayerState
 guid (Rguid
 present (Rpresent
@@ -157,7 +157,8 @@ race_known9 (R	raceKnown
 aura_state_known; (RauraStateKnown
 
 aura_state< (R	auraState+
-position_inferred= (RpositionInferred]
+position_inferred= (RpositionInferred-
+position_inferenceA (	RpositionInference]
 passenger_movement> (2..warcraftbuddy.world.v1.PassengerMovementFactsRpassengerMovementH
 
 appearance? (2(.warcraftbuddy.world.v1.PlayerAppearanceR
@@ -903,7 +904,7 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-ù3
+™4
 +modules/buddy-professions/professions.protowarcraftbuddy.professions.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto"P
 Skill
 skill_id (RskillId
@@ -926,7 +927,7 @@ castTimeMs.
 channel_duration_ms (RchannelDurationMs
 ready (Rready
 reason (	Rreason/
-metadata_provenance (	RmetadataProvenance"¸
+metadata_provenance (	RmetadataProvenance"Ø
 	Operation!
 operation_id (	RoperationId
 
@@ -984,7 +985,10 @@ targetGuid8
 source_bag, (R	sourceBag
 source_slot- (R
 sourceSlot6
-input_consumed_observed. (RinputConsumedObserved"©
+input_consumed_observed. (RinputConsumedObserved
+
+superseded/ (R
+superseded"©
 SkinningTargetA
 creature (2%.warcraftbuddy.world.v1.CreatureStateRcreature2
 fully_looted_observed (RfullyLootedObserved

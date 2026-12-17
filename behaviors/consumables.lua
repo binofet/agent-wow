@@ -41,8 +41,12 @@ local function nearby_followed_owner(obs,self,owner,policy)
   return dx*dx+dy*dy+dz*dz<=policy.drink_follow_yards^2
 end
 
+-- Set each tick by the encounter session: an unengaged enemy or patrol path reaches this body.
+local unsafe_here=false
+function M.set_unsafe(v) unsafe_here=v==true end
 local function quiet(obs,keep_drinking,drink,follow_owner)
   local self=(obs.players or {})[obs.selfGuid]
+  if unsafe_here then return false end
   if not alive(self) or self.inCombat==true then return false end
   for _,npc in pairs(obs.targets or {}) do if alive(npc) and npc.engaged==true then return false end end
   local nav=obs.navigation or {}
@@ -102,7 +106,27 @@ function M.choose(view,obs,requested,fallback_food)
   -- The last bottle can leave the bag while its drink aura is still active.
   local check_drink=kind=="drink" and set and set.targetGuid==obs.selfGuid
   local last=view.lastConsumableUse
-  if check_drink and last and last.kind=="drink" and aura(set,last.spellId,obs.selfGuid) then
+  -- DMW 15 Dec: elixirs, flasks and potions share the drink item-use route,
+  -- so their receipts also say kind "drink". A Greater Intellect elixir's
+  -- hour-long aura read as an active drink and Arlen never drank (0 Drink
+  -- casts 17:55-21:15; mana refilled at regen speed, ~3 min). A receipt is a
+  -- drink only if its spell is one the item catalog marked drinkSupported
+  -- (remembered in state.drinkSpellIds, so a last bottle that left the bag
+  -- still counts) or it was this policy's own drink press.
+  if check_drink then
+    local ids=state.drinkSpellIds
+    if type(ids)~="table" then ids={};state.drinkSpellIds=ids end
+    for _,item in ipairs(view.items or {}) do
+      if item.metadataKnown==true then
+        for _,spell in ipairs((item.consumable or {}).spells or {}) do
+          if spell.drinkSupported==true and tonumber(spell.spellId) then ids[tostring(tonumber(spell.spellId))]=true end
+        end
+      end
+    end
+  end
+  local own=state.attempt and state.attempt.kind=="drink" and last and state.attempt.id==last.requestId
+  local is_drink=last and last.kind=="drink" and (own or (state.drinkSpellIds or {})[tostring(tonumber(last.spellId))]==true)
+  if check_drink and is_drink and aura(set,last.spellId,obs.selfGuid) then
     return nil,"drink_aura_active"
   end
   for _,item in ipairs(view.items or {}) do for _,spell in ipairs((item.consumable or {}).spells or {}) do
@@ -211,8 +235,9 @@ local function find_by_category(view,category)
 end
 
 local function consume_action(view,obs,now,found,tag)
+  local id="consume_" .. tostring(obs.selfGuid) .. "_" .. tostring(tag) .. "_" .. tostring(now)
   return {capability="consume",sessionId=obs.sessionId,selfGuid=obs.selfGuid,kind="drink",
-    requestId="consume_" .. tostring(obs.selfGuid) .. "_" .. tostring(tag) .. "_" .. tostring(now),
+    requestId=id,
     source=found.source,spellId=found.spellId,expectedInventoryRevision=view.inventoryRevision}
 end
 
@@ -403,6 +428,8 @@ function M.decide(frame,obs,available,wait_owner)
     return {phase=state.phase,hold=state.token~=nil and not state.restAbandoned}
   end
   if interrupted then return release(frame,obs,available,"rest_interrupted",true) end
+  -- Review 853: make a refused drink visible (a body holding a task is not moved by the proximity guard).
+  if not attempt and unsafe_here then return {phase="unsafe_to_drink"} end
   if not available then return {phase=state.phase} end
   if not attempt then
     if owner.active==true and not held_wait then return {phase="other_movement_owner"} end

@@ -29,6 +29,12 @@ func (m *Manager) readKnockback(ctx context.Context, caller string, req *modv1.I
 		if p, ok := movementinfo.ReadStandingPlacement(p.Payload); ok {
 			mover = p.Mover
 		}
+	case 0:
+		// The body's own latest received frame (an opcode-free parsed pose).
+		// Only World retains it, to settle a realm-reported stalled fall.
+		if i, ok := movementinfo.OwnFrame(p.Payload, p.GetTransportScope().GetSelfGuid()); ok && world && i.Flags&0x1000 != 0 {
+			mover = p.TransportScope.SelfGuid
+		}
 	default:
 		return nil, status.Error(codes.InvalidArgument, "actual scoped forced movement order required")
 	}

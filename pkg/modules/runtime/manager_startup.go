@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/agent-wow/agent-wow/pkg/modules/profiling"
 	"math"
 	"net"
 	"os"
@@ -33,7 +34,7 @@ func (m *Manager) Start(ctx context.Context, session modsession.Session) error {
 		return errors.New("module runtime already started")
 	}
 	m.started = true
-	m.session = session
+	m.session = m.worldChangingWrites(session)
 	m.mu.Unlock()
 	if session.SendPacket == nil || session.Clock == nil {
 		return errors.New("session callbacks are required")
@@ -72,6 +73,10 @@ func (m *Manager) Start(ctx context.Context, session modsession.Session) error {
 			"AGENT_WOW_CHARACTER_GUID": strconv.FormatUint(session.Identity.CharacterGUID, 10), "AGENT_WOW_CHARACTER_NAME": session.Identity.CharacterName,
 			"AGENT_WOW_REALM_ID": strconv.Itoa(int(session.Identity.RealmID)), "AGENT_WOW_REALM_NAME": session.Identity.RealmName, "AGENT_WOW_CLIENT_BUILD": "12340",
 		}}
+		if moduleProfilingRequested() {
+			// Served inside the module's own shared socket directory.
+			l.Environment[profiling.SocketEnv] = "/run/agent-wow/pprof.sock"
+		}
 		if name == actionsModule {
 			l.Environment[modcb.FollowPolicyCallbackEnv] = "true"
 			l.Environment[modcb.StarterSpellPolicyCallbackEnv] = "true"
@@ -329,3 +334,8 @@ func (m *Manager) modulePacketWriter(sessionID, module string) func(context.Cont
 		return m.session.SendPacket(modsession.WithWriteOrigin(ctx, origin), opcode, payload)
 	}
 }
+
+// moduleProfilingRequested reports whether the operator started this client
+// with AGENT_WOW_MODULE_PROFILE=true, asking every module to serve its Go
+// profiles on pprof.sock in its socket directory (pkg/modules/profiling).
+func moduleProfilingRequested() bool { return os.Getenv("AGENT_WOW_MODULE_PROFILE") == "true" }

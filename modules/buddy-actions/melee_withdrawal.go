@@ -30,6 +30,9 @@ func (s *Service) withdrawRequestedMeleeLocked(ctx context.Context, r *actionsv1
 	}
 	withdrawal := &actionsv1.MeleeWithdrawal{Start: proto.Clone(&start.view).(*actionsv1.MeleeOperation)}
 	s.state.LastMeleeWithdrawal = withdrawal
+	// Direct send, without transportSequence: an attack swing or stop is
+	// pose-neutral, so it cannot invalidate an owed STOP (knownMotionStop). A
+	// movement write must never use this path; use sendPacketLocked.
 	_, err := s.session.SendPacket(modcb.ForwardPolicySpell(ctx), &modv1.SendPacketRequest{Opcode: opcode.CMSGAttackstop, TransportScope: clonePortalScope(scope)})
 	if modcb.PacketWasNotDispatched(err) {
 		withdrawal.Phase = "not_dispatched"

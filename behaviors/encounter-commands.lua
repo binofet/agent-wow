@@ -471,6 +471,18 @@ local objective_route_refusals={creature_clearance_route_unavailable=true,range_
     positioning_route_unavailable=true,rear_route_blocked_by_creature_clearance=true,
     follow_navigation_unavailable=true,follow_navigation_invalid_target=true}
 
+-- A lead whose selected target keeps answering a definite route refusal
+-- must not wait for a route alternative forever (K24, 15 Dec: Hollin held
+-- waiting_for_route_alternative for 15+ minutes). After this many current
+-- decisions with the refusal standing, the lead sets that target aside for a
+-- bounded number of observation sequences and selects another; when every
+-- remaining observed survivor is set aside, the lead ends with that fact.
+local ROUTE_GIVEUP_DECISIONS,ROUTE_EXCLUDE_SEQUENCES=40,1200
+local function route_excluded(o,id)
+    local until_seq=(o.unroutable or {})[id]
+    local now=tonumber(state.sequence)
+    return until_seq~=nil and now~=nil and now<until_seq
+end
 local function objective_route_refusal(o,obs)
     local view=obs.targetMovement or {}
     local phase=view.phase
@@ -570,7 +582,9 @@ local function objective_wait(o,frame,obs,in_combat,readiness)
     local sameApproach=o.approach and o.approach==o.selected and not o.defeated[o.approach] and
         move.targetGuid==o.approach and move.visitId==o.visitId
     local idleApproach=move.phase=="stopped" or move.phase=="awaiting_movement_decision" or
-        guid(move.visitId) and move.visitId~=o.visitId and move.phase=="in_position" and move.ready==true
+        guid(move.visitId) and move.visitId~=o.visitId and move.phase=="in_position" and move.ready==true or
+        -- A refused route to a target this lead set aside wrote nothing and moves nothing.
+        objective_route_refusals[move.phase] and move.ready~=true and route_excluded(o,move.targetGuid)
     if not sameApproach and (not self or not self.movementKnown or self.moving or guid(move.targetGuid) and
        not idleApproach and (move.visitId~=o.visitId or not move.ready)) then
         return "waiting_for_stopped_body"
@@ -789,7 +803,7 @@ local function objective_status(frame,obs,out,busy,directive)
             for _,row in ipairs(out.queue or {}) do
                 local id=row.targetGuid
                 local npc=(obs.targets or {})[id]
-                if (not preferred or id==preferred) and o.observed[id] and not o.defeated[id] and not row.protected and npc and npc.attackable and
+                if (not preferred or id==preferred) and o.observed[id] and not o.defeated[id] and not route_excluded(o,id) and not row.protected and npc and npc.attackable and
                    npc.aliveKnown and npc.alive and npc.entry==o.observed[id] and inside_objective(o,npc) and
                    (not o.pullSpellId or ranged_objective_lane(o,obs,id)) then
                     o.selected,o.selectedAt=id,state.sequence;break
@@ -802,7 +816,14 @@ local function objective_status(frame,obs,out,busy,directive)
                     observed=observed+1
                     if not o.defeated[id] then remaining=remaining+1 end
                 end
+                local excluded,open=0,0
+                for id in pairs(o.observed) do
+                    if not o.defeated[id] then
+                        if route_excluded(o,id) then excluded=excluded+1 else open=open+1 end
+                    end
+                end
                 if observed>0 and remaining==0 then o.ended="observed_guardians_defeated_pylon_unverified";reason=o.ended
+                elseif excluded>0 and open==0 then o.ended="remaining_targets_route_unavailable";reason=o.ended
                 elseif objective_observation_empty(o,obs) then reason="waiting_for_objective_candidates" end
             end
         end
@@ -858,11 +879,28 @@ local function objective_status(frame,obs,out,busy,directive)
         route_phase,route_receipt=objective_route_refusal(o,obs)
         if route_phase then reason="waiting_for_route_alternative" end
     end
+    if o.issued or confirmed_swing(o) then o.routeBlocked=nil end
+    if route_phase and o.selected and not o.operation then
+        local b=o.routeBlocked
+        if not b or b.target~=o.selected then b={target=o.selected,decisions=0};o.routeBlocked=b end
+        if b.sequence~=state.sequence then b.decisions,b.sequence=b.decisions+1,state.sequence end
+        local now=tonumber(state.sequence)
+        if b.decisions>=ROUTE_GIVEUP_DECISIONS and now then
+            o.unroutable=o.unroutable or {}
+            o.unroutable[o.selected]=now+ROUTE_EXCLUDE_SEQUENCES
+            o.lastRouteGiveUp={target=o.selected,phase=route_phase,decisions=b.decisions,
+                receipt=route_receipt and route_receipt.action_id,untilSequence=o.unroutable[o.selected]}
+            o.selected,o.selectedAt,o.issued,o.meleeStart,o.positionedSwing,o.rangedAim,o.openingStarted=nil,nil,nil,nil,nil,nil,nil
+            o.positionCheck,o.routeBlocked=nil,nil
+            proposed_objective=nil
+            route_phase,route_receipt,reason=nil,nil,"route_unavailable_target_set_aside"
+        end
+    end
     out.leadObjective={id=o.id,phase=o.ended or (o.operation and "waiting_for_action_receipt") or reason or
         (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated,
         partyReadiness=readiness,
         goalStatus=(reason=="waiting_for_objective_candidates" or area_blocked or route_phase) and "blocked" or nil,
-        movementReceipt=route_receipt,
+        movementReceipt=route_receipt,routeGiveUp=o.lastRouteGiveUp,
         reason=reason=="waiting_for_objective_candidates" and "no_observed_living_targets_in_objective_area" or
             area_blocked and "leader_outside_authorized_objective_area" or route_phase}
 end
@@ -1697,7 +1735,8 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         if request.approachUnknown then return true end
         for _,row in ipairs(frame.retainedUnknownActions or {}) do
             local a=row.action or {}
-            if a.capability=="approach_target" and a.targetGuid==target and a.visitId==visit and a.requestId==requestId then
+            if a.capability=="approach_target" and a.targetGuid==target and a.visitId==visit and a.requestId==requestId and
+               row.custody~="expired_unverified" then
                 request.approachUnknown,request.approachActionId=true,row.action_id
                 return true
             end
@@ -1910,6 +1949,12 @@ local function valid_saved_objective(o,seen)
         (o.lastRejectedMovement==nil or type(o.lastRejectedMovement)=="table" and definite_pull_refusal(o.lastRejectedMovement.receipt)) and
         (o.lastPositionCheck==nil or type(o.lastPositionCheck)=="table" and type(o.lastPositionCheck.receipt)=="table") and
         (o.openingStarted==nil or type(o.openingStarted)=="boolean") and
+        (o.unroutable==nil or type(o.unroutable)=="table" and (function()
+            for id,until_seq in pairs(o.unroutable) do if not guid(id) or type(until_seq)~="number" then return false end end
+            return true end)()) and
+        (o.routeBlocked==nil or type(o.routeBlocked)=="table" and guid(o.routeBlocked.target) and
+            type(o.routeBlocked.decisions)=="number") and
+        (o.lastRouteGiveUp==nil or type(o.lastRouteGiveUp)=="table" and guid(o.lastRouteGiveUp.target)) and
         (o.rangedAim==nil or type(o.rangedAim)=="table" and ranged_endpoint(o.rangedAim.from) and ranged_endpoint(o.rangedAim.to)) and
         (o.approach==nil or guid(o.approach)) and (o.positionCheck==nil or type(o.positionCheck)=="table" and
             guid(o.positionCheck.target) and type(o.positionCheck.receipt)=="table" and type(o.positionCheck.request)=="table") and
