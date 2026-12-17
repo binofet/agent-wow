@@ -735,3 +735,88 @@ func TestWalkableFloorReadCarriesTheObservedVisit(t *testing.T) {
 		t.Fatalf("want the read bound to the observed visit %v: %+v", o.VisitId, a)
 	}
 }
+
+// DMW 16 Dec 20:31-20:44: Arlen, revived at the entrance, stood 13 min. Her
+// go_to's route was refused, the floor survey found her already on the floor
+// (0 steps), and the retry was dropped. On the floor the go_to resumes, and a
+// retry refused again walks a shorter leg toward the same destination.
+func TestRefusedGoToOnTheFloorKeepsWalkingInLegs(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "go_to", "id": "walk", "mapId": float64(o.GetMapId()), "x": 60, "y": 10, "z": 10})
+	refuse := func() {
+		t.Helper()
+		d := pullAction(t, p, o, "instance_entry_status")
+		rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+		d = pullAction(t, p, o, "acquire_idle_interaction")
+		state := rangedStatusReply(o)
+		state["interactionOwner"], state["interactionLeaseRemainingMs"] = "exploration", "30000"
+		rangedReadReceipt(t, p, d, map[string]any{"token": "walk-token", "state": state}, behavior.ActionConfirmed)
+		d = pullAction(t, p, o, "plan_route_leg")
+		rangedReadReceipt(t, p, d, nil, behavior.ActionFailed)
+		d = pullAction(t, p, o, "instance_entry_status") // the go_to reconciles its own lease
+		rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+	}
+	refuse()
+	self := o.Players["4"]
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if task := taskStatus(t, d.Output); task == nil || task["id"] != "walk.floor" {
+		t.Fatalf("want the floor survey after the refused go_to: %+v", d.Output)
+	}
+	// Already on the floor: every column has floor at the body's height.
+	settleSurvey(t, p, d, func(float64, float64) []any { return []any{float64(self.Z)} })
+	var task map[string]any
+	for tick := 0; tick < 4; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if task = taskStatus(t, d.Output); task != nil && task["id"] == "walk.retry" {
+			if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+				rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+			}
+			break
+		}
+	}
+	if task == nil || task["id"] != "walk.retry" || task["kind"] != "go_to" {
+		t.Fatalf("want the destination sent again from the floor: %+v", task)
+	}
+	// The retry is refused too: answer its reads until the route is refused.
+	refused := false
+	for tick := 0; tick < 12 && !refused; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "instance_entry_status":
+			rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+		case a["capability"] == "acquire_idle_interaction":
+			state := rangedStatusReply(o)
+			state["interactionOwner"], state["interactionLeaseRemainingMs"] = "exploration", "30000"
+			rangedReadReceipt(t, p, d, map[string]any{"token": "walk-token", "state": state}, behavior.ActionConfirmed)
+		case a["capability"] == "plan_route_leg":
+			rangedReadReceipt(t, p, d, nil, behavior.ActionFailed)
+			refused = true
+		default:
+			t.Fatalf("unexpected action while retrying: %+v", a)
+		}
+	}
+	if !refused {
+		t.Fatalf("want the retry to plan its route")
+	}
+	for tick := 0; tick < 6; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+			rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+			continue
+		}
+		if task = taskStatus(t, d.Output); task != nil && task["id"] == "walk.retry.l1" {
+			break
+		}
+	}
+	if task == nil || task["id"] != "walk.retry.l1" || task["kind"] != "go_to" {
+		t.Fatalf("want a shorter leg toward the destination after the retry was refused: %+v", task)
+	}
+	// Half way along the straight line from (10,10) to (60,10).
+	if dest, _ := task["destination"].(map[string]any); dest == nil || dest["x"] != float64(35) || dest["y"] != float64(10) {
+		t.Fatalf("want the leg half way to the destination: %+v", task)
+	}
+}
