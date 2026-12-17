@@ -206,7 +206,7 @@ local function import_state(checkpoint)
     })) then return false end
     if checkpoint.data.commands and (not commands or not commands.import_state(checkpoint.data.commands)) then return false end
     if checkpoint.data.tasks and (not transient_tasks or
-       not transient_tasks.import_state(checkpoint.data.tasks,checkpoint.restored_from~=nil)) then return false end
+       not transient_tasks.import_state(checkpoint.data.tasks,checkpoint.restored_from,checkpoint.session_id)) then return false end
     if checkpoint.data.flightpoint and (not flightpoint or not flightpoint.import_state(checkpoint.data.flightpoint)) then return false end
     if checkpoint.data.spellInvocation and (not spell_invocation or not spell_invocation.import_state(checkpoint.data.spellInvocation)) then return false end
     -- A retired control-recovery checkpoint (checkpoint.data.controlRecovery)
@@ -1469,6 +1469,15 @@ local function patrol_monitor(frame,current)
     patrol_monitor_projection[current]=result
     return result
 end
+-- A restored clear can be awaiting pose evidence after a plain body
+-- input whose ledger row has already settled. Only the automatic step
+-- yields. A selected combat action remains the session's decision.
+local function waiting_for_pose(view)
+    if task_view and task_view.uncertainPoseAction then
+        view.phase,view.actionId="awaiting_pose_evidence",task_view.uncertainPoseAction
+        return true
+    end
+end
 local function patrol_response(frame,current,out)
     local monitor=patrol_monitor(frame,current)
     out.patrolMonitor=monitor
@@ -1506,6 +1515,7 @@ local function patrol_response(frame,current,out)
        out.consumable and out.consumable.hold or spell_invocation and spell_invocation.pending() then return end
     -- This automatic reposition producer must not repeat its own uncertain
     -- finite step. It can keep observing while independent defense/tasks run.
+    if waiting_for_pose(spatial) then return end
     for _,row in ipairs(frame.retainedUnknownActions or {}) do
         if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId and row.custody~="expired_unverified" then
             spatial.phase="waiting_for_owned_movement_receipt"
@@ -1672,6 +1682,7 @@ local function proximity_guard(frame,current,out)
             end
         end
     end
+    if waiting_for_pose(view) then return end
     for _,row in ipairs(frame.retainedUnknownActions or {}) do
         if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId and row.custody~="expired_unverified" then view.phase="awaiting_move_receipt";return end
     end
@@ -1805,13 +1816,22 @@ local function pending_for_current_goals(frame)
     for key,value in pairs(frame) do current[key]=value end
     current.pending=pending
     current.retainedUnknownActions=retained
-    -- Only motion cleanup may proceed when every outstanding host row
-    -- has an explicit expiry. A hidden, newer reservation still wins.
-    local expired=0
+    -- A hidden, newer reservation still wins over motion cleanup.
+    local expired,abilities=0,0
     for _,row in ipairs(retained) do
-        if row.custody=="expired_unverified" and row.outcome=="transport_accepted" then expired=expired+1 end
+        if row.custody=="expired_unverified" and row.outcome=="transport_accepted" then
+            expired=expired+1
+            local a=row.action or {};local cap=a.capability
+            if a.visitId==obs.visitId and (spell_press_capabilities[cap] or short_control_capabilities[cap] or cap=="resurrect") then
+                abilities=abilities+1
+            end
+        end
     end
     current.motionLedgerIdle=expired>0 and #pending==0 and tostring(expired)==frame.pending_active
+    -- A restored clear needs the stronger proof that every ledger row is
+    -- a visible, expired ability of this body and visit. No movement,
+    -- retained UNKNOWN or unentered reservation qualifies for this exception.
+    current.onlyExpiredAbilities=current.motionLedgerIdle and frame.pending_truncated==false and tostring(abilities)==frame.pending_total
     return current
 end
 

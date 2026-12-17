@@ -295,10 +295,88 @@ func TestExplorationRevalidatesMapAndRevisionAfterPlanningAndClock(t *testing.T)
 	}
 }
 
+func TestExplorationCombatMovementIsExplicitPerLeg(t *testing.T) {
+	// Two observed stationary stretches. The service was asked for the same
+	// destination repeatedly with only combat in the unsafe flags mask.
+	for _, leg := range []struct{ x, y, z, toX, toY, toZ float32 }{
+		{1260.180, 1453.691, 313.070, 1275.17, 1471.83, 313.63},
+		{1359.159, 1464.564, 324.525, 1317.82, 1468.14, 317.99},
+	} {
+		s, f, advance, r := explorationRig(t)
+		me := f.world.Self
+		me.X, me.Y, me.Z, me.UnitFlags = leg.x, leg.y, leg.z, 0x80008
+		me.PositionRevision++
+		r.X, r.Y, r.Z = leg.toX, leg.toY, leg.toZ
+		for i := 0; i < 2; i++ {
+			got, err := s.TravelTo(context.Background(), r)
+			if err != nil || got.Reason != "exploration_character_unsafe_or_in_combat" || len(f.packets) != 0 {
+				t.Fatal("ordinary travel should still stop on observed combat", got, err)
+			}
+			advance(2150 * time.Millisecond)
+		}
+		r.MoveInCombat = true
+		got, err := s.TravelTo(context.Background(), r)
+		if err != nil || got.Reason != "exploration_within_distance" || !got.NavAvailable || got.Moving || got.Traveling || got.MotionUnconfirmed ||
+			distance(s.pos, position{x: r.X, y: r.Y, z: r.Z}) > 3 || countPackets(f, opcode.MSGMoveStartForward) != 1 ||
+			countPackets(f, opcode.MSGMoveHeartbeat) == 0 || countPackets(f, opcode.MSGMoveStop) != 1 {
+			t.Fatal("an explicitly requested leg must move along verified ground and stop", got, err)
+		}
+		before := len(f.packets)
+		r.MoveInCombat = false
+		r.X, r.Y, r.Z = leg.x, leg.y, leg.z
+		got, err = s.TravelTo(context.Background(), r)
+		if err != nil || got.Reason != "exploration_character_unsafe_or_in_combat" || len(f.packets) != before ||
+			s.interactionToken != r.Token || s.lastWorld.Self.UnitFlags != 0x80008 {
+			t.Fatal("combat option escaped its request", got, err)
+		}
+	}
+}
+
+func TestExplorationCombatMovementKeepsOtherGuards(t *testing.T) {
+	for _, mode := range []string{"other_flag", "flags_unknown", "dead", "flightmaster", "idle", "motion_unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, _, r := explorationRig(t)
+			ctx := context.Background()
+			switch mode {
+			case "other_flag":
+				f.world.Self.UnitFlags |= 0x800000
+			case "flags_unknown":
+				f.world.Self.UnitFlagsKnown = false
+			case "dead":
+				f.world.Self.Alive = false
+			case "flightmaster":
+				r.Flightmaster = &actionsv1.FlightmasterTarget{Guid: uint64(0xf130)<<48 | 1, PositionRevision: 1}
+			case "idle":
+				var body *actionsv1.BodyMovementRequest
+				s, f, body, ctx, _ = idleBodyFixture(t, true)
+				r.Token, r.MapId = body.IdleToken, f.world.Self.MapId
+			case "motion_unknown":
+				s.state.MotionUnconfirmed = true
+			}
+			f.world.Self.UnitFlags |= unitFlagInCombat
+			r.MoveInCombat = true
+			got, err := s.TravelTo(ctx, r)
+			if err != nil || got.Moving || got.Traveling || countPackets(f, opcode.MSGMoveStartForward) != 0 ||
+				countPackets(f, opcode.MSGMoveHeartbeat) != 0 || got.Reason == "exploration_within_distance" {
+				t.Fatal("unrelated guard was bypassed", got, err)
+			}
+			if mode == "idle" || mode == "flightmaster" || mode == "other_flag" || mode == "flags_unknown" {
+				if got.Reason != "exploration_character_unsafe_or_in_combat" {
+					t.Fatal("expected the original combat or control interruption", got.Reason)
+				}
+			}
+		})
+	}
+}
+
 func TestExplorationStopsOnCancelExpiryCorrectionAndCombat(t *testing.T) {
-	for _, mode := range []string{"cancel", "expiry", "correction", "combat", "map"} {
+	for _, mode := range []string{"cancel", "expiry", "correction", "combat", "control_during_combat", "map"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, advance, r := explorationRig(t)
+			if mode == "control_during_combat" {
+				r.MoveInCombat = true
+				f.world.Self.UnitFlags = unitFlagInCombat
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			s.approachDelay = func(call context.Context, d time.Duration) error {
@@ -313,6 +391,8 @@ func TestExplorationStopsOnCancelExpiryCorrectionAndCombat(t *testing.T) {
 					f.world.Self.PositionRevision++
 				case "combat":
 					f.world.Self.UnitFlags = 0x80000
+				case "control_during_combat":
+					f.world.Self.UnitFlags |= 0x800000
 				case "map":
 					f.world.Self.MapId = 571
 					f.world.Self.X = 2000
@@ -392,8 +472,12 @@ func TestExplorationRegistryAliasAndGeneratedMovementOnlyRequest(t *testing.T) {
 		t.Fatal(method, ok)
 	}
 	request := method.Descriptor().Input()
-	if request.FullName() != "warcraftbuddy.actions.v1.TravelToRequest" || request.Fields().Len() != 7 || request.Fields().ByName("npc_guid") != nil {
+	if request.FullName() != "warcraftbuddy.actions.v1.TravelToRequest" || request.Fields().Len() != 8 || request.Fields().ByName("npc_guid") != nil {
 		t.Fatal("wrong movement contract", request)
+	}
+	opt := request.Fields().ByName("move_in_combat")
+	if opt == nil || opt.Number() != 8 || opt.Kind() != protoreflect.BoolKind || opt.JSONName() != "moveInCombat" || opt.Default().Bool() {
+		t.Fatal("expected a default-off combat movement option", opt)
 	}
 	guard := request.Fields().ByName("flightmaster")
 	if guard == nil || guard.Number() != 7 || !guard.HasPresence() || guard.Kind() != protoreflect.MessageKind ||

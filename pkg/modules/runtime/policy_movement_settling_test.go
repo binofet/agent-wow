@@ -207,14 +207,26 @@ func TestPolicyStepAdmitsNormalGravitySettlingButNeverAnUnrequestedJump(t *testi
 }
 
 func TestPolicyBodyMovementReceiptsDistinguishMeasuredRefusalFromWrittenSettling(t *testing.T) {
-	for _, mode := range []string{"refused", "settled", "stale_refusal", "written_refusal"} {
+	for _, mode := range []string{"refused", "settled", "stale_refusal", "written_refusal", "unconfirmed", "unconfirmed_prefix", "unconfirmed_witness"} {
 		t.Run(mode, func(t *testing.T) {
 			m := New(nil, nil, nil)
 			t.Cleanup(m.cancel)
 			op := &policySpell{token: "body-token", capability: "move_body", encounterVisit: 1,
 				movement: &policyMovement{self: 9, body: true, sequence: 17}}
 			writes := 0
-			m.session.SendPacket = func(context.Context, uint32, []byte) error { writes++; return nil }
+			unconfirmed := strings.HasPrefix(mode, "unconfirmed")
+			prefix := mode == "unconfirmed_prefix"
+			phase := "transport_unconfirmed_no_retry"
+			if mode == "unconfirmed_witness" {
+				phase = "witness_pose_unconfirmed_no_retry"
+			}
+			m.session.SendPacket = func(context.Context, uint32, []byte) error {
+				writes++
+				if unconfirmed && (!prefix || writes > 1) {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}
 			conn, err := grpc.NewClient("passthrough:///unused", grpc.WithTransportCredentials(insecure.NewCredentials()),
 				grpc.WithUnaryInterceptor(func(ctx context.Context, method string, _, response any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
 					if method == grpc_health_v1.Health_Check_FullMethodName {
@@ -223,6 +235,19 @@ func TestPolicyBodyMovementReceiptsDistinguishMeasuredRefusalFromWrittenSettling
 					}
 					state := response.(*actionsv1.State)
 					state.BodyMovement = &actionsv1.BodyMovementState{SequenceId: 17, VisitId: 1, Phase: "local_physics_refused", Detail: "no measured floor below the actual start"}
+					if unconfirmed {
+						if prefix {
+							if err := m.writePolicySpell(ctx, op.token, "move", actionsModule, opcode.MSGMoveStartForward, policyMovementPacket(9)); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := m.writePolicySpell(ctx, op.token, "move", actionsModule, opcode.MSGMoveHeartbeat, policyMovementPacket(9)); err != context.DeadlineExceeded {
+							t.Fatal("expected an attempted write with no confirmed result", err)
+						}
+						state.MotionUnconfirmed = true
+						state.BodyMovement.Phase, state.BodyMovement.Detail, state.BodyMovement.TransportWritten = phase, "lost write", prefix
+						return nil
+					}
 					if mode == "stale_refusal" {
 						state.BodyMovement.SequenceId = 16
 					}
@@ -251,7 +276,13 @@ func TestPolicyBodyMovementReceiptsDistinguishMeasuredRefusalFromWrittenSettling
 			t.Cleanup(func() { _ = conn.Close() })
 			ctx := modsession.WithWriteOrigin(context.Background(), modsession.WriteOrigin{SessionID: "move", Module: actionsModule, Writer: "lua", ActionID: "17"})
 			outcome, payload := m.invokePolicyMovement(ctx, &instance{conn: conn, healthy: true}, moddisc.Method{}, &emptypb.Empty{}, op)
-			if mode == "refused" {
+			if unconfirmed {
+				if outcome != behavior.ActionSettledUnverified || payload["phase"] != phase || payload["transport_written"] != prefix ||
+					payload["self_guid"] != "9" || payload["visit_id"] != "1" || payload["sequence_id"] != "17" ||
+					payload["reconciliationRequired"] != nil || payload["effect_observed"] != false {
+					t.Fatal("missing correlated native movement uncertainty", outcome, payload)
+				}
+			} else if mode == "refused" {
 				if outcome != behavior.ActionNotDispatched || payload["phase"] != "local_physics_refused" || payload["detail"] != "no measured floor below the actual start" || writes != 0 {
 					t.Fatal("known no-write refusal was reported as uncertain transport", outcome, payload, writes)
 				}

@@ -265,7 +265,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         local f = math.min(1, num(p.patrolYards, 20) / length)
         return {positionKnown = true, x = home.x + dx * f, y = home.y + dy * f, z = home.z + (rally.z - home.z) * f}
     end
-    local function walk(point, phase)
+    local function walk(point, phase, moveInCombat)
         local here = {positionKnown = me.positionKnown, x = me.x, y = me.y, z = me.z}
         local distance = range(here, point)
         if not distance then
@@ -390,7 +390,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         d.travelFrom = {session = enc.sessionId, visit = enc.visitId, combat = me.inCombat == true,
             x = num(me.x, 0), y = num(me.y, 0), z = num(me.z, 0)}
         d.travelTo = {x = num(to.x, 0), y = num(to.y, 0), z = num(to.z, 0)}
-        return press("travel", {token = d.lease.token, mapId = num(enc.mapId, 0),
+        return press("travel", {token = d.lease.token, mapId = num(enc.mapId, 0), moveInCombat = moveInCombat,
             x = d.travelTo.x, y = d.travelTo.y, z = d.travelTo.z}, phase)
     end
 
@@ -741,6 +741,9 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
     end
     if carrying and type(p.capturePoint) == "table" then
+        -- The close attacker check above has first choice. A carrier still
+        -- running under pressure chooses combat movement one leg at a time.
+        local run = me.combatKnown == true and me.inCombat == true or nil
         if inStandoff then
             -- Standoff: our flag is out, so a capture cannot count. Hold near home
             -- (or the goal's standoffHoldPoint) and stop there -- no travel once
@@ -750,7 +753,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 and {positionKnown = true, x = p.standoffHoldPoint.x, y = p.standoffHoldPoint.y, z = p.standoffHoldPoint.z}
                 or {positionKnown = true, x = p.capturePoint.x, y = p.capturePoint.y, z = p.capturePoint.z}
             if (range(me, hold) or 0) > num(p.standoffHoldYards, t.standoffHoldYards) then
-                return walk(hold, "holding_in_standoff")
+                return walk(hold, "holding_in_standoff", run)
             end
             if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "holding_in_standoff") end
             return tasks.await(context, "holding_in_standoff")
@@ -762,9 +765,9 @@ local function match(context, frame, d, enc, bg, now, p, t)
         local ownAway = p.ownFlagState ~= nil and num(states[tostring(p.ownFlagState)], 1) ~= 1
         if ownAway and atPoint and d.captureAt and now - d.captureAt < again then
             local spot = patrol_point(point)
-            if (range(me, spot) or 0) > num(p.useYards, t.useYards) then return walk(spot, "holding_flag_waiting_for_ours") end
+            if (range(me, spot) or 0) > num(p.useYards, t.useYards) then return walk(spot, "holding_flag_waiting_for_ours", run) end
         end
-        if not atPoint then return walk(point, "carrying_flag_home") end
+        if not atPoint then return walk(point, "carrying_flag_home", run) end
         -- The capture is the realm's answer to an area-trigger notice. Whether
         -- our own flag is home, and so whether it counts, is the realm's call.
         if num(p.captureTrigger) == nil then return tasks.await(context, "at_capture_point_no_trigger_in_goal") end

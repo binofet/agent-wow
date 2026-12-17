@@ -300,7 +300,7 @@ func TestSelfRelogLogsOutReentersAndRestoresThePolicy(t *testing.T) {
 		t.Fatalf("state was not restored (count %v)", out["count"])
 	}
 	if relog["relogId"] != relogID || relog["outcome"] != "completed" || relog["phase"] != "policy_restored" ||
-		relog["logoutConfirmed"] != true || relog["stateRestored"] != true || relog["reason"] != "no route after three candidates" {
+		relog["logoutConfirmed"] != true || relog["stateRestored"] != true || relog["policyCommandsCommitted"] != true || relog["reason"] != "no route after three candidates" {
 		t.Fatalf("relog event: %v", relog)
 	}
 	abandoned, _ := relog["abandonedActions"].([]any)
@@ -417,6 +417,7 @@ type fakeRelogRuntime struct {
 	mu      sync.Mutex
 	handler modrt.SelfRelogHandler
 	events  []map[string]any
+	fenced  bool
 }
 
 func (r *fakeRelogRuntime) SetSelfRelogHandler(handler modrt.SelfRelogHandler) {
@@ -424,14 +425,26 @@ func (r *fakeRelogRuntime) SetSelfRelogHandler(handler modrt.SelfRelogHandler) {
 	r.handler = handler
 	r.mu.Unlock()
 }
-func (r *fakeRelogRuntime) CapturePolicy(context.Context) (modrt.PolicyCapture, bool, error) {
-	return modrt.PolicyCapture{SessionID: "aw-1", Source: "src", Checkpoint: map[string]any{"version": 1}}, true, nil
+func (r *fakeRelogRuntime) BeginPolicyRelog(context.Context) (modrt.PolicyCapture, func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fenced = true
+	return modrt.PolicyCapture{SessionID: "aw-1", Source: "src", Checkpoint: map[string]any{"version": 1}}, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.fenced = false
+	}, nil
 }
-func (r *fakeRelogRuntime) SetPolicyStartEvent(string, map[string]any) {}
+func (r *fakeRelogRuntime) SetPolicyStartEvent(kind string, value map[string]any) {
+	_ = r.EnqueuePolicyEvent(kind, value)
+}
 
 func (r *fakeRelogRuntime) EnqueuePolicyEvent(kind string, value map[string]any) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.fenced {
+		return errors.New("old policy still fenced")
+	}
 	r.events = append(r.events, value)
 	return nil
 }
@@ -560,7 +573,10 @@ func TestSelfRelogPolicyRestoreFallbackAndFailure(t *testing.T) {
 		enter: func(context.Context, bool) (relogBody, error) {
 			return relogBody{session: next, runtime: &fakeRelogRuntime{}}, nil
 		},
-		attach: func(_ context.Context, _ relogRuntime, capture modrt.PolicyCapture, restore bool) error {
+		attach: func(_ context.Context, runtime relogRuntime, capture modrt.PolicyCapture, restore bool) error {
+			if event := runtime.(*fakeRelogRuntime).last(); event["policyCommandsCommitted"] != restore {
+				t.Errorf("incorrect command handoff evidence for restore=%v: %v", restore, event)
+			}
 			restores = append(restores, restore)
 			if restore {
 				return errors.Join(behavior.ErrRestoreRefused, errors.New("version 2"))
