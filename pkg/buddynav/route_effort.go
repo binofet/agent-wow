@@ -43,6 +43,9 @@ const (
 	FallbackNearbyCrossing = "nearby_crossing"
 	FallbackHop            = "hop"
 	FallbackMeshHeight     = "mesh_height"
+	// FallbackStartAccess: the body stood just off the ground polygon edge;
+	// the route starts with a physically walked connector onto it.
+	FallbackStartAccess = "start_ground_access"
 )
 
 // RouteFallback is one adjustment a returned route depends on.
