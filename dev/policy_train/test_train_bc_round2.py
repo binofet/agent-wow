@@ -1,5 +1,7 @@
 """Tests for round-2 trainer features: --buttons, --holdout-mode, --spell-key."""
 import gzip
+import json
+from unittest import mock
 import os
 import sys
 import tempfile
@@ -7,9 +9,11 @@ import unittest
 
 import numpy as np
 
-sys.path.insert(0, ".")
+import torch
+
+import features
 import train_bc
-import rows as rowfile
+import serve_bc
 
 
 class PressReferenceButtonsTest(unittest.TestCase):
@@ -17,20 +21,20 @@ class PressReferenceButtonsTest(unittest.TestCase):
 
     def test_spells_mode_excludes_aux(self):
         """Under --buttons spells, aux actions are not presses."""
-        row = {"act": {"button": {"kind": "aux", "aux": "movement_owner"}}}
+        row = {"act": {"button": {"kind": "aux", "aux": "movement_owner"}}, "outcome": {"status": "accepted"}}
         self.assertFalse(train_bc.press_reference(row, buttons="spells"))
 
     def test_spells_mode_includes_spell(self):
         """Under --buttons spells, spell presses are still considered."""
-        row = {"act": {"button": {"kind": "spell", "id": 10916}}}
+        row = {"act": {"button": {"kind": "spell", "id": 10916}}, "outcome": {"status": "accepted"}}
         result = train_bc.press_reference(row, buttons="spells")
-        self.assertIsInstance(result, bool)
+        self.assertTrue(result)
 
     def test_all_mode_includes_aux(self):
         """Under --buttons all, aux actions are presses."""
-        row = {"act": {"button": {"kind": "aux", "aux": "movement_owner"}}}
+        row = {"act": {"button": {"kind": "aux", "aux": "movement_owner"}}, "outcome": {"status": "accepted"}}
         result = train_bc.press_reference(row, buttons="all")
-        self.assertIsInstance(result, bool)
+        self.assertTrue(result)
 
     def test_none_is_never_a_press(self):
         row = {"act": {"button": {"kind": "none"}}}
@@ -74,53 +78,109 @@ class EpisodeHoldoutTest(unittest.TestCase):
         self.assertEqual(int(train.sum()), 100)
 
 
-class RawButtonIndexTest(unittest.TestCase):
-    """raw_button_index: family mapping for scoring the family model."""
+def spell(sid, rank):
+    return {"id": sid, "ext": {"familyId": 2061, "rank": rank}}
 
-    def test_id_key_is_identity(self):
-        index = {"none": 0, "other": 1, "spell:10916": 2}
-        labels = np.array(["spell:10916", "none", "aux:x"])
-        got = train_bc.raw_button_index(labels, index, spell_key="id")
-        self.assertEqual(got.tolist(), [2, 0, 1])
 
-    def test_family_key_maps_ranks_to_family(self):
-        # 10916 (rank 6) and 10917 (rank 7) both belong to family 2061.
-        index = {"none": 0, "other": 1, "spell:2061": 2}
-        family = {10916: 2061, 10917: 2061}
-        labels = np.array(["spell:10916", "spell:10917", "spell:999"])
-        got = train_bc.raw_button_index(labels, index, spell_key="family", spell_family=family)
-        # both ranks score as the family class; an unmapped spell is "other"
-        self.assertEqual(got.tolist(), [2, 2, 1])
+def write_episode(root, name, start, source="lua:test"):
+    ep = os.path.join(root, name)
+    os.makedirs(ep)
+    with gzip.open(os.path.join(ep, "seg-000000.ndjson.gz"), "wt") as fh:
+        def emit(value):
+            fh.write(json.dumps(value, separators=(",", ":")) + "\n")
+        emit({"t": "header", "format": "policy-rows-v1", "schema_version": 1, "episode": name})
+        for tick, kind in enumerate(("spell", "attack", "aux", "none") * 3):
+            button = {"kind": kind, "id": 10916, "aux": "movement_owner"}
+            obs = {"tick": tick, "spells": [spell(10916, 6)], "self": {}}
+            emit({"t": "row", "unix_ms": start + tick, "source": source, "tick": tick,
+                  "obs": obs, "act": {"button": button, "target": {"kind": "self"}}})
 
-    def test_family_key_without_mapping_falls_back_to_other(self):
-        index = {"none": 0, "other": 1}
-        got = train_bc.raw_button_index(np.array(["spell:10916"]), index,
-                                        spell_key="family", spell_family={})
-        self.assertEqual(got.tolist(), [1])
+
+class FamilyTest(unittest.TestCase):
+    def test_training_key_uses_only_current_observation(self):
+        for sid in (10916, 10917):
+            obs = {"spells": [spell(sid, 6)]}
+            label = f"spell:{sid}"
+            self.assertEqual(train_bc.button_key(label, obs, "id"), label)
+            self.assertEqual(train_bc.button_key(label, obs, "family"), "spell:2061")
+            self.assertEqual(train_bc.button_key(label, {}, "family"), "other")
+
+    def test_resolve_observed_rank_without_readiness_filters(self):
+        obs = {"known": {"spellbook": "full"}, "spells": [
+            dict(spell(10917, 7), ready=False, available=False), spell(2061, 1), spell(10916, 6)]}
+        self.assertEqual(serve_bc.family_rank(obs, 2061), 10917)
+        self.assertIsNone(serve_bc.family_rank(obs, 999))
+        obs["spells"].append(spell(999, 7))
+        self.assertIsNone(serve_bc.family_rank(obs, 2061))
+        obs["spells"] = [spell(10916, 6)]
+        self.assertEqual(serve_bc.family_rank(obs, 2061), 10916)
+        obs["known"]["spellbook"] = "partial"
+        self.assertIsNone(serve_bc.family_rank(obs, 2061))
+
+    def test_train_reload_and_serve_family(self):
+        with tempfile.TemporaryDirectory() as root:
+            for i in range(5):
+                write_episode(root, str(i), 1000 * i)
+            out = os.path.join(root, "model")
+            args = ["train_bc", "--rows", root, "--out", out, "--spell-key", "family",
+                    "--epochs", "1", "--hidden", "8", "--min-presses", "1", "--device", "cpu"]
+            with mock.patch.object(sys, "argv", args), mock.patch("builtins.print"):
+                train_bc.main()
+            cache = os.path.join(out, "features.npz")
+            ds = train_bc.load(root, None, cache, 0.2, 24, buttons="spells", spell_key="family",
+                               holdout_mode="episodes")
+            self.assertEqual(ds["aux_counts"], {"movement_owner": 15})
+            self.assertEqual(ds["labels"][:4].tolist(), ["spell:2061", "none", "none", "none"])
+            self.assertEqual(ds["targets"][:4].tolist(), [0, -1, -1, -1])
+            self.assertEqual(ds["raw_labels"][0], "spell:10916")
+            self.assertEqual(ds["scoring_keys"][0], "spell:2061")
+            with open(os.path.join(out, "metrics.json")) as fh:
+                metrics = json.load(fh)
+            self.assertEqual(metrics["buttons"], ["none", "other", "spell:2061"])
+            self.assertEqual(metrics["button_mode"], "spells")
+            with self.assertRaises(SystemExit):
+                train_bc.load(root, None, cache, 0.2, 24, buttons="spells", holdout_mode="episodes")
+            policy = serve_bc.Policy(os.path.join(out, "model.pt"), "test")
+            self.assertEqual(policy.spell_key, "family")
+            # Pin the logits to isolate decoding independently of optimization.
+            with torch.no_grad():
+                policy.model.button.weight.zero_()
+                policy.model.button.bias.zero_()
+                policy.model.button.bias[policy.buttons.index("spell:2061")] = 10
+            policy.threshold = 0.5
+            history = features.History()
+            obs = {"tick": 1, "known": {"spellbook": "full"}, "spells": []}
+            self.assertIsNone(policy.act(obs, history))
+            obs.update(tick=2, spells=[spell(10917, 7)])
+            self.assertEqual(policy.act(obs, history)["button"]["id"], 10917)
+            policy.spell_key = "id"
+            self.assertEqual(policy.act(obs, features.History())["button"]["id"], 2061)
+            meta = os.path.join(out, "model.json")
+            with open(meta) as fh:
+                about = json.load(fh)
+            del about["spell_key"]
+            with open(meta, "w") as fh:
+                json.dump(about, fh)
+            with self.assertRaisesRegex(SystemExit, "missing spell_key"):
+                serve_bc.Policy(os.path.join(out, "model.pt"), "legacy")
 
 
 class EpisodeHoldoutDirsTest(unittest.TestCase):
-    """episode_holdout_dirs: path-level rule load() uses for the aura scan."""
-
-    def test_dirs_every_fifth_by_start_time(self):
+    def test_dirs_use_first_eligible_row_and_ignore_empty_episodes(self):
         with tempfile.TemporaryDirectory() as root:
-            # Names deliberately unsorted; suffix is start_unix_ms.
-            for start in (5000, 1000, 3000, 2000, 4000, 6000):
-                ep = os.path.join(root, "92-aw-1-%d" % start)
-                os.makedirs(ep)
-                open(os.path.join(ep, "seg-000000.ndjson.gz"), "wb").close()
-            held = train_bc.episode_holdout_dirs(root)
-            # start order 1000..6000; every fifth from the fifth: only 5000
-            self.assertEqual(len(held), 1)
-            self.assertTrue(all(e.endswith("-5000") for e in held))
+            for i in range(5):
+                write_episode(root, f"reversed-{10-i}", i * 1000)
+            write_episode(root, "ignored", 200, "human")
+            self.assertEqual(train_bc.episode_holdout_dirs(root, sources=["lua:"]),
+                             {os.path.join(root, "reversed-6")})
 
     def test_fewer_than_stride_episodes_holds_none(self):
         with tempfile.TemporaryDirectory() as root:
-            for start in (1000, 2000, 3000):
-                ep = os.path.join(root, "92-aw-1-%d" % start)
-                os.makedirs(ep)
-                open(os.path.join(ep, "seg-000000.ndjson.gz"), "wb").close()
+            for i in range(3):
+                write_episode(root, str(i), i * 1000)
             self.assertEqual(train_bc.episode_holdout_dirs(root), set())
+            with self.assertRaisesRegex(SystemExit, "five eligible episodes"):
+                train_bc.load(root, None, None, 0.2, 24, holdout_mode="episodes")
 
 
 class AuraVocabularySkipTest(unittest.TestCase):
