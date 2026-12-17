@@ -256,25 +256,32 @@ func (s *Service) GetState(ctx context.Context, _ *emptypb.Empty) (*tradev1.Stat
 	}
 	return s.snapshot(), nil
 }
+
+var errMissingTradeToken = status.Error(codes.FailedPrecondition, "trade pause missing token")
+
 func (s *Service) acquire(ctx context.Context) error {
 	lease := &actionsv1.InteractionLease{}
 	if err := s.invoke(ctx, "buddy-actions", "acquire_interaction", &actionsv1.InteractionRequest{Owner: "trade", Token: s.token, LeaseMs: 30000}, lease); err != nil {
 		return err
 	}
 	if lease.Token == "" {
-		return status.Error(codes.FailedPrecondition, "trade pause missing token")
+		return errMissingTradeToken
 	}
 	s.token = lease.Token
 	s.renewAt = s.now().Add(10 * time.Second)
 	return nil
 }
 func (s *Service) release(ctx context.Context) {
+	_ = s.releaseInteraction(ctx)
+}
+
+func (s *Service) releaseInteraction(ctx context.Context) error {
 	if s.token == "" {
-		return
+		return nil
 	}
 	token := s.token
 	s.token = ""
-	_ = s.invoke(ctx, "buddy-actions", "release_interaction", &actionsv1.InteractionRelease{Owner: "trade", Token: token}, &actionsv1.State{})
+	return s.invoke(ctx, "buddy-actions", "release_interaction", &actionsv1.InteractionRelease{Owner: "trade", Token: token}, &actionsv1.State{})
 }
 func (s *Service) nearbyPeer(ctx context.Context, guid uint64, observedOwner bool) (*worldv1.SnapshotResponse, uint64, error) {
 	a := &actionsv1.State{}

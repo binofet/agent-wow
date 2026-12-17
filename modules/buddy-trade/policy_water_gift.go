@@ -32,6 +32,9 @@ func (s *Service) policyGiftState(ctx context.Context, scope modcb.PolicyGiftSco
 	if s.policyGiftRevision != nil {
 		header.Set(modcb.PolicyGiftRevisionKey, strconv.FormatUint(*s.policyGiftRevision, 10))
 	}
+	if s.gift != nil && s.gift.unknown {
+		header.Set(modcb.PolicyGiftUnknownKey, "1")
+	}
 	s.mu.Unlock()
 	view := &tradev1.State{SessionId: t.SessionId, Revision: t.Revision, PartnerGuid: t.PartnerGuid, Phase: t.Phase, Reason: t.Reason, WaterGiftArmed: t.WaterGiftArmed,
 		GiftTransportWrites: t.GiftTransportWrites, CompletedTrades: t.CompletedTrades, LastJunkDisposal: t.LastJunkDisposal, JunkOperations: t.JunkOperations,

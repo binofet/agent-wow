@@ -26,7 +26,12 @@ import (
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -36,19 +41,27 @@ import (
 // Only World, Actions and the socket are fixtures. Lua, session dispatch,
 // module descriptors, gRPC and the receiving Trade service are production code.
 type policyGiftBody struct {
-	group    uint64
-	attempts []uint32
-	failure  error
+	group            uint64
+	attempts         []uint32
+	failure          error
+	mode             string
+	beforeWrite      func()
+	grants, releases []string
+	worlds           int
 }
 
 func (b *policyGiftBody) SendPacket(_ context.Context, r *modv1.SendPacketRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
 	b.attempts = append(b.attempts, r.Opcode)
+	if b.beforeWrite != nil {
+		b.beforeWrite()
+	}
 	return &emptypb.Empty{}, b.failure
 }
 func (b *policyGiftBody) InvokeModule(_ context.Context, r *modv1.InvokeModuleRequest, _ ...grpc.CallOption) (*modv1.InvokeModuleResponse, error) {
 	var v proto.Message
 	switch r.Module + "." + r.Method {
 	case "buddy-world.snapshot":
+		b.worlds++
 		me := &worldv1.PlayerState{Guid: 6, Present: true, MapKnown: true, Alive: true, AliveKnown: true, PositionKnown: true, PositionRevision: 1, MovementFlagsKnown: true, UnitFlagsKnown: true}
 		other := proto.Clone(me).(*worldv1.PlayerState)
 		other.Guid = 42
@@ -68,8 +81,37 @@ func (b *policyGiftBody) InvokeModule(_ context.Context, r *modv1.InvokeModuleRe
 			Players: map[string]*actionsv1.EncounterPlayer{"6": p(6), "42": p(42)}, Party: &actionsv1.EncounterParty{Group: &partyv1.Group{Known: true, InGroup: true, GroupGuid: b.group,
 				Members: []*partyv1.Member{{Guid: 6, Self: true, Online: true}, {Guid: 42, Online: true}}}}}
 	case "buddy-actions.acquire_interaction":
-		v = &actionsv1.InteractionLease{Token: "trade-only", State: &actionsv1.State{InteractionOwner: "trade", InteractionLeaseRemainingMs: 30000}}
+		a := new(actionsv1.InteractionRequest)
+		if err := r.Request.UnmarshalTo(a); err != nil {
+			return nil, err
+		}
+		b.grants = append(b.grants, a.Token)
+		if b.mode == "missing token" {
+			v = &actionsv1.InteractionLease{}
+			break
+		}
+		if b.mode == "acquire unknown" {
+			return nil, errors.New("lost acquire reply")
+		}
+		lease := &actionsv1.InteractionLease{Token: "trade-only", State: &actionsv1.State{InteractionOwner: "trade", InteractionLeaseRemainingMs: 30000}}
+		if a.Token != "" {
+			switch b.mode {
+			case "lease cast", "release unknown":
+				lease.State.CastPending = true
+			case "lease replaced":
+				lease.Token = "replacement"
+			}
+		}
+		v = lease
 	case "buddy-actions.release_interaction":
+		a := new(actionsv1.InteractionRelease)
+		if err := r.Request.UnmarshalTo(a); err != nil {
+			return nil, err
+		}
+		b.releases = append(b.releases, a.Token)
+		if b.mode == "release unknown" {
+			return nil, errors.New("lost release reply")
+		}
 		v = &actionsv1.State{}
 	default:
 		return nil, fmt.Errorf("unexpected %s.%s", r.Module, r.Method)
@@ -83,7 +125,8 @@ func TestPolicyWaterGiftSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"arm", "donate", "unknown", "prewrite", "changed party", "changed source", "changed visit", "changed session", "malformed source", "old module", "changed sequence"} {
+	for _, mode := range []string{"arm", "donate", "unknown", "prewrite", "changed party", "changed source", "changed visit", "changed session", "malformed source", "old module", "changed sequence",
+		"status unavailable", "preflight unavailable", "lease cast", "lease replaced", "release unknown", "acquire unknown", "missing token", "ordinary unavailable", "unknown then close", "written then foreign invite", "lost gift reply"} {
 		t.Run(mode, func(t *testing.T) {
 			m := New(reg, nil, nil)
 			m.started, m.dir = true, "/private/local"
@@ -91,16 +134,61 @@ func TestPolicyWaterGiftSession(t *testing.T) {
 			for _, inst := range m.instances {
 				inst.healthy = true
 			}
-			body := &policyGiftBody{group: 900}
+			body := &policyGiftBody{group: 900, mode: mode}
+			service := buddytrade.NewService(body, "local", 6)
+			scope := &modv1.TransportScope{VisitBound: true, SelfGuid: 6, ConnectionId: "fixture", MotionRevision: 3, VisitRevision: 5}
+			inject := func(code uint32, peer uint64) {
+				wire := binary.LittleEndian.AppendUint32(nil, code)
+				if code == 1 {
+					wire = binary.LittleEndian.AppendUint64(wire, peer)
+				}
+				if code == 2 {
+					wire = binary.LittleEndian.AppendUint32(wire, 0)
+				}
+				_, _ = service.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGTradeStatus, Payload: wire, TransportScope: scope})
+			}
+			reads, mutations := 0, 0
 			listener := bufconn.Listen(64 << 10)
 			server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-				if mode == "old module" && info.FullMethod == tradev1.BuddyTrade_GetState_FullMethodName {
-					return &tradev1.State{SessionId: "local", Phase: "IDLE", GiftTransportWrites: proto.Uint64(0)}, nil
+				switch info.FullMethod {
+				case tradev1.BuddyTrade_GetState_FullMethodName:
+					reads++
+					if mode == "old module" {
+						// A same-descriptor, older service ignores private
+						// scope and runs its normal item-query side effects.
+						return service.GetState(context.Background(), &emptypb.Empty{})
+					}
+					if mode == "ordinary unavailable" || mode == "status unavailable" && reads == 1 || mode == "preflight unavailable" && reads == 2 {
+						return nil, status.Error(codes.Unavailable, "transient GetState failure")
+					}
+				case tradev1.BuddyTrade_WaterGift_FullMethodName:
+					mutations++
+					if mode == "lost gift reply" {
+						// Drop the service's headers, trailer and reply only
+						// after a real delivery on the original input.
+						md, _ := metadata.FromIncomingContext(ctx)
+						ctx = metadata.NewIncomingContext(context.Background(), md)
+					}
+					result, err := handler(ctx, req)
+					if err == nil && mode == "unknown then close" {
+						// Select the actual state after a close overwrites
+						// Reason, retaining the original dispatch trailer.
+						inject(3, 0)
+						return service.GetState(ctx, &emptypb.Empty{})
+					}
+					if mode == "lost gift reply" {
+						return nil, status.Error(codes.Unknown, "lost reply after entry")
+					}
+					return result, err
 				}
 				return handler(ctx, req)
 			}))
-			service := buddytrade.NewService(body, "local", 6)
 			tradev1.RegisterBuddyTradeServer(server, service)
+			healthServer := health.NewServer()
+			if mode != "old module" {
+				healthServer.SetServingStatus(modcb.PolicyGiftService, grpc_health_v1.HealthCheckResponse_SERVING)
+			}
+			grpc_health_v1.RegisterHealthServer(server, healthServer)
 			go server.Serve(listener)
 			conn, err := grpc.NewClient("passthrough:///gift", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
 			if err != nil {
@@ -108,6 +196,17 @@ func TestPolicyWaterGiftSession(t *testing.T) {
 			}
 			m.instances[policyTradeModule].conn = conn
 			defer func() { m.cancel(); conn.Close(); server.Stop(); listener.Close() }()
+			if mode == "ordinary unavailable" {
+				inst, method, err := m.lookup(policyTradeModule, "state", true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = m.invoke(context.Background(), publicCall, "ordinary", policyTradeModule, inst, method, &emptypb.Empty{}, new(tradev1.State))
+				if status.Code(err) != codes.Unavailable || m.Err() == nil {
+					t.Fatal("ordinary invocation lost its health semantics", err, m.Err())
+				}
+				return
+			}
 			source := strings.Replace(idleInteractionPolicy, "action=frame.input.request", "action=frame.input.request,actionRequestId=frame.input.requestId", 1)
 			p, err := m.StartPolicyWithOptions(context.Background(), source, behavior.SessionOptions{ExecutionLimit: 100 * time.Millisecond})
 			if err != nil {
@@ -125,7 +224,22 @@ func TestPolicyWaterGiftSession(t *testing.T) {
 			}
 			a := map[string]any{"capability": "water_gift_status", "sessionId": "local", "selfGuid": "6", "visitId": "7", "observationSequence": "8", "expectedGroupGuid": "900"}
 			read := maps.Clone(a)
+			nextRead := func(r *behavior.ActionReceipt) {
+				t.Helper()
+				if m.Err() != nil || r.Outcome != behavior.ActionNotDispatched || r.Payload["transport_written"] != false || mutations != 0 || len(body.attempts) != 0 {
+					t.Fatal("read failure killed the session or sent", m.Err(), r, mutations, body.attempts)
+				}
+				read["observationSequence"] = "9"
+				ctx = context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: 7, sequence: "9", group: 900})
+				if r := step("fresh-observation", read); r.Outcome != behavior.ActionConfirmed || m.Err() != nil || mutations != 0 {
+					t.Fatal("next tick failed", r, m.Err())
+				}
+			}
 			r := step("read", read)
+			if mode == "status unavailable" {
+				nextRead(r)
+				return
+			}
 			if mode == "old module" {
 				if r.Outcome != behavior.ActionNotDispatched {
 					t.Fatal("assumed a scoped read on an old Trade", r)
@@ -138,7 +252,9 @@ func TestPolicyWaterGiftSession(t *testing.T) {
 				a["expectedItemGuid"], a["backpackRevision"], a["backpackSlot"] = "4611686018427387905", "12", float64(0)
 			}
 			switch mode {
-			case "unknown":
+			case "written then foreign invite":
+				body.beforeWrite = func() { inject(1, 43) }
+			case "unknown", "unknown then close":
 				body.failure = errors.New("socket reply lost")
 			case "prewrite":
 				body.failure = modcb.PacketNotDispatchedError("window advanced")
@@ -161,6 +277,52 @@ func TestPolicyWaterGiftSession(t *testing.T) {
 				t.Fatal("invented transfer", r)
 			}
 			switch mode {
+			case "preflight unavailable":
+				nextRead(r)
+			case "old module":
+				if r.Outcome != behavior.ActionNotDispatched || reads != 0 || mutations != 0 || body.worlds != 0 || len(body.attempts) != 0 {
+					t.Fatal("old Trade touched", reads, mutations, body.worlds, body.attempts)
+				}
+			case "lease cast", "lease replaced", "release unknown", "acquire unknown", "missing token":
+				if r.Outcome != behavior.ActionNotDispatched || r.Payload["transport_written"] != false || len(body.attempts) != 0 || r.Payload["reservation"] != "not_reserved" {
+					t.Fatal("pre-reservation failure confused with gift write", r)
+				}
+				if mode == "acquire unknown" || mode == "missing token" {
+					if len(body.grants) != 1 || len(body.releases) != 0 {
+						t.Fatal("guessed a missing grant", body.grants, body.releases)
+					}
+				} else if len(body.grants) != 2 || body.grants[0] != "" || body.grants[1] != "trade-only" || len(body.releases) != 1 || body.releases[0] != "trade-only" {
+					t.Fatal("wrong token cleanup", body.grants, body.releases)
+				}
+				if r.Payload["leaseOutcomeUnknown"] != (mode == "release unknown" || mode == "acquire unknown" || mode == "missing token") {
+					t.Fatal("lease uncertainty lost", r)
+				}
+				if v := step("still-free", read).Payload["trade"].(map[string]any); v["revision"] != "0" || v["giftRequestRevision"] != nil {
+					t.Fatal("refusal started a gift", v)
+				}
+			case "unknown then close", "written then foreign invite", "lost gift reply":
+				if len(body.attempts) != 1 || r.Outcome != behavior.ActionUnknown || r.Payload["reconciliationRequired"] != true {
+					t.Fatal("lost unknown", r, body.attempts)
+				}
+				if mode == "written then foreign invite" {
+					if r.Payload["transport_written"] != true || fact["phase"] != "GIFT_UNCONFIRMED" {
+						t.Fatal("lost actual initiation", r)
+					}
+				} else if r.Payload["transport_written"] != nil {
+					t.Fatal("ambiguous write incorrectly classified", r)
+				}
+				if mode == "unknown then close" && (fact["reason"] != "server_closed_or_rejected_trade" || fact["giftUnconfirmed"] != true) {
+					t.Fatal("lost ambiguous initiation on close", fact)
+				}
+				if _, _, err := p.Step(ctx, nil, nil); err != nil || len(p.vm.Outstanding()) != 1 || len(body.attempts) != 1 {
+					t.Fatal("unsettled gift replayed or lost", p.vm.Outstanding(), err)
+				}
+				if mode == "unknown then close" {
+					next := step("read-after-close", read).Payload["trade"].(map[string]any)
+					if next["giftRequestRevision"] != "0" || next["giftUnconfirmed"] != true || len(body.attempts) != 1 {
+						t.Fatal("later close hid uncertainty", next)
+					}
+				}
 			case "arm":
 				if r.Outcome != behavior.ActionSettledUnverified || fact["phase"] != "IDLE" || fact["waterGiftArmed"] != true || fact["partnerGuid"] != "42" || fact["completedTrades"] != "0" || r.Payload["transport_written"] != false || len(body.attempts) != 0 {
 					t.Fatal("arm claimed a write or completion", r, body.attempts)
@@ -186,26 +348,15 @@ func TestPolicyWaterGiftSession(t *testing.T) {
 				if mode == "donate" {
 					// Simulate the public OPEN, partner accept and COMPLETE
 					// callbacks. Trade alone emits the offer and acceptance.
-					scope := &modv1.TransportScope{VisitBound: true, SelfGuid: 6, ConnectionId: "fixture", MotionRevision: 3, VisitRevision: 5}
-					deliver := func(code uint32) {
-						t.Helper()
-						wire := binary.LittleEndian.AppendUint32(nil, code)
-						if code == 2 {
-							wire = binary.LittleEndian.AppendUint32(wire, 0)
-						}
-						if _, err := service.OnPacket(ctx, &modv1.WorldPacket{Opcode: opcode.SMSGTradeStatus, Payload: wire, TransportScope: scope}); err != nil {
-							t.Fatal(err)
-						}
-					}
-					deliver(2)
+					inject(2, 0)
 					service.Tick(ctx)
-					deliver(4)
+					inject(4, 0)
 					service.Tick(ctx)
 					accepted := step("accepted", read).Payload["trade"].(map[string]any)
 					if accepted["phase"] != "ACCEPT_SENT" || accepted["completedTrades"] != "0" {
 						t.Fatal("accept reported a transfer", accepted)
 					}
-					deliver(8)
+					inject(8, 0)
 					completed := step("completed", read).Payload["trade"].(map[string]any)
 					if completed["phase"] != "COMPLETE" || completed["completedTrades"] != "1" || completed["giftRequestRevision"] != "0" ||
 						completed["giftTransportWrites"] != "3" || len(body.attempts) != 3 || body.attempts[1] != opcode.CMSGSetTradeItem || body.attempts[2] != opcode.CMSGAcceptTrade {

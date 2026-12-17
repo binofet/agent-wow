@@ -274,6 +274,7 @@ do
     local m,r=offer()
     status(r)
     tick(r,"water_gift")
+    r.trade.giftRequestRevision="0"
     r.trade.revision,r.trade.partnerGuid,r.trade.waterGiftArmed,r.trade.reason="1","6",true,"waiting_for_water_gift_invitation"
     receipt(r,"settled_unverified",{transport_written=false,trade=r.trade})
     r.trade.revision,r.trade.waterGiftArmed="2",false
@@ -404,3 +405,30 @@ do
     tick(r)
 end
 print("PASS existing water in a carried bag, no extra cast, no replay of uncertain signal")
+do
+    local m=ready()
+    status(m)
+    tick(m,"water_gift")
+    receipt(m,"not_dispatched",{transport_written=false,leaseOutcomeUnknown=true})
+    reload(m)
+    tick(m)
+    local last=m.policy.export_state().data.encounter.partyWater.last
+    assert(m.view.phase=="not_dispatched" and last.leaseOutcomeUnknown and last.transportWritten==false)
+end
+do
+    local m=ready()
+    status(m)
+    tick(m,"water_gift")
+    receipt(m,"unknown",{reconciliationRequired=true,transport_written=true})
+    reload(m)
+    tick(m)
+    assert(m.view.phase=="unknown" and m.policy.export_state().data.encounter.partyWater.pending.transportWritten==true)
+end
+do
+    local m=initiate()
+    m.trade.reason,m.trade.giftUnconfirmed="server_closed_or_rejected_trade",true
+    status(m)
+    tick(m)
+    assert(m.view.phase=="unknown" and not m.view.inventoryConfirmed)
+end
+print("PASS late close, confirmed initiation with uncertain window and separate lease uncertainty after reload")

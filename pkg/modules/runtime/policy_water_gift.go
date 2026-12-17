@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"strconv"
+	"time"
 
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -11,6 +12,7 @@ import (
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -128,10 +130,17 @@ func (p *SessionPolicy) resolveWaterGift(a map[string]any, capability string) (P
 		if !observed || current.visit != visit || current.sequence != seq || current.group != group || origin.Writer != "lua" || origin.Module != policyTradeModule || origin.SessionID != sid || origin.ActionID == "" || !p.instanceEntryIdentity(sid, self, body) {
 			return stop("party gift observation changed")
 		}
+		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+		ready, err := grpc_health_v1.NewHealthClient(inst.conn).Check(probe, &grpc_health_v1.HealthCheckRequest{Service: modcb.PolicyGiftService})
+		cancel()
+		if err != nil || ready.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
+			return stop("scoped party gift service unavailable")
+		}
 		ctx = (modcb.PolicyGiftScope{Self: body, Visit: visit, Group: group}).With(ctx)
 		before := new(tradev1.State)
 		var header metadata.MD
-		if err := p.manager.invoke(ctx, internalCall, "session-policy", policyTradeModule, inst, read, &emptypb.Empty{}, before, grpc.Header(&header)); err != nil {
+		readCtx := context.WithValue(ctx, policyObservationReadKey{}, read.Path())
+		if err := p.manager.invoke(readCtx, internalCall, "session-policy", policyTradeModule, inst, read, &emptypb.Empty{}, before, grpc.Header(&header)); err != nil {
 			return stop(err.Error())
 		}
 		if ack := header.Get(modcb.PolicyGiftScopeKey); len(ack) != 1 || ack[0] != "1" || before.SessionId != sid || before.GiftTransportWrites == nil {
@@ -139,6 +148,9 @@ func (p *SessionPolicy) resolveWaterGift(a map[string]any, capability string) (P
 		}
 		if req == nil {
 			view := policyGiftView(before)
+			if v := header.Get(modcb.PolicyGiftUnknownKey); len(v) > 0 {
+				view["giftUnconfirmed"] = true
+			}
 			if origin := header.Get(modcb.PolicyGiftRevisionKey); len(origin) == 1 {
 				view["giftRequestRevision"] = origin[0]
 			}
@@ -149,22 +161,44 @@ func (p *SessionPolicy) resolveWaterGift(a map[string]any, capability string) (P
 			return stop("party gift revision or session changed")
 		}
 		res := new(tradev1.State)
-		if err := p.manager.invoke(ctx, internalCall, "session-policy", policyTradeModule, trade, write, req, res); err != nil {
-			if status.Code(err) == codes.InvalidArgument || status.Code(err) == codes.FailedPrecondition {
-				return stop(err.Error())
+		var trailer metadata.MD
+		callErr := p.manager.invoke(ctx, internalCall, "session-policy", policyTradeModule, trade, write, req, res, grpc.Trailer(&trailer))
+		proof, valid := modcb.ReadPolicyGiftReceipt(trailer)
+		if !valid || proof.Revision != req.Revision {
+			if callErr != nil {
+				return unknown(callErr.Error())
 			}
-			return unknown(err.Error())
+			return unknown("party gift dispatch proof unavailable")
+		}
+		if proof.Disposition == modcb.GiftNotReserved {
+			if callErr == nil {
+				return unknown("inconsistent party gift refusal")
+			}
+			payload["reservation"] = "not_reserved"
+			payload["leaseOutcomeUnknown"] = proof.LeaseUnknown
+			return stop(callErr.Error())
+		}
+		if (proof.Disposition == modcb.GiftArmed) != (req.ExpectedItemGuid == 0) {
+			return unknown("party gift role mismatch")
+		}
+		// Bind transport before interpreting the mutable window. An
+		// unconfirmed window cannot erase a positively written initiation.
+		if proof.Disposition != modcb.GiftInitiateUnknown {
+			payload["transport_written"] = proof.Disposition == modcb.GiftInitiateWritten
+		}
+		if callErr != nil {
+			return unknown(callErr.Error())
 		}
 		if res.SessionId != sid || res.PartnerGuid != req.PartnerGuid || res.Revision <= before.Revision || res.GiftTransportWrites == nil || res.GetGiftTransportWrites() < before.GetGiftTransportWrites() {
 			return unknown("party gift response lost its original binding")
 		}
-		payload["trade"] = policyGiftView(res)
-		if res.Phase == "GIFT_UNCONFIRMED" || res.Reason == "transport_unconfirmed_no_retry" {
-			return unknown(res.Reason)
+		view := policyGiftView(res)
+		view["giftRequestRevision"] = strconv.FormatUint(proof.Revision, 10)
+		payload["trade"] = view
+		if proof.Disposition == modcb.GiftInitiateUnknown || proof.WindowUnknown || res.Phase == "GIFT_UNCONFIRMED" {
+			view["giftUnconfirmed"] = true
+			return unknown("party gift initiation or window unconfirmed")
 		}
-		// Reservation or initiation is not realm completion. A requested
-		// initiation may even be waiting for the first socket dispatch.
-		payload["transport_written"] = res.GetGiftTransportWrites() > before.GetGiftTransportWrites()
 		return behavior.ActionSettledUnverified, payload
 	}}, nil
 }

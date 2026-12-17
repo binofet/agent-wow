@@ -13,6 +13,7 @@ import (
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -189,6 +190,12 @@ func (s *Service) observeGift(ctx context.Context, r *tradev1.WaterGiftRequest) 
 }
 
 func (s *Service) WaterGift(ctx context.Context, r *tradev1.WaterGiftRequest) (*tradev1.State, error) {
+	scope, scoped := modcb.IncomingPolicyGiftScope(ctx)
+	proof := modcb.PolicyGiftReceipt{Revision: r.GetRevision(), Disposition: modcb.GiftNotReserved}
+	if scoped {
+		// A transport error without this exact trailer proves nothing.
+		defer func() { _ = grpc.SetTrailer(ctx, proof.Trailer()) }()
+	}
 	if !giftRequestValid(r, s.selfGUID) {
 		return nil, status.Error(codes.InvalidArgument, "exact party recipient, whole-stack terms and one source encoding required")
 	}
@@ -210,18 +217,18 @@ func (s *Service) WaterGift(ctx context.Context, r *tradev1.WaterGiftRequest) (*
 	if err != nil {
 		return nil, err
 	}
-	scope, scoped := modcb.IncomingPolicyGiftScope(ctx)
 	if scoped && (scope.Self != s.selfGUID || scope.Visit != facts.world.VisitRevision || scope.Group != facts.group) {
 		return nil, status.Error(codes.FailedPrecondition, "selected party gift body, visit or group changed")
 	}
 	g := &partyGift{request: proto.Clone(r).(*tradev1.WaterGiftRequest), group: facts.group, visit: facts.world.VisitRevision, scope: facts.scope}
 	if r.ExpectedItemGuid != 0 {
 		if err = s.acquire(call); err != nil {
+			proof.LeaseUnknown = err == errMissingTradeToken || (status.Code(err) != codes.FailedPrecondition && status.Code(err) != codes.InvalidArgument)
 			return nil, err
 		}
 		facts, err = s.finalGift(call, g)
 		if err != nil {
-			s.release(call)
+			proof.LeaseUnknown = s.releaseInteraction(call) != nil
 			return nil, err
 		}
 	}
@@ -229,7 +236,7 @@ func (s *Service) WaterGift(ctx context.Context, r *tradev1.WaterGiftRequest) (*
 	if err = s.boundLocked(r.SessionId, r.Revision); err != nil {
 		s.mu.Unlock()
 		if r.ExpectedItemGuid != 0 {
-			s.release(call)
+			proof.LeaseUnknown = s.releaseInteraction(call) != nil
 		}
 		return nil, err
 	}
@@ -242,17 +249,23 @@ func (s *Service) WaterGift(ctx context.Context, r *tradev1.WaterGiftRequest) (*
 	s.deadline = s.now().Add(20 * time.Second)
 	s.state.WaterGiftArmed = r.ExpectedItemGuid == 0
 	if s.state.WaterGiftArmed {
+		proof.Disposition = modcb.GiftArmed
 		s.state.Reason = "waiting_for_water_gift_invitation"
 		s.mu.Unlock()
 		return s.snapshot(), nil
 	}
+	proof.Disposition = modcb.GiftInitiateUnknown // never certify a refusal once reserved
 	s.state.Phase = "REQUESTED"
 	g.initiated = true
 	g.writing = true
 	window := s.tradeWindows
 	s.mu.Unlock()
-	s.sendGift(call, g, facts, window, opcode.CMSGInitiateTrade, u64(r.PartnerGuid))
-	return s.snapshot(), nil
+	proof.Disposition = s.sendGift(call, g, facts, window, opcode.CMSGInitiateTrade, u64(r.PartnerGuid))
+	s.mu.Lock()
+	proof.WindowUnknown = g.unknown
+	snapshot := proto.Clone(s.state).(*tradev1.State)
+	s.mu.Unlock()
+	return snapshot, nil
 }
 
 func (s *Service) finalGift(ctx context.Context, g *partyGift) (*giftObservation, error) {
@@ -272,9 +285,19 @@ func (s *Service) finalGift(ctx context.Context, g *partyGift) (*giftObservation
 	return facts, nil
 }
 
-func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObservation, windows uint64, op uint32, data []byte) {
+func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObservation, windows uint64, op uint32, data []byte) (initial modcb.GiftDisposition) {
 	proof := modcb.PartyGiftWindow{World: giftWorldPacketCount(facts.world), Windows: windows, Group: g.group, Partner: g.request.PartnerGuid}
 	_, err := s.session.SendPacket(s.windowContext(ctx, proof, op), &modv1.SendPacketRequest{Opcode: op, Payload: data, TransportScope: facts.scope})
+	if op == opcode.CMSGInitiateTrade {
+		switch {
+		case err == nil:
+			initial = modcb.GiftInitiateWritten
+		case modcb.PacketWasNotDispatched(err):
+			initial = modcb.GiftInitiateNotDispatched
+		default:
+			initial = modcb.GiftInitiateUnknown
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err == nil {
@@ -351,4 +374,5 @@ func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObserva
 		s.finishGiftLocked(g)
 	}
 	s.state.Revision++
+	return
 }

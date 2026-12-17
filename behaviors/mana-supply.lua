@@ -824,7 +824,7 @@ local function finish(s,phase)
     s.ended=true
 end
 local function trade_uncertain(t)
-    return t.phase=='GIFT_UNCONFIRMED' or t.reason=='transport_unconfirmed_no_retry'
+    return t.giftUnconfirmed==true or t.phase=='GIFT_UNCONFIRMED' or t.reason=='transport_unconfirmed_no_retry'
 end
 local function water_receipt(s,r)
     local q=s.pending
@@ -837,6 +837,7 @@ local function water_receipt(s,r)
     elseif p.policy_request_id~=q.id then return end
     q.actionId=r.action_id
     q.outcome=r.outcome
+    q.transportWritten,q.leaseOutcomeUnknown=p.transport_written,p.leaseOutcomeUnknown
     if r.outcome=='transport_accepted' then return end
     if r.outcome=='unknown' or p.reconciliationRequired then return finish(s,'unknown') end
     s.last=q
@@ -855,7 +856,8 @@ local function water_receipt(s,r)
         if q.capability=='water_gift_status' then
             if r.outcome~='confirmed' then return finish(s,'status_unavailable') end
         else
-            if r.outcome~='settled_unverified' or t.partnerGuid~=s.peer or not after(t.revision,s.revision) then
+            if r.outcome~='settled_unverified' or t.partnerGuid~=s.peer or t.giftRequestRevision~=s.revision
+                or not after(t.revision,s.revision) then
                 return finish(s,'gift_unverified')
             end
             if not s.donor and (not gift_armed(t,s) or p.transport_written~=false) then return finish(s,'arm_unverified') end
