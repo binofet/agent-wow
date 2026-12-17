@@ -2576,7 +2576,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3656,22 +3656,26 @@ end
 -- clock) resets it. Grommash, review of 926: starting at 60 s guaranteed the
 -- breach, and a 120 s intercept put the first attack near 195 s.
 local ladder_rungs={"retry","flank","intercept","step","relog"}
--- A flank anchor for the nearest target a retry cleared and the next pass
--- skipped again (once per target per plan): a point beside the target, off
+-- Flank candidates for the nearest target a retry cleared and the next pass
+-- skipped again (with anySkipped: any skipped target; once per target per
+-- plan): points beside the target, off
 -- the line from the anchor (90 degrees first, then 60, 120, 30, 150, either
 -- side), between the target's aggro and the pull spell's range, on the
 -- anchor's floor height. It must lie within the plan's area of the anchor,
 -- outside every other creature's aggro plus advance_clear_yards, off the
--- blocked anchors, and the straight way to it must be clear (way_clear).
-flank_anchor=function(plan,obs)
+-- blocked anchors, outside every observed patrol's path (patrol_hit), and the
+-- straight way to it must be clear (way_clear). Up to flank_candidates
+-- points for that target, best first; their floor is surveyed before one is
+-- taken (flank_survey).
+flank_anchor=function(plan,obs,anySkipped)
     local T=M.plan_tuning
-    if type(plan.retried)~="table" or not plan.anchor then return end
+    if not plan.anchor or not anySkipped and type(plan.retried)~="table" then return end
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local a=plan.anchor
     local cands={}
     for g in pairs(plan.skipped or {}) do
-        local npc=plan.retried[g] and not (plan.flanked or {})[g] and (obs.targets or {})[g]
+        local npc=(anySkipped or plan.retried[g]) and not (plan.flanked or {})[g] and (obs.targets or {})[g]
         local tp=npc and alive(npc) and position(npc,obs.mapId)
         if tp then
             local d=flat(tp,a);local k=#cands+1
@@ -3683,6 +3687,7 @@ flank_anchor=function(plan,obs)
     local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)-T.shot_margin
     local area=number(plan.areaYards) and plan.areaYards or 60
     local angles={90,-90,60,-60,120,-120,30,-30,150,-150}
+    local out
     for _,c in ipairs(cands) do
         local rt=plan_aggro(c.npc,level)
         if shot-2>rt+2 then
@@ -3705,10 +3710,26 @@ flank_anchor=function(plan,obs)
                 if ok then
                     for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then ok=false end end
                 end
-                if ok and way_clear(obs,a,q) then return q,c.g,deg end
+                if ok and patrol_hit(obs,q,level) then ok=false end
+                if ok and way_clear(obs,a,q) then
+                    out=out or {};out[#out+1]={x=q.x,y=q.y,z=q.z,angle=deg}
+                    if #out>=(T.flank_candidates or 6) then return out,c.g end
+                end
             end
+            if out then return out,c.g end
         end
     end
+end
+-- Start a flank: survey the candidates' floor (stage flank_survey).
+local function start_flank(plan,obs,anySkipped)
+    local cands,g=flank_anchor(plan,obs,anySkipped)
+    if not cands then return end
+    plan.flanked=plan.flanked or {};plan.flanked[g]=true
+    local pts={}
+    for _,q in ipairs(cands) do pts[#pts+1]={x=q.x,y=q.y,z=q.z} end
+    plan.current={flank=true,targetGuid=g,cands=cands}
+    next_signal(plan,"flank_survey","ground_layers",{mapId=plan.mapId,points=pts})
+    return true
 end
 local function ladder_rung(plan,obs,rung,now)
     local T=M.plan_tuning
@@ -3729,13 +3750,8 @@ local function ladder_rung(plan,obs,rung,now)
         -- rung changes the inputs: the anchor moves to the side of the
         -- nearest target skipped again after a retry, so the survey, sight
         -- and firing points are judged from somewhere else.
-        local q,g,ang=flank_anchor(plan,obs)
-        if not q then return end
-        plan.flanked=plan.flanked or {};plan.flanked[g]=true
-        plan_note(plan,{event="anchor_flanked",targetGuid=g,from=plan.anchor,to=q,angle=ang})
-        plan.anchor=q;plan.prevAnchor=nil;plan.advancedToward=nil
-        plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={};plan.retried=nil
-        return "retry"
+        if not start_flank(plan,obs) then return end
+        return "child"
     elseif rung=="intercept" then
         -- Khadgar, DMW 16 Dec 10:30: waiting for patrols that never come
         -- put 3-5 min between pulls. The tank goes and gets the nearest
@@ -4878,6 +4894,12 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
+        -- Khadgar, review of 961: a plan whose targets are all skipped
+        -- tries a flank of the nearest one before it ends (the next plan
+        -- would start with them skipped by unreachable memory).
+        if not target and reason=="no_observed_target_in_area" and next(plan.skipped or {})~=nil and start_flank(plan,obs,true) then
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
         if not target then plan_end(plan,reason);return end
         local bstep=boss_step_for(plan,obs,target)
         if bstep then return push_boss_step(plan,obs,bstep,nil,frame,sequence,in_combat,can_act) end
@@ -5002,6 +5024,35 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.child=nil;plan.advanceTo=nil;plan_end(plan,"advance_not_admitted");return
         end
         return wait("advancing_anchor")
+    end
+    if plan.stage=="flank_survey" then
+        -- Khadgar, review of 961: the flank anchor stands on surveyed floor
+        -- (the nearest layer within advance_floor_yards of the anchor's
+        -- height), re-checked against observed patrol paths at that height.
+        local self_=self or {}
+        local level=self_.levelKnown==true and number(self_.level) and self_.level or 1
+        local pick
+        for i,q in ipairs(cur.cands or {}) do
+            local col=type(cur.columns)=="table" and cur.columns[i]
+            local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
+            local best
+            for _,h in ipairs(ok and col.heights or {}) do
+                if number(h) and math.abs(h-plan.anchor.z)<=(T.advance_floor_yards or 6) and
+                   (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
+            end
+            local f=best and {x=q.x,y=q.y,z=best}
+            if f and not patrol_hit(obs,f,level) then pick={q=f,angle=q.angle};break end
+        end
+        local g=cur.targetGuid
+        plan.current=nil;plan.stage="gather"
+        if not pick then
+            plan_note(plan,{event="flank_no_floor",targetGuid=g,candidates=#(cur.cands or {}),error=cur.surveyError})
+            return wait("flank_no_floor")
+        end
+        plan_note(plan,{event="anchor_flanked",targetGuid=g,from=plan.anchor,to=pick.q,angle=pick.angle})
+        plan.anchor=pick.q;plan.prevAnchor=nil;plan.advancedToward=nil
+        plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={};plan.retried=nil
+        return wait("flanking")
     end
     if plan.stage=="survey" then
         local target=cur.targetGuid
