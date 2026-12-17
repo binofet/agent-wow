@@ -2630,7 +2630,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,cycle_fail_limit=2,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -4274,6 +4274,22 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local dead=npc and npc.present==true and npc.aliveKnown==true and npc.alive==false
         plan_note(plan,{event="boss_step_ended",kind=res.kind,id=res.id,targetGuid=res.targetGuid,entry=res.entry,
             script=res.script,reason=res.reason,targetDead=dead or nil})
+        -- Khadgar, DMW 16 Dec 12:42-12:48: the same target cycled (shot
+        -- refused, body pull ended without a fight) every 30-45 s for six
+        -- minutes; bossTries decays on every death seen, so it never held.
+        -- The second failed body pull step on a target in this plan skips
+        -- it (decaying, timeout_skip_ms) and the clear takes another one.
+        if res.targetGuid and not dead and res.kind=="boss_pull" and res.reason~="boss_dead" and res.reason~="boss_fight_ended" then
+            plan.cycleFails=type(plan.cycleFails)=="table" and plan.cycleFails or {}
+            local n=(plan.cycleFails[res.targetGuid] or 0)+1
+            plan.cycleFails[res.targetGuid]=n
+            if n>=(T.cycle_fail_limit or 2) and not plan.skipped[res.targetGuid] then
+                plan.skipped[res.targetGuid]="repeat_cycle_failed"
+                plan.timeoutSkips=type(plan.timeoutSkips)=="table" and plan.timeoutSkips or {}
+                plan.timeoutSkips[res.targetGuid]=now
+                plan_note(plan,{event="target_cycle_skipped",targetGuid=res.targetGuid,cycles=n,reason=res.reason})
+            end
+        end
         plan.current=nil
         if plan.stage~="end" then plan.stage="gather" end
     end
@@ -4952,7 +4968,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             local advanceTried=(plan.advances or 0)>=(plan.maxAdvances or 0) or number(plan.advanceTriedAt) and number(at) and plan.advanceTriedAt>=at
             if (not number(at) or now-at>=(T.timeout_skip_ms or 120000)) and advanceTried then
                 plan.timeoutSkips[g]=nil
-                if plan.skipped[g]=="pull_child_timed_out" or plan.skipped[g]=="way_blocker_chain" then plan.skipped[g]=nil;plan_note(plan,{event="timeout_skip_expired",targetGuid=g}) end
+                if type(plan.cycleFails)=="table" then plan.cycleFails[g]=nil end
+                if plan.skipped[g]=="pull_child_timed_out" or plan.skipped[g]=="way_blocker_chain" or plan.skipped[g]=="repeat_cycle_failed" then plan.skipped[g]=nil;plan_note(plan,{event="timeout_skip_expired",targetGuid=g}) end
             end
         end
     end
@@ -5035,6 +5052,46 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 if plan.advancedToward then plan.frontierSkipped[plan.advancedToward]=true end
                 plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.stragglerSince=nil;plan.advancedToward=nil
                 return wait("returning_for_straggler")
+            end
+        elseif who and why=="away_from_anchor" and number(now) and not plan.regrouped and
+               who~=guid((obs.navigation or {}).ownerGuid) then
+            -- DMW 16 Dec 12:49-12:58: after a relog the new plan's anchor was
+            -- the tank's spot, a floor below the party, whose routes to it
+            -- exceeded 240 yd. With no anchor to go back to it waited for
+            -- them for good (4 min, then a relog, then again). The tank
+            -- regroups instead: after straggler_ms the anchor moves to the
+            -- straggler, and the ordinary walk home takes the tank there.
+            -- Grommash, review of 935: once per plan (then the never-stop
+            -- ladder), never onto the owner (Joel moves on purpose), and only
+            -- onto a spot outside every creature clearance (plus its edge)
+            -- and not a blocked anchor.
+            if not plan.stragglerSince or plan.stragglerSince.guid~=who then plan.stragglerSince={guid=who,at=now} end
+            local q=position((obs.players or {})[who],obs.mapId)
+            local unsafe
+            if q then
+                local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
+                    encounter_movement_points.creature_clearances(obs,{}) or {}
+                for g,r in pairs(cl) do
+                    local u=position((obs.targets or {})[g],obs.mapId)
+                    if u and number(r) and math.abs(u.z-q.z)<=10 and flat(u,q)<r+(T.way_edge_yards or 1.5) then unsafe="inside_clearance";break end
+                end
+                for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then unsafe="blocked_anchor" end end
+                for _,b in ipairs(state.blockedAnchors or {}) do
+                    if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards then unsafe="blocked_anchor" end
+                end
+            end
+            if q and unsafe and now-plan.stragglerSince.at>=T.straggler_ms then
+                if plan.stragglerUnsafe~=who then
+                    plan.stragglerUnsafe=who
+                    plan_note(plan,{event="straggler_spot_unsafe",guid=who,reason=unsafe,at={x=q.x,y=q.y,z=q.z}})
+                end
+            elseif q and now-plan.stragglerSince.at>=T.straggler_ms then
+                plan.regrouped=true
+                plan_note(plan,{event="straggler_regroup",guid=who,from=plan.anchor,to={x=q.x,y=q.y,z=q.z}})
+                plan.blockedAnchors=plan.blockedAnchors or {}
+                plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                plan.anchor={x=q.x,y=q.y,z=q.z};plan.prevAnchor=nil;plan.stragglerSince=nil;plan.advancedToward=nil
+                return wait("regrouping_on_party")
             end
         elseif not who then plan.stragglerSince=nil end
         if who and not plan.dryRun then return wait("waiting_for_party_ready") end
