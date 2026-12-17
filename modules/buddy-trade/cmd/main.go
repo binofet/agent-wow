@@ -12,6 +12,7 @@ import (
 	buddytrade "github.com/agent-wow/agent-wow/modules/buddy-trade"
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	"github.com/agent-wow/agent-wow/pkg/buddyidentity"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"github.com/agent-wow/agent-wow/pkg/modules/profiling"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"google.golang.org/grpc"
@@ -62,6 +63,7 @@ func run() error {
 	readiness := health.NewServer()
 	grpc_health_v1.RegisterHealthServer(server, readiness)
 	readiness.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	readiness.SetServingStatus(modcb.PolicyGiftService, grpc_health_v1.HealthCheckResponse_SERVING)
 	go func() { <-ctx.Done(); readiness.Shutdown(); server.Stop() }()
 	err = server.Serve(listener)
 	if errors.Is(err, grpc.ErrServerStopped) {

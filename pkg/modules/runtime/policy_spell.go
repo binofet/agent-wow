@@ -85,6 +85,8 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		return p.resolveCreatureTemplateQuery(action)
 	case SelfRelogCapability:
 		return p.resolveSelfRelog(action)
+	case "water_gift", "water_gift_status":
+		return p.resolveWaterGift(action, capability)
 	case "set_raid_mark", "send_party_message":
 		return p.resolvePartySignal(action, capability)
 	case "pet_action":

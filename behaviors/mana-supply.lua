@@ -204,12 +204,15 @@ local function compatible(all,p)
     for entry,rank in pairs(all) do if rank.requiredLevel<=n(p.level) then out[entry]=rank end end
     return out
 end
-local function carried(v,usable,spare,destination,excluded)
+local function gift_spare(stock,peer_count)
+    return peer_count==0 and stock or stock-M.stock_minimum
+end
+local function select_stack(v,usable,spare,fits,excluded)
     local world=v.world or {};local choices={}
     local function add(item,source)
         local entry,amount=n(item.entry),n(item.stackCount);local rank=usable[entry]
         if rank and not (excluded or {})[id(item.itemGuid)] and item.metadataKnown==true and math.floor(n(item.itemGuid)/281474976710656)==16384
-            and amount>0 and amount<=spare and capacity(destination,entry,rank.meta,amount)>=amount then
+            and amount>0 and amount<=spare and fits(entry,rank.meta,amount) then
             choices[#choices+1]={item=item,source=source,rank=rank.rank,count=amount,entry=entry}
         end
     end
@@ -230,6 +233,20 @@ local function carried(v,usable,spare,destination,excluded)
         if not best or c.rank>best.rank or c.rank==best.rank and c.count>best.count then best=c end
     end
     return best
+end
+local function carried(v,usable,spare,destination,excluded)
+    return select_stack(v,usable,spare,function(entry,meta,amount)
+        return capacity(destination,entry,meta,amount)>=amount
+    end,excluded)
+end
+local function exact_gift_items(trade,p,donor)
+    local rows,copper=trade.partnerItems,trade.partnerCopper
+    if donor then rows,copper=trade.ownRequestedItems,trade.ownRequestedCopper end
+    rows=rows or {}
+    local item=rows[1] or {}
+    return #rows==1 and item.metadataKnown==true and (not donor or id(item.itemGuid)==p.itemGuid)
+        and n(item.entry)==p.entry and n(item.count)==p.count
+        and n(copper)==0
 end
 local function waiting_arm(t)
     return (t.partnerGuid==nil or id(t.partnerGuid)=='0') and t.phase=='IDLE'
@@ -608,15 +625,10 @@ function M.plan(frame,disposal,gear)
             m.pending=nil;m.nextAtMs=now+M.poll_ms
             return result(m,'water_gift_not_dispatched')
         end
-        local own,received=a.ownRequestedItems or {},c.partnerItems or {}
-        local ownItem,receivedItem=own[1] or {},received[1] or {}
         local matching=returned.sessionId==p.mageSession and id(returned.partnerGuid)==p.recipientGuid and
             p.offerRevision and after(returned.revision,p.offerRevision) and not after(returned.revision,a.revision) and
             id(returned.completedTrades or '0')==p.mageCompleted and
-            #own==1 and ownItem.metadataKnown==true and id(ownItem.itemGuid)==p.itemGuid and
-            n(ownItem.entry)==p.entry and n(ownItem.count)==p.count and n(a.ownRequestedCopper)==0 and
-            #received==1 and receivedItem.metadataKnown==true and n(receivedItem.entry)==p.entry and
-            n(receivedItem.count)==p.count and n(c.partnerCopper)==0
+            exact_gift_items(a,p,true) and exact_gift_items(c,p,false)
         if matching and a.phase=='COMPLETE' and c.phase=='COMPLETE' and id(a.partnerGuid)==p.recipientGuid
             and id(c.partnerGuid)==guid and n(a.lastServerStatus)==8 and n(c.lastServerStatus)==8
             and after(a.completedTrades,p.mageCompleted) and after(c.completedTrades,p.recipientCompleted) then
@@ -719,7 +731,7 @@ function M.plan(frame,disposal,gear)
         -- with her; she drinks her best water first.
         local available={};if peer.entry then available[peer.entry]=all[peer.entry] end
         local receiving=slots(peer.view)
-        local spare=peer.count==0 and stock or stock-M.stock_minimum
+        local spare=gift_spare(stock,peer.count)
         local excluded={}
         for _,unresolved in ipairs(m.unresolvedGifts or {}) do
             local original=unresolved.pending or {};excluded[original.itemGuid or '']=true
@@ -779,6 +791,298 @@ function M.plan(frame,disposal,gear)
     for key,value in pairs(usable) do if value==best then entry=key end end
     m.pending={kind='conjure',mageSession=mage.actions.sessionId,spellId=best.spellId,entry=entry,inventoryRevision=id(world.inventoryRevision),ports={id(b.magePort)}}
     return issue(m,b.magePort,'buddy-actions.create_item',{sessionId=mage.actions.sessionId,selfGuid=guid,spellId=best.spellId},'conjure_requested')
+end
+
+-- A single opt-in pair in the encounter session. Both bodies independently
+-- name a permitted peer, entry and maximum whole stack in intent.partyWater.
+-- No peer command selects a spell, a bag slot, a session or a trade partner.
+-- The mage additionally consumes toolkit=buddy-actions.spell_toolkit.
+local function stopped_player(p,guid,map,own)
+    return p and p.guid==guid and p.present and p.aliveKnown and p.alive and p.combatKnown and not p.inCombat
+        and p.movementKnown and not p.moving and p.mapKnown and p.mapId==map and p.positionKnown
+        and p.positionAgeKnown and not p.positionInferred and (own or not p.positionEstimated)
+        and counter(p.positionRevision) and p.positionRevision~='0' and p.classKnown and p.levelKnown
+        and type(p.x)=='number' and type(p.y)=='number' and type(p.z)=='number'
+end
+local function water_total(rows,entry)
+    local amount=0
+    for _,row in ipairs(rows) do if row.entry==entry and n(row.itemGuid)>0 then amount=amount+n(row.stackCount) end end
+    return amount
+end
+local function paired_world(inv,trade)
+    local w={inventoryKnown=true,inventoryRevision=inv.inventoryRevision,inventoryBags=inv.inventoryBags,
+        backpackKnown=trade.backpackKnown,backpackRevision=trade.backpackRevision}
+    for _,bag in ipairs(inv.inventoryBags) do if n(bag.bag)==0 then w.backpack=bag.slots end end
+    return {world=w}
+end
+local function gift_armed(t,s)
+    return t.waterGiftArmed==true and t.phase=='IDLE' and t.partnerGuid==s.peer
+        and t.reason=='waiting_for_water_gift_invitation' and t.completedTrades==s.completed and t.giftTransportWrites==s.writes
+end
+local function finish(s,phase)
+    s.phase=phase
+    s.ended=true
+end
+local function trade_uncertain(t)
+    return t.giftUnconfirmed==true or t.phase=='GIFT_UNCONFIRMED' or t.reason=='transport_unconfirmed_no_retry'
+end
+local function water_receipt(s,r)
+    local q=s.pending
+    local p=r.payload or {}
+    if not q or q.capability~=p.capability or not counter(r.action_id) or r.action_id=='0' then return end
+    -- The transport is tagged with the Lua request ID. A later spell effect
+    -- carries only the original action ID, even after checkpoint restoration.
+    if q.actionId then
+        if q.actionId~=r.action_id or p.policy_request_id and p.policy_request_id~=q.id then return end
+    elseif p.policy_request_id~=q.id then return end
+    q.actionId=r.action_id
+    q.outcome=r.outcome
+    q.transportWritten,q.leaseOutcomeUnknown=p.transport_written,p.leaseOutcomeUnknown
+    if r.outcome=='transport_accepted' then return end
+    if r.outcome=='unknown' or p.reconciliationRequired then return finish(s,'unknown') end
+    s.last=q
+    s.pending=nil
+    if s.ended then return end
+    if r.outcome=='failed' or r.outcome=='not_dispatched' then return finish(s,r.outcome) end
+    if q.capability=='create_item' then
+        if r.outcome~='confirmed' or not p.server_cast_go or not p.effect_observed or p.spell_id~=s.spell
+            or p.target_guid~=s.self or p.correlation_ambiguous then return finish(s,'creation_unverified') end
+    elseif q.capability=='send_party_message' then
+        if r.outcome~='settled_unverified' or p.transport_written~=true then return finish(s,'message_unverified') end
+    else
+        local t=p.trade or {}
+        if t.sessionId~=s.sid or not counter(t.revision) or not counter(t.completedTrades)
+            or not counter(t.giftTransportWrites) or trade_uncertain(t) then return finish(s,'unknown') end
+        if q.capability=='water_gift_status' then
+            if r.outcome~='confirmed' then return finish(s,'status_unavailable') end
+        else
+            if r.outcome~='settled_unverified' or t.partnerGuid~=s.peer or t.giftRequestRevision~=s.revision
+                or not after(t.revision,s.revision) then
+                return finish(s,'gift_unverified')
+            end
+            if not s.donor and (not gift_armed(t,s) or p.transport_written~=false) then return finish(s,'arm_unverified') end
+            s.authorizedAt,s.giftActionId=t.revision,q.actionId
+        end
+        s.trade=t
+    end
+    s.phase=q.next
+end
+
+-- WBPARTY1 is added by the typed party action. Sender identity and sequence
+-- come from the local addon observation, never from the printable body.
+local function receive_water(s,o,now)
+    for _,m in ipairs(o.party.messages or {}) do
+        local f=m.fields or {}
+        if counter(m.sequence) and after(m.sequence,s.cursor or '0') then
+            s.cursor=m.sequence
+            if m.senderGuid==s.peer and type(m.ageMs)=='number' and m.ageMs>=0 and m.ageMs<=M.poll_ms
+                and #f==8 and f[1]=='water1' and f[3]==s.group and f[4]==s.self and f[5]==id(s.entry)
+                and counter(f[6]) and f[6]~='0' and counter(f[7]) and counter(f[8]) then
+                local quantity=n(f[8])
+                if s.phase=='listen' and f[2]=='need' and f[7]=='0' and quantity<M.peer_reorder_threshold then
+                    -- The request can precede our first quiet frame. Even a
+                    -- recent request must answer this session's fresh nonce
+                    -- before it can trigger a conjure or a trade.
+                    s.need,s.peerCount,s.phase=f[6],quantity,'challenge'
+                    s.deadline=now+M.trade_stuck_ms
+                elseif s.phase=='await_challenge' and f[2]=='challenge' and f[6]==s.need and f[7]~='0'
+                    and quantity==s.requested then
+                    s.offer,s.phase=f[7],'confirm'
+                elseif s.phase=='await_confirmation' and f[2]=='confirm' and f[6]==s.need and f[7]==s.offer
+                    and quantity==s.peerCount then
+                    s.phase='check_stock'
+                elseif s.phase=='await_offer' and f[2]=='offer' and f[6]==s.need and f[7]==s.offer
+                    and quantity>0 and quantity<=s.maximum then
+                    s.offer,s.count,s.phase=f[7],quantity,'check_terms'
+                elseif s.phase=='await_ready' and f[2]=='ready' and f[6]==s.need and f[7]==s.offer and quantity==s.count then
+                    s.phase='check_source'
+                    s.readyUntil=now+M.poll_ms-m.ageMs
+                end
+            end
+        end
+    end
+    s.cursor=s.cursor or '0'
+end
+
+function M.party_water(config,consent)
+    local inventory,toolkit,inventorySeq,toolkitSeq
+    local function on_event(e,s)
+        if e.kind=='inventory_observation' then inventory,inventorySeq=e.value,e.sequence end
+        if e.kind=='toolkit_observation' then toolkit,toolkitSeq=e.value,e.sequence end
+        if e.receipt and s then water_receipt(s,e.receipt) end
+    end
+    local function step(s,o,frame,free)
+        local now=(frame.clock or {}).monotonicMs
+        local stamp=counter((frame.clock or {}).unixMs)
+        if s.ended or not now or not stamp or stamp=='0' then return end
+        local party=o.party or {};local g=party.group or {}
+        local me,peer=(o.players or {})[o.selfGuid],(o.players or {})[config.peerGuid]
+        if s.sid and (o.sessionId~=s.sid or o.selfGuid~=s.self or o.visitId~=s.visit or o.mapId~=s.map or
+            g.groupGuid~=s.group or config.peerGuid~=s.peer or config.itemEntry~=s.entry or config.maxCount~=s.maximum) then
+            return finish(s,'binding_changed')
+        end
+        if s.deadline and now>=s.deadline then
+            return finish(s,s.pending and 'receipt_unresolved' or s.authorizedAt and 'gift_unverified' or 'expired')
+        end
+        if s.readyUntil and now>=s.readyUntil and not s.authorizedAt then return finish(s,'ready_expired') end
+        if not consent or not consent.party_gift or not consent.party_gift(o.selfGuid,config.peerGuid) then
+            if s.sid then finish(s,'consent_withdrawn') end
+            return
+        end
+        local own,other=false,false
+        for _,p in ipairs(g.members or {}) do
+            if p.online and p.guid==o.selfGuid and p.self then own=true end
+            if p.online and p.guid==config.peerGuid and not p.self then other=true end
+        end
+        if not(g.known and g.inGroup and own and other and counter(g.groupGuid) and g.groupGuid~='0') then
+            if s.sid then finish(s,'party_changed') end
+            return
+        end
+        if s.sid and peer and (peer.guid~=s.peer or peer.classKnown and peer.classId~=s.peerClass) then
+            return finish(s,'peer_changed')
+        end
+        if not stopped_player(me,o.selfGuid,o.mapId,true) or not stopped_player(peer,config.peerGuid,o.mapId,false)
+            or not near(me,peer) then return end
+        local donor=me.classId==8
+        local recipient=donor and peer or me
+        if (peer.classId==8)==donor or not recipient.powerKnown or n(recipient.powerType)~=0 or n(recipient.maxPower)<=0 then return end
+        if not s.sid then
+            if type(config.itemEntry)~='number' or not counter(config.itemEntry) or config.itemEntry<=0 or config.itemEntry>4294967295
+                or type(config.maxCount)~='number' or not counter(config.maxCount) or config.maxCount<=0 or config.maxCount>4294967295 then return end
+            s.sid,s.self,s.visit,s.map,s.group=o.sessionId,o.selfGuid,o.visitId,o.mapId,g.groupGuid
+            s.peer,s.entry,s.maximum,s.donor=config.peerGuid,config.itemEntry,config.maxCount,donor
+            s.peerClass=peer.classId
+            s.phase=donor and 'listen' or 'stock'
+        elseif donor~=s.donor then return finish(s,'role_changed') end
+        if s.pending or not free then return end
+        local seq=frame.input.observationSequences or {}
+        local feeds=frame.input.observationFeeds or {}
+        local inv=inventory or {}
+        if not seq.inventory or seq.inventory~=inventorySeq or (feeds.inventory or {}).read==false or inv.sessionId~=s.sid
+            or inv.selfGuid~=s.self or inv.worldVisitRevision~=s.visit or inv.active or inv.closing or not counter(inv.inventoryRevision)
+            or inv.inventoryRevision=='0' then return end
+        local rows=slots({inventory=inv})
+        if not rows then return end
+        local stock=water_total(rows,s.entry)
+        local function issue(capability,nextPhase,a)
+            s.serial=(s.serial or 0)+1
+            a=a or {}
+            a.capability,a.sessionId,a.selfGuid,a.visitId=capability,s.sid,s.self,s.visit
+            a.observationSequence,a.expectedGroupGuid=frame.input.observationSequence,s.group
+            local label='water/'..s.self..'/'..s.visit..'/'..stamp..'/'..s.serial
+            s.pending={id=label,capability=capability,next=nextPhase}
+            s.phase='pending'
+            return a,label
+        end
+        local function status(thenPhase)
+            return issue('water_gift_status',thenPhase)
+        end
+        local function message(kind,quantity,thenPhase)
+            local body='water1|'..kind..'|'..s.group..'|'..s.peer..'|'..s.entry..'|'..s.need..'|'..(s.offer or '0')..'|'..quantity
+            return issue('send_party_message',thenPhase,{body=body})
+        end
+        local function room(amount)
+            local meta=((inv.gearContext or {}).templates or {})[id(s.entry)] or {}
+            return capacity(rows,s.entry,meta,amount)>=amount
+        end
+        local function needs_water()
+            return type(inv.manaDrinkCount)=='number' and inv.manaDrinkCount>=0 and inv.manaDrinkCount<M.peer_reorder_threshold
+                and (not s.requested or s.requested==inv.manaDrinkCount) and room(s.count or 1)
+        end
+        receive_water(s,o,now)
+        local t=s.trade or {}
+        if s.phase=='stock' then
+            if not needs_water() then return end
+            s.deadline=now+M.trade_stuck_ms
+            return status('ask')
+        elseif s.phase=='ask' then
+            if not needs_water() or not trade_free({trade=t}) then return finish(s,'recipient_unavailable') end
+            s.need,s.requested=stamp,inv.manaDrinkCount
+            return message('need',s.requested,'await_challenge')
+        elseif s.phase=='challenge' then
+            s.offer=stamp
+            return message('challenge',s.peerCount,'await_confirmation')
+        elseif s.phase=='confirm' then
+            if not needs_water() then return finish(s,'recipient_unavailable') end
+            return message('confirm',s.requested,'await_offer')
+        elseif s.phase=='check_stock' then
+            return status('prepare')
+        elseif s.phase=='created' then
+            if not after(inv.inventoryRevision,s.creationRevision) or stock<=s.beforeCreation then return end
+            return status('prepare')
+        elseif s.phase=='prepare' then
+            local book=toolkit or {}
+            if not seq.toolkit or seq.toolkit~=toolkitSeq or (feeds.toolkit or {}).read==false or not book.spellbookKnown
+                or book.sessionId~=s.sid or book.selfGuid~=s.self or not o.spellbookKnown or not counter(book.spellbookRevision)
+                or book.spellbookRevision=='0' or book.spellbookRevision~=o.spellbookRevision then return end
+            if not trade_free({trade=t}) then return finish(s,'trade_busy') end
+            local all,missing=ranks({actions=o,spell_toolkit=book},(inv.gearContext or {}).templates or {})
+            local entry,rank=best_entry(compatible(all,peer))
+            -- A previously empty mage has no owned template. Only the highest
+            -- learned water may be made, and a known compatible template is
+            -- still required before a stack is offered.
+            if missing.rank>0 and (not rank or missing.rank>rank.rank) then
+                if missing.entry~=s.entry or stock~=0 then return end
+                for _,spell in ipairs(book.spells or {}) do
+                    if spell.spellId==missing.spellId then entry,rank=missing.entry,{spell=spell,spellId=missing.spellId} end
+                end
+            end
+            if entry~=s.entry or not rank or not rank.spell.metadataKnown then return end
+            local stack=select_stack(paired_world(inv,t),{[entry]=rank},gift_spare(stock,s.peerCount),
+                function(_,_,amount) return amount<=s.maximum end)
+            if stack then
+                s.source,s.itemGuid,s.count=stack.source,id(stack.item.itemGuid),stack.count
+                s.offeredStock,s.requiredLevel=stock,rank.requiredLevel
+                return message('offer',s.count,'await_ready')
+            end
+            if s.spell or not room(1) or not affordable(rank,me) then return end
+            s.spell,s.creationRevision,s.beforeCreation=rank.spellId,inv.inventoryRevision,stock
+            return issue('create_item','created',{spellId=s.spell,targetGuid=s.self})
+        elseif s.phase=='check_terms' then
+            if not needs_water() then return finish(s,'recipient_unavailable') end
+            return status('arm')
+        elseif s.phase=='check_source' then
+            return status('send')
+        elseif s.phase=='send' or s.phase=='arm' then
+            if not trade_free({trade=t}) then return finish(s,'trade_busy') end
+            local a={revision=t.revision,partnerGuid=s.peer,itemEntry=s.entry,itemCount=s.count}
+            if donor then
+                if stock~=s.offeredStock or n(peer.level)<s.requiredLevel or
+                    not pending_source_current(paired_world(inv,t),s) or gift_spare(stock,s.peerCount)<s.count then
+                    return finish(s,'source_changed')
+                end
+                a.expectedItemGuid=s.itemGuid
+                for k,v in pairs(s.source) do a[k]=v end
+            elseif not needs_water() then return finish(s,'recipient_unavailable') end
+            s.stock,s.inventoryRevision=stock,inv.inventoryRevision
+            s.revision,s.completed,s.writes=t.revision,t.completedTrades,t.giftTransportWrites
+            return issue('water_gift',donor and 'settling' or 'verify_arm',a)
+        elseif s.phase=='verify_arm' then
+            return status('notify')
+        elseif s.phase=='notify' then
+            if t.giftRequestRevision~=s.revision or not gift_armed(t,s) or t.revision~=s.authorizedAt
+                or stock~=s.stock or not needs_water() then return finish(s,'arm_changed') end
+            return message('ready',s.count,'settling')
+        elseif s.phase=='settling' then
+            if not s.pollAt or now>=s.pollAt then
+                s.pollAt=now+1000
+                return status('reconcile')
+            end
+        elseif s.phase=='reconcile' then
+            if t.giftRequestRevision~=s.revision or t.partnerGuid~=s.peer or after(s.authorizedAt,t.revision) then return finish(s,'gift_interrupted') end
+            if t.phase=='COMPLETE' then
+                if t.reason~='server_confirmed_trade_complete' or t.lastServerStatus~=8 or t.waterGiftArmed
+                    or not after(t.completedTrades,s.completed) or not after(t.giftTransportWrites,s.writes)
+                    or not exact_gift_items(t,s,donor) then return finish(s,'terms_unverified') end
+                s.serverComplete=true
+                if after(inv.inventoryRevision,s.inventoryRevision) and stock==s.stock+(donor and -s.count or s.count) then
+                    return finish(s,'complete')
+                end
+            elseif t.phase=='IDLE' and not gift_armed(t,s) then return finish(s,'gift_interrupted') end
+            s.phase='settling'
+        end
+    end
+    return {on_event=on_event,step=step}
 end
 
 return M
