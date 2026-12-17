@@ -1089,3 +1089,29 @@ func TestLeaderPlanEndsWhenTheWingsFinalBossIsDead(t *testing.T) {
 		t.Fatalf("want the clear complete after the final boss, not an explore: %+v", plan)
 	}
 }
+
+// Khadgar, DMW 17 Dec 02:57:59: Arlen died to Illyanna Ravenoak (11488),
+// whose entry the driver excluded from the plan's targets. An excluded enemy
+// is still a danger zone: an advance stops on the route before its aggro
+// range plus clearance, exactly as for any other pack.
+func TestLeaderPlanAdvanceStopsBeforeAnExcludedEnemy(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 75
+	o.Players["3"].X = 12
+	other := uint64(0xf130002c37000002)
+	addFallbackTarget(o, other, 0, 1000)
+	boss := o.Targets[fallbackGUID(other)]
+	boss.X, boss.Y, boss.Z = 10, 78, 10
+	boss.Entry = 11488
+	boss.FactionTemplateHostileToSelf = proto.Bool(true)
+	boss.LevelKnown, boss.Level = true, proto.Uint32(60)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20,
+		"maxAdvances": 1, "excludeEntries": []any{11488}})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 60, 10}, [3]float64{75, 60, 10}, [3]float64{75, 40, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || to["x"].(float64) != 10 || to["y"].(float64) > 47 {
+		t.Fatalf("want the advance to stop before the excluded enemy's range: %+v", plan)
+	}
+}

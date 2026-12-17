@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -246,5 +247,63 @@ func TestLeaderPlanAdvanceStopsBeforeAPatrolsLegAhead(t *testing.T) {
 	}
 	if !stopped {
 		t.Fatalf("want the advance stopped at patrol_leg: %+v", plan["history"])
+	}
+}
+
+// A north-south patrol has approached the lane. Check what its current
+// observation says before projecting its previous heading onto our route.
+func TestLeaderPlanPatrolLegUsesCurrentGeometry(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		z                float32
+		path             [][3]float32
+		missing, blocked bool
+		age              uint64
+	}{
+		{"patrol overhead", 30, nil, false, false, 0},
+		{"out of sight", 10, nil, true, false, 0},
+		{"server turned east", 10, [][3]float32{{70, 80, 10}, {120, 80, 10}}, false, false, 0},
+		{"server crosses ahead", 10, [][3]float32{{70, 80, 10}, {55, 80, 10}, {55, 10, 10}}, false, true, 0},
+		{"descends to the route", 30, [][3]float32{{70, 80, 30}, {55, 45, 10}, {55, 10, 10}}, false, true, 0},
+		{"expired path", 10, [][3]float32{{70, 80, 10}, {55, 10, 10}}, false, false, 10000},
+		{"past the turn", 10, [][3]float32{{55, 10, 10}, {55, 80, 10}, {120, 80, 10}}, false, false, 7000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+			o.Targets[fallbackGUID(fallbackNPC)].X = 90
+			o.Players["3"].X = 12
+			c := addPatrol(o, 70, 150)
+			c.Z = tc.z
+			walkPatrol(t, p, o, c, 70, 150, 135, 120, 105, 90, 80)
+			if tc.missing {
+				delete(o.Targets, fallbackGUID(clearPatrolNPC))
+			}
+			if tc.path != nil {
+				c.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 10000, AgeMs: tc.age, LinearPathKnown: true}
+				for _, pt := range tc.path {
+					c.Trajectory.LinearPath = append(c.Trajectory.LinearPath, &worldv1.CreatureTrajectoryPoint{X: pt[0], Y: pt[1], Z: pt[2]})
+				}
+			}
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+			d := p.decide(observeSparseEncounter(t, p, o))
+			plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{90, 10, 10})
+			for _, raw := range plan["history"].([]any) {
+				h := raw.(map[string]any)
+				if h["event"] != "advance_route" {
+					continue
+				}
+				to, _ := plan["advanceTo"].(map[string]any)
+				if tc.blocked {
+					if h["stop"] != "patrol_leg" || to != nil && to["x"].(float64) > 22 {
+						t.Fatalf("must stop before x=55 patrol lane: %+v", h)
+					}
+				} else if to == nil || to["x"].(float64) < 55 || h["stop"] == "patrol_leg" {
+					t.Fatalf("clear lane blocked: %+v", h)
+				}
+				return
+			}
+			t.Fatalf("missing advance route: %+v", plan["history"])
+		})
 	}
 }

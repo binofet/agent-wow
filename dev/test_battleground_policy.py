@@ -945,6 +945,39 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertNotIn('converging_on_enemy_carrier', phases)
         self.assertIn('guarding_flag_room', phases)
 
+    def test_a_quiet_defender_goes_out_and_comes_back(self):
+        # Khadgar, 17 Dec: Gorzul guarded an empty flag room a whole match with
+        # 0 damage. After defenderQuietSeconds with no threat the defender goes
+        # out as an attacker; a threat to the room ends that at once, and the
+        # sortie itself ends after sortieSeconds.
+        guard = {'guarding_flag_room', 'patrolling_flag_room', 'returning_to_guard', 'defending_flag_room', 'chasing_flag_carrier'}
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
+                             rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90)
+        phases = [self.tick(runner, seconds=10)['phase'] for _ in range(5)]
+        self.assertTrue(set(phases) <= guard, phases)                 # 50 s: still guarding
+        phases = [self.tick(runner, seconds=10)['phase'] for _ in range(3)]
+        out = [ph for ph in phases if ph not in guard]
+        self.assertTrue(out, phases)                                  # past 60 s quiet: out on a sortie
+        self.assertTrue(any(round(p.get('x', 0.)) > 40 for p in self.rpc.did('travel_to')), self.rpc.did('travel_to'))
+        # An enemy at the flag room ends the sortie on the next tick.
+        self.rpc.hostile = {'201': body(201, x=35.)}
+        self.assertIn(self.tick(runner)['phase'], guard)
+        # Quiet again: a new sortie after another 60 s, which ends after 90 s.
+        self.rpc.hostile = {}
+        for _ in range(7): self.tick(runner, seconds=10)
+        self.assertNotIn(self.tick(runner, seconds=10)['phase'], guard)
+        phases = [self.tick(runner, seconds=10)['phase'] for _ in range(10)]
+        self.assertIn('in_match', phases)                             # on the sortie
+        self.assertTrue(set(phases[-3:]) <= guard, phases)            # then back on guard
+
+    def test_a_defender_on_sortie_comes_back_when_our_flag_is_taken(self):
+        runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
+                             rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90)
+        for _ in range(7): self.tick(runner, seconds=10)
+        self.assertNotIn(self.tick(runner, seconds=10)['phase'], {'guarding_flag_room', 'returning_to_guard'})
+        self.rpc.world_states = {'2339': 2}
+        self.assertIn(self.tick(runner)['phase'], {'guarding_flag_room', 'patrolling_flag_room', 'returning_to_guard'})
+
     def test_with_only_one_flag_out_there_is_no_standoff_convergence(self):
         # Our flag is carried but no ally carries the enemy flag: not a standoff,
         # so the convergence does not fire (the attacker just chases as before).
