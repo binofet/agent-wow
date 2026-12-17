@@ -410,7 +410,8 @@ local function floor_event(task,event)
     if r.outcome=="unknown" or p.reconciliationRequired==true then
         local resume=state.clearResume
         if resume and resume.pose==task.id and op.capability=="move_body" then
-            resume.uncertainPose=op.positionRevision or (state.witnessTry or {}).revision
+            resume.uncertainPose={revision=op.positionRevision or (state.witnessTry or {}).revision,
+                written=op.clientRevision,actionId=r.action_id}
         end
         task.floorUnknown=true;return
     end
@@ -1508,7 +1509,8 @@ function M.on_event(event,poseOwner)
         -- known to be refused, or one that never reached the host, is
         -- pressed again, after 20 observations.
         local again=type(last)=="table" and (last.outcome=="refused" or last.outcome==nil and last.ended) and seq-(tonumber(last.sequence) or 0)>=20
-        if wr and not state.current and not state.next and
+        local uncertain=state.clearResume and state.clearResume.uncertainPose
+        if wr and (not uncertain or newer_revision(wr,uncertain.revision)) and not state.current and not state.next and
            (type(last)~="table" or last.revision~=wr or last.sessionId~=o.sessionId or again) then
             state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
             local wid="witness"..state.poseSerial
@@ -7025,6 +7027,29 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
         obs.sessionId==r.session and obs.selfGuid==r.body and obs.mapId==r.map and guid(obs.visitId) and obs.visitId==r.visit and
         o and o.sequence==sequence and g.known==true and g.inGroup==true and g.leaderGuid==r.body and g.groupGuid==r.group and
         relog_party_safe(obs) and (obs.interaction or {}).active~=true
+    local u=r.uncertainPose
+    if u then
+        local me=(obs.players or {})[r.body] or {}
+        local fresh=ready and position(me,r.map) and (newer_revision(me.positionRevision,u.revision) or
+            me.positionEstimated==true and newer_revision(me.writtenPositionRevision,u.written))
+        if not fresh then
+            -- The ladder can report a fault without performing another
+            -- movement or a relog. A timeout never settles the original.
+            local now=frame.clock and frame.clock.monotonicMs
+            if number(now) then
+                u.since=u.since or now
+                local elapsed=now-u.since
+                if not u.fault and elapsed>=M.pose_ladder_tuning.budget_ms then
+                    local q=(o or {}).stuckPose or {positionRevision=u.revision}
+                    local fault=pose_fault(o or {},q,r.command,state.poseLadder or {rung=0},elapsed)
+                    fault.last.reason,fault.last.actionId="floor_outcome_unknown",u.actionId
+                    u.fault=fault.last
+                end
+            end
+            return
+        end
+        r.uncertainPose=nil
+    end
     if c then
         -- Let the task settle its own receipt. A canceled or interrupted
         -- step cannot continue walking, nor replay an uncertain move.
@@ -7034,7 +7059,7 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
     if not ready or not can_act or not host_ledger_idle(frame) then return end
     if not o.anchor then
         local q=o.stuckPose
-        if q and guid(q.positionRevision) and q.positionRevision~=r.uncertainPose then pose_escalate(r.command,r) end
+        if q and guid(q.positionRevision) then pose_escalate(r.command,r) end
         return
     end
     if o.anchor.sessionId~=r.session or o.anchor.visitId~=r.visit then return end
@@ -7069,6 +7094,10 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         return recovery
     end
     local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    local uncertain=state.clearResume and state.clearResume.uncertainPose
+    if uncertain and uncertain.fault and not state.current and not state.next then
+        view.status={kind="regain_floor",id=state.clearResume.pose,phase="floor_outcome_unknown",poseFault=uncertain.fault}
+    end
     local plan=state.plan
     local top=plan_top(plan)
     if plan and not state.current and not state.next then

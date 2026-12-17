@@ -16,6 +16,8 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 	ctx := context.Background()
 	src := strings.NewReplacer("ladder_start_ms=30000", "ladder_start_ms=0", "ladder_relog_ms=300000", "ladder_relog_ms=0",
 		`local ladder_rungs={"retry","flank","intercept","step","relog"}`, `local ladder_rungs={"relog"}`).Replace(rangedRouteSource(t, ""))
+	const fn = "local function decide(frame)\n"
+	src = strings.Replace(src, fn, fn+"    frame.clock.monotonicMs=frame.input.poseTestMs or frame.clock.monotonicMs\n", 1)
 	old, err := behavior.NewSession(ctx, fallbackSession, src)
 	if err != nil {
 		t.Fatal(err)
@@ -229,15 +231,45 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 				}
 				if tc == "uncertain step" {
 					press(false, behavior.ActionUnknown)
-					for i := 0; i < 8; i++ {
-						tick()
-						if latest.Output["action"] != nil || data()["plan"] != nil {
-							t.Fatal("replayed uncertain recovery", latest.Output["action"])
+					at := func(ms int) map[string]any {
+						t.Helper()
+						seq := observeSparseEncounter(t, q, ob)
+						d, err := next.Decide(ctx, map[string]any{"kind": "encounter", "observationSequence": seq, "poseTestMs": float64(ms)})
+						if err != nil {
+							t.Fatal(err)
+						}
+						return d.Output
+					}
+					for _, ms := range []int{1000, 60999, 61000, 121000} {
+						if ms == 61000 {
+							if _, err := next.Reload(ctx, src+"\n-- uncertain step", next.Status().Revision); err != nil {
+								t.Fatal(err)
+							}
+						}
+						out := at(ms)
+						if out["action"] != nil || data()["plan"] != nil {
+							t.Fatal("replayed uncertain recovery", out["action"])
+						}
+						_, rows := next.Inspect()
+						if len(rows) != 1 || rows[0].Outcome != behavior.ActionUnknown {
+							t.Fatal("lost uncertain recovery receipt", rows)
+						}
+						task, _ := out["task"].(map[string]any)
+						fault, _ := task["poseFault"].(map[string]any)
+						if ms < 61000 {
+							if fault != nil {
+								t.Fatal("early pose fault", fault)
+							}
+						} else if fault["reason"] != "floor_outcome_unknown" || fault["elapsedMs"] != float64(60000) || fault["actionId"] != fallbackGUID(rows[0].ActionID) ||
+							fault["positionRevision"] != fallbackGUID(me.PositionRevision) || data()["poseFault"].(map[string]any)["count"] != float64(1) {
+							t.Fatal("missing or repeated 60s diagnostic", task)
 						}
 					}
-					_, rows := next.Inspect()
-					if len(rows) != 1 || rows[0].Outcome != behavior.ActionUnknown {
-						t.Fatal("lost uncertain recovery receipt", rows)
+					me.Moving = false
+					me.PositionRevision++
+					at(121001)
+					if plan, _ := data()["plan"].(map[string]any); plan["goalId"] != "clear-old" || next.Status().Pending != 1 || next.Status().PendingActive != 0 {
+						t.Fatal("fresh anchor did not release wait with UNKNOWN intact", plan)
 					}
 					return
 				}
