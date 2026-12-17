@@ -7053,10 +7053,13 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
     local me=(obs.players or {})[r.body] or {}
     local u=r.uncertainPose
     if u then
-        local fresh=ready and position(me,r.map) and (newer_revision(me.positionRevision,u.revision) or
+        local fresh=position(me,r.map) and (newer_revision(me.positionRevision,u.revision) or
             me.positionEstimated==true and newer_revision(me.writtenPositionRevision,u.written))
-        if not fresh then
+        if not fresh or not ready then
             resume_pose_wait(r,u,"floor_outcome_unknown",frame,me)
+            -- Other automatic steps need the same pose evidence, even for
+            -- a retired receipt. Defense and owner commands remain free.
+            if not fresh then return u.actionId end
             return
         end
         r.uncertainPose=nil
@@ -7092,7 +7095,7 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
 end
 
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
-    resume_clear(obs,frame,sequence,in_combat,can_act)
+    local uncertainPoseAction=resume_clear(obs,frame,sequence,in_combat,can_act)
     -- Evasion can record a retry before a movement stop returns early.
     local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
     if clock then state.clockMs=clock end
@@ -7111,6 +7114,7 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         return recovery
     end
     local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    view.uncertainPoseAction=uncertainPoseAction
     local r=state.clearResume
     local wait=r and (r.uncertainPose or r.missingPose)
     if wait and wait.fault and not state.current and not state.next then

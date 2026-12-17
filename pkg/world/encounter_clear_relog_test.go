@@ -356,9 +356,23 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 							t.Fatal("repeated unconfirmed press", a)
 						}
 					}
+					// A stopped, non-inferred observation can now form an anchor,
+					// but the same revision cannot resolve an uncertain press.
 					me.Moving, me.PositionInferred = false, false
+					out := at(121022)
+					if out["action"] != nil || data()["plan"] != nil {
+						t.Fatal("unchanged revision released uncertain recovery", out["action"])
+					}
+					if tc == "native witness" {
+						// An unengaged enemy is in reach. The proximity policy
+						// must see the retired witness too, without a fake ledger row.
+						proximity, _ := out["proximity"].(map[string]any)
+						if proximity["phase"] != "awaiting_pose_evidence" || proximity["actionId"] != fallbackGUID(actionID) {
+							t.Fatal("automatic step lost the uncertain witness", proximity)
+						}
+					}
 					me.PositionRevision++
-					at(121022)
+					at(121023)
 					if plan, _ := data()["plan"].(map[string]any); plan["goalId"] != "clear-old" || next.Status().Pending != retained || next.Status().PendingActive != 0 {
 						t.Fatal("fresh anchor did not release wait with original ledger intact", plan)
 					}
