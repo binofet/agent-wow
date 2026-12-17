@@ -1577,8 +1577,10 @@ local function ranged_pull_step(task,obs,frame,can_act)
             return waiting(c and c.phase=="outcome_unknown" and "pull_cast_outcome_unknown" or "waiting_for_pull_cast_custody")
         end
         if not r or r.serverCastGo~=true then
-            if not task.firingPoint then finish(task,"pull_cast_without_observed_go");return end
+            -- A shot from the anchor itself reports its refusal too: its 97
+            -- (out of range) re-plans the firing point (DMW 16 Dec 18:45).
             task.shotRefused=task.shotRefused or {outcome=r and r.outcome,phase=r and r.phase,error=r and r.error,serverFailure=r and r.serverFailure}
+            if not task.firingPoint then finish(task,"pull_cast_without_observed_go");return end
         end
         if not task.returning then clear_ranged_route(task);task.routeRequired=nil;task.returning=true end
         return
@@ -3236,6 +3238,32 @@ end
 -- against the same circles. Candidates are XY columns: the anchor's floor
 -- plane is only a guess, so floor_points keeps a column only where the navmesh
 -- has walkable floor within the lane's floor tolerance of the anchor.
+-- Khadgar, DMW 16 Dec 18:45 wipe: an 11471 wandering 63-75,542-552 was
+-- shot at from (99,522) and (95,518), planned from one snapshot of it, and
+-- the server refused both shots out of range (97). A firing point must be in
+-- shot range of every place the target was observed to wander to: its
+-- position now, its recorded samples and its current move's destination.
+-- A recorded patroller keeps its own handling (ambush timing, path checks).
+local function wander_extent(obs,target,npc,tp)
+    local W={tp}
+    local b=state.patrols
+    local row=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures[target]
+    -- A wanderer: observed moving (patrol_moving) but no patroller. Its
+    -- samples near where it is now are its wander; one far jump is not.
+    if is_patrol(row) or not patrol_moving(row) then return W end
+    local far=M.plan_tuning.wander_max_yards or 20
+    for _,q in ipairs(row.samples) do
+        if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and dist3(q,tp)<=far then W[#W+1]=q end
+    end
+    local t=npc.trajectory
+    local last=type(t)=="table" and t.known==true and type(t.linearPath)=="table" and t.linearPath[#t.linearPath]
+    if type(last)=="table" and number(last.x) and number(last.y) and number(last.z) and dist3(last,tp)<=far then W[#W+1]=last end
+    return W
+end
+local function in_shot(W,q,shot)
+    for _,w in ipairs(W) do if dist3(w,q)>shot then return false end end
+    return true
+end
 local function firing_points(plan,obs,target,laneYards)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
@@ -3275,7 +3303,8 @@ local function firing_points(plan,obs,target,laneYards)
     if trf then all[1]={x=tp.x,y=tp.y,r=trf-.5} end
     for _,q in ipairs(zones) do all[#all+1]=q end
     local out={}
-    if dist3(tp,plan.anchor)<=shot then out[1]={anchor=true,x=plan.anchor.x,y=plan.anchor.y,z=z} end
+    local W=wander_extent(obs,target,npc,tp)
+    if in_shot(W,plan.anchor,shot) then out[1]={anchor=true,x=plan.anchor.x,y=plan.anchor.y,z=z} end
     local hmax=floor_radius(tp,shot,z)
     local hmin=(trf or 0)+.5
     if not hmax or hmax-.5<hmin then
@@ -3287,9 +3316,9 @@ local function firing_points(plan,obs,target,laneYards)
         local ang=step*3.141592653589793/18
         -- Every radius: walls hide some of them from the target, and sight
         -- is checked only after the floor survey.
-        for _,r in ipairs({hmax-.5,(hmin+hmax)/2,hmin}) do
+        for _,r in ipairs(#W>1 and {hmax-.5,hmin+(hmax-hmin)*.75,(hmin+hmax)/2,hmin+(hmax-hmin)*.25,hmin} or {hmax-.5,(hmin+hmax)/2,hmin}) do
             local q={x=tp.x+r*math.cos(ang),y=tp.y+r*math.sin(ang),z=z}
-            if flat(q,plan.anchor)<=lane and not avoid_hit(plan.anchor,q,all) then
+            if flat(q,plan.anchor)<=lane and not avoid_hit(plan.anchor,q,all) and (#W==1 or in_shot(W,q,shot)) then
                 ring[#ring+1]={x=q.x,y=q.y,z=z,d=flat(q,plan.anchor)}
             end
         end
@@ -3303,8 +3332,8 @@ local function firing_points(plan,obs,target,laneYards)
         if #out>=T.survey_columns then break end
         out[#out+1]={x=q.x,y=q.y,z=q.z,column=true}
     end
-    if #out==0 then return nil,"no_safe_firing_point" end
-    return out,nil,all,{shot=shot,aggro=rt,target=tp,pack=pack,packSize=mates+1,lane=laneYards}
+    if #out==0 then return nil,#W>1 and "no_firing_point_reaches_its_wander" or "no_safe_firing_point" end
+    return out,nil,all,{shot=shot,aggro=rt,target=tp,wander=W,pack=pack,packSize=mates+1,lane=laneYards}
 end
 -- Keep the anchor and each surveyed column with real floor near the anchor's
 -- height, rechecked in 3D at that floor, nearest first, at most
@@ -3334,7 +3363,8 @@ local function floor_points(plan,obs,target,points,columns,limits)
             for _,h in ipairs(f and col.heights or {}) do
                 if number(h) and h>best+T.overhead_yards and h<=limits.target.z+.5 then f=nil;break end
             end
-            if f and dist3(f,limits.target)<=limits.shot and dist3(f,limits.target)>=limits.aggro then
+            if f and dist3(f,limits.target)<=limits.shot and dist3(f,limits.target)>=limits.aggro and
+               in_shot(limits.wander or {limits.target},f,limits.shot) then
                 local safe=true
                 for g,other in pairs(obs.targets or {}) do
                     local p=g~=target and not (limits.pack or {})[g] and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
@@ -3420,6 +3450,31 @@ local function boss_tries(obs)
     end
     return b.tries
 end
+local function body_pull_unsafe(plan,obs,g,npc)
+    local T=M.plan_tuning
+    local tp=position(npc,obs.mapId)
+    if not tp then return "target_position_unknown" end
+    local self=(obs.players or {})[obs.selfGuid] or {}
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local assist=T.body_pull_assist_yards or T.pack_yards
+    local pack={{p=tp,npc=npc}}
+    for og,other in pairs(obs.targets or {}) do
+        local p=og~=g and alive(other) and other.factionTemplateHostileToSelf==true and other.engaged~=true and position(other,obs.mapId)
+        if p and dist3(p,tp)<=assist then pack[#pack+1]={p=p,npc=other} end
+    end
+    if #pack>T.max_pack then return "pack_too_big" end
+    for _,m in ipairs(((obs.party or {}).group or {}).members or {}) do
+        local q=m.guid~=obs.selfGuid and (obs.players or {})[m.guid]
+        local qp=q and q.present==true and alive(q) and position(q,obs.mapId)
+        -- At the anchor is where the pull comes home to: only a member away
+        -- from it and inside the pack's reach makes the walk unsafe.
+        if qp and plan.anchor and not near(qp,plan.anchor,T.gather_yards) then
+            for _,c in ipairs(pack) do
+                if dist3(qp,c.p)<plan_aggro(c.npc,level)+(T.body_pull_party_yards or 5) then return "party_in_reach" end
+            end
+        end
+    end
+end
 local function boss_step_for(plan,obs,g,why)
     local T=M.plan_tuning
     local npc=(obs.targets or {})[g]
@@ -3453,6 +3508,15 @@ local function boss_step_for(plan,obs,g,why)
         -- Except the patrol that kept another body pull waiting
         -- (plan.pullFirst): no shot reaches it, so the tank goes to it.
         if is_patrol(row) and g~=plan.pullFirst then return end
+        -- Khadgar, DMW 16 Dec 18:45 wipe: the fallback walked into six
+        -- creatures (the pull allowed max_pack) with the party 25 yd away.
+        -- Re-check before walking: the observed creatures within assist
+        -- reach of the target, and the party's distance to them.
+        local why_not=body_pull_unsafe(plan,obs,g,npc)
+        if why_not then
+            plan_note(plan,{event="body_pull_refused",targetGuid=g,reason=why_not})
+            return
+        end
         return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards,returnHome=true}
     end
 end
@@ -3986,6 +4050,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 -- target gets the body pull (or the skip) at once.
                 if report.shotRefused and cur.points and not cur.ambush then
                     cur.refusedShots=(cur.refusedShots or 0)+1
+                    -- 97 is SPELL_FAILED_OUT_OF_RANGE: the plan's picture of
+                    -- the target was wrong, not the idea of a shot.
+                    if report.shotRefused.serverFailure==97 then cur.rangeRefused=(cur.rangeRefused or 0)+1 end
                     if cur.refusedShots>=(T.refused_shot_limit or 2) and cur.index<=#cur.points then
                         plan_note(plan,{event="firing_points_abandoned",targetGuid=cur.targetGuid,refused=cur.refusedShots,
                             serverFailure=report.shotRefused.serverFailure})
@@ -4939,6 +5006,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan_note(plan,{event="ambush_retry",targetGuid=cur.targetGuid,failures=n})
                 next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
                 plan.current=nil;return wait("ambush_retry")
+            end
+        end
+        -- Khadgar, DMW 16 Dec 18:45 wipe: two shots refused out of range (97)
+        -- re-plan the firing point from what has been observed since (the
+        -- target's wander, wander_extent), once per target; never a body pull
+        -- on that pass.
+        if not point and (cur.rangeRefused or 0)>=math.min(T.refused_shot_limit or 2,math.max(1,#(cur.points or {}))) then
+            plan.rangeReplans=type(plan.rangeReplans)=="table" and plan.rangeReplans or {}
+            if not plan.rangeReplans[cur.targetGuid] then
+                plan.rangeReplans[cur.targetGuid]=true
+                plan_note(plan,{event="firing_point_replanned",targetGuid=cur.targetGuid,refused=cur.rangeRefused,serverFailure=97})
+                next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
+                plan.current=nil;return wait("firing_point_replanned")
             end
         end
         if not point then
