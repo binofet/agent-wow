@@ -612,6 +612,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local ownDropped = first_object(context.observations.ownFlagDropped)
     local states = type(bg.worldStates) == "table" and type(bg.worldStates.values) == "table" and bg.worldStates.values or {}
     local flagState = p.ownFlagState and num(states[tostring(p.ownFlagState)])
+    local enemyFlagState = p.enemyFlagState and num(states[tostring(p.enemyFlagState)])
     local ourFlagCarried = flagState == 2
     -- Standoff (Grommash brief, 14 Dec): both flags are out -- an ally carries the
     -- enemy flag while the realm reports our flag carried (ownFlagState == 2). Our
@@ -624,8 +625,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
     end
     -- A friendly carrier can be outside the local aura view.
-    local inStandoff = ourFlagCarried and (allyCarrying or
-        (p.enemyFlagState ~= nil and num(states[tostring(p.enemyFlagState)]) == 2))
+    local inStandoff = ourFlagCarried and (allyCarrying or enemyFlagState == 2)
 
     -- Keep a defender with our carrier in a standoff. When only our flag
     -- is out, the defender can join the hunt. Do not abandon a dropped flag.
@@ -667,8 +667,10 @@ local function match(context, frame, d, enc, bg, now, p, t)
         d.sortieUntil, d.quietSince = nil, nil
     end
 
+    -- A carrier or dropped flag can be outside local aura and object range.
+    local flagOut = ourFlagCarried or flagState == 3 or enemyFlagState == 2 or enemyFlagState == 3
     local nemesis = local_nemesis(d.hate, enc, me, p, t, now,
-        flagNear or ourFlagCarried or ownDropped ~= nil or defending or allyCarrying, carriers)
+        flagNear or flagOut or ownDropped ~= nil or defending or allyCarrying, carriers)
     if nemesis then return engage(nemesis, "fighting_nemesis") end
 
     -- A flag carrier fights or runs, whatever wins (Joel, 16 Dec: "Fight to

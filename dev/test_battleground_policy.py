@@ -384,6 +384,38 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.tick(runner, seconds=4)['phase'], 'fighting_flag_carrier')
         self.assertEqual(self.engaged(), ['201', '202'])
 
+    def check_world_flag_draw(self, role, own, enemy, percent):
+        runner = self.grudge(role=role, ownFlagState=2339, enemyFlagState=2338)
+        self.tick(runner, seconds=2)  # same first-contact roll between the two thresholds
+        self.contact()
+        self.rpc.world_states = {'2339': own, '2338': enemy}  # no local aura or flag object
+        self.tick(runner)
+        draw = self.hate(runner)['draw']
+        self.assertEqual((draw['roll'], draw['percent']), (45, percent))
+        self.assertEqual(self.engaged(), ['201' if percent == 70 else '202'])
+        self.rpc.world_states = {'2339': 1, '2338': 2 if percent == 70 else 1}
+        runner = self.reload_runner(runner)
+        self.tick(runner)
+        self.assertEqual(self.hate(runner)['draw'], draw)
+        self.death(runner, 201)
+        self.assertEqual(self.hate(runner)['state'], 'spent')
+        self.assertEqual(self.hate(runner)['draw'], draw)
+
+    def test_hate_both_flags_home_uses_ordinary_odds(self):
+        self.check_world_flag_draw('attacker', 1, 1, 70)
+
+    def test_hate_escort_sees_remote_friendly_carrier_through_world_states(self):
+        self.check_world_flag_draw('escort', 1, 2, 15)
+
+    def test_hate_our_flag_dropped_outside_object_view_is_urgent(self):
+        self.check_world_flag_draw('attacker', 3, 1, 15)
+
+    def test_hate_enemy_flag_dropped_outside_object_view_is_urgent(self):
+        self.check_world_flag_draw('escort', 1, 3, 15)
+
+    def test_hate_our_flag_carried_outside_aura_view_is_urgent(self):
+        self.check_world_flag_draw('attacker', 2, 1, 15)
+
     def test_hate_hands_back_to_the_new_flag_run_in_combat(self):
         runner = self.grudge(capturePoint=dict(x=-60., y=0., z=0.), captureTrigger=3647)
         self.contact()
