@@ -133,7 +133,8 @@ local function pop(task,status)
     state.last=status or {id=task.id,kind=task.kind,phase="complete",reason=task.finishing,
         targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
         anchor=task.returnAnchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,parentId=task.parentId,arrival=task.arrival,
-        firingPoint=task.firingPoint,routeRefused=task.routeRefused,shotRefused=task.shotRefused}
+        firingPoint=task.firingPoint,routeRefused=task.routeRefused,shotRefused=task.shotRefused,
+        standRefused=task.standRefused}
     if task.kind=="enter_instance" or task.kind=="go_to" and task.travelCleanup or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
     state.current=nil
@@ -580,7 +581,12 @@ local function ranged_read_event(task,event)
     if r.outcome~="confirmed" and r.outcome~="failed" and r.outcome~="not_dispatched" then return end
     task.lastRouteRead={operation=op,receipt=r};task.routeRead=nil
     if op.superseded or task.finishing then return end
-    if r.outcome~="confirmed" then task.routeError=(r.payload or {}).error;finish(task,"route_read_refused");return end
+    if r.outcome~="confirmed" then
+        -- A failed start-position read or a refused walk home says nothing
+        -- about whether we can reach the stand.
+        if task.ambush and task.outbound and op.capability=="plan_route_leg" then task.standRefused=true end
+        task.routeError=(r.payload or {}).error;finish(task,"route_read_refused");return
+    end
     local result=(r.payload or {}).result
     if op.capability=="instance_entry_status" then
         local p=type(result)=="table" and result.position
@@ -3574,25 +3580,32 @@ local function ambush_points(plan,obs,target,ambush)
     local T=M.plan_tuning;local b=state.patrols
     local row=type(b)=="table" and type(b.creatures)=="table" and b.creatures[target]
     local stand=math.max(5,(ambush and ambush.triggerYards or 27)-(T.ambush_stand_margin or 5))
-    local best,bestd
     local route=type(row)=="table" and type(row.route)=="table" and type(row.route.samples)=="table" and
         (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
-    local src
+    local best,bestd,src
+    ambush.standSource="anchor"
+    -- Keep the nearest stand without a refusal in one pass over the loop.
+    -- If the loop already comes close enough, shoot from the anchor.
     for i,list in ipairs({type(row)=="table" and type(row.samples)=="table" and row.samples or {},route}) do
         for _,q in ipairs(list) do
             if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
                 local d=flat(q,plan.anchor)
-                if not bestd or d<bestd then best,bestd,src=q,d,i==1 and "walked" or "server_route" end
+                if d<=stand+1 then return {{anchor=true}} end
+                if d-stand<=lane_yards()-1 and (not bestd or d<bestd) then
+                    local f=(d-stand)/d
+                    local pt={x=plan.anchor.x+(q.x-plan.anchor.x)*f,y=plan.anchor.y+(q.y-plan.anchor.y)*f,z=plan.anchor.z}
+                    local refused=false
+                    for _,bad in ipairs(plan.badStands or {}) do
+                        if near(bad,pt,T.bad_stand_yards or 3) then refused=true;break end
+                    end
+                    if not refused then best,bestd,src=pt,d,i==1 and "walked" or "server_route" end
+                end
             end
         end
     end
-    if type(ambush)=="table" then ambush.standSource="anchor" end
-    if not best or bestd<=stand+1 then return {{anchor=true}} end
-    local f=(bestd-stand)/bestd
-    local pt={x=plan.anchor.x+(best.x-plan.anchor.x)*f,y=plan.anchor.y+(best.y-plan.anchor.y)*f,z=plan.anchor.z}
-    if flat(pt,plan.anchor)>lane_yards()-1 then return {{anchor=true}} end
-    if type(ambush)=="table" then ambush.standSource=src end
-    return {pt,{anchor=true}}
+    if not best then return {{anchor=true}} end
+    ambush.standSource=src
+    return {best,{anchor=true}}
 end
 local function plan_frontier(plan,obs)
     local T=M.plan_tuning;local best,bestr,bestd,bp
@@ -4928,6 +4941,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 -- (plan_idle_clock), so a shot that lands needs no reset here.
                 cur.shotAt=now;plan.stage="fight"
             else
+                -- A route to a patrol stand can fail even on a temporary
+                -- read error. Remember it only for this plan. Try another
+                -- stand before the anchor, using a fresh child id. Surveyed
+                -- firing points already have their own list of alternatives.
+                if report.standRefused and cur.ambush and cur.ambush.standSource and report.firingPoint then
+                    plan.badStands=plan.badStands or {}
+                    plan.badStandIndex=(plan.badStandIndex or #plan.badStands)%16+1
+                    plan.badStands[plan.badStandIndex]=report.firingPoint
+                    if cur.index<T.max_firing_points then
+                        local points=ambush_points(plan,obs,cur.targetGuid,cur.ambush)
+                        for i,q in ipairs(points) do cur.points[cur.index+i]=q end
+                    end
+                end
                 cur.index=cur.index+1;plan.stage="pull"
                 -- Khadgar, DMW 16 Dec 11:20: a treant's shot was refused from
                 -- five firing points in turn, each walk out and back costing
