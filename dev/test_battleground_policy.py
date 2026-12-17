@@ -970,6 +970,72 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('in_match', phases)                             # on the sortie
         self.assertTrue(set(phases[-3:]) <= guard, phases)            # then back on guard
 
+    def fighting_on_sortie(self, enemy_x=165., **params):
+        # Malvor, WSG 17 Dec 04:09-05:03: on every sortie the guard-area rule
+        # still refused enemies away from the flag room, so he engaged nothing.
+        runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
+                             rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90, **params)
+        for _ in range(7): self.tick(runner, seconds=10)
+        self.assertNotIn(self.tick(runner, seconds=10)['phase'], {'guarding_flag_room', 'returning_to_guard'})
+        self.rpc.players['97']['x'] = enemy_x + 15.
+        self.rpc.hostile = {'201': body(201, x=enemy_x)}
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('fighting_enemy', phases)
+        self.assertEqual(self.engaged(), ['201'])
+        return runner
+
+    def test_a_defender_on_sortie_engages_an_enemy_outside_its_guard_area(self):
+        runner = self.fighting_on_sortie()
+        self.assertEqual(self.tick(runner, seconds=90)['phase'], 'ending_engagement')
+        self.assertIn(self.tick(runner)['phase'], {'returning_to_guard', 'patrolling_flag_room'})
+
+    def test_a_sortie_fight_yields_immediately_when_our_flag_is_taken(self):
+        runner = self.fighting_on_sortie()
+        self.rpc.world_states = {'2339': 2}
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.events()[-1], dict(task='engage', enabled=False))
+        for _ in range(2):
+            self.assertIn(self.tick(runner)['phase'], {'returning_to_guard', 'patrolling_flag_room'})
+        self.assertLessEqual(self.rpc.did('travel_to')[-1].get('x', 0.), 40)
+        self.assertEqual(self.engaged(), ['201'])
+
+    def test_a_recalled_sortie_releases_its_decoy_then_guards_in_a_standoff(self):
+        # A real goal supplies the enemy base. The defender must first end
+        # its old fight, even when the carrier is outside local aura range.
+        runner = self.fighting_on_sortie(enemy_x=50., enemyFlagState=2338,
+                                         enemyBase=dict(x=300., y=0., z=0.), raidGroup=1)
+        self.rpc.players['97']['inCombat'] = True
+        self.rpc.world_states = {'2339': 2, '2338': 1}
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.events()[-1], dict(task='engage', enabled=False))
+        for _ in range(2):
+            self.assertEqual(self.tick(runner)['phase'], 'raiding_enemy_base')
+        self.assertEqual(self.rpc.did('travel_to')[-1]['x'], 300.)
+
+        # Both flags are out. Leave the raid and go back to protect our carrier.
+        self.rpc.world_states['2338'] = 2
+        self.assertIn(self.tick(runner)['phase'], {'returning_to_guard', 'patrolling_flag_room'})
+        self.assertLessEqual(self.rpc.did('travel_to')[-1].get('x', 0.), 40)
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(len(self.events()), 2)
+
+    def test_a_sortie_fight_yields_to_a_dropped_flag_or_a_guard_room_enemy(self):
+        for threat in ('dropped_object', 'dropped_state', 'enemy'):
+            with self.subTest(threat=threat):
+                self.setUp()
+                # Just outside the room, even within the normal extra chase leash.
+                runner = self.fighting_on_sortie(enemy_x=50.)
+                if threat == 'dropped_object':
+                    self.rpc.objects[179785] = [dict(guid=FLAG, present=True, positionKnown=True, x=5., y=0., z=0.)]
+                elif threat == 'dropped_state':
+                    self.rpc.world_states = {'2339': 3}
+                else:
+                    self.rpc.hostile['202'] = body(202, x=10.)
+                self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+                self.assertEqual(self.events()[-1], dict(task='engage', enabled=False))
+                self.assertIn(self.tick(runner)['phase'], {'returning_to_guard', 'patrolling_flag_room',
+                                                          'returning_own_flag', 'defending_flag_room'})
+
     def test_a_defender_on_sortie_comes_back_when_our_flag_is_taken(self):
         runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
                              rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90)
@@ -988,6 +1054,102 @@ class BattlegroundMatchTests(unittest.TestCase):
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertNotIn('converging_on_enemy_carrier', phases)
         self.assertNotIn('converging_enemy_base', phases)
+
+    # --- Grommash's carrier-focus brief (15 Dec): while our flag is carried the
+    # free bodies hunt its carrier -- defenders leave the empty flag room, raiders
+    # search the enemy base, and hunters focus the carrier instead of brawling. ---
+    def test_a_defender_hunts_the_enemy_carrier_while_our_flag_is_carried(self):
+        # While our flag is carried the defender has no flag to guard: it joins
+        # the hunters instead of patrolling an empty flag room.
+        self.rpc.world_states = {'2339': 2}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=50.)}
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40, ownFlagState=2339)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('hunting_flag_carrier', phases)
+        self.assertIn(50, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_flag_carrier')
+        self.assertEqual(self.engaged(), ['201'])
+        # Our carrier arrives. A held target outside the room must not keep
+        # the defender away, even within the extra chase leash.
+        self.rpc.players['98'] = body(98, x=10.)
+        self.rpc.auras.append(dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]))
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.tick(runner)['phase'], 'returning_to_guard')
+
+    def test_a_defender_still_guards_the_flag_room_when_our_flag_is_home(self):
+        # Control: the same defender with our flag home (state 1) guards instead
+        # of hunting -- the carrier-focus change does not leak into the home case.
+        self.rpc.world_states = {'2339': 1}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=50.)}
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40, ownFlagState=2339)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertNotIn('hunting_flag_carrier', phases)
+        self.assertIn('guarding_flag_room', phases)
+
+    def test_a_raider_at_the_enemy_base_searches_instead_of_idling(self):
+        self.rpc.world_states = {'2339': 2}
+        self.rpc.players['97']['x'] = 92.
+        runner = self.runner(raider=True, ownFlagState=2339, enemyBase=dict(x=100., y=0., z=0.),
+                             rallyPoint=dict(x=0., y=0., z=0.), raidGroup=1)
+        self.assertEqual(self.tick(runner)['phase'], 'searching_enemy_base')
+        self.tick(runner)
+        self.tick(runner, seconds=10)
+        self.assertEqual({p.get('x', 0.) for p in self.rpc.did('travel_to')}, {80., 100.})
+        self.assertEqual(self.events(), [])
+
+    def test_a_hunter_focuses_the_carrier_instead_of_brawling_with_a_non_carrier(self):
+        # A decoy is within engage range. Close on the carrier, release
+        # the movement lease and hand it to the shared session once.
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=35.), '202': body(202, x=20.)}
+        runner = self.runner(role='hunter')
+        self.assertEqual(self.tick(runner)['phase'], 'hunting_flag_carrier')
+        self.tick(runner)
+        self.assertEqual(self.rpc.did('travel_to')[-1]['x'], 35.)
+        self.assertEqual(self.tick(runner)['phase'], 'releasing_movement_for_combat')
+        for _ in range(2):
+            self.assertEqual(self.tick(runner)['phase'], 'fighting_flag_carrier')
+        self.assertEqual(self.engaged(), ['201'])
+        for method in self.COMBAT:
+            self.assertEqual(self.rpc.did(method), [])
+
+    def test_a_raider_releases_a_held_decoy_to_chase_the_carrier(self):
+        self.rpc.hostile = {'202': body(202, x=20.)}
+        runner = self.runner(role='attacker', raider=True, ownFlagState=2339)
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.rpc.world_states = {'2339': 2}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile['201'] = body(201, x=35.)
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.events()[-1], dict(task='engage', enabled=False))
+        self.assertEqual(self.tick(runner)['phase'], 'hunting_flag_carrier')
+        self.assertEqual(self.engaged(), ['202'])
+
+    def test_a_raider_still_peels_for_our_carrier_in_a_standoff(self):
+        self.rpc.players['98'] = body(98, x=10.)
+        self.rpc.world_states = {'2339': 2}
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=35.), '202': body(202, x=15., selectedTargetGuid='98')}
+        runner = self.runner(role='attacker', raider=True, ownFlagState=2339)
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['202'])
+
+    def test_a_hunter_still_hits_a_non_carrier_that_is_a_melee_threat(self):
+        # Control: the focus yields when the non-carrier is within melee reach and
+        # targeting the body -- it is a threat and gets hit.
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=35.), '203': body(203, x=15., classId=5),
+                            '202': body(202, x=5., selectedTargetGuid='97')}
+        runner = self.runner(role='hunter', meleeYards=6)
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['202'])
+        self.rpc.hostile['202']['x'] = 7.
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.tick(runner)['phase'], 'hunting_flag_carrier')
+        self.assertEqual(self.rpc.did('cast_spell'), [])
 
 
 if __name__ == '__main__':

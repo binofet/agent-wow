@@ -218,3 +218,49 @@ func TestReferencePoliciesAgainstRecordedRows(t *testing.T) {
 		t.Fatal(tcp, err)
 	}
 }
+
+// The three-way split (spell / aux / none / other recorded rows) must be
+// internally consistent: the buckets partition Rows, the answered buckets
+// partition Answered, and each bucket's agreement count is bounded by its
+// answered count.
+func TestEvaluationKindSplitInvariants(t *testing.T) {
+	root := t.TempDir()
+	rebuilt, err := humanrows.Reconstruct(filepath.Join("..", "policyrecord", "humanrows", "testdata", "observer-slice.ndjson.gz"),
+		humanrows.Options{Subject: 91, Record: policyrecord.Options{Root: root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle, err := Evaluate(root, serve(t, Idle()), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSplits := func(e *Evaluation, label string) {
+		t.Helper()
+		if e.SpellRows+e.AuxRows+e.NoneRows+e.OtherRows != e.Rows {
+			t.Fatalf("%s: kind rows %d+%d+%d+%d != rows %d", label, e.SpellRows, e.AuxRows, e.NoneRows, e.OtherRows, e.Rows)
+		}
+		if e.SpellAnswered+e.AuxAnswered+e.NoneAnswered+e.OtherAnswered != e.Answered {
+			t.Fatalf("%s: answered buckets %d+%d+%d+%d != answered %d", label, e.SpellAnswered, e.AuxAnswered, e.NoneAnswered, e.OtherAnswered, e.Answered)
+		}
+		for _, b := range []struct{ same, answered uint64 }{
+			{e.SpellSame, e.SpellAnswered}, {e.AuxSame, e.AuxAnswered},
+			{e.NoneSame, e.NoneAnswered}, {e.OtherSame, e.OtherAnswered},
+		} {
+			if b.same > b.answered {
+				t.Fatalf("%s: bucket same %d > answered %d", label, b.same, b.answered)
+			}
+		}
+		if e.SpellSame+e.AuxSame+e.NoneSame+e.OtherSame != e.SameAction {
+			t.Fatalf("%s: bucket same sum %d != SameAction %d", label, e.SpellSame+e.AuxSame+e.NoneSame+e.OtherSame, e.SameAction)
+		}
+	}
+	checkSplits(idle, "idle")
+	if rebuilt.Rows == 0 {
+		t.Fatal("no rows reconstructed")
+	}
+	// Idle answers every row with a "none" press, so only rows the recording
+	// also left idle can agree; every answered row lands in some bucket.
+	if idle.Answered != idle.Rows {
+		t.Fatalf("idle answered %d of %d", idle.Answered, idle.Rows)
+	}
+}
