@@ -1016,21 +1016,35 @@ function explore_observe(o)
     -- spawn. Dropped on an observed death, or when this body stands within
     -- remembered_gone_yards of the last-seen spot and the enemy is not there.
     -- Leaving the map (a fresh instance) starts a new record.
+    -- Enemy players are never remembered (they move; 963). At most
+    -- remembered_max enemies; the one seen longest ago goes first.
     m.enemies=type(m.enemies)=="table" and m.enemies or {}
+    m.enemySeq=number(m.enemySeq) and m.enemySeq or 0
+    local T0=M.plan_tuning or {}
     for g,n in pairs(o.targets or {}) do
         if type(n)=="table" and n.present==true then
             if n.aliveKnown==true and n.alive~=true then m.enemies[g]=nil
-            elseif alive(n) and n.attackable==true and n.protected~=true and n.factionTemplateHostileToSelf==true then
+            elseif alive(n) and n.player~=true and n.attackable==true and n.protected~=true and n.factionTemplateHostileToSelf==true then
                 local p=position(n,o.mapId)
-                if p then m.enemies[g]={entry=n.entry,templateEntry=n.templateEntry,x=p.x,y=p.y,z=p.z,visitId=o.visitId} end
+                if p then
+                    m.enemySeq=m.enemySeq+1
+                    m.enemies[g]={entry=n.entry,templateEntry=n.templateEntry,x=p.x,y=p.y,z=p.z,visitId=o.visitId,seq=m.enemySeq}
+                end
             end
         end
     end
+    local count,oldest,og=0
+    for g,e in pairs(m.enemies) do count=count+1;if not oldest or (e.seq or 0)<oldest then oldest,og=e.seq or 0,g end end
+    if count>(T0.remembered_max or 128) and og then m.enemies[og]=nil end
+    -- Grommash, review of 971: gone means not in view while this body stands
+    -- within remembered_gone_yards of the last-seen spot, whatever the
+    -- coverage flag says (release 18 never reports full coverage, and a
+    -- patrol that walked off or a mob that died out of view stayed forever).
     do
         local me=(o.players or {})[o.selfGuid]
         local mp=alive(me) and me.positionInferred~=true and me.positionEstimated~=true and position(me,o.mapId)
-        local gone=(M.plan_tuning or {}).remembered_gone_yards or 20
-        if mp and o.nearbyCreaturesComplete~=false then
+        local gone=T0.remembered_gone_yards or 20
+        if mp then
             for g,e in pairs(m.enemies) do
                 if not alive((o.targets or {})[g]) and math.sqrt((e.x-mp.x)^2+(e.y-mp.y)^2)<=gone then m.enemies[g]=nil end
             end
@@ -2779,7 +2793,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,explore_when_empty=true,explore_new_yards=30,remembered_tries=3,remembered_gone_yards=20,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,ladder_repeat_max=3,ladder_reset_ms=45000,ladder_child_ms=30000,ladder_relog_child_ms=60000,fight_anchor_reuse_ms=600000,cycle_fail_limit=2,straggler_nudge_ms=20000,straggler_nudge_grace_ms=150000,straggler_nudges=3,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,explore_new_yards=30,remembered_tries=3,remembered_gone_yards=20,remembered_max=128,ladder_child_ms=30000,ladder_relog_child_ms=60000,cycle_fail_limit=2,straggler_nudge_ms=20000,straggler_nudge_grace_ms=150000,straggler_nudges=3,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3311,19 +3325,18 @@ local function explore_goal(plan,obs)
 end
 -- Khadgar, 17 Dec: with nothing observed, the nearest enemy remembered alive
 -- on this visit (explore_observe), before exploring. Each is walked toward at
--- most remembered_tries times a plan (a long way is several advances).
+-- most remembered_tries times a map visit (a long way is several advances).
 local function remembered_goal(plan,obs)
     local T=M.plan_tuning;local a=plan.anchor
     local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
     if not a or not mem or type(mem.enemies)~="table" then return end
-    plan.rememberTried=plan.rememberTried or {}
     local best,bd
     for g,e in pairs(mem.enemies) do
         -- Only an enemy out of view: one in view is the frontier's to judge
         -- (and a skipped or refused one stays skipped).
         if number(e.x) and number(e.y) and not excluded(plan,e) and not (plan.skipped or {})[g] and
            not (plan.frontierSkipped or {})[g] and not alive((obs.targets or {})[g]) and
-           (plan.rememberTried[g] or 0)<(T.remembered_tries or 3) then
+           (number(e.tries) and e.tries or 0)<(T.remembered_tries or 3) then
             local d=flat(e,a)
             if not bd or d<bd then best,bd=g,d end
         end
@@ -5475,10 +5488,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 end
                 local rg,rp=remembered_goal(plan,obs)
                 if rg then
-                    plan.rememberTried[rg]=(plan.rememberTried[rg] or 0)+1
+                    -- Tries count per map visit, on the memory entry (a
+                    -- new sighting writes a fresh entry): a ghost is not
+                    -- walked again by every new plan (Grommash, 971).
+                    local e=state.explored.enemies[rg]
+                    e.tries=(number(e.tries) and e.tries or 0)+1
                     plan.explores=(plan.explores or 0)+1
                     toward="remembered:"..rg;tp=rp;other=false;group=nil;plan.rememberWalk=toward
-                    plan_note(plan,{event="advance_to_remembered",guid=rg,entry=state.explored.enemies[rg].entry,goal=rp,n=plan.rememberTried[rg]})
+                    plan_note(plan,{event="advance_to_remembered",guid=rg,entry=e.entry,goal=rp,n=e.tries})
                 else
                     local goal=T.explore_when_empty~=false and explore_goal(plan,obs)
                     if not goal then

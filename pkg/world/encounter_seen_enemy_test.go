@@ -1,6 +1,9 @@
 package world
 
 import (
+	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -47,13 +50,17 @@ func TestLeaderPlanAdvancesTowardARememberedEnemy(t *testing.T) {
 // Only enemies observed alive are remembered: one observed dead is dropped,
 // and one whose last-seen spot this body reaches without seeing it is gone.
 func TestLeaderPlanForgetsDeadAndMissingEnemies(t *testing.T) {
-	for _, name := range []string{"observed dead", "spot empty"} {
+	// Grommash, review of 971: release 18 reports nearbyCreaturesComplete
+	// false, and the spot-empty drop must not wait for it.
+	for _, name := range []string{"observed dead", "spot empty", "spot empty, coverage incomplete"} {
 		t.Run(name, func(t *testing.T) {
 			p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
 			o.Players["3"].X = 12
 			g := fallbackGUID(fallbackNPC)
 			npc := o.Targets[g]
-			decide := func() { p.decide(observeSparseEncounter(t, p, o)) }
+			// The full observation (EmitUnpopulated), as live: an explicit
+			// nearbyCreaturesComplete false reaches Lua.
+			decide := func() { p.decide(p.observe(o)) }
 			if name == "observed dead" {
 				npc.X = 200
 				decide()
@@ -62,10 +69,11 @@ func TestLeaderPlanForgetsDeadAndMissingEnemies(t *testing.T) {
 				npc.X = o.Players["4"].X + 8 // within remembered_gone_yards of this body
 				decide()
 				delete(o.Targets, g)
+				o.NearbyCreaturesComplete = name == "spot empty"
 			}
 			decide()
 			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
-			plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+			plan := planOf(t, p.decide(p.observe(o)).Output)
 			if e := rememberedEvent(plan); e != nil {
 				t.Fatalf("an enemy not alive any more was walked toward: %+v", e)
 			}
@@ -119,4 +127,51 @@ func TestLeaderPlanExploresPastAnExhaustedRing(t *testing.T) {
 		}
 	}
 	t.Fatal("no frontier explore within the bound")
+}
+
+// Grommash, review of 971: tries count per map visit, not per plan. A ghost
+// (an enemy remembered whose spot the party never reaches) is walked toward
+// at most remembered_tries times however many plans start; then they explore.
+func TestLeaderPlanWalksTowardAGhostAFewTimesAVisit(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["3"].X = 12
+	g := fallbackGUID(fallbackNPC)
+	o.Targets[g].X = 200
+	p.decide(observeSparseEncounter(t, p, o))
+	delete(o.Targets, g)
+	p.decide(observeSparseEncounter(t, p, o))
+	walks, explored := 0, false
+	for i := 0; i < 6; i++ {
+		id := "ghost" + string(rune('0'+i))
+		waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": id, "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+		d := p.decide(observeSparseEncounter(t, p, o))
+		plan := planOf(t, d.Output)
+		if plan["id"] != id {
+			t.Fatalf("fixture: plan %v still active, want %s: %+v", plan["id"], id, plan)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+			rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+		}
+		if rememberedEvent(plan) != nil {
+			walks++
+		} else if planHistoryHas(plan, "explore", "") {
+			explored = true
+		}
+		waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": id})
+		for j := 0; j < 20; j++ {
+			task, _ := decideSettling(t, p, o).Output["task"].(map[string]any)
+			if task["plan"] == nil {
+				break
+			}
+		}
+	}
+	if walks == 0 || walks > 3 || !explored {
+		st, _ := p.host.State(context.Background())
+		cs := fmt.Sprint(st.Checkpoint)
+		if i := strings.Index(cs, "enemies:"); i >= 0 {
+			cs = cs[i:]
+		}
+		t.Logf("%.400s", cs)
+		t.Fatalf("want 1-3 walks toward the ghost in six plans, then explore: %d walks, explored %v", walks, explored)
+	}
 }
