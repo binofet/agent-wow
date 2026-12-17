@@ -927,17 +927,34 @@ function M.on_event(event)
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
-        -- Where the rest of the party was last seen (see regroup_unseen).
+        -- Where the rest of the party was last seen (see regroup_unseen):
+        -- the nearest LIVING member's own spot, a place someone stood.
+        -- Grommash, review of 952: bodies and ghosts never feed it (a leader
+        -- revived alone must not walk back to the corpse pile), and this
+        -- body's own death forgets it.
         do
-            local n,x,y,z=0,0,0,0
-            for _,m in ipairs(((o.party or {}).group or {}).members or {}) do
-                local q=m.guid~=o.selfGuid and (o.players or {})[m.guid]
-                local qp=q and q.present==true and position(q,o.mapId)
-                if qp then n=n+1;x,y,z=x+qp.x,y+qp.y,z+qp.z end
+            local function living(q)
+                return type(q)=="table" and q.aliveKnown==true and q.alive==true and
+                    not (number(q.playerFlags) and math.floor(q.playerFlags/16)%2==1)
             end
-            local now=event.clock and event.clock.monotonicMs
-            if n>0 and number(o.mapId) then
-                state.partySeen={mapId=o.mapId,visitId=o.visitId,x=x/n,y=y/n,z=z/n,members=n,at=number(now) and now or nil}
+            local self=(o.players or {})[o.selfGuid]
+            local mine=self and position(self,o.mapId)
+            if self and self.aliveKnown==true and not living(self) then state.partySeen=nil
+            else
+                local best,bd,n=nil,math.huge,0
+                for _,m in ipairs(((o.party or {}).group or {}).members or {}) do
+                    local q=m.guid~=o.selfGuid and (o.players or {})[m.guid]
+                    local qp=q and q.present==true and living(q) and position(q,o.mapId)
+                    if qp then
+                        n=n+1
+                        local d=mine and math.sqrt((mine.x-qp.x)^2+(mine.y-qp.y)^2) or 0
+                        if d<bd then best,bd=qp,d end
+                    end
+                end
+                local now=event.clock and event.clock.monotonicMs
+                if best and number(o.mapId) then
+                    state.partySeen={mapId=o.mapId,visitId=o.visitId,x=best.x,y=best.y,z=best.z,members=n,at=number(now) and now or nil}
+                end
             end
         end
         local me=(o.players or {})[o.selfGuid]
@@ -2438,7 +2455,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,straggler_block_ms=1200000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,straggler_block_ms=1200000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -4125,9 +4142,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         elseif number(now) then
             plan.unseenSince=plan.unseenSince or now
             local ps=state.partySeen;local me=position(self,obs.mapId)
-            if now-plan.unseenSince>=(T.regroup_unseen_ms or 20000) and type(ps)=="table" and ps.mapId==obs.mapId and me and
+            -- One walk per sighting: a walk that did not find them leaves
+            -- the rest to the never_stop ladder (nit, review of 952).
+            local key=type(ps)=="table" and number(ps.x) and math.floor(ps.x)..":"..math.floor(ps.y) or nil
+            if now-plan.unseenSince>=(T.regroup_unseen_ms or 20000) and type(ps)=="table" and ps.mapId==obs.mapId and ps.visitId==obs.visitId and
+               number(ps.at) and now-ps.at<=(T.regroup_seen_max_ms or 300000) and me and key and plan.regroupKey~=key and
                flat(me,ps)>T.gather_yards and (not number(plan.regroupAt) or now-plan.regroupAt>=(T.regroup_retry_ms or 60000)) and can_act then
-                plan.regroupAt=now;plan.serial=plan.serial+1
+                plan.regroupAt=now;plan.regroupKey=key;plan.serial=plan.serial+1
                 local id=plan.id.."-rg"..plan.serial
                 M.on_event({kind="command",value={task="go_to",id=id,mapId=obs.mapId,x=ps.x,y=ps.y,z=ps.z,arrivalDistance=3}})
                 if state.next and state.next.id==id then
