@@ -820,3 +820,51 @@ func TestRefusedGoToOnTheFloorKeepsWalkingInLegs(t *testing.T) {
 		t.Fatalf("want the leg half way to the destination: %+v", task)
 	}
 }
+
+// DMW 15 Dec 18:45 and 17 Dec 00:15-00:25: the never-stop ladder's step rung
+// (a regain_floor with a walkable point, not an unstick) wrote its step, the
+// step settled, and the body showed no evidence of moving. The child sat in
+// waiting_for_floor_step_evidence for good and held the plan: no other rung
+// could act and no pull came. Every floor step's evidence wait is bounded,
+// not only an unstick's.
+func TestLadderStepWithNoEvidenceEndsItsChild(t *testing.T) {
+	p, o := newFallbackPolicyTest(t, ""), leaderPlanObservation()
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	for _, q := range o.Players {
+		q.CombatKnown, q.InCombat = true, false
+	}
+	delete(o.Targets, fallbackGUID(fallbackNPC)) // nothing near: the step's point is safe
+	self := o.Players["4"]
+	self.MovementKnown, self.Moving = true, false
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "ns-n1", "walkable": map[string]any{"radius": 8}})
+	var phase any
+	stepped := false
+	for tick := 0; tick < 80; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		phase = task["phase"]
+		a, _ := d.Output["action"].(map[string]any)
+		if task["id"] != "ns-n1" || phase == "complete" {
+			if !stepped {
+				t.Fatalf("fixture: the child ended before writing its step (phase %v)", phase)
+			}
+			return // the child ended
+		}
+		switch {
+		case a == nil:
+		case a["capability"] == "movement_owner":
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		case a["capability"] == "walkable_points":
+			settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"points": []any{
+				map[string]any{"x": float64(self.X) + 4, "y": float64(self.Y), "z": float64(self.Z)}}})
+		case a["capability"] == "move_body":
+			// Written and settled, but the body never shows it moved.
+			stepped = true
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		default:
+			t.Fatalf("unexpected action %+v", a)
+		}
+	}
+	t.Fatalf("the ladder's step child still holds the plan after 80 decisions: phase %v", phase)
+}
