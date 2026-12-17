@@ -19,7 +19,7 @@ Data notes (verified against the reconstructed rows)
   selection-target field (docs/policy-interface.md: "no player's selection
   field changed after creation"; a scan of every reconstructed segment found
   zero bare ``units.N.target`` values).  Hostility is therefore DERIVED from
-  race: Alliance {1,3,4,7,11}, Horde {2,5,6,8,9,10}.  "Who is targeting the
+  race: Alliance {1,3,4,7,11}, Horde {2,5,6,8,10}.  "Who is targeting the
   body" is unavailable; a unit casting with ``casting.target == 0`` (the
   body's slot) is used as the threat proxy.
 * ``tick`` is wall-clock based (``t_ms / tick_ms``), so a 40-tick window is
@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import glob
-import gzip
 import json
 import math
 import os
@@ -44,6 +43,7 @@ import torch
 from torch import nn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rows as rowfile  # noqa: E402
 from features import History  # noqa: E402  (sibling module)
 
 TICK_MS = 250
@@ -117,37 +117,23 @@ def read_episode(episode_dir):
     rows: list of t=row dicts in tick order.  signals: list of t=signal dicts.
     """
     header, rows, signals = {}, [], []
-    for path in sorted(glob.glob(os.path.join(episode_dir, "seg-*.ndjson.gz"))):
-        with gzip.open(path, "rt") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                t = rec.get("t")
-                if t == "header" and not header:
-                    header = rec
-                elif t == "row":
-                    rows.append(rec)
-                elif t == "signal":
-                    signals.append(rec)
+    for rec in rowfile.records(episode_dir):
+        t = rec["t"]
+        if t == "header" and not header:
+            header = rec
+            if header.get("tick_ms") != TICK_MS:
+                raise ValueError(f"expected {TICK_MS} ms reconstructed ticks")
+        elif t == "row":
+            rows.append(rec)
+        elif t == "signal":
+            signals.append(rec)
     rows.sort(key=lambda r: r.get("tick", 0))
     return header, rows, signals
 
 
 def iter_episode_dirs(body_dir):
-    """Yield every directory under body_dir that holds seg-*.ndjson.gz files.
-
-    reconstruct writes <out>/<guid>/<episode>/seg-*.ndjson.gz, so a body dir
-    normally has one <guid> level then episode dirs; os.walk is used so the
-    exact depth does not matter.
-    """
-    for root, _dirs, files in os.walk(body_dir):
-        if any(f.startswith("seg-") and f.endswith(".ndjson.gz") for f in files):
-            yield root
+    """Yield gzip and zstd recording directories under this body."""
+    yield from rowfile.episodes(body_dir)
 
 
 def parse_body_dir(body_dir):
@@ -170,35 +156,30 @@ def parse_body_dir(body_dir):
 def label_episode(rows, signals, window=WINDOW_TICKS):
     """Label each alive row: 1 if a death signal falls in (tick, tick+window].
 
-    Already-dead rows are dropped.  Rows whose 40-tick window extends past the
-    last row of the episode are dropped (the window is not covered).  Returns
-    a list of (row, label, death_tick_or_None).
+    Require continuous observation up to death or the end of the window.
+    A death signal after a visibility gap dates rediscovery, not death.
+    Return a list of (row, label, death_tick_or_None).
     """
-    death_ticks = sorted(
-        s.get("tick") for s in signals if s.get("kind") == "death" and s.get("tick") is not None
-    )
-    if not rows:
-        return []
-    last_tick = rows[-1].get("tick", 0)
+    death_ticks = {s["tick"] for s in signals if s.get("kind") == "death"
+                   and s.get("slot", 0) == 0 and s.get("tick") is not None}
+    end = following = next_death = None
     out = []
-    for row in rows:
-        self_obs = row.get("obs", {}).get("self") or {}
-        if self_obs.get("alive") is False:
-            continue  # already dead
-        tick = row.get("tick", 0)
-        # first death strictly after this row and within the window
-        death = None
-        for dt in death_ticks:
-            if tick < dt <= tick + window:
-                death = dt
-                break
-        if death is not None:
-            out.append((row, 1, death))
-        elif tick + window > last_tick:
-            continue  # no death and window not fully observed -> cannot confirm negative
-        else:
+    for row in reversed(rows):
+        tick = row["tick"]
+        if following != tick + 1:
+            end, next_death = tick, None
+        following = tick
+        alive = (row.get("obs", {}).get("self") or {}).get("alive")
+        if alive is None:
+            following = None
+            continue
+        if alive and next_death is not None and next_death <= tick + window:
+            out.append((row, 1, next_death))
+        elif alive and tick + window <= end:
             out.append((row, 0, None))
-    return out
+        if tick in death_ticks:
+            next_death = tick
+    return out[::-1]
 
 
 # --------------------------------------------------------------------------- #
@@ -295,9 +276,8 @@ def extract_features_base(row, faction, hist):
             uhp, uhp_known = _frac(u, "hp", "hp_max")
             if uhp_known:
                 min_host_hp = uhp if min_host_hp is None else min(min_host_hp, uhp)
-        else:
-            if dist <= 10:
-                n_friendly10 += 1
+        elif faction is not None and u_faction == faction and dist <= 10:
+            n_friendly10 += 1
 
     hostile_casting_flag = _flag(n_host_cast > 0)
     threat_flag = bool(n_host_cast > 0 or (n_host10 > 0 and self_obs.get("in_combat")))
@@ -368,7 +348,9 @@ def build_dataset(rows_root, plan_path, view_yards=VIEW_YARDS):
     for group in plan.get("groups", []):
         gid = group.get("gid")
         for cap in group.get("captures", []):
-            capture_group[(cap.get("profile"), cap.get("capture"))] = gid
+            key = (cap.get("profile"), cap.get("capture"))
+            if not gid or capture_group.setdefault(key, gid) != gid:
+                raise ValueError(f"missing or conflicting match for capture {key}")
 
     # Single pass: extract base features (no one-hot yet) and collect the class
     # vocabulary as we go.  The one-hot columns are inserted vectorised after the
@@ -397,6 +379,8 @@ def build_dataset(rows_root, plan_path, view_yards=VIEW_YARDS):
             group = None
             profile_faction = None
 
+        if group is None:
+            raise ValueError(f"body has no match in plan: {os.path.basename(body_dir)}")
         # Read this body's episodes once (cached for faction + features).
         body_episodes = []
         all_rows = []
@@ -408,7 +392,7 @@ def build_dataset(rows_root, plan_path, view_yards=VIEW_YARDS):
             all_rows.extend(rows)
 
         # Faction cross-check (informational, not a validation gate): a body's
-        # race-derived faction drives hostility in extract_features.  A body
+        # current observed race drives hostility in extract_features.  A body
         # whose race-derived faction disagrees with its profile prefix (wsga->A,
         # wsgh->H) does NOT have its faction or its rows invalidated; the
         # agreement rate is reported as a data-quality observation only.
@@ -427,12 +411,18 @@ def build_dataset(rows_root, plan_path, view_yards=VIEW_YARDS):
         for header, rows, signals in body_episodes:
             started = header.get("started_unix_ms", 0)
             hist = History()
-            for row, label, death_tick in label_episode(rows, signals):
+            by_tick = {r["tick"]: (y, dt) for r, y, dt in label_episode(rows, signals)}
+            for row in rows:
                 od = (row.get("obs", {}).get("known") or {}).get("observer_dist")
                 if od is not None and od > view_yards:
                     stats["dropped_observer_dist"] += 1
                     continue
-                base, threat, cls = extract_features_base(row, faction, hist)
+                # No future race or label availability may influence lag features.
+                current = race_faction(row["obs"]["self"].get("race"))
+                base, threat, cls = extract_features_base(row, current, hist)
+                if row["tick"] not in by_tick:
+                    continue
+                label, death_tick = by_tick[row["tick"]]
                 base_vecs.append(base)
                 classes.append(cls)
                 labels.append(label)
@@ -521,7 +511,9 @@ def average_precision(scores, labels):
     n = len(order)
     while i < n:
         s = scores[order[i]]
-        j = i
+        if not math.isfinite(s):
+            raise ValueError("non-finite detector score")
+        j = i + 1
         while j < n and scores[order[j]] == s:
             j += 1
         group_tp = sum(1 for k in order[i:j] if labels[k] > 0.5)
@@ -546,11 +538,14 @@ def precision_at_recall(scores, labels, target_recall=0.5):
     if n_pos == 0:
         return 0.0, None
     tp = fp = 0
-    for i in order:
+    for k, i in enumerate(order):
         if labels[i] > 0.5:
             tp += 1
         else:
             fp += 1
+        # A threshold includes every tied score, regardless of row order.
+        if k + 1 < len(order) and scores[order[k + 1]] == scores[i]:
+            continue
         recall = tp / n_pos
         if recall >= target_recall:
             precision = tp / (tp + fp) if (tp + fp) else 0.0
@@ -664,7 +659,7 @@ def baseline_health(hp_fracs, labels, meta):
     ap = average_precision(scores, labels)
     p50, thr = precision_at_recall(scores, labels, 0.5)
     best_x = (-thr) if thr is not None else None
-    flags = [h < best_x for h in hp_fracs] if best_x is not None else [False] * len(hp_fracs)
+    flags = [h <= best_x for h in hp_fracs] if best_x is not None else [False] * len(hp_fracs)
     return {"ap": ap, "precision_at_50r": p50, "best_x": best_x,
             "median_warning_s": median_warning(meta, flags)}
 
@@ -684,7 +679,10 @@ def baseline_health_threat(hp_fracs, threats, labels, meta):
     ap = average_precision(scores, labels)
     p50, thr = precision_at_recall(scores, labels, 0.5)
     best_x = (-thr) if thr is not None else None
-    flags = [(h < best_x) and t for h, t in zip(hp_fracs, threats)] if best_x is not None else [False] * len(hp_fracs)
+    # A gated rule cannot reach the target if it needs non-threat rows.
+    if thr == -1e9:
+        return {"ap": ap, "precision_at_50r": None, "best_x": None, "median_warning_s": None}
+    flags = [(h <= best_x) and t for h, t in zip(hp_fracs, threats)] if best_x is not None else [False] * len(hp_fracs)
     return {"ap": ap, "precision_at_50r": p50, "best_x": best_x,
             "median_warning_s": median_warning(meta, flags)}
 
@@ -775,13 +773,13 @@ def cross_check_deaths(dataset, plan_path, deaths_path, tz_offset, proximity_s=1
             continue
         by_name[name].append(h * 3600 + m * 60 + s)
 
-    # body_guid -> name from the plan
+    # Body identifiers are local to a match and can name another player later.
     guid_name = {}
     with open(plan_path) as fh:
         plan = json.load(fh)
     for group in plan.get("groups", []):
         for b in group.get("bodies", []):
-            guid_name[str(b.get("guid"))] = b.get("name")
+            guid_name[group.get("gid"), str(b.get("guid"))] = b.get("name")
 
     total = matched = 0
     named_deaths = unnamed_deaths = 0
@@ -793,13 +791,14 @@ def cross_check_deaths(dataset, plan_path, deaths_path, tz_offset, proximity_s=1
         du = m.get("death_unix_ms")
         if du is None:
             continue
-        key = (m["body_guid"], du)
+        body = (m.get("group"), str(m["body_guid"]))
+        key = (body, du)
         if key in seen:
             continue
         seen.add(key)
         total += 1
-        name = guid_name.get(m["body_guid"])
-        if name is None:
+        name = guid_name.get(body)
+        if not name:
             # Unnamed bodies can never be matched to deaths.ndjson by name;
             # counting them as mismatches would inflate the rate structurally.
             unnamed_deaths += 1
@@ -815,7 +814,7 @@ def cross_check_deaths(dataset, plan_path, deaths_path, tz_offset, proximity_s=1
         if best is not None and best <= proximity_s:
             matched += 1
         else:
-            unmatched_bodies.add(m["body_guid"])
+            unmatched_bodies.add(body)
             if best is not None:
                 unmatched_deltas.append(best)
     mismatch = (total - matched) / total if total else 0.0
@@ -866,18 +865,30 @@ def main(argv=None):
                           "class_vocab": ds["class_vocab"], "faction_check": ds["faction_check"],
                           "n_rows": int(ds["features"].shape[0])}, indent=2))
     elif args.cmd == "train":
-        ds = torch.load(args.dataset, weights_only=False)
+        ds = torch.load(args.dataset, weights_only=True)
         report = run_train_eval(ds, args.heldout_groups, log=print)
         torch.save(report.pop("model_state"), args.out)
         with open(args.report, "w") as fh:
             json.dump(report, fh, indent=2, default=str)
         print(json.dumps(report, indent=2, default=str))
     elif args.cmd == "sanity":
-        ds = torch.load(args.dataset, weights_only=False)
+        ds = torch.load(args.dataset, weights_only=True)
         res = health_only_sanity(ds, args.heldout_groups, tol=args.tol)
         with open(args.report, "w") as fh:
             json.dump(res, fh, indent=2, default=str)
         print(json.dumps(res, indent=2, default=str))
+
+
+def match_split(meta, heldout_groups):
+    """Never fold unassigned captures or a misspelled hold-out into training."""
+    groups = {m.get("group") for m in meta}
+    if not groups or None in groups or "" in groups:
+        raise ValueError("every row needs a match group")
+    heldout = {max(groups)} if heldout_groups is None else set(heldout_groups)
+    if not heldout or not heldout < groups:
+        raise ValueError("expected a nonempty proper subset of known match groups")
+    train_mask = torch.tensor([m["group"] not in heldout for m in meta])
+    return sorted(groups), heldout, train_mask, ~train_mask
 
 
 def run_train_eval(ds, heldout_groups=None, log=None):
@@ -892,14 +903,7 @@ def run_train_eval(ds, heldout_groups=None, log=None):
             f"dataset feature_width {width} != {expected_w} expected for class_vocab "
             f"{ds['class_vocab']}; the feature encoding changed, rebuild the dataset")
 
-    groups = sorted({m["group"] for m in meta if m["group"] is not None})
-    if heldout_groups is None:
-        # hold out the last group by id as a default single split
-        heldout = {groups[-1]} if groups else set()
-    else:
-        heldout = set(heldout_groups)
-    train_mask = torch.tensor([m["group"] not in heldout for m in meta])
-    held_mask = ~train_mask
+    groups, heldout, train_mask, held_mask = match_split(meta, heldout_groups)
 
     n_train_pos = int(labels[train_mask].sum().item())
     n_held_pos = int(labels[held_mask].sum().item())
@@ -972,13 +976,7 @@ def health_only_sanity(ds, heldout_groups=None, hidden=64, epochs=30, seed=0, to
             f"dataset feature_width {width} != {expected_w} expected for class_vocab "
             f"{ds['class_vocab']}; the feature encoding changed, rebuild the dataset")
 
-    groups = sorted({m["group"] for m in meta if m["group"] is not None})
-    if heldout_groups is None:
-        heldout = {groups[-1]} if groups else set()
-    else:
-        heldout = set(heldout_groups)
-    train_mask = torch.tensor([m["group"] not in heldout for m in meta])
-    held_mask = ~train_mask
+    _, heldout, train_mask, held_mask = match_split(meta, heldout_groups)
 
     health = features[:, :2]  # hp_frac, hp_known
     model = train_model(health, labels, train_mask, width=2, hidden=hidden,

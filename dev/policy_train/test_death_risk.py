@@ -83,6 +83,20 @@ class TestLabelling(unittest.TestCase):
         self.assertIn(60, pos)    # 90 in (60,100]
         self.assertNotIn(20, pos)  # 90 not in (20,60]
 
+    def test_censor_gaps_and_unknown_life_until_observed_again(self):
+        for missing in ([], [make_row(2, alive=None)]):
+            rows = [make_row(0), make_row(1), *missing, make_row(3), make_row(4), make_row(5)]
+            for signals in ([], [{"tick": 4, "kind": "death", "slot": 0}]):
+                got = dr.label_episode(rows, signals, window=4)
+                self.assertFalse(any(r["tick"] <= 2 for r, _, _ in got))
+                self.assertEqual([(r["tick"], y, dt) for r, y, dt in got],
+                                 [(3, 1, 4)] if signals else [])
+
+    def test_only_body_deaths_count(self):
+        rows = [make_row(0), make_row(1)]
+        signals = [{"tick": 1, "kind": "death", "slot": 2}]
+        self.assertEqual(dr.label_episode(rows, signals, 1), [(rows[0], 0, None)])
+
     def test_dead_rows_dropped(self):
         # rows 0..50 so that early windows (tick+40 <= 50) are covered
         rows = [make_row(t, alive=(t != 25)) for t in range(0, 51)]
@@ -122,6 +136,12 @@ class TestFeatures(unittest.TestCase):
         row2 = make_row(0, race=1, units=[make_unit(1, race=1, dist=5.0)])
         vec2, _ = dr.extract_features(row2, "A", dr.History(), vocab)
         self.assertEqual(vec2[i], 0.0)
+
+    def test_missing_race_does_not_prove_friendship(self):
+        row = make_row(0, units=[make_unit(1, race=None)])
+        v, threat = dr.extract_features(row, "A", dr.History(), [])
+        self.assertEqual(v[dr.feature_names([]).index("n_friendly_10")], 0)
+        self.assertFalse(threat)
 
     def test_casting_at_body_proxy(self):
         vocab = [1]
@@ -210,6 +230,26 @@ class TestMetrics(unittest.TestCase):
         # to reach recall 2/3 we must include score 0.3 (a false negative? no)
         self.assertIsNotNone(thr)
         self.assertGreaterEqual(p, 0.0)
+
+    def test_precision_and_warning_include_all_threshold_ties(self):
+        for labels in ([1, 0, 1], [0, 1, 1]):
+            meta = [{"warning_ticks": 8 if y else None} for y in labels]
+            self.assertEqual(dr.precision_at_recall([0.9, 0.9, 0.1], labels), (0.5, 0.9))
+            hp = [0.1, 0.1, 0.9]
+            for result in (dr.baseline_health(hp, labels, meta),
+                           dr.baseline_health_threat(hp, [1, 1, 1], labels, meta)):
+                self.assertEqual(result["precision_at_50r"], 0.5)
+                self.assertEqual(result["median_warning_s"], 2.0)
+
+    def test_gated_recall_can_be_unattainable(self):
+        result = dr.baseline_health_threat([0.1], [0], [1], [{"warning_ticks": 4}])
+        self.assertIsNone(result["best_x"])
+        self.assertIsNone(result["precision_at_50r"])
+        self.assertIsNone(result["median_warning_s"])
+
+    def test_nan_score_does_not_stall_tie_scan(self):
+        with self.assertRaises(ValueError):
+            dr.average_precision([float("nan")], [1])
 
     def test_precision_at_recall_unreachable(self):
         scores = [0.5, 0.4]
@@ -318,6 +358,16 @@ class TestTrainEval(unittest.TestCase):
             "stats": {},
         }
 
+    def test_invalid_match_splits_fail_before_training(self):
+        ds = self._synthetic_dataset()
+        for run in (dr.run_train_eval, dr.health_only_sanity):
+            for held in ([], ["a", "b"], ["a", "missing"]):
+                with self.assertRaises(ValueError):
+                    run(ds, heldout_groups=held)
+        ds["meta"][0]["group"] = None
+        with self.assertRaises(ValueError):
+            dr.match_split(ds["meta"], ["a"])
+
     def test_run_train_eval_shapes(self):
         ds = self._synthetic_dataset()
         report = dr.run_train_eval(ds, heldout_groups=["b"])
@@ -411,6 +461,17 @@ class TestCrossCheck(unittest.TestCase):
         # only Bob's unmatched delta is recorded (Carol has no candidate)
         self.assertEqual(cross["median_unmatched_delta_s"], 7200)
         self.assertEqual(cross["bodies_with_unmatched"], 2)  # Bob + Carol
+
+    def test_reused_guid_is_scoped_to_match(self):
+        plan = {"groups": [{"gid": gid, "bodies": [{"guid": "1", "name": name}]}
+                           for gid, name in [("a", "Alice"), ("b", "Bob")]]}
+        plan_path = self._write(json.dumps(plan), ".json")
+        deaths_path = self._write(json.dumps({"name": "Alice", "at": "10:00:00"}), ".ndjson")
+        dataset = {"meta": [{"body_guid": "1", "group": gid, "death_unix_ms": 36000000}
+                            for gid in ("a", "a", "b")]}
+        cross = dr.cross_check_deaths(dataset, plan_path, deaths_path, 0)
+        self.assertEqual(cross["total_body_deaths"], 2)
+        self.assertEqual(cross["matched"], 1)
 
     def test_unavailable_without_tz(self):
         plan_path = self._write(json.dumps({"groups": []}), ".json")
