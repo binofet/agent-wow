@@ -256,7 +256,7 @@ func TestTakeMoneyReconciledByFreshListAllowsNewTake(t *testing.T) {
 	if err != nil || st.LastTakeMoney.Status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED || st.LastTakeMoney.Reconciled {
 		t.Fatalf("st=%+v err=%v", st, err)
 	}
-	// A fresh list reconciles the uncertain receipt (mail still listed -> did not land).
+	// A newer list reports the money, but cannot identify which request it followed.
 	_, v2 := listedMail(t, s, 77)
 	if v2.ListRevision == v.ListRevision {
 		t.Fatal("list did not advance")
@@ -274,12 +274,20 @@ func TestTakeMoneyReconciledByFreshListAllowsNewTake(t *testing.T) {
 	if found == nil || !found.Reconciled || found.Reason != "reconciled_mail_still_listed" {
 		t.Fatalf("not reconciled: %+v", found)
 	}
-	// Now a new request id for the same mail is allowed (no longer blocked).
+	// A second press is independent. The single ACK could still be for r1.
 	f.ack, f.walletDelta = true, 10000
 	req3 := takeMoneyRequest(v2, "r3", m.MailId, m.Money)
 	st3, err := s.TakeMoney(context.Background(), req3)
-	if err != nil || st3.LastTakeMoney.Status != mailv1.ClaimStatus_CLAIM_CONFIRMED {
-		t.Fatalf("reconciled take blocked or unconfirmed: %+v %v", st3, err)
+	if err != nil || len(f.sends) != 4 || len(st3.TakeMoneyReceipts) != 2 || !st3.LastTakeMoney.TransportWritten || st3.LastTakeMoney.RequestId != "r3" {
+		t.Fatal("second transport missing", st3, err)
+	}
+	if p := st3.LastTakeMoney.PriorUnresolved; len(p) != 1 || p[0] != "r1" {
+		t.Error("relist lost r1", p)
+	}
+	for _, r := range st3.TakeMoneyReceipts {
+		if r.Status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED || r.ServerAcknowledged || r.ConfirmedCopper != 0 {
+			t.Errorf("assigned an ambiguous reply after relist: %v", r)
+		}
 	}
 }
 

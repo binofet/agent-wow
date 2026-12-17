@@ -2,6 +2,7 @@ package buddymail
 
 import (
 	"context"
+	"encoding/binary"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	mailv1 "github.com/agent-wow/agent-wow/modules/buddy-mail/api"
 	discovery "github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -206,5 +208,109 @@ func TestMailSeparateWalletIncreasesEachConfirmOnce(t *testing.T) {
 	st, err := s.TakeMoney(context.Background(), takeMoneyRequest(v, "second", 88, 10000))
 	if err != nil || st.LastClaim.ConfirmedCopper != 10000 || st.LastTakeMoney.ConfirmedCopper != 10000 || st.LastClaim.ObservedCopperRevision != 2 || st.LastTakeMoney.ObservedCopperRevision != 3 || st.LastTakeMoney.ObservedCopper != 20500 {
 		t.Fatal(st, err)
+	}
+}
+
+// A list response has no request ID. Even with FIFO delivery, a timed-out
+// list can supply the next request's response. A second refresh may therefore
+// show contents from before the first take. Only the ACK identifies the mail.
+func TestTakeLateAckAfterDelayedLists(t *testing.T) {
+	for _, kind := range []string{"money", "item"} {
+		for _, second := range []bool{false, true} {
+			name := kind + "/unique"
+			if second {
+				name = kind + "/ambiguous"
+			}
+			t.Run(name, func(t *testing.T) {
+				s, f := bagRig(t)
+				old := buildMailList(buildMailRow(77, 0, 0, 10000, 0, 61, 7, "Mail", []mailAttachment{{itemLow: 1000, entry: partyBagEntry, count: 1}}))
+				f.list = nil
+				f.ackBag, f.ack, f.addBag, f.walletDelta = false, false, false, 0
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				f.beforeWriteReturn = cancel
+				if st, err := s.List(ctx, &mailv1.ListRequest{}); err != nil || st.ListKnown || len(f.sends) != 1 {
+					t.Fatal("expected outstanding list", err, st)
+				}
+				f.beforeWriteReturn = nil
+				f.list = old // L1 receives delayed L0.
+				_, v := listedMail(t, s, 77)
+				take := func(v *mailv1.State, key string) {
+					t.Helper()
+					var err error
+					if kind == "money" {
+						_, err = s.TakeMoney(context.Background(), takeMoneyRequest(v, key, 77, 10000))
+					} else {
+						_, err = s.TakeItem(context.Background(), itemRequest(v, key, 0, 10))
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				take(v, "A")
+				_, next := listedMail(t, s, 77) // L2 receives L1, sent before A.
+				wantSends := 4
+				if second {
+					take(next, "B")
+					wantSends++
+				}
+				var packet []byte
+				if kind == "money" {
+					packet = make([]byte, 12)
+					binary.LittleEndian.PutUint32(packet, 77)
+					binary.LittleEndian.PutUint32(packet[4:], 1)
+					f.w.SelfCopper, f.w.SelfCopperRevision = 10500, 2
+				} else {
+					packet = bagAck(77, 1000, 1, 0)
+					f.addLocked(1000)
+				}
+				_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSendMailResult, Payload: packet})
+				st, err := s.GetState(context.Background(), &emptypb.Empty{})
+				if err != nil || len(f.sends) != wantSends {
+					t.Fatal("unexpected transport", len(f.sends), err)
+				}
+				check := func(id string, status mailv1.ClaimStatus, ack, relisted bool, prior []string) {
+					t.Helper()
+					if id == "A" && !relisted {
+						t.Error("lost list observation")
+					}
+					if second {
+						if id == "B" && (len(prior) != 1 || prior[0] != "A") {
+							t.Error("lost unresolved A", prior)
+						}
+						if ack || status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED {
+							t.Errorf("ambiguous ACK assigned to %s: %v", id, status)
+						}
+					} else if id != "A" || !ack || status != mailv1.ClaimStatus_CLAIM_CONFIRMED {
+						t.Errorf("unique late ACK lost for %s: %v", id, status)
+					}
+				}
+				if len(st.TakeMoneyReceipts)+len(st.TakeItemReceipts) != wantSends-3 {
+					t.Fatal("missing receipts")
+				}
+				for _, r := range st.TakeMoneyReceipts {
+					check(r.RequestId, r.Status, r.ServerAcknowledged, r.Reconciled, r.PriorUnresolved)
+				}
+				for _, r := range st.TakeItemReceipts {
+					check(r.RequestId, r.Status, r.ServerAcknowledged, r.Reconciled, r.PriorUnresolved)
+				}
+			})
+		}
+	}
+}
+
+func TestTakeRelistedUnknownMoneyRemainsWalletCandidate(t *testing.T) {
+	s, f := rig(t)
+	f.list = buildMailList(buildMailRow(77, 0, 0, 10000, 0, 61, 1, "A", nil), buildMailRow(88, 0, 0, 10000, 0, 61, 1, "B", nil))
+	f.ack, f.walletDelta = false, 0
+	_, v := listedMail(t, s, 77)
+	if _, err := s.TakeMoney(context.Background(), takeMoneyRequest(v, "A", 77, 10000)); err != nil {
+		t.Fatal(err)
+	}
+	_, next := listedMail(t, s, 88)
+	f.ack, f.ackID, f.walletDelta = true, 88, 10000
+	st, err := s.TakeMoney(context.Background(), takeMoneyRequest(next, "B", 88, 10000))
+	if err != nil || !st.TakeMoneyReceipts[0].Reconciled || !st.LastTakeMoney.ServerAcknowledged || st.LastTakeMoney.ConfirmedCopper != 0 || st.LastTakeMoney.Status != mailv1.ClaimStatus_CLAIM_UNCONFIRMED {
+		t.Fatal("mail-specific ACK cannot identify the wallet increase", err, st)
 	}
 }

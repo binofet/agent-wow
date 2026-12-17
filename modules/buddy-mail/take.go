@@ -99,7 +99,7 @@ func (s *Service) applyWalletLocked(w *worldv1.SnapshotResponse) {
 	}
 	var candidate *mailv1.TakeMoneyReceipt
 	for _, r := range s.state.TakeMoneyReceipts {
-		if !takeOpen(r.Status) || (r.Reconciled && !r.ServerAcknowledged) || w.SelfCopperRevision < r.ObservedCopperRevision {
+		if !takeOpen(r.Status) || w.SelfCopperRevision < r.ObservedCopperRevision {
 			continue
 		}
 		r.ObservedCopper = w.SelfCopper
@@ -133,7 +133,7 @@ func (s *Service) applyTakeMoneyResultLocked(result mailResult) {
 		return
 	}
 	for _, r := range s.state.TakeMoneyReceipts {
-		if r.MailId != result.id || r.Reconciled || r.ServerAcknowledged || !takeOpen(r.Status) {
+		if r.MailId != result.id || r.ServerAcknowledged || !takeOpen(r.Status) {
 			continue
 		}
 		r.ServerError = result.result
@@ -152,7 +152,7 @@ func (s *Service) applyTakeItemResultLocked(result mailResult) {
 		return
 	}
 	for _, r := range s.state.TakeItemReceipts {
-		if r.MailId != result.id || r.Reconciled || r.ServerAcknowledged || !takeOpen(r.Status) {
+		if r.MailId != result.id || r.ServerAcknowledged || !takeOpen(r.Status) {
 			continue
 		}
 		if result.result == 0 {
@@ -179,7 +179,7 @@ func (s *Service) ambiguousMailResultLocked(result mailResult) bool {
 			candidates++
 		}
 		for _, r := range s.state.TakeMoneyReceipts {
-			if r.MailId == result.id && !r.ServerAcknowledged && !r.Reconciled && takeOpen(r.Status) {
+			if r.MailId == result.id && !r.ServerAcknowledged && takeOpen(r.Status) {
 				candidates++
 			}
 		}
@@ -193,7 +193,7 @@ func (s *Service) ambiguousMailResultLocked(result mailResult) bool {
 			}
 		}
 		for _, r := range s.state.TakeItemReceipts {
-			if !r.Reconciled && !r.ServerAcknowledged && takeOpen(r.Status) && matches(r.MailId, r.ItemGuidLow, r.ExpectedCount) {
+			if !r.ServerAcknowledged && takeOpen(r.Status) && matches(r.MailId, r.ItemGuidLow, r.ExpectedCount) {
 				candidates++
 			}
 		}
@@ -201,6 +201,9 @@ func (s *Service) ambiguousMailResultLocked(result mailResult) bool {
 	return candidates > 1
 }
 
+// List replies have no request ID. Even a complete reply may have been
+// requested before the take. Reconciled records a list observation only and
+// cannot remove a candidate from ACK, wallet, inventory or prior matching.
 func takeOpen(status mailv1.ClaimStatus) bool {
 	return status == mailv1.ClaimStatus_CLAIM_REQUESTED || status == mailv1.ClaimStatus_CLAIM_UNCONFIRMED || status == mailv1.ClaimStatus_CLAIM_WRITE_UNCONFIRMED
 }
@@ -218,7 +221,7 @@ func carriedAttachment(w *worldv1.SnapshotResponse, low uint32) *worldv1.Backpac
 
 func (s *Service) applyTakeItemInventoryLocked(w *worldv1.SnapshotResponse) {
 	for _, r := range s.state.TakeItemReceipts {
-		if (r.Reconciled && !r.ServerAcknowledged) || !takeOpen(r.Status) {
+		if !takeOpen(r.Status) {
 			continue
 		}
 		if w.InventoryRevision < r.ObservedInventoryRevision {
@@ -236,8 +239,8 @@ func (s *Service) applyTakeItemInventoryLocked(w *worldv1.SnapshotResponse) {
 	}
 }
 
-// A page can omit a mail. Only a complete list proves absence, and even
-// then only a matching server result and wallet/inventory change prove credit.
+// A partial page can omit a mail. Record absence only within a complete
+// response. Credit still requires a unique result and wallet/inventory proof.
 func (s *Service) reconcileTakeReceiptsLocked(complete bool) {
 	for _, r := range s.state.TakeMoneyReceipts {
 		if r.Reconciled || !takeOpen(r.Status) {
@@ -384,7 +387,7 @@ func (s *Service) writeTakeMoney(call context.Context, r *mailv1.TakeMoneyReques
 	// Preserve distinct requests, including earlier uncertain results.
 	var priorUnresolved []string
 	for _, prior := range s.state.TakeMoneyReceipts {
-		if prior.MailId == r.MailId && (!prior.Reconciled || prior.ServerAcknowledged) && takeOpen(prior.Status) {
+		if prior.MailId == r.MailId && takeOpen(prior.Status) {
 			priorUnresolved = append(priorUnresolved, prior.RequestId)
 		}
 	}
@@ -516,7 +519,7 @@ func (s *Service) writeTakeItem(call context.Context, r *mailv1.TakeItemRequest)
 	// Preserve distinct requests, including earlier uncertain results.
 	var priorUnresolved []string
 	for _, prior := range s.state.TakeItemReceipts {
-		if prior.MailId == r.MailId && prior.AttachmentIndex == r.AttachmentIndex && prior.ItemGuidLow == r.ItemGuidLow && (!prior.Reconciled || prior.ServerAcknowledged) && takeOpen(prior.Status) {
+		if prior.MailId == r.MailId && prior.ItemGuidLow == r.ItemGuidLow && takeOpen(prior.Status) {
 			priorUnresolved = append(priorUnresolved, prior.RequestId)
 		}
 	}
