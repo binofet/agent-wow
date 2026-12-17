@@ -1175,7 +1175,11 @@ local function relog_blocked(ob,gapMs)
             for _,at in ipairs(R.times) do if number(at) and now-at<M.pose_ladder_tuning.relog_window_ms then n=n+1 end end
         else n=number(R.count) and R.count or 0 end
         if n>=M.pose_ladder_tuning.max_relogs then return "relog_limit_reached" end
-        if number(R.lastMs) and number(state.clockMs) and state.clockMs-R.lastMs<M.pose_ladder_tuning.relog_min_interval_ms then
+        -- Grommash, review of 979: spaced on the wall clock. A relog restarts
+        -- the monotonic clock but poseRelogs survives it, so a monotonic
+        -- difference went negative and deferred every later relog.
+        local last=type(R.times)=="table" and R.times[#R.times]
+        if number(last) and number(now) and now-last<M.pose_ladder_tuning.relog_min_interval_ms then
             return "relog_deferred_interval"
         end
     end
