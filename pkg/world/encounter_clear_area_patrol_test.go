@@ -64,11 +64,12 @@ func advancePlanWithPatrol(t *testing.T, dead bool) map[string]any {
 }
 
 // The route east crosses the observed patrol line: the advance anchor stops
-// outside its aggro range plus the patrol margin (20+3+10 yd short of x=50).
+// outside its aggro range plus the patrol margin (20+3+10 yd) of the path the
+// patrol can walk next: last seen at y=70, its path down to y=25.
 func TestClearAreaAdvanceStopsShortOfAnObservedPatrolPath(t *testing.T) {
 	plan := advancePlanWithPatrol(t, false)
 	to, _ := plan["advanceTo"].(map[string]any)
-	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) > 17 {
+	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) > 22.5 {
 		t.Fatalf("want the advance to stop before the patrol's margin: %+v", plan)
 	}
 	patrols, _ := plan["patrols"].([]any)
@@ -192,6 +193,79 @@ func TestClearAreaStartsAPatrollingBossStepFirst(t *testing.T) {
 	if plan["result"] != nil || step == nil || step["kind"] != "boss_script" || step["script"] != "dmw_illyanna" ||
 		!planHistoryHas(plan, "boss_step_started", "patrol_path") {
 		t.Fatalf("want the patrolling boss's step before the trash: %+v", plan)
+	}
+}
+
+// DMW 15 Dec (Gazlowe's deep dive): every point a patrol had ever walked was
+// danger, so the cubby next to the Ironbark loop was never left (16,724 s
+// idle). Danger is the patrol's path near where it is now: on the far end
+// of a long loop, the near end does not block the advance.
+func TestClearAreaAdvanceIgnoresTheFarEndOfAPatrolsLoop(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	c := addPatrol(o, 50, 90)
+	var ys []float32
+	for y := float32(90); y >= -90; y -= 3 {
+		ys = append(ys, y)
+	}
+	for y := float32(-90); y <= 90; y += 3 {
+		ys = append(ys, y)
+	}
+	for y := float32(90); y >= -90; y -= 3 {
+		ys = append(ys, y)
+	}
+	walkPatrol(t, p, o, c, 50, ys...)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) < 48 {
+		t.Fatalf("want the ordinary advance while the patrol is 100 yd away: %+v", plan)
+	}
+}
+
+// The same patrol now walking the near end blocks the advance.
+func TestClearAreaAdvanceStopsShortOfAPatrolWalkingTheNearEnd(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	c := addPatrol(o, 50, 90)
+	var ys []float32
+	for y := float32(90); y >= -90; y -= 3 {
+		ys = append(ys, y)
+	}
+	for y := float32(-90); y <= 30; y += 3 {
+		ys = append(ys, y)
+	}
+	walkPatrol(t, p, o, c, 50, ys...)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) > 17 {
+		t.Fatalf("want the advance to stop before the patrol: %+v", plan)
+	}
+}
+
+// DMW 15 Dec 23:03: standing mobs that wandered, or walked home after a pull,
+// over 14-15 yd were patrols with a 34 yd zone, so the party would not stand
+// within 34 yd of them and two of them held each other's body pull. A
+// creature whose movement spans under 20 yd is standing: its zone is its
+// own aggro range where it is now.
+func TestClearAreaTreatsAWandererAsStanding(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	// Wandering 41-49 yd north of the route; last seen 35 yd from it.
+	c := addPatrol(o, 50, 45)
+	for _, xy := range [][2]float32{{50, 45}, {44, 49}, {38, 45}, {44, 41}, {50, 45}, {44, 49}, {38, 45}} {
+		c.X, c.Y = xy[0], xy[1]
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) < 48 {
+		t.Fatalf("want the ordinary advance past a wanderer 35 yd off the route: %+v", plan)
 	}
 }
 

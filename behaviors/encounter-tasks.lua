@@ -788,6 +788,9 @@ local function patrol_sample(row,p,T)
         row.samples=kept
     end
     row.samples[#row.samples+1]={x=p.x,y=p.y,z=p.z}
+    -- Counts every sample ever added (the list itself is capped), so caches
+    -- keyed on it change whenever the samples do.
+    row.serial=(number(row.serial) and row.serial or 0)+1
 end
 local function patrol_observe(o)
     if not guid(o.visitId) or not number(o.mapId) or type(o.targets)~="table" then return end
@@ -906,6 +909,20 @@ local function is_patrol(row)
     return false
 end
 -- level is the observer's level (aggro range is level relative).
+-- The widest distance between two of a patrol row's samples, squared.
+-- O(n^2) over the samples, so cached per row until a sample is added
+-- (Grommash, 880: every patrol_hit recomputed it, within the 50 ms decide).
+local function patrol_span2(row)
+    local key=(number(row.serial) and row.serial or 0)..":"..#row.samples
+    if row.spanKey==key and number(row.span2) then return row.span2 end
+    local span=0
+    for i=1,#row.samples do for j=i+1,#row.samples do
+        local a,c=row.samples[i],row.samples[j];local d=(a.x-c.x)^2+(a.y-c.y)^2
+        if d>span then span=d end
+    end end
+    row.spanKey=key;row.span2=span
+    return span
+end
 -- Recorded patrols an advance may route past after its hold expired
 -- (plan.patrolPassed); set only while that advance is planned.
 local patrol_skip
@@ -919,9 +936,35 @@ local function patrol_hit(obs,q,level)
         if not dead and not (patrol_skip and patrol_skip[g]) and patrol_moving(row) then
             local l=number(row.level) and row.level or level
             local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
-            for _,s in ipairs(row.samples) do
+            -- DMW 15 Dec (Gazlowe's deep dive, 16,724 s idle): every point a
+            -- patrol ever walked was danger, so the cubby 31 yd from the
+            -- Ironbark loop could never be left. The danger is where the
+            -- patrol is now and the path it can walk next: samples within
+            -- patrol_horizon_yards of its observed position. Each decision
+            -- checks again, so the zone moves with it. Not observed now: its
+            -- whole path.
+            local cp=type(npc)=="table" and npc.present==true and alive(npc) and position(npc,obs.mapId)
+            local h=T.patrol_horizon_yards or 45
+            local zone=row.samples
+            -- DMW 15 Dec 23:03: standing mobs that wandered or walked home
+            -- after a pull (6822, 9601: 14-15 yd of movement) had a 34 yd
+            -- patrol zone, and the healer would not stand within 34 yd of
+            -- them. Movement spanning under patrol_zone_min_span_yards is a
+            -- standing creature where it is now, at its own aggro range.
+            if cp and patrol_span2(row)<(T.patrol_zone_min_span_yards or 20)^2 then
+                r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin
+                zone={cp}
+            elseif cp then
+                zone={cp}
+                for _,s in ipairs(row.samples) do if (s.x-cp.x)^2+(s.y-cp.y)^2+(s.z-cp.z)^2<=h*h then zone[#zone+1]=s end end
+            end
+            for _,s in ipairs(zone) do
                 local dz=math.abs(s.z-q.z)
-                if dz<r and (s.x-q.x)^2+(s.y-q.y)^2<r*r-dz*dz then return g,row,s end
+                -- DMW 15 Dec 22:46: a patrol walking 20 yd below, on the
+                -- floor under the courtyard, ended two plans at once. Aggro
+                -- needs line of sight, which a floor blocks: samples more
+                -- than patrol_floor_yards above or below are another floor.
+                if dz<=(T.patrol_floor_yards or 10) and dz<r and (s.x-q.x)^2+(s.y-q.y)^2<r*r-dz*dz then return g,row,s end
             end
         end
     end
@@ -2725,7 +2768,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,
+    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,patrol_horizon_yards=45,patrol_floor_yards=10,patrol_zone_min_span_yards=20,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -3659,8 +3702,16 @@ local function patrol_due_at(obs,q,level,skip)
             local l=number(row.level) and row.level or level
             local reach=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+(T.body_pull_patrol_path_yards or 20)
             local crosses
-            for _,smp in ipairs(row.samples) do if flat(smp,q)<=reach then crosses=true;break end end
-            local now=position(npc,obs.mapId) or row.samples[#row.samples]
+            -- A creature that moved under patrol_zone_min_span_yards (a
+            -- wanderer, a walk home) never "passes": it is pulled, not
+            -- waited on (DMW 23:14: 6820 and 9600 held each other's pull).
+            if patrol_span2(row)<(T.patrol_zone_min_span_yards or 20)^2 then row=nil end
+            -- Same floor only (DMW 15 Dec 23:01: Illyanna on the z 29 floor held
+            -- a body pull at z -4).
+            for _,smp in ipairs(row and row.samples or {}) do
+                if math.abs(smp.z-q.z)<=(T.patrol_floor_yards or 10) and flat(smp,q)<=reach then crosses=true;break end
+            end
+            local now=row and (position(npc,obs.mapId) or row.samples[#row.samples])
             if crosses and now and flat(now,q)<(T.body_pull_patrol_clear_yards or 80) then return g end
         end
     end
@@ -3866,7 +3917,12 @@ local function patrol_boss_near(plan,obs)
         local close=false
         local samples=type(row)=="table" and type(row.samples)=="table" and row.samples or {}
         if not is_patrol(row) then samples={} end
-        for _,s in ipairs(samples) do if number(reach) and dist3(s,plan.anchor)<=reach then close=true end end
+        -- A patrol on another floor (DMW 15 Dec 22:52: Ironbark 4041 at z 29
+        -- over an anchor at z -4) does not walk into this one's fights.
+        local floor=M.plan_tuning.patrol_floor_yards or 10
+        for _,s in ipairs(samples) do
+            if number(reach) and math.abs(s.z-plan.anchor.z)<=floor and dist3(s,plan.anchor)<=reach then close=true end
+        end
         local npc=(obs.targets or {})[g]
         if close and alive(npc) and position(npc,obs.mapId) then
             local bstep=boss_step_for(plan,obs,g,"patrol_path")
