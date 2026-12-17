@@ -55,7 +55,7 @@ local match_methods = {
     cast = "buddy-actions.cast_spell", use = "buddy-actions.use_game_object",
     capture = "buddy-actions.press_area_trigger", release_spirit = "buddy-actions.release_spirit", guide = "buddy-battleground.spirit_healer_queue",
     lease = "buddy-actions.acquire_interaction", travel = "buddy-actions.travel_to",
-    unlease = "buddy-actions.release_interaction", event = "session.send_event",
+    unlease = "buddy-actions.release_interaction", position = "buddy-actions.status", event = "session.send_event",
 }
 local FLAG_AURAS = {[23333] = true, [23335] = true}
 
@@ -193,8 +193,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local rejection = type(reply) == "table" and reply.callRejected or nil
     if kind == "lease" then
         if type(reply) == "table" and type(reply.token) == "string" and reply.token ~= "" then
-            local same = d.lease and d.lease.token == reply.token and d.lease.visit == enc.visitId
-            d.lease = {token = reply.token, at = now, visit = enc.visitId, refused = same and d.lease.refused or nil}
+            d.lease = {token = reply.token, at = now}
             d.leaseRefusedAt = nil
         elseif d.lease and rejection == precondition .. "interaction lease expired; acquire a new lease" then
             d.lease, d.leaseRefusedAt = nil, nil
@@ -210,19 +209,19 @@ local function match(context, frame, d, enc, bg, now, p, t)
         -- Check ownership by renewing only if this tick still chooses to walk.
         if d.lease and rejection == precondition .. "exclusive owned exploration lease is required" then
             d.lease.check = "needed"
-        elseif d.lease and rejection == tooFar and d.travelTo then
+        elseif d.travelTo and d.travelFrom and (rejection == tooFar or
+                d.detour and d.travel.reason == "exploration_navigation_unavailable") then
             -- TravelTo checks its own position before planning. Ask for that
             -- position on the held lease if we still want to walk this tick.
             -- Bound the history to route points and the last off-route goal,
             -- even when a moving carrier gives us a new aim every tick.
-            local refused, key = d.lease.refused or {}, "target"
+            d.detour = d.detour or {origin = d.travelFrom, refused = {}}
+            local key = "target"
             for i, r in ipairs(route) do
                 if same_point(d.travelTo, r) then key = tostring(i) break end
             end
-            refused[key] = d.travelTo
-            d.lease.refused, d.lease.check = refused, "needed"
-        elseif d.lease and not rejection then
-            d.lease.refused = nil
+            d.detour.refused[key] = d.travelTo
+            if d.lease and rejection == tooFar then d.lease.check = "needed" end
         end
     elseif kind == "unlease" and reply then
         d.lease = nil
@@ -231,6 +230,13 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local selfGuid = tostring(enc.selfGuid)
     local me = type(enc.players) == "table" and enc.players[selfGuid]
     if type(me) ~= "table" or type(enc.sessionId) ~= "string" then return tasks.await(context, "match_self_unobserved") end
+    -- Refusals belong to this position and visit. Handing back a lease or
+    -- receiving a planner refusal does not mean the body has moved.
+    local origin = d.detour and d.detour.origin
+    if origin and (origin.visit ~= enc.visitId or origin.session ~= enc.sessionId or me.alive == false or
+        origin.combat ~= (me.inCombat == true) or me.positionKnown and not same_point(origin, me)) then
+        d.detour = nil
+    end
     d.matchPresses = d.matchPresses or 0
     local again = num(p.pressAgainSeconds, t.pressAgainSeconds)
 
@@ -269,13 +275,10 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return tasks.await(context, "own_position_unobserved")
         end
         if d.leaseRefusedAt and now - d.leaseRefusedAt < 2 then return tasks.await(context, "movement_lease_refused") end
-        if not d.lease then
-            return press("lease", {owner = "exploration", leaseMs = 30000}, phase)
-        end
         -- An uncertain check cannot justify reusing the token or replaying the
         -- renewal. The lease expires above; combat can still take over now.
-        if d.lease.check == "pending" then return tasks.await(context, "movement_lease_unconfirmed") end
-        if d.lease.check == "needed" or now - d.lease.at > 20 then
+        if d.lease and d.lease.check == "pending" then return tasks.await(context, "movement_lease_unconfirmed") end
+        if d.lease and (d.lease.check == "needed" or now - d.lease.at > 20) then
             -- Renew the held lease in place (same owner and token) instead of
             -- releasing it: a release stops the body, and on a loaded machine
             -- each stop cost 10+ s (Grommash 14 Dec: flag runners averaged
@@ -283,14 +286,20 @@ local function match(context, frame, d, enc, bg, now, p, t)
             d.lease.check = "pending"
             return press("lease", {owner = "exploration", token = d.lease.token, leaseMs = 30000}, "renewing_movement")
         end
-        -- Use only this renewal's movement estimate for choosing a route leg.
-        -- Flag use, capture and combat still require the encounter observation.
-        local refused = d.lease.refused
-        local state = refused and kind == "lease" and reply and reply.state
-        local pos = state and state.position
-        if pos and pos.known and pos.mapKnown and pos.mapId == enc.mapId and not state.motionUnconfirmed
-            and state.sessionId == enc.sessionId and tostring(state.selfGuid) == selfGuid then
-            here = {positionKnown = true, x = pos.x, y = pos.y, z = pos.z}
+        -- Keep the last matching Actions position for this detour only.
+        -- Flag use, capture and combat still require encounter observations.
+        local detour = d.detour
+        if detour then
+            local state = kind == "lease" and reply and reply.state or
+                (kind == "position" or kind == "travel" or kind == "unlease") and reply
+            local pos = state and state.position
+            if pos and pos.known and pos.mapKnown and pos.mapId == enc.mapId and not state.motionUnconfirmed
+                and state.sessionId == enc.sessionId and tostring(state.selfGuid) == selfGuid then
+                local previous = detour.position or kind == "position" and detour.origin
+                if previous and not same_point(previous, pos) then detour.refused = {} end
+                detour.position = {positionKnown = true, x = num(pos.x, 0), y = num(pos.y, 0), z = num(pos.z, 0)}
+            end
+            here = detour.position or here
             distance = range(here, point)
         end
         -- Never invent a point: the planner needs real ground. Far targets are
@@ -324,13 +333,13 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 end                                           -- at the last point: straight to the target
             end
         end
-        if refused then
+        if detour then
             -- Two runners pressed the same out-of-range waypoint 63 times.
             -- If the refreshed route still picks it, take the nearest other
             -- recorded step that closes on the current objective.
             local function leg_distances(r)
                 local spot = {positionKnown = true, x = r.x, y = r.y, z = r.z}
-                for _, old in pairs(refused) do
+                for _, old in pairs(detour.refused) do
                     if same_point(old, spot) then return nil end
                 end
                 local yards = range(here, spot)
@@ -347,8 +356,12 @@ local function match(context, frame, d, enc, bg, now, p, t)
                     to = step
                 elseif leg_distances(point) then
                     to = point
-                else
+                elseif d.lease then
                     return press("unlease", {owner = "exploration", token = d.lease.token}, "replanning_out_of_range_walk")
+                else
+                    -- No known leg. Keep the body free for combat and check
+                    -- Actions for a corrected position without reserving it.
+                    return press("position", {}, "checking_route_position")
                 end
             end
         end
@@ -362,6 +375,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
             and same_point(last.to, to) then
             return tasks.await(context, "walk_refused_waiting")
         end
+        if not d.lease then
+            return press("lease", {owner = "exploration", leaseMs = 30000}, phase)
+        end
+        d.travelFrom = {session = enc.sessionId, visit = enc.visitId, combat = me.inCombat == true,
+            x = num(me.x, 0), y = num(me.y, 0), z = num(me.z, 0)}
         d.travelTo = {x = num(to.x, 0), y = num(to.y, 0), z = num(to.z, 0)}
         return press("travel", {token = d.lease.token, mapId = num(enc.mapId, 0),
             x = d.travelTo.x, y = d.travelTo.y, z = d.travelTo.z}, phase)
@@ -408,6 +426,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- (Live 16 Dec 20:23-20:50: an engage every 10 s and a drop at 30 yd gave
     -- 563-853 damage per player in 27 min and no deaths.)
     local function engage(target, phase)
+        d.detour = nil
         if d.lease then
             return press("unlease", {owner = "exploration", token = d.lease.token}, "releasing_movement_for_combat")
         end

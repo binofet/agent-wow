@@ -543,6 +543,33 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual([p['objectGuid'] for p in self.rpc.did('use_game_object')], [FLAG])
         self.assertFalse(runner.data['pending'])
 
+    def test_range_recovery_skips_a_second_refused_route_leg(self):
+        wsg = json.loads((ROOT/'dev/data/wsg_points.json').read_text())
+        route, stand = wsg['route'], wsg['flag']['alliance']['capturePoint']
+        self.rpc.players['97'].update(route[5])
+        self.rpc.lease_state = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid,
+                                    position=dict(known=True, mapKnown=True, mapId=489, **route[0]))
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, **stand)]
+        runner = self.runner(route=route)
+        call = self.rpc.call
+        def travel(method, params, timeout=5):
+            if method == 'buddy-actions.travel_to':
+                pos = self.rpc.lease_state['position']
+                if sum((params[k] - pos[k])**2 for k in 'xyz') > 200**2:
+                    self.rpc.reject = self.RANGE_REJECTION
+                self.rpc.refuse_walk = abs(params['x'] - route[1]['x']) < .1
+            result = call(method, params, timeout)
+            if method == 'buddy-actions.travel_to' and not self.rpc.refuse_walk:
+                pos.update({k: params[k] for k in 'xyz'})
+            return result
+        with patch.object(self.rpc, 'call', travel):
+            for _ in range(24):
+                self.tick(runner, seconds=2)
+                if self.rpc.did('use_game_object'): break
+        walks = [round(r['x'], 2) for r in self.rpc.did('travel_to')]
+        self.assertEqual(walks[:3], [route[i]['x'] for i in (6, 1, 2)])
+        self.assertEqual([p['objectGuid'] for p in self.rpc.did('use_game_object')], [FLAG])
+
     def test_repeated_range_refusals_try_distinct_steps_toward_the_flag(self):
         route = [dict(x=x, y=0., z=0.) for x in (0., 40., 80., 120., 160., 200., 240.)]
         self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
@@ -608,9 +635,45 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.tick(runner)['phase'], 'replanning_out_of_range_walk')
         self.assertEqual(len(self.rpc.did('travel_to')), 1)
         self.assertEqual(self.rpc.did('release_interaction')[0]['token'], self.rpc.did('travel_to')[0]['token'])
+        for _ in range(10):
+            self.rpc.reject = self.RANGE_REJECTION
+            self.tick(runner, seconds=2)
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 2)
+        self.assertEqual(len(self.rpc.did('release_interaction')), 1)
         self.rpc.hostile = {'201': body(201, x=12.)}
         self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
         self.assertEqual(self.engaged(), ['201'])
+
+    def test_range_recovery_allows_a_new_attempt_after_observed_progress(self):
+        runner = self.runner(enemyBase=dict(x=250., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = self.RANGE_REJECTION
+        for _ in range(5): self.tick(runner)
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+        self.rpc.players['97']['x'] = 60.
+        self.tick(runner)
+        self.tick(runner)
+        self.assertEqual(self.rpc.players['97']['x'], 250.)
+        self.assertEqual(len(self.rpc.did('travel_to')), 2)
+
+    def test_range_recovery_rechecks_position_without_holding_the_body(self):
+        runner = self.runner(enemyBase=dict(x=250., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = self.RANGE_REJECTION
+        for _ in range(3): self.tick(runner)
+        call = self.rpc.call
+        def corrected(method, params, timeout=5):
+            result = call(method, params, timeout)
+            if method == 'buddy-actions.status':
+                result['position'] = dict(known=True, mapKnown=True, mapId=489, x=65., y=0., z=0.)
+            return result
+        with patch.object(self.rpc, 'call', corrected):
+            self.assertEqual(self.tick(runner)['phase'], 'checking_route_position')
+            self.tick(runner)
+            self.tick(runner)
+        self.assertEqual(len(self.rpc.did('travel_to')), 2)
+        self.assertEqual(self.rpc.players['97']['x'], 250.)
 
     def test_range_recovery_is_scoped_to_the_current_visit(self):
         route = [dict(x=x, y=0., z=0.) for x in (0., 40., 80., 120.)]
