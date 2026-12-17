@@ -1,0 +1,120 @@
+package world
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/agent-wow/agent-wow/pkg/behavior"
+)
+
+// Khadgar, DMW 16 Dec 20:57-21:07: ten minutes with no fight. The never-stop
+// ladder's retry rung cleared the skips, the same survey from the same anchor
+// skipped the same targets again, and step and intercept changed nothing. A
+// target skipped again after a retry moves the anchor to its flank, so the
+// survey and firing points are judged from somewhere else.
+func TestNeverStopFlankMovesTheAnchorAfterTheSameSkips(t *testing.T) {
+	// Each decision is 4 s later: the ladder climbs at its real pace, with
+	// decisions between its rungs.
+	src := strings.Replace(rangedRouteSource(t, ""), "local function decide(frame)",
+		"local test_skew=0\nlocal function decide(frame)\ntest_skew=test_skew+4000\n"+
+			"if frame.clock and frame.clock.monotonicMs then frame.clock.monotonicMs=frame.clock.monotonicMs+test_skew end", 1)
+	// No body pull and no return to an earlier anchor: this test is the ladder alone.
+	src = strings.Replace(src, "body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true}", "body_pull_reasons={}", 1)
+	src = strings.Replace(src, `if not target and reason=="no_observed_target_in_area" and not plan.anchorBack then`,
+		`if not target and reason=="no_observed_target_in_area" and false then`, 1)
+	// With every target skipped the plan idles (live it advanced back and
+	// forth across the courtyard) instead of ending.
+	src = strings.Replace(src, "        if not target then plan_end(plan,reason);return end",
+		"        if not target then return wait(reason) end", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.Entry = 4242
+	npc.X, npc.Y = 55, 10
+	p.decide(observeSparseEncounter(t, p, o)) // own stopped anchor witness
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "fl", "spellId": 3018, "settleMs": 0, "markIcon": 0, "maxAdvances": 0})
+	o.Players["3"].X = 12
+	// Walkable floor at the anchor and beside the target, 20 yd or more off
+	// the line from the anchor: from the anchor (10,10) no surveyed column in
+	// reach of the target stands on floor; from a flank one does.
+	floor := func(x, y float64) []any {
+		if x >= 50 && (y >= 30 || y <= -10) || (x-10)*(x-10)+(y-10)*(y-10) <= 8*8 {
+			return []any{float64(10)}
+		}
+		return []any{}
+	}
+	var plan map[string]any
+	var trail []string
+	moved := false
+	var seen []string
+	for i := 0; i < 100; i++ {
+		d, err := p.host.Decide(context.Background(), map[string]any{"kind": "encounter", "observationSequence": observeSparseEncounter(t, p, o)})
+		if err != nil {
+			st := p.host.Status()
+			t.Fatalf("tick %d: %v fault=%s last=%+v", i, err, st.Fault, st.LastExecutionFault)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "ground_layers":
+				settleSurvey(t, p, d, floor)
+				continue
+			case "line_of_sight":
+				settleSight(t, p, d, func(int) bool { return false })
+				continue
+			case "instance_entry_status":
+				// The walk to the new anchor reads where the body is.
+				rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+				continue
+			case "walkable_points":
+				// The step rung finds no walkable point here.
+				settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"points": []any{}})
+				continue
+			case "send_party_message", "set_raid_mark":
+				settleSignal(t, p, d, behavior.ActionSettledUnverified)
+			}
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if pl, _ := task["plan"].(map[string]any); pl != nil {
+			plan = pl
+		}
+		if task != nil {
+			trail = append(trail, asString(task["kind"])+":"+asString(task["phase"]))
+		}
+		if h, _ := plan["history"].([]any); len(h) > 0 {
+			last, _ := h[len(h)-1].(map[string]any)
+			seen = append(seen, asString(last["event"])+"/"+asString(last["reason"])+asString(last["rung"]))
+		}
+		if !moved && planHistoryHas(plan, "anchor_flanked", "") {
+			moved = true
+			// The party walks to the new anchor.
+			for _, h := range plan["history"].([]any) {
+				if m, _ := h.(map[string]any); m["event"] == "anchor_flanked" {
+					to := m["to"].(map[string]any)
+					for _, g := range []string{"4", "3"} {
+						o.Players[g].X, o.Players[g].Y = float32(to["x"].(float64)), float32(to["y"].(float64))
+						o.Players[g].PositionRevision++
+					}
+				}
+			}
+		}
+		if planHistoryHas(plan, "pull_planned", "") {
+			break
+		}
+	}
+	if !planHistoryHas(plan, "anchor_flanked", "") {
+		t.Fatalf("want the anchor moved to the target's flank after the same skips: %v\n%v", trail, seen)
+	}
+	if !planHistoryHas(plan, "pull_planned", "") {
+		t.Fatalf("want a firing point from the flank: %v\n%+v", trail, plan["history"])
+	}
+}
+
+func asString(v any) string {
+	s, _ := v.(string)
+	return s
+}

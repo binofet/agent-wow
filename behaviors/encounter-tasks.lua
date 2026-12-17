@@ -113,6 +113,7 @@ local function host_ledger_idle(frame)
 end
 local pose_escalate -- never-stop ladder for an unwitnessed own pose, defined before on_event
 local go_to_leg -- a refused go_to walks in legs, defined before step
+local flank_anchor -- the never-stop flank rung's anchor, defined before ladder_rung
 local plan_request,plan_receipt -- leader pull plan, defined with the plan below
 -- The authored slot stays fixed across the exploration release and the fresh
 -- movement lease. Accept a current own written pose and reject inferred splines.
@@ -3654,14 +3655,86 @@ end
 -- holds the next for ladder_rung_ms. Then rung 1 again. Combat (the idle
 -- clock) resets it. Grommash, review of 926: starting at 60 s guaranteed the
 -- breach, and a 120 s intercept put the first attack near 195 s.
-local ladder_rungs={"retry","intercept","step","relog"}
+local ladder_rungs={"retry","flank","intercept","step","relog"}
+-- A flank anchor for the nearest target a retry cleared and the next pass
+-- skipped again (once per target per plan): a point beside the target, off
+-- the line from the anchor (90 degrees first, then 60, 120, 30, 150, either
+-- side), between the target's aggro and the pull spell's range, on the
+-- anchor's floor height. It must lie within the plan's area of the anchor,
+-- outside every other creature's aggro plus advance_clear_yards, off the
+-- blocked anchors, and the straight way to it must be clear (way_clear).
+flank_anchor=function(plan,obs)
+    local T=M.plan_tuning
+    if type(plan.retried)~="table" or not plan.anchor then return end
+    local self=(obs.players or {})[obs.selfGuid] or {}
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local a=plan.anchor
+    local cands={}
+    for g in pairs(plan.skipped or {}) do
+        local npc=plan.retried[g] and not (plan.flanked or {})[g] and (obs.targets or {})[g]
+        local tp=npc and alive(npc) and position(npc,obs.mapId)
+        if tp then
+            local d=flat(tp,a);local k=#cands+1
+            while k>1 and cands[k-1].d>d do cands[k]=cands[k-1];k=k-1 end
+            cands[k]={g=g,npc=npc,p=tp,d=d}
+        end
+    end
+    local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
+    local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)-T.shot_margin
+    local area=number(plan.areaYards) and plan.areaYards or 60
+    local angles={90,-90,60,-60,120,-120,30,-30,150,-150}
+    for _,c in ipairs(cands) do
+        local rt=plan_aggro(c.npc,level)
+        if shot-2>rt+2 then
+            local R=rt+(shot-rt)*.6
+            local ux,uy=a.x-c.p.x,a.y-c.p.y
+            local n=math.sqrt(ux*ux+uy*uy)
+            if n<.01 then ux,uy=1,0 else ux,uy=ux/n,uy/n end
+            for _,deg in ipairs(angles) do
+                local t=deg*0.017453292519943295
+                local cs,sn=math.cos(t),math.sin(t)
+                local q={x=c.p.x+R*(ux*cs-uy*sn),y=c.p.y+R*(ux*sn+uy*cs),z=a.z}
+                local ok=flat(q,a)<=area and flat(q,a)>=(T.gather_yards or 10)
+                if ok then
+                    for og,other in pairs(obs.targets or {}) do
+                        local p=og~=c.g and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+                        local r=p and floor_radius(p,plan_aggro(other,level)+T.advance_clear_yards,q.z)
+                        if r and flat(p,q)<r then ok=false;break end
+                    end
+                end
+                if ok then
+                    for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then ok=false end end
+                end
+                if ok and way_clear(obs,a,q) then return q,c.g,deg end
+            end
+        end
+    end
+end
 local function ladder_rung(plan,obs,rung,now)
     local T=M.plan_tuning
     if rung=="retry" then
         local any=next(plan.skipped or {})~=nil or next(plan.frontierSkipped or {})~=nil or
             type(plan.ambushFailures)=="table" and next(plan.ambushFailures)~=nil or plan.patrolWait~=nil
         if not any then return end
+        -- Remember what this retry cleared: the flank rung acts on a target
+        -- the next pass skips again.
+        plan.retried={}
+        for g in pairs(plan.skipped or {}) do plan.retried[g]=true end
         plan.skipped={};plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
+        return "retry"
+    elseif rung=="flank" then
+        -- Khadgar, DMW 16 Dec 20:57-21:07: retry, step and intercept were
+        -- all no-ops: a retry only cleared the skips, and the same survey
+        -- from the same anchor skipped the same targets again. The flank
+        -- rung changes the inputs: the anchor moves to the side of the
+        -- nearest target skipped again after a retry, so the survey, sight
+        -- and firing points are judged from somewhere else.
+        local q,g,ang=flank_anchor(plan,obs)
+        if not q then return end
+        plan.flanked=plan.flanked or {};plan.flanked[g]=true
+        plan_note(plan,{event="anchor_flanked",targetGuid=g,from=plan.anchor,to=q,angle=ang})
+        plan.anchor=q;plan.prevAnchor=nil;plan.advancedToward=nil
+        plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={};plan.retried=nil
         return "retry"
     elseif rung=="intercept" then
         -- Khadgar, DMW 16 Dec 10:30: waiting for patrols that never come
