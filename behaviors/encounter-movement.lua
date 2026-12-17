@@ -426,6 +426,19 @@ function M.anchor_step(obs,sequence,anchor,ownHold,opts)
     return step
 end
 
+-- A zero-distance witness_pose press: one heartbeat at the body's current
+-- pose, recorded as its written pose. It re-witnesses an own pose the realm
+-- left inferred (a settled self spline) without moving. Go reports the real
+-- outcome (witness_pose_written, or witness_pose_refused and why).
+function M.witness_press(obs,sequence)
+    local self=(obs.players or {})[obs.selfGuid];local nav=obs.navigation or {}
+    if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.positionKnown~=true or
+       self.mapKnown~=true or (self.mapId or 0)~=(obs.mapId or 0) or self.moving==true or
+       nav.bodyMovementSupported~=true or nav.motionUnconfirmed==true then return end
+    return {capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+        observationSequence=sequence,sequenceId=sequence,jump=false,witnessPose=true}
+end
+
 function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHold)
     proposed_cloud=nil
     if type(points)~="table" or #frame.pending~=0 then return false end

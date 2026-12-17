@@ -8,7 +8,13 @@ local M={tuning={release_delay_ms=0,resurrection_wait_ms=0,route_retry_ms=1000,r
     -- instead of running from the graveyard, unless the party leader or a
     -- living party healer instructs a release. false restores the old
     -- release-when-no-rescuer behaviour for this body.
-    healer_waits_for_recovery=true}}
+    healer_waits_for_recovery=true,
+    -- Battleground maps (Alterac Valley, Warsong Gulch, Arathi Basin, Eye of
+    -- the Storm, Strand of the Ancients, Isle of Conquest). There a death is
+    -- answered by the battleground's own graveyard and spirit guide, which the
+    -- battleground policy presses; this lifecycle stands down rather than run a
+    -- ghost back to its corpse.
+    battleground_maps={[30]=true,[489]=true,[529]=true,[566]=true,[607]=true,[628]=true}}}
 local state={}
 local function valid_id(v)return type(v)=='string' and v~='' and v~='0' end
 local function alive(p)return p and p.present==true and p.aliveKnown==true and p.alive==true end
@@ -151,6 +157,7 @@ function M.decide(frame,obs,sequence)
     local r=obs.recovery
     if not self or self.present~=true or self.aliveKnown~=true or type(r)~='table' then return {phase='waiting_for_actual_self'} end
     if alive(self) and r.active~=true then state={};return {phase='alive'} end
+    if (M.tuning.battleground_maps or {})[obs.mapId] then return {phase='battleground_graveyard'} end
     if not valid_id(r.deathEpoch) then return {phase='waiting_for_observed_death_epoch'} end
     local now=frame.clock and frame.clock.monotonicMs
     if state.session~=obs.sessionId or state.self~=obs.selfGuid or state.epoch~=r.deathEpoch then

@@ -146,6 +146,7 @@ func (s *Service) settleKnockback(ctx context.Context) {
 	now := s.now()
 	p.x, p.y, p.z, p.orientation = i.X, i.Y, i.Z, i.Orientation
 	p.positionKnown, p.positionInferred, p.movementKnown = true, true, true
+	p.inference = "knockback_ack"
 	p.movementFlags, p.extraFlags, p.movementTime = i.Flags, uint32(i.ExtraFlags), i.Time
 	p.positionRevision++
 	p.positionAt = now.Add(-time.Duration(elapsed) * time.Millisecond)
