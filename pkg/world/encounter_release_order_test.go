@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
@@ -501,4 +502,68 @@ func TestLeaderChecksAResurrectorAwayFromAPackItStandsBeside(t *testing.T) {
 	if !strings.Contains(all, "event:rezzer_check_walk") || strings.Contains(all, "reason:way_blocked") {
 		t.Fatalf("want the walk away from the pack allowed: %s", all[max(0, len(all)-1500):])
 	}
+}
+
+// Restore a leader's gather while two potential rescuers are out of sight.
+// Only one of them has an observed spot on this visit.
+func TestResurrectorCheckAcrossRestores(t *testing.T) {
+	member := func(o *actionsv1.EncounterObservationResponse) {
+		for _, g := range []uint64{5, 6} {
+			o.Party.Group.Members = append(o.Party.Group.Members, &partyv1.Member{Guid: g, Online: true})
+			q := proto.Clone(o.Players["4"]).(*actionsv1.EncounterPlayer)
+			q.Guid, q.ClassKnown, q.ClassId = g, true, 5
+			q.PositionKnown, q.X, q.Y = g == 6, 14, 30
+			o.Players[fallbackGUID(g)] = q
+		}
+	}
+	outOfSight := func(i int, o *actionsv1.EncounterObservationResponse) {
+		o.Players["5"].Present, o.Players["6"].Present = false, false
+	}
+	previous := func(t *testing.T) (*behavior.SessionRestore, map[string]any) {
+		t.Helper()
+		p, _, _ := releaseRun(t, "", 2, nil, member, func(i int, o *actionsv1.EncounterObservationResponse) {
+			if i > 0 {
+				outOfSight(i, o)
+			}
+		})
+		st, err := p.host.State(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp := st.Checkpoint
+		tasks := cp["data"].(map[string]any)["tasks"].(map[string]any)["data"].(map[string]any)
+		tasks["releaseClock"] = float64(3600000)
+		tasks["rezUnseen"] = map[string]any{"5": float64(3450000), "6": float64(3450000)}
+		return &behavior.SessionRestore{Checkpoint: cp, FromSessionID: "earlier"}, tasks
+	}
+	t.Run("clock restart keeps elapsed time and checks the member with a spot", func(t *testing.T) {
+		restore, _ := previous(t)
+		_, plan, bodies := releaseRun(t, "0", 1, restore, member, outOfSight)
+		if !planHistoryHas(plan, "rezzer_check_walk", "") || releaseOrders(bodies, "3") != 0 {
+			t.Fatalf("want a walk before release despite one rescuer without coordinates: %v %v", bodies, plan)
+		}
+	})
+	t.Run("seeing the rescuer without coordinates starts a fresh wait", func(t *testing.T) {
+		restore, tasks := previous(t)
+		tasks["rezChecked"] = map[string]any{"6": float64(3500000)}
+		tasks["releaseClock"] = float64(0)
+		tasks["rezUnseen"] = map[string]any{"5": float64(-150000), "6": float64(-150000)}
+		_, plan, bodies := releaseRun(t, "0", 3, restore, member, func(i int, o *actionsv1.EncounterObservationResponse) {
+			outOfSight(i, o)
+			o.Players["6"].Present, o.Players["6"].PositionKnown = i == 0, false
+		})
+		if planHistoryHas(plan, "rezzer_check_walk", "") || releaseOrders(bodies, "3") != 0 {
+			t.Fatalf("used a previous check after seeing a living priest: %v %v", bodies, plan)
+		}
+	})
+	t.Run("another visit discards positions and checks", func(t *testing.T) {
+		restore, tasks := previous(t)
+		tasks["releaseVisit"] = "999"
+		tasks["releaseClock"] = float64(0)
+		tasks["rezUnseen"] = map[string]any{"5": float64(-150000), "6": float64(-150000)}
+		_, plan, bodies := releaseRun(t, "0", 3, restore, member, outOfSight)
+		if planHistoryHas(plan, "rezzer_check_walk", "") || releaseOrders(bodies, "3") != 0 {
+			t.Fatalf("new visit inherited a previous visit's last sighting: %v %v", bodies, plan)
+		}
+	})
 }
