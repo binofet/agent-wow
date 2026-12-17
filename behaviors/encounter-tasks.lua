@@ -968,6 +968,92 @@ local function patrol_hit(obs,q,level)
         end
     end
 end
+-- A patrol can cross the advance before any of its walked samples reach
+-- the lane. Build the remaining ground segments once per route. A received
+-- turn takes precedence over continuing the old heading through that turn.
+local function patrol_legs(obs,level)
+    local book=state.patrols
+    if type(book)~="table" or book.visitId~=obs.visitId or book.mapId~=obs.mapId or type(book.creatures)~="table" then return end
+    local T=M.plan_tuning
+    local legs={}
+    local function add(g,r,a,b,from)
+        local dx,dy,dz=b.x-a.x,b.y-a.y,b.z-a.z
+        local dd=dx*dx+dy*dy+dz*dz
+        if dd>0 then legs[#legs+1]={g=g,r2=r*r,a=a,dx=dx,dy=dy,dz=dz,dd=dd,from=from or 0} end
+    end
+    for g,row in pairs(book.creatures) do
+        local npc=(obs.targets or {})[g]
+        local at=alive(npc) and position(npc,obs.mapId)
+        if at and not (patrol_skip and patrol_skip[g]) and not patrol_in_combat(obs,g,npc) and is_patrol(row) then
+            local l=number(row.level) and row.level or level
+            local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
+            local t,h=npc.trajectory,row.heading
+            local d=T.patrol_leg_yards or 60
+            local heading=type(h)=="table" and number(h.x) and number(h.y)
+            if type(t)~="table" or t.known~=true then
+                if heading then
+                    add(g,r,at,{x=at.x+h.x*d,y=at.y+h.y*d,z=at.z})
+                end
+            elseif t.linearPathKnown==true and type(t.linearPath)=="table" and t.stopped~=true and
+                   t.cyclic~=true and t.transportRelative~=true and number(t.durationMs) and t.durationMs>0 then
+                local age=tonumber(t.ageMs or 0)
+                if age and age>=0 and age<t.durationMs then
+                    -- The received path includes its start. Discard elapsed
+                    -- distance along the polyline, never draw a chord back.
+                    local pts,total={},0
+                    for i,w in ipairs(t.linearPath) do
+                        if type(w)~="table" or not number(w.x or 0) or not number(w.y or 0) or not number(w.z or 0) then break end
+                        local p={x=w.x or 0,y=w.y or 0,z=w.z or 0}
+                        if i>1 then
+                            local a=pts[i-1]
+                            p.length=math.sqrt((p.x-a.x)^2+(p.y-a.y)^2+(p.z-a.z)^2)
+                            total=total+p.length
+                        end
+                        pts[i]=p
+                    end
+                    local elapsed=total*age/t.durationMs
+                    -- A long straight patrol arrives in separate short
+                    -- moves. The packet ending short of our lane is not a
+                    -- stop. Keep only the unused part of the heading horizon
+                    -- and only while the path agrees with that heading.
+                    local extra=d-(total-elapsed)
+                    local straight=heading and extra>0 and total>0
+                    for i=2,#pts do
+                        if straight then
+                            local dx,dy=pts[i].x-pts[i-1].x,pts[i].y-pts[i-1].y
+                            if dx*h.x+dy*h.y<0.9*pts[i].length then straight=false end
+                        end
+                        local len=pts[i].length
+                        if len>elapsed then add(g,r,pts[i-1],pts[i],elapsed/len) end
+                        elapsed=math.max(0,elapsed-len)
+                    end
+                    if straight then
+                        local last=pts[#pts]
+                        add(g,r,last,{x=last.x+h.x*extra,y=last.y+h.y*extra,z=last.z})
+                    end
+                end
+            end
+        end
+    end
+    return legs
+end
+local function patrol_leg_hit(legs,q)
+    local floor=M.plan_tuning.patrol_floor_yards or 10
+    for _,s in ipairs(legs or {}) do
+        local x,y,z=q.x-s.a.x,q.y-s.a.y,q.z-s.a.z
+        -- Clip a sloping segment to the route's floor before measuring its
+        -- closest approach. An upper balcony alone cannot block the lane.
+        local lo,hi=s.from,1
+        if s.dz~=0 then
+            local a,b=(z-floor)/s.dz,(z+floor)/s.dz
+            lo=math.max(lo,math.min(a,b));hi=math.min(hi,math.max(a,b))
+        end
+        if lo<=hi and (s.dz~=0 or math.abs(z)<=floor) then
+            local t=math.max(lo,math.min(hi,(x*s.dx+y*s.dy+z*s.dz)/s.dd))
+            if (x-t*s.dx)^2+(y-t*s.dy)^2+(z-t*s.dz)^2<s.r2 then return s.g end
+        end
+    end
+end
 -- For the session's proximity guard: the patrol whose path reaches q.
 function M.patrol_path_at(obs,q,level) return patrol_hit(obs,q,level) end
 -- Patrol zones for status: creature, entry and observed sample count.
@@ -2898,6 +2984,7 @@ M.plan_tuning={
     patrol_evade_retry_ms=4000,
     patrol_evade_regroup_yards=8,
     patrol_move_yards=2,
+    patrol_leg_yards=60,
     patrol_min_samples=3,
     patrol_min_span_yards=35,
     patrol_sample_yards=4,
@@ -3579,6 +3666,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local legs=patrol_legs(obs,level)
     local to,walked,prev,stop,blocker=nil,0,nil,nil,nil
     local z0=points[1] and points[1].z
     local leftAt
@@ -3597,6 +3685,8 @@ local function advance_along_route(plan,obs,points,otherFloor)
         -- Never across, or into, an observed patrol's path.
         local pg=i>1 and patrol_hit(obs,q,level)
         if pg then stop="patrol_path";blocker=pg;break end
+        local lg=i>1 and patrol_leg_hit(legs,q)
+        if lg then stop="patrol_leg";blocker=lg;break end
         -- An explore walk stops before unwalked ground near the arrival point
         -- (the entrance's area trigger is there).
         local mem=plan.current and plan.current.explore and type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
@@ -5692,6 +5782,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints,cur.otherFloor)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
+        -- A patrol's leg ahead blocks the walk as its walked path does: the
+        -- same pull, ambush or wait follows.
+        if stop=="patrol_leg" then stop="patrol_path" end
         if not to and (stop=="aggro_range" or stop=="patrol_path") and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
             -- The walk enters this observed creature's range, or the observed
             -- path of this live patrol, before any clear step: pull it from
