@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -15,7 +16,7 @@ import (
 // DMW 16 Dec 06:11-06:55: the healer died with nobody alive able to
 // resurrect. By the party-healer rule she waits until the leader instructs a
 // release; nobody did, and every plan waited in gather for 44 minutes. The
-// leader now orders the release after release_order_ms (60 s), once per death,
+// leader now orders the release at most once per release_order_ms (60 s),
 // and only while no living member can resurrect.
 // releaseRun runs a clear_area whose leader sees member 3 (a priest) dead.
 // setup edits the observation and the source before the start; then for each
@@ -101,6 +102,26 @@ func TestLeaderOrdersTheReleaseOfAMemberNobodyCanRaise(t *testing.T) {
 			t.Fatalf("want no release order while a living member can resurrect: %v", bodies)
 		}
 	})
+	t.Run("a living druid can resurrect", func(t *testing.T) {
+		_, _, bodies := releaseRun(t, "0", 6, nil, func(o *actionsv1.EncounterObservationResponse) {
+			o.Players["4"].ClassKnown, o.Players["4"].ClassId = true, 11
+		}, nil)
+		if releaseOrders(bodies, "3") != 0 {
+			t.Fatalf("ordered a release despite a druid rescuer: %v", bodies)
+		}
+	})
+	t.Run("offline patients do not receive orders", func(t *testing.T) {
+		_, _, bodies := releaseRun(t, "0", 6, nil, func(o *actionsv1.EncounterObservationResponse) {
+			for _, m := range o.Party.Group.Members {
+				if m.Guid == 3 {
+					m.Online = false
+				}
+			}
+		}, nil)
+		if releaseOrders(bodies, "3") != 0 {
+			t.Fatalf("ordered an offline patient to release: %v", bodies)
+		}
+	})
 	// Grommash, review of 924: unobserved is not dead. A second priest seen
 	// alive, still online in the group but out of the leader's sight, blocks
 	// the order.
@@ -159,29 +180,81 @@ func TestReleaseOrderSurvivesALeaderRelog(t *testing.T) {
 	}
 }
 
-// The dead body hears its own release order from the leader and hands it to
-// the death policy as the leader's release instruction (release_spirit_request).
-func TestReleaseOrderFromTheLeaderReachesTheDeathPolicy(t *testing.T) {
-	p, obs := newFallbackPolicyTest(t, ""), waitTaskObservation()
-	self := obs.Players[fmt.Sprint(fallbackSelf)]
-	if self == nil {
-		t.Fatalf("fixture: no self row %d in %v", fallbackSelf, obs.Players)
-	}
-	self.AliveKnown, self.Alive = true, proto.Bool(false)
-	obs.Recovery = &actionsv1.RecoveryState{Enabled: true, Active: true, DeathEpoch: 1, Phase: "observed_death"}
-	p.decide(observeSparseEncounter(t, p, obs))
-	obs.Party.Messages = []*actionsv1.PartyAddonMessage{{SenderGuid: fallbackLeader, Sequence: 1, Body: fmt.Sprintf("release|c1|%d", fallbackSelf)}}
-	withFields(obs)
-	p.decide(observeSparseEncounter(t, p, obs))
+// A deferred order is a proposal until its signal is selected for dispatch.
+// A rescuer observed before that happens cancels the proposal.
+func TestReleaseOrderRechecksADeferredSignal(t *testing.T) {
+	p, _, _ := releaseRun(t, "", 2, nil, nil, nil)
 	st, err := p.host.State(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	// TestDeathRecoveryPartyHealerRule covers the death policy's side: a
-	// release_spirit_request from the party leader releases the dead healer.
-	s := fmt.Sprint(st.Checkpoint)
-	if !strings.Contains(s, fmt.Sprintf("releaseHeard:map[from:%d id:sig:c1]", fallbackLeader)) {
-		i := strings.Index(s, "releaseHeard")
-		t.Fatalf("want the leader's release order heard: %.200s", s[max(i, 0):])
+	cp := st.Checkpoint
+	tasks := cp["data"].(map[string]any)["tasks"].(map[string]any)["data"].(map[string]any)
+	tasks["plan"].(map[string]any)["pendingSignal"] = map[string]any{
+		"capability": "send_party_message", "releasePatient": "3", "fields": map[string]any{"body": "release|rel|3"},
 	}
+	_, _, bodies := releaseRun(t, "0", 6, &behavior.SessionRestore{Checkpoint: cp, FromSessionID: "earlier"}, func(o *actionsv1.EncounterObservationResponse) {
+		o.Players["4"].ClassKnown, o.Players["4"].ClassId = true, 2
+	}, nil)
+	if releaseOrders(bodies, "3") != 0 {
+		t.Fatalf("rescuer returned but deferred release was sent: %v", bodies)
+	}
+}
+
+// Include the real death policy so we assert the resulting action and its
+// custody, not just that a message made it into a task checkpoint.
+func TestReleaseOrderFromTheLeaderReachesTheDeathPolicy(t *testing.T) {
+	module, err := os.ReadFile("../../behaviors/death-recovery.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newFallbackPolicyTest(t, "local encounter_death_recovery=(function()\n"+string(module)+"\nend)()\n")
+	obs := waitTaskObservation()
+	self := obs.Players[fallbackGUID(fallbackSelf)]
+	self.Alive, self.HealthKnown, self.ClassKnown, self.ClassId = proto.Bool(false), true, true, 5
+	// A remembered rescuer keeps the death policy from releasing on its own
+	// even when party data briefly becomes unavailable.
+	leader := obs.Players[fallbackGUID(fallbackLeader)]
+	leader.ClassKnown, leader.ClassId = true, 2
+	obs.Recovery = &actionsv1.RecoveryState{Enabled: true, DeathEpoch: 1, Phase: "observed_death"}
+	body := fmt.Sprintf("release|c1|%d", fallbackSelf)
+	p.expectNoAction(p.observe(obs))
+	order := func(sender, seq uint64, body string) behavior.Decision {
+		obs.Party.Messages = []*actionsv1.PartyAddonMessage{{SenderGuid: sender, Sequence: seq, Body: body}}
+		withFields(obs)
+		return p.decide(p.observe(obs))
+	}
+	if a := order(17, 1, body).Output["action"]; a != nil {
+		t.Fatalf("non-leader caused release: %v", a)
+	}
+	if a := order(fallbackLeader, 2, "release|c1|17").Output["action"]; a != nil {
+		t.Fatalf("another member's order caused release: %v", a)
+	}
+	obs.Party.Group.Known = false
+	if a := order(fallbackLeader, 3, body).Output["action"]; a != nil {
+		t.Fatalf("release without an observed leader: %v", a)
+	}
+	obs.Party.Group.Known = true
+	d := order(fallbackLeader, 4, body)
+	a, _ := d.Output["action"].(map[string]any)
+	if a["capability"] != "release_spirit" || a["deathEpoch"] != "1" {
+		t.Fatalf("missing release for this death: %v", d.Output)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown, Payload: map[string]any{
+		"capability": "release_spirit", "self_guid": fallbackGUID(fallbackSelf), "death_epoch": "1",
+	}}
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &r}); err != nil {
+		t.Fatal(err)
+	}
+	if a := order(fallbackLeader, 5, body).Output["action"]; a != nil {
+		t.Fatalf("repeated message replayed an uncertain release: %v", a)
+	}
+	assertUnchangedPolicyUnknown(t, p.host, behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown,
+		Action: map[string]any{"capability": "release_spirit", "selfGuid": fallbackGUID(fallbackSelf), "sessionId": fallbackSession},
+	})
 }
