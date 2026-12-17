@@ -913,6 +913,48 @@ local function patrol_hit(obs,q,level)
         end
     end
 end
+-- Khadgar, 17 Dec 01:10 (DMW wipe 01:04): an Ironbark Protector walked
+-- west along y~212, observed at (112,219), (80,215), (45,212), (10,210); an
+-- advance stopped at (-41,224), 50 yd ahead of it on that same line but far
+-- from every point it had already walked, so patrol_hit passed it, and the
+-- patrol walked onto the party. The leg ahead: from the patrol's latest
+-- observed position, its observed heading continued patrol_leg_yards, and
+-- the server's own announced path while it walks one. Only for a row
+-- observed moving (no invented paths); a point within its aggro range plus
+-- patrol_margin_yards of that leg is in its way.
+local function patrol_leg_hit(obs,q,level)
+    local b=state.patrols
+    if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
+    local T=M.plan_tuning
+    for g,row in pairs(b.creatures) do
+        local npc=(obs.targets or {})[g]
+        local gone=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
+        local engaged=type(npc)=="table" and npc.engaged==true
+        if not gone and not engaged and not (patrol_skip and patrol_skip[g]) and patrol_moving(row) then
+            local at=type(npc)=="table" and alive(npc) and position(npc,obs.mapId) or row.samples[#row.samples]
+            local l=number(row.level) and row.level or level
+            local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
+            if at and math.abs(at.z-q.z)<r then
+                local zone={{x=q.x,y=q.y,r=r}}
+                local h=row.heading
+                if type(h)=="table" and number(h.x) and number(h.y) then
+                    local L=T.patrol_leg_yards or 60
+                    if avoid_hit(at,{x=at.x+h.x*L,y=at.y+h.y*L},zone) then return g,row end
+                end
+                local t=type(npc)=="table" and npc.trajectory
+                if type(t)=="table" and t.known==true and t.stopped==false and t.linearPathKnown==true and type(t.linearPath)=="table" then
+                    local prev=at
+                    for _,w in ipairs(t.linearPath) do
+                        if type(w)=="table" and number(w.x) and number(w.y) then
+                            if avoid_hit(prev,w,zone) then return g,row end
+                            prev=w
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
 -- For the session's proximity guard: the patrol whose path reaches q.
 function M.patrol_path_at(obs,q,level) return patrol_hit(obs,q,level) end
 -- Patrol zones for status: creature, entry and observed sample count.
@@ -2661,7 +2703,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,
+    patrol_evade_yards=20,patrol_leg_yards=60,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -3301,6 +3343,8 @@ local function advance_along_route(plan,obs,points,otherFloor)
         -- Never across, or into, an observed patrol's path.
         local pg=i>1 and patrol_hit(obs,q,level)
         if pg then stop="patrol_path";blocker=pg;break end
+        local lg=i>1 and patrol_leg_hit(obs,q,level)
+        if lg then stop="patrol_leg";blocker=lg;break end
         local blocked=false
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         for _,b in ipairs(state.blockedAnchors or {}) do
@@ -5240,6 +5284,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints,cur.otherFloor)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
+        -- A patrol's leg ahead blocks the walk as its walked path does: the
+        -- same pull, ambush or wait follows.
+        if stop=="patrol_leg" then stop="patrol_path" end
         if not to and (stop=="aggro_range" or stop=="patrol_path") and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
             -- The walk enters this observed creature's range, or the observed
             -- path of this live patrol, before any clear step: pull it from
