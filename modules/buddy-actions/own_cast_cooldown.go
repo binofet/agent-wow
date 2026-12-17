@@ -24,7 +24,9 @@ func (s *Service) observeOwnSpellGoCooldownLocked(p []byte, id uint32) {
 	if s.spellReady == nil {
 		s.spellReady = map[uint32]time.Time{}
 	}
-	if until := now.Add(time.Duration(max(r.CooldownMs, r.CategoryCooldownMs)) * time.Millisecond); until.After(s.spellReady[id]) {
+	until := now.Add(time.Duration(max(r.CooldownMs, r.CategoryCooldownMs)) * time.Millisecond)
+	s.noteOwnSpellDeadlineLocked(id, until)
+	if until.After(s.spellReady[id]) {
 		s.spellReady[id] = until
 	}
 	if r.Category == 0 || r.CategoryCooldownMs == 0 {
