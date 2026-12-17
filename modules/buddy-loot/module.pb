@@ -1057,7 +1057,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-Ÿ½
+õ¾
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1440,7 +1440,7 @@ session_id (	R	sessionId
 token (	Rtoken"_
 InteractionLease
 token (	Rtoken5
-state (2.warcraftbuddy.actions.v1.StateRstate"Ò
+state (2.warcraftbuddy.actions.v1.StateRstate"¨
 RecoveryState
 enabled (Renabled
 active (Ractive
@@ -1478,7 +1478,11 @@ own_corpse (2(.warcraftbuddy.actions.v1.RecoveryCorpseR	ownCorpse8
 corpse_entry_attempted (RcorpseEntryAttempted0
 corpse_entry_written (RcorpseEntryWritten0
 corpse_entry_unknown  (RcorpseEntryUnknownI
-!corpse_entry_destination_observed! (RcorpseEntryDestinationObserved"„
+!corpse_entry_destination_observed! (RcorpseEntryDestinationObserved&
+combat_visit_id" (RcombatVisitId;
+death_overkill_source_guid# (RdeathOverkillSourceGuid9
+personal_kill_target_guid$ (RpersonalKillTargetGuid4
+personal_kill_revision% (RpersonalKillRevision"„
 ResurrectionOffer
 caster_guid (R
 casterGuid

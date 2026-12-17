@@ -6,6 +6,7 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,6 +84,7 @@ type movementPointsTestRig struct {
 	updates      []map[string]any
 	reads        uint64
 	onRead       func()
+	superseded   bool
 	blockCast    chan struct{}
 	castEntered  chan struct{}
 	castNotify   sync.Once
@@ -144,6 +146,11 @@ func newMovementPointsActorRig(t *testing.T, source, body string, options ...beh
 			r.reads++
 			if r.onRead != nil {
 				r.onRead()
+			}
+			if r.superseded {
+				raw, _ := json.Marshal(map[string]any{"sessionId": "points", "selfGuid": body,
+					"hostRequested": true, "hostOwned": false, "reason": "world_observation_superseded"})
+				return protojson.Unmarshal(raw, reply.(proto.Message))
 			}
 			raw, _ := json.Marshal(map[string]any{"sessionId": "points", "selfGuid": body, "visitId": "1", "mapId": 0, "hostRequested": true, "worldObservationRevision": r.reads})
 			return protojson.Unmarshal(raw, reply.(proto.Message))
@@ -257,6 +264,27 @@ func TestMovementPointsPersistentAdvisoryDuringActualBlockedSend(t *testing.T) {
 	}
 	if r.updates[0]["points"].([]any)[0].(map[string]any)["x"] != float64(1) || r.updates[2]["points"].([]any)[0].(map[string]any)["x"] != float64(3) {
 		t.Fatal("persistent source/event history was reset", r.updates)
+	}
+
+	// During the same blocked Send, a superseded World read can return
+	// identity only. Enqueuing it would invalidate visit-bound Lua tasks.
+	saved, err := r.host.vm.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.superseded = true
+	r.mu.Unlock()
+	if err := r.host.stepMovementPointsObservation(context.Background(), "points"); err == nil || err.Error() != "current advisory visit required" {
+		t.Fatal("expected missing visit", err)
+	}
+	got, err := r.host.vm.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Clock = saved.Clock // inspection time advances independently of the VM
+	if !reflect.DeepEqual(saved, got) || len(r.updates) != 3 || sends != 1 {
+		t.Fatalf("superseded read changed VM or dispatch: cursor %d -> %d", saved.Status.Cursor, got.Status.Cursor)
 	}
 }
 

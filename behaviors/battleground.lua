@@ -25,6 +25,11 @@ local M = {tuning = {
     leashSeconds = 15,          -- ...but beyond engageYards for this long, it is let go (unreachable or kiting)
     meleeYards = 4,             -- while pursuing a carrier, answer an attacker this close
     carrierFightYards = 8,      -- a carrier fights an enemy attacking it this near (it cannot outrun it)
+    hateEnabled = true,         -- one local grudge opportunity per streak of three personal deaths
+    hatePercent = 70,
+    hateUrgentPercent = 15,     -- flags, guard duty and immediate defense usually win
+    hateYards = 12,
+    hateSeconds = 4,
     flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
     peelYards = 40,             -- an enemy focused on our flag carrier this near the carrier is the peel target
     leadMaxSeconds = 3,         -- a chase aims this far ahead of a moving enemy at most
@@ -176,6 +181,85 @@ local function nearest_attacker(enc, me, yards)
         end
     end
     return onMe
+end
+
+-- Only the body's own death epoch and personal kill receipts count. Snapshot
+-- repeats, assists, damage totals and another player's kill cannot add a death.
+local function observe_hate(d, enc, me, bg, r, p, t)
+    local visit, self = num(enc.visitId, 0), tostring(enc.selfGuid)
+    if not t.hateEnabled or p.hateEnabled == false or enc.mapId ~= 489 or bg.sessionId ~= enc.sessionId or
+       visit <= 0 or num(r.combatVisitId) ~= visit then
+        d.hate = nil
+        return
+    end
+    local epoch, kills = num(r.deathEpoch, 0), num(r.personalKillRevision, 0)
+    local h = d.hate
+    if not h or h.session ~= enc.sessionId or h.self ~= self or h.visit ~= visit then
+        -- Establish a baseline. A retained receipt on entry is not a new death.
+        d.hate = {session = enc.sessionId, self = self, visit = visit, epoch = epoch, kills = kills, streak = 0}
+        return
+    end
+    if epoch < h.epoch or kills < h.kills then
+        h.streak, h.killer, h.state = 0, nil, "stale"
+        return
+    end
+    local source = tostring(r.deathOverkillSourceGuid)
+    if kills > h.kills then
+        local target = tostring(r.personalKillTargetGuid)
+        local gap = kills > h.kills + 1 or num(target, 0) <= 0
+        h.kills = kills
+        -- The latest receipts cannot order a trade between polls. Consume
+        -- both, including a gap that could hide a credit for this opponent.
+        if gap or (epoch > h.epoch and target == source) then
+            h.epoch, h.streak, h.killer, h.state = epoch, 0, nil, gap and "kill_gap" or "trade"
+            return
+        end
+        if target == h.killer then
+            h.streak, h.killer, h.state = 0, nil, "avenged"
+        end
+    end
+    if epoch == h.epoch then return end
+    local guid = num(source, 0)
+    local consecutive = epoch == h.epoch + 1 and source == h.killer
+    h.epoch = epoch
+    if me.alive ~= false or me.aliveKnown ~= true or guid <= 0 or guid >= 2^48 or source == self then
+        h.streak, h.killer, h.state = 0, nil, "unattributed"
+    elseif consecutive and h.streak >= 3 then
+        h.state = "spent" -- no endless fresh grudges on a fourth or fifth death
+    else
+        h.killer, h.streak = source, consecutive and h.streak + 1 or 1
+        h.state, h.draw = h.streak == 3 and "armed" or "counting", nil
+    end
+end
+
+local function local_nemesis(h, enc, me, p, t, now, urgent, carriers)
+    if not h or (h.state ~= "armed" and h.state ~= "playing") then return end
+    local u = type(enc.hostilePlayers) == "table" and enc.hostilePlayers[h.killer]
+    local distance = living(me) and living(u) and range(me, u)
+    if not distance or me.positionInferred or tostring(u.guid) ~= h.killer or not u.aliveKnown or not u.healthKnown or
+       not u.mapKnown or u.mapId ~= enc.mapId or u.positionInferred or not u.positionAgeKnown or
+       num(u.positionAgeMs, 0) > 3000 or distance > math.min(num(p.hateYards, t.hateYards), num(p.engageYards, t.engageYards)) then
+        if h.draw then h.state = "lost_sight" end
+        return
+    end
+    if not h.draw then
+        for _ in pairs(carriers) do urgent = true break end
+        urgent = urgent or nearest_attacker(enc, me, num(p.meleeYards, t.meleeYards)) ~= nil
+        local chance = urgent and num(p.hateUrgentPercent, t.hateUrgentPercent) or num(p.hatePercent, t.hatePercent)
+        -- One deterministic sample at first contact. Store the result before
+        -- releasing movement, so a lease handoff or reload cannot reroll it.
+        local seed = (math.floor(now) + num(h.self, 0) % 65521 * 317 +
+                      num(h.killer) % 65521 * 997 + h.visit + h.epoch) % 2147483647
+        local roll = seed * 48271 % 2147483647 % 100
+        h.draw = {at = now, roll = roll, percent = chance, urgent = urgent}
+        h.state = roll < chance and "playing" or "declined"
+    end
+    if h.state == "playing" then
+        if now >= h.draw.at and now - h.draw.at < math.min(6, num(p.hateSeconds, t.hateSeconds)) then
+            return u
+        end
+        h.state = "handback"
+    end
 end
 
 -- task-stack supplies callRejected only for a confirmed pre-write refusal.
@@ -396,6 +480,13 @@ local function match(context, frame, d, enc, bg, now, p, t)
 
     -- Dead: release once per death, then ask the graveyard spirit guide.
     local recovery = type(enc.recovery) == "table" and enc.recovery or {}
+    observe_hate(d, enc, me, bg, recovery, p, t)
+    -- The session already retires a pull on a visit change. An unscoped
+    -- cancel for the previous opponent could cancel the new visit's pull.
+    if d.engaged and d.engaged.selfish and
+       (d.engaged.session ~= enc.sessionId or d.engaged.visit ~= tostring(enc.visitId)) then
+        d.engaged = nil
+    end
     if me.alive == false then
         d.gatherSince, d.raidCommitted = nil, nil -- a respawned raider gathers again
         d.sortieUntil, d.quietSince = nil, nil
@@ -440,12 +531,13 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return press("unlease", {owner = "exploration", token = d.lease.token}, "releasing_movement_for_combat")
         end
         local key = tostring(target.guid)
-        local held = d.engaged
+        local held, selfish = d.engaged, phase == "fighting_nemesis" or nil
         if held and held.guid == key and held.session == enc.sessionId and held.visit == tostring(enc.visitId) then
+            held.selfish = selfish
             return tasks.await(context, phase)
         end
         d.engageSerial = (d.engageSerial or 0) + 1
-        d.engaged = {guid = key, at = now, session = enc.sessionId, visit = tostring(enc.visitId),
+        d.engaged = {guid = key, at = now, session = enc.sessionId, visit = tostring(enc.visitId), selfish = selfish,
                      id = "bg:" .. key .. ":" .. tostring(d.engageSerial) .. ":" .. tostring(math.floor(now))}
         return press("event", {kind = "command", value = {task = "engage", id = d.engaged.id, targetGuid = key,
                                                           force = true}}, phase)
@@ -520,6 +612,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local ownDropped = first_object(context.observations.ownFlagDropped)
     local states = type(bg.worldStates) == "table" and type(bg.worldStates.values) == "table" and bg.worldStates.values or {}
     local flagState = p.ownFlagState and num(states[tostring(p.ownFlagState)])
+    local enemyFlagState = p.enemyFlagState and num(states[tostring(p.enemyFlagState)])
     local ourFlagCarried = flagState == 2
     -- Standoff (Grommash brief, 14 Dec): both flags are out -- an ally carries the
     -- enemy flag while the realm reports our flag carried (ownFlagState == 2). Our
@@ -532,8 +625,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
     end
     -- A friendly carrier can be outside the local aura view.
-    local inStandoff = ourFlagCarried and (allyCarrying or
-        (p.enemyFlagState ~= nil and num(states[tostring(p.enemyFlagState)]) == 2))
+    local inStandoff = ourFlagCarried and (allyCarrying or enemyFlagState == 2)
 
     -- Keep a defender with our carrier in a standoff. When only our flag
     -- is out, the defender can join the hunt. Do not abandon a dropped flag.
@@ -575,6 +667,12 @@ local function match(context, frame, d, enc, bg, now, p, t)
         d.sortieUntil, d.quietSince = nil, nil
     end
 
+    -- A carrier or dropped flag can be outside local aura and object range.
+    local flagOut = ourFlagCarried or flagState == 3 or enemyFlagState == 2 or enemyFlagState == 3
+    local nemesis = local_nemesis(d.hate, enc, me, p, t, now,
+        flagNear or flagOut or ownDropped ~= nil or defending or allyCarrying, carriers)
+    if nemesis then return engage(nemesis, "fighting_nemesis") end
+
     -- A flag carrier fights or runs, whatever wins (Joel, 16 Dec: "Fight to
     -- the death. Or run."). It leans home: it runs from anything it can
     -- outrun, and fights an enemy attacking it within carrierFightYards, which
@@ -599,7 +697,8 @@ local function match(context, frame, d, enc, bg, now, p, t)
         -- leashSeconds, it is kept only where the objective rules allow (see
         -- heldFar below), so a decoy cannot pin a body while our carrier or
         -- our dropped flag needs it (Gazlowe, review of 960).
-        local engagedGuid = d.engaged and d.engaged.guid
+        -- The short selfish choice gets no sticky target or extra chase leash.
+        local engagedGuid = d.engaged and not d.engaged.selfish and d.engaged.guid
         local held = engagedGuid and type(enc.hostilePlayers) == "table" and enc.hostilePlayers[engagedGuid]
         local heldDistance = living(held) and range(me, held)
         local leash, reach = num(p.leashYards, t.leashYards), num(p.engageYards, t.engageYards)
@@ -895,6 +994,7 @@ local function handler(context, frame)
     if not status then
         if d.inMatch then
             d.inMatch, d.pressKind, d.matches = nil, nil, d.matches + 1
+            d.hate = nil
         end
         if d.matches > 0 and (not requeue or number(p.maxMatches) and d.matches >= p.maxMatches) then
             tasks.pop(context, {status = "battleground_cycle_complete", matches = d.matches})
