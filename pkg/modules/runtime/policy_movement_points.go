@@ -67,6 +67,13 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 	if p.dispatchDone == nil || p.dispatchAwaiting.Load() == 0 {
 		return nil
 	}
+	// A superseded read carries identity only. Even an advisory event can
+	// retire a live visit-bound task in the shared VM.
+	visitText, _ := observed["visitId"].(string)
+	visit, parseErr := strconv.ParseUint(visitText, 10, 64)
+	if parseErr != nil || visit == 0 || strconv.FormatUint(visit, 10) != visitText {
+		return errors.New("current advisory visit required")
+	}
 	sequence, err := p.Enqueue(behavior.Event{Kind: "encounter_observation", Value: observed})
 	if err != nil {
 		return err
@@ -90,11 +97,6 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 		return errors.New("movement points advisory output contains gameplay or unrelated fields: " + strings.Join(extra, ","))
 	}
 	p.recordAdvisory(decision)
-	visitText, _ := observed["visitId"].(string)
-	visit, parseErr := strconv.ParseUint(visitText, 10, 64)
-	if parseErr != nil || visit == 0 || strconv.FormatUint(visit, 10) != visitText {
-		return errors.New("current advisory visit required")
-	}
 	currentContext := context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: visit, sequence: strconv.FormatUint(sequence, 10)})
 	return p.renewEncounterWriter(currentContext, decision.Output, nil, PolicyDispatch{}, true)
 }
