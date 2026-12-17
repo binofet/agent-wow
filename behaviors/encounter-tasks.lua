@@ -1712,6 +1712,9 @@ function M.on_event(event,poseOwner)
             -- plan: it ends where the owner sends the body, never back at its
             -- old anchor, and still releases an announced party hold.
             local plan=state.plan
+            if plan and plan.current and plan.current.floorContinuation and not plan_owns_child(next_task.id) then
+                plan.current.interrupted=true
+            end
             if plan and destination_task(v.task) and not plan_owns_child(next_task.id) and not plan.ownerEnded then
                 owner_end_chain("superseded_by_owner_task",false)
             end
@@ -3997,7 +4000,7 @@ end
 -- A reached position is a lead for a new route read, never a walk order.
 -- Prefer the nearest other level with an observed hostile. Keep checked
 -- landings apart, so a refused point cannot monopolise the next attempt.
-local function floor_detour(plan,obs)
+local function floor_detour(plan,obs,verify)
     local T=M.plan_tuning;local m=state.explored
     local tried=plan.floorDetours or {}
     if #tried>=T.max_known_anchors then return end
@@ -4015,6 +4018,7 @@ local function floor_detour(plan,obs)
             end
         end
     end
+    if verify then return useful(verify) end
     local best,bd
     for _,q in ipairs(m.points or {}) do
         local d=dist3(q,plan.anchor)
@@ -4024,6 +4028,18 @@ local function floor_detour(plan,obs)
     local goal={x=best.x,y=best.y,z=best.z}
     tried[#tried+1]=goal;plan.floorDetours=tried
     return goal
+end
+
+-- The landing is a hint for one fresh read, never a route to replay.
+-- Recheck the same stopped pose, party and landing through both replies.
+local function floor_ready(plan,obs,hint)
+    local a=state.observed and state.observed.anchor
+    local self=(obs.players or {})[obs.selfGuid]
+    local from=hint.from
+    return plan.stage~="end" and plan.advances<plan.maxAdvances and not plan_unready(plan,obs) and
+        a and a.positionRevision==hint.revision and near(a,plan.anchor,M.plan_tuning.home_yards) and
+        (not from or near(a,from,.05) and (not self.positionEstimated or self.writtenPositionRevision==from.revision)) and
+        not party_fighting(obs) and floor_detour(plan,obs,hint.goal)
 end
 
 -- The farthest point along a validated route leg toward the frontier whose
@@ -5263,6 +5279,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         plan_end(plan,"dead");return
     end
     local cur=plan.current
+    local continuation
     -- A finished child: read its own report, then decide.
     if plan.child and not (state.current and state.current.id==plan.child) and not (state.next and state.next.id==plan.child) then
         local child=plan.child;local report=state.last and state.last.id==child and state.last or {reason=state.retired[child]}
@@ -5270,6 +5287,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if plan.childKind=="advance" then
             local p=position(self,obs.mapId);local to=plan.advanceTo
             local blocked=plan.advanceBlocked
+            local hint=plan.floorHint;plan.floorHint=nil
             plan.advanceTo=nil;plan.advanceRoute=nil;plan.advanceBlocked=nil
             -- Stopped mid-walk by a newly observed creature or patrol zone on
             -- the remaining route: the point reached was clear on a validated
@@ -5319,6 +5337,18 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local fp=(blocked or halt) and plan.frontierPull or nil
                 plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=fp
                 remember_anchor(plan,to,same and not chained and not fp)
+                -- A cut detour has no live GUID to chain. Spend its hint on
+                -- this gather only, after an actual improving arrival.
+                -- A stopped pose may close an uncertain trip, but that
+                -- trip does not earn another leg ahead of recovery.
+                if hint and hint.child==child and same and not blocked and not halt and plan.childDefended~=child and
+                   (state.lastMotionRecovery or {}).id~=child and
+                   report.phase=="complete" and report.position and not report.position.inferred and
+                   flat(p,hint.goal)<=flat(plan.prevAnchor,hint.goal)-T.min_advance_yards and
+                   can_act and not in_combat and plan.stage=="gather" then
+                    hint.revision=report.position.worldPositionRevision
+                    if (host_ledger_idle(frame) or frame.onlyExpiredAbilities) and floor_ready(plan,obs,hint) then continuation=hint end
+                end
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
                 if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
@@ -5411,8 +5441,20 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         end
     end
+    -- Combat or an owner change while a read is outstanding invalidates
+    -- the continuation, even if conditions recover before the reply.
+    if cur and cur.floorContinuation and (in_combat or not floor_ready(plan,obs,cur)) then cur.interrupted=true end
     if waiting_for_plan_signal(plan,frame) then return wait("waiting_for_signal_receipt") end
     if plan.child then return end
+    if cur and cur.floorContinuation and (cur.interrupted or not can_act or
+       not (host_ledger_idle(frame) or frame.onlyExpiredAbilities) or (plan.signal or {}).uncertain) then
+        plan.pendingSignal=nil;plan.current=nil
+        if plan.stage~="end" then
+            plan.stage="gather"
+            plan_note(plan,{event="advance_skipped",reason="floor_continuation_interrupted"})
+            return wait("floor_continuation_interrupted")
+        end
+    end
     -- Pending signal presses.
     local ps=plan.pendingSignal
     -- A higher-priority action can replace an uncommitted proposal. Never
@@ -5850,7 +5892,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         end
     end
-    if plan.stage=="gather" then
+    -- One chance before the next rung. No change to its clock or counts.
+    if plan.stage=="gather" and not continuation then
         local acted,bstep=never_stop(plan,obs,now,can_act)
         if acted=="push" then return push_boss_step(plan,obs,bstep,"never_stop",frame,sequence,in_combat,can_act) end
         if acted=="child" then
@@ -5866,6 +5909,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local level=self_.levelKnown==true and number(self_.level) and self_.level or 1
         local pg,prow,ps=patrol_hit(obs,plan.anchor,level)
         if pg then
+            continuation=nil
             local back=patrol_safe_anchor(plan,obs,level)
             if back then
                 plan_note(plan,{event="patrol_anchor_retreat",patrolGuid=pg,entry=prow.entry,from=plan.anchor,to=back,
@@ -6205,7 +6249,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not target and pw and number(now) and now-pw.at<T.patrol_wait_retry_ms then return wait("waiting_for_blocking_patrol") end
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
             local remembered
-            local toward,tp,other,group=plan_frontier(plan,obs)
+            local toward,tp,other,group
+            if continuation then
+                toward,tp,other=continuation.targetGuid,continuation.goal,true
+                plan_note(plan,{event="floor_continuation",child=continuation.child,from=plan.anchor,goal=tp})
+            else toward,tp,other,group=plan_frontier(plan,obs) end
             if not toward then
                 local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
                 if mem and mem.finalBossDead then
@@ -6253,7 +6301,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- exploreTried, never in frontierSkipped (that turned on the
             -- walk back to a known anchor, and the plan ping-ponged between
             -- two anchors, DMW 16 Dec 05:04-05:07).
-            if remembered or plan.explores and toward=="explore:"..plan.explores then
+            if continuation then plan.current.floorContinuation=true;plan.current.revision=continuation.revision end
+            if continuation or remembered or plan.explores and toward=="explore:"..plan.explores then
                 plan.advanceToward=nil;plan.current.explore=true;plan.current.remembered=remembered
             end
             plan.advanceTriedAt=number(now) and now or nil;state.lastAdvanceTriedAt=plan.advanceTriedAt
@@ -6317,7 +6366,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
     if cur and cur.advance and cur.readUnanswered then
         -- Recheck the body before asking for any route, even if only the
         -- leg was lost. A second interruption skips this advance as usual.
-        if cur.readRestarted then return advance_skipped("advance_read_unanswered") end
+        if cur.floorContinuation or cur.readRestarted then return advance_skipped("advance_read_unanswered") end
         cur.readRestarted=true;cur.readUnanswered=nil;cur.from=nil
         next_signal(plan,"advance_status","instance_entry_status",{})
         return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -6350,6 +6399,16 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints,cur.otherFloor)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
+        if stop then cur.floorDetour=nil end
+        -- The extra leg must reach the landing on a new, complete and
+        -- clear corridor. Never turn a stop into another detour or wait.
+        if cur.floorContinuation and (stop or not to or leg.unwalkedEdge or leg.goalReached~=true or
+           leg.serverPositionRevision~=cur.revision or not near(leg.start,cur.from,.05) or
+           not near(to,leg.endpoint,.05) or not near(to,cur.goal,T.home_yards) or
+           math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards or
+           flat(to,cur.goal)>flat(plan.anchor,cur.goal)-T.min_advance_yards) then
+            return advance_skipped(stop or "floor_continuation_incomplete")
+        end
         -- A patrol's leg ahead blocks the walk as its walked path does: the
         -- same pull, ambush or wait follows.
         if stop=="patrol_leg" then stop="patrol_path" end
@@ -6393,7 +6452,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
             local goal=floor_detour(plan,obs)
             if not goal then return advance_skipped("repeated_floor_leg") end
             plan_note(plan,{event="floor_detour",towards=cur.targetGuid,from=plan.anchor,repeated=to,goal=goal})
-            plan.current={advance=true,targetGuid="floor:"..#plan.floorDetours,goal=goal,otherFloor=true,explore=true}
+            plan.current={advance=true,targetGuid="floor:"..#plan.floorDetours,goal=goal,otherFloor=true,explore=true,floorDetour=true}
             plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=true
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -6423,6 +6482,11 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=to.x,y=to.y,z=to.z,arrivalDistance=2}})
         if not state.next or state.next.id~=plan.child then
             plan.child=nil;plan.advanceTo=nil;plan_end(plan,"advance_not_admitted");return
+        end
+        if cur.floorDetour and not stop and leg.goalReached~=true and not leg.unwalkedEdge and
+           near(to,leg.endpoint,.05) and math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards and
+           flat(to,cur.goal)<=flat(plan.anchor,cur.goal)-T.min_advance_yards then
+            plan.floorHint={child=plan.child,goal=cur.goal,targetGuid=cur.targetGuid}
         end
         return wait("advancing_anchor")
     end
