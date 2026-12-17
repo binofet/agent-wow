@@ -2360,7 +2360,7 @@ local function heal_reach_step(task,obs,can_act)
     return view
 end
 local offmesh_clear
-local function floor_step(task,obs,sequence,frame,can_act)
+local function floor_step(task,obs,sequence,can_act)
     local bound=task.requested or obs
     task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
     local view={task=task,hold=true,stationary=true,status=status(task,task.floorUnknown and "floor_outcome_unknown" or "regaining_floor_"..task.floorStage)}
@@ -2452,7 +2452,7 @@ local function floor_step(task,obs,sequence,frame,can_act)
         if not best then finish(task,"no_safe_walkable_point");return view end
         task.toward,task.floorTarget,task.floorStage=best,{x=best.x,y=best.y,z=best.z},"step"
     end
-    if not can_act or not host_ledger_idle(frame) then
+    if not can_act then
         -- Grommash, review of 923: a held unstick or witness task never waits
         -- forever on the host; after 20 observations it ends and the ladder
         -- climbs.
@@ -2590,7 +2590,7 @@ local function ranged_unsettled_stop(task,obs,frame,sequence,can_act)
     return {capability="stop_movement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
         observationSequence=sequence,targetGuid=task.targetGuid,rangeYards=0}
 end
-local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,resumedPose)
     local pf=state.packFault
     if type(pf)=="table" and (pf.mapId~=obs.mapId or pf.visitId~=obs.visitId) then state.packFault=nil end
     local unix=frame and frame.clock and tonumber(frame.clock.unixMs)
@@ -2654,7 +2654,9 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         return view
     end
     if task.kind=="use_owned_key" then return key_step(task,obs,frame,can_act) end
-    if task.kind=="regain_floor" then return floor_step(task,obs,sequence,frame,can_act) end
+    if task.kind=="regain_floor" then
+        return floor_step(task,obs,sequence,can_act and (task==resumedPose or host_ledger_idle(frame)))
+    end
     if task.kind=="heal_reach" then return heal_reach_step(task,obs,can_act) end
     local players=obs.players or {}
     local self=players[obs.selfGuid]
@@ -7191,9 +7193,12 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
         -- Let the task settle its own receipt. A canceled or interrupted
         -- step cannot continue walking, nor replay an uncertain move.
         if c.clearPose and not ready then finish(c,"canceled") end
+        -- Only this exact clear's pose child can use the ability expiry
+        -- proof this tick. An owner task or another relog still waits.
+        if ready and frame.onlyExpiredAbilities and (c.clearPose or c.floorStage=="witness") then return nil,c end
         return
     end
-    if not ready or not can_act or not host_ledger_idle(frame) then return end
+    if not ready or not can_act or not (host_ledger_idle(frame) or frame.onlyExpiredAbilities) then return end
     local q=o.stuckPose
     if not o.anchor and not (me.movementKnown==true and q and guid(q.positionRevision)) then
         -- Missing movement flags cannot establish that the body is at rest.
@@ -7204,7 +7209,11 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
         return
     end
     r.missingPose=nil
-    if not o.anchor then pose_escalate(r.command,r);return end
+    if not o.anchor then
+        pose_escalate(r.command,r)
+        if frame.onlyExpiredAbilities and state.next and state.next.clearPose then return nil,state.next end
+        return
+    end
     if o.anchor.sessionId~=r.session or o.anchor.visitId~=r.visit then return end
     -- Rebuild from the new witnessed anchor. No old child, route, signal,
     -- engagement, lease or receipt can become an action in this session.
@@ -7218,7 +7227,7 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
 end
 
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
-    local uncertainPoseAction=resume_clear(obs,frame,sequence,in_combat,can_act)
+    local uncertainPoseAction,resumedPose=resume_clear(obs,frame,sequence,in_combat,can_act)
     -- Evasion can record a retry before a movement stop returns early.
     local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
     if clock then state.clockMs=clock end
@@ -7236,7 +7245,7 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if state.plan then recovery.status=with_plan(recovery.status,state.plan) end
         return recovery
     end
-    local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,resumedPose)
     view.uncertainPoseAction=uncertainPoseAction
     local r=state.clearResume
     local wait=r and (r.uncertainPose or r.missingPose)
