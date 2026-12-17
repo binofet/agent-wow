@@ -400,15 +400,27 @@ local function floor_event(task,event)
     local p=r.payload or {}
     if p.policy_request_id~=op.id or p.capability~=op.capability then return end
     task.floorReceipt=r
+    -- Plain move_body retires the host row even for an unconfirmed
+    -- dispatch. The correlated phase still forbids a retry, including
+    -- when transport_written only proves an earlier packet in the step.
+    local uncertain=r.outcome=="unknown" or p.reconciliationRequired==true or
+        op.capability=="move_body" and r.outcome=="settled_unverified" and
+        (p.phase=="transport_unconfirmed_no_retry" or p.phase=="witness_pose_unconfirmed_no_retry" or
+         p.phase=="dispatch_unconfirmed_no_retry")
     if op.witness and type(state.witnessTry)=="table" and state.witnessTry.taskId==task.id then
-        state.witnessTry.outcome=(r.outcome=="unknown" or p.reconciliationRequired==true) and "unknown" or
+        state.witnessTry.outcome=uncertain and "unknown" or
             (r.outcome~="not_dispatched" and r.outcome~="failed" and p.transport_written==true) and "written" or "refused"
     end
-    -- An UNKNOWN stays in the host's retained ledger (custody, never
-    -- replayed); the task itself ends floor_outcome_unknown instead of
-    -- holding the body on a receipt that will never settle.
+    -- End the task without changing custody of any retained host UNKNOWN.
     task.floorPending=nil
-    if r.outcome=="unknown" or p.reconciliationRequired==true then task.floorUnknown=true;return end
+    if uncertain then
+        local resume=state.clearResume
+        if resume and resume.pose==task.id and op.capability=="move_body" then
+            resume.uncertainPose={revision=op.positionRevision or (state.witnessTry or {}).revision,
+                written=op.clientRevision,actionId=r.action_id,phase=p.phase}
+        end
+        task.floorUnknown=true;return
+    end
     if op.witness then
         -- An older native client lacks the press; stop proposing it there.
         if p.grpc_message=="installed body input lacks witness_pose" then state.witnessUnsupported=true end
@@ -1262,7 +1274,7 @@ local function pose_fault(ob,stuck,v,L,elapsed)
     state.poseFault=f
     return f
 end
-pose_escalate=function(v)
+pose_escalate=function(v,resume)
     local ob=state.observed;local stuck=ob and ob.stuckPose
     -- An order that arrives while the proactive witness press is in flight
     -- replays when that press ends, whatever its outcome.
@@ -1273,7 +1285,7 @@ pose_escalate=function(v)
         state.inputError="waiting_for_witness_press"
         return
     end
-    if not stuck or state.current or state.next or not key_task_id(v.id) or #v.id>26 then
+    if not stuck or state.current or state.next or not key_task_id(v.id) or not resume and #v.id>26 then
         if v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick" end
         return
     end
@@ -1294,7 +1306,9 @@ pose_escalate=function(v)
     if elapsed and elapsed>=budget/2 and L.rung<#pose_rungs then rung=#pose_rungs end
     local kind=pose_rungs[rung]
     if kind=="relog" then
-        local why=relog_blocked(ob)
+        -- A restored clear has its own one-shot host proof. Keep the safe
+        -- pose steps, never hand its order to a different relog lifecycle.
+        local why=resume and "relog_deferred_clear_resume" or relog_blocked(ob)
         if why then
             -- Keep cycling the step and walkable rungs; report why.
             local f=pose_fault(ob,stuck,v,L,elapsed)
@@ -1307,7 +1321,9 @@ pose_escalate=function(v)
     state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
     local cmd={task="regain_floor",id=v.id..".u"..state.poseSerial,unstick=true}
     if kind=="witness" then
-        if state.witnessUnsupported then rung,kind=2,"step" else cmd.witness=true end
+        -- A waiting clear already had the proactive witness opportunity
+        -- for this revision. Never press that witness again here.
+        if resume or state.witnessUnsupported then rung,kind=2,"step" else cmd.witness=true end
     end
     if kind=="step" then
         local a=stuck.face+(rung-2)*1.5707963267948966
@@ -1319,13 +1335,16 @@ pose_escalate=function(v)
         pose_fault(ob,stuck,v,L,elapsed)
         cmd.relog="own pose never witnessed: "..(stuck.inferred and "inferred" or stuck.unconfirmed and "motion unconfirmed" or stuck.estimated and "estimated" or "frozen moving").." revision "..tostring(stuck.positionRevision)
     end
-    M.on_event({kind="command",value=cmd})
+    M.on_event({kind="command",value=cmd},resume)
     if not (state.next and state.next.id==cmd.id) then
         if v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick" end
         return
     end
+    L.rung,L.orderId=rung,v.id
+    -- Only resume_clear may rebuild the order after a fresh observation.
+    if resume then state.next.clearPose=true;return end
     local again={};for k,x in pairs(v) do again[k]=x end;again.unstuck=true
-    state.next.after=again;L.rung,L.orderId=rung,v.id
+    state.next.after=again
     if kind=="relog" then L.order=again end
     state.inputError=kind=="relog" and "relogging_unwitnessed_pose" or kind=="witness" and "witnessing_inferred_pose" or stuck.moving and "unsticking_frozen_moving" or "rewitnessing_inferred_pose"
     local u=type(state.frozenUnsticks)=="table" and state.frozenUnsticks or {count=0}
@@ -1333,7 +1352,68 @@ pose_escalate=function(v)
     u.last={orderId=v.id,sequence=ob.sequence,positionAgeMs=stuck.positionAgeMs,moving=stuck.moving,inferred=stuck.inferred,rung=rung,kind=kind}
     state.frozenUnsticks=u
 end
-function M.on_event(event)
+-- A self relog starts another host session. The first event alone can
+-- attest that the old policy's own request actually completed.
+local restored_clear
+local function completed_clear_relog(r,e)
+    if type(e)~="table" or e.requestedBy~="lua" or e.reason~="never_stop_ladder" or e.outcome~="completed" or
+       e.phase~="policy_restored" or e.logoutConfirmed~=true or e.stateRestored~=true or e.previousSessionId~=r.from or
+       e.policyCommandsCommitted~=true or
+       not guid(e.requestActionId) or not key_task_id(e.relogId) or e.actionsRetained or e.abandonedActionsTruncated~=false or
+       type(e.abandonedActions)~="table" or #e.abandonedActions~=e.abandonedActionsTotal then return end
+    -- Capture can precede application of the admission receipt. In that
+    -- case the old ledger must identify the exact reserved relog. Retained
+    -- UNKNOWN history is never an admission or an instruction to replay.
+    local reserved=false
+    for _,row in ipairs(e.abandonedActions) do
+        if type(row)~="table" then return end
+        if row.actionId==e.requestActionId then
+            if reserved or row.capability~="self_relog" or row.outcome~="reserved" then return end
+            reserved=true
+        elseif row.outcome~="unknown" then return end
+    end
+    if r.actionId then
+        if reserved or e.requestActionId~=r.actionId or e.relogId~=r.relogId then return end
+    elseif not reserved then return end
+    local fresh="c-"..e.relogId
+    if #fresh>32 or fresh==r.previous or fresh==r.goalId or state.retired[fresh] then return end
+    r.command.id=fresh
+    r.from,r.actionId,r.relogId=nil,nil,nil
+    return r
+end
+local function clear_resume_event(event)
+    if restored_clear then
+        local r=restored_clear;restored_clear=nil
+        if event.sequence=="1" and event.kind=="self_relog" then state.clearResume=completed_clear_relog(r,event.value) end
+    end
+    local r=state.clearResume
+    if not r or type(event.value)~="table" then return end
+    local v=event.value
+    if event.kind=="command" then
+        if v.task=="cancel_plan" or v.task=="cancel_task" then
+            if v.id==nil or v.id==r.goalId or v.id==r.previous or v.id==r.command.id or v.id==r.child or v.id==r.pose then state.clearResume=nil end
+        elseif M.supports(v.task) or v.task=="resume_follow" or v.supersedes==r.previous or v.supersedes==r.goalId then
+            state.clearResume=nil
+        end
+    elseif event.kind=="encounter_observation" then
+        local me=(v.players or {})[r.body]
+        local g=(v.party or {}).group or {}
+        -- Pin the first new-session visit even if the group or anchor is
+        -- still unknown. A later visit on the same map is a replacement.
+        local visit=guid(v.visitId)
+        r.visit=r.visit or visit
+        if visit and visit~=r.visit or v.sessionId and v.sessionId~=r.session or v.selfGuid and v.selfGuid~=r.body or number(v.mapId) and v.mapId~=r.map or
+           me and me.aliveKnown==true and me.alive~=true or (v.interaction or {}).owner=="recovery" or (v.recovery or {}).active==true or
+           g.known==true and (g.inGroup~=true or guid(g.leaderGuid) and g.leaderGuid~=r.body or guid(g.groupGuid) and g.groupGuid~=r.group) then
+            state.clearResume=nil
+        end
+    end
+end
+function M.on_event(event,poseOwner)
+    -- Only the two internal pose requests pass this exact Lua table.
+    -- An owner-issued regain_floor (even with the same ID) supersedes.
+    if poseOwner and poseOwner==state.clearResume then poseOwner.pose=event.value.id
+    else clear_resume_event(event) end
     if event.kind=="self_relog" and type(event.value)=="table" then
         -- The relog's own receipt settled in the old VM; the restored task
         -- would wait on it forever.
@@ -1435,12 +1515,14 @@ function M.on_event(event)
         -- known to be refused, or one that never reached the host, is
         -- pressed again, after 20 observations.
         local again=type(last)=="table" and (last.outcome=="refused" or last.outcome==nil and last.ended) and seq-(tonumber(last.sequence) or 0)>=20
-        if wr and not state.current and not state.next and
+        local uncertain=state.clearResume and state.clearResume.uncertainPose
+        if wr and (not state.clearResume or me.movementKnown==true and position(me,o.mapId) and guid(wr)) and
+           (not uncertain or newer_revision(wr,uncertain.revision)) and not state.current and not state.next and
            (type(last)~="table" or last.revision~=wr or last.sessionId~=o.sessionId or again) then
             state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
             local wid="witness"..state.poseSerial
             state.witnessTry={revision=wr,sessionId=o.sessionId,sequence=seq,taskId=wid}
-            M.on_event({kind="command",value={task="regain_floor",id=wid,witness=true}})
+            M.on_event({kind="command",value={task="regain_floor",id=wid,witness=true}},state.clearResume)
         end
         state.observed.partySafe=relog_party_safe(o) or nil
         -- A witnessed pose ends the never-stop ladder and its relog count.
@@ -1582,7 +1664,7 @@ function M.on_event(event)
     elseif v.task=="cancel_task" or v.task=="wait_for_pull" and v.cancel==true then
         -- Naming the leader plan or its boss step cancels both, as cancel_plan.
         local named=v.task=="cancel_task" and v.id~=nil and state.plan
-        while named and named.id~=v.id do named=named.sub end
+        while named and named.id~=v.id and named.goalId~=v.id and named.resumedFrom~=v.id do named=named.sub end
         if named then owner_end_chain("canceled",true) end
         if task and (v.id==nil or v.id==task.id or v.id==task.parentId) then
             finish(task,"canceled")
@@ -1604,7 +1686,7 @@ function M.on_event(event)
         end
     elseif v.task=="cancel_plan" then
         local named=state.plan
-        while named and v.id~=nil and named.id~=v.id do named=named.sub end
+        while named and v.id~=nil and named.id~=v.id and named.goalId~=v.id and named.resumedFrom~=v.id do named=named.sub end
         if named then owner_end_chain("canceled",true) end
     elseif M.supports(v.task) then
         local next_task
@@ -2387,12 +2469,17 @@ local function floor_step(task,obs,sequence,frame,can_act)
     if task.floorStage=="witness" then
         a=encounter_movement.witness_press(obs,sequence)
         if not a then finish(task,"witness_unavailable");return view end
-        view.floorOp={capability="move_body",witness=true}
+        view.floorOp={capability="move_body",witness=true,positionRevision=self.positionRevision,
+            clientRevision=self.writtenPositionRevision}
     elseif task.floorStage=="relog" then
         local long=task.relogReason=="unroutable_to_leader" or task.relogReason=="never_stop_ladder"
         local why=relog_blocked({partySafe=relog_party_safe(obs) or nil,selfGuid=obs.selfGuid},long and M.pose_ladder_tuning.relog_gap_ms or nil)
         if why then finish(task,why);return view end
         a={capability="self_relog",sessionId=obs.sessionId,selfGuid=obs.selfGuid,reason=task.relogReason}
+        local group=(obs.party or {}).group or {}
+        if task.relogReason=="never_stop_ladder" and group.known==true and group.inGroup==true and group.leaderGuid==obs.selfGuid then
+            task.relogGroup=guid(group.groupGuid)
+        end
         view.floorOp={capability="self_relog"}
         -- Counted when pressed (the press settles in a VM the relog ends).
         if not task.relogCounted then
@@ -4462,7 +4549,7 @@ local function plan_signal(plan,obs,capability,fields)
 end
 local plan_status
 function plan_status(plan)
-    return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
+    return {id=plan.id,kind=plan.kind,goalId=plan.goalId,resumedFrom=plan.resumedFrom,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
         unready=plan.unready,rezBlocked=plan.rezBlocked,ladder=plan.ladder,pulls=plan.pulls,idleSince=plan.idleSince,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
         advances=plan.advances,advanceTo=plan.advanceTo,frontierPull=plan.frontierPull,entry=plan.entry,script=plan.script,parentId=plan.parentId,
@@ -6896,7 +6983,10 @@ local function standing_reach(obs,c,level)
 end
 local function patrol_evade(obs,frame,in_combat,can_act)
     local T=M.plan_tuning
-    if not number(T.patrol_evade_yards) or in_combat or not can_act or state.current or state.next or state.plan then return end
+    -- A restored clear still owns its goal between pose checks. An idle
+    -- evade go_to would supersede it and discard an uncertain witness.
+    if not number(T.patrol_evade_yards) or in_combat or not can_act or
+       state.current or state.next or state.plan or state.clearResume then return end
     local now=frame and frame.clock and frame.clock.monotonicMs
     if number(now) and number(state.evadeAt) and now-state.evadeAt<(T.patrol_evade_retry_ms or 4000) then return end
     local self=(obs.players or {})[obs.selfGuid]
@@ -7053,7 +7143,82 @@ local function member_unrouted(obs,frame,in_combat)
     M.on_event({kind="command",value=cmd})
 end
 
+-- Encounter observations keep arriving while a restored goal waits. Report
+-- one fault per stalled wait. Time alone never proves a pose or a write.
+local function resume_pose_wait(r,w,reason,frame,me)
+    local now=frame.clock and frame.clock.monotonicMs
+    if w.fault or not number(now) then return end
+    w.since=w.since or now
+    local elapsed=now-w.since
+    if elapsed<M.pose_ladder_tuning.budget_ms then return end
+    local o=state.observed or {}
+    local q=w==r.uncertainPose and o.stuckPose or {}
+    local fault=pose_fault(o,q,r.command,state.poseLadder or {rung=0},elapsed).last
+    fault.positionKnown,fault.movementKnown=me.positionKnown==true,me.movementKnown==true
+    fault.reason,fault.positionRevision,fault.actionId,fault.phase=reason,w.revision,w.actionId,w.phase
+    w.fault=fault
+end
+
+local function resume_clear(obs,frame,sequence,in_combat,can_act)
+    local r=state.clearResume
+    local c=state.current or state.next
+    if not r then
+        if c and c.clearPose then finish(c,"canceled") end
+        return
+    end
+    if state.plan or c and (c.id~=r.pose or c.kind~="regain_floor") then state.clearResume=nil;return end
+    local g=(obs.party or {}).group or {}
+    local o=state.observed
+    local ready=not in_combat and obs.hostOwned==true and frame.session_id==r.session and
+        obs.sessionId==r.session and obs.selfGuid==r.body and obs.mapId==r.map and guid(obs.visitId) and obs.visitId==r.visit and
+        o and o.sequence==sequence and g.known==true and g.inGroup==true and g.leaderGuid==r.body and g.groupGuid==r.group and
+        relog_party_safe(obs) and (obs.interaction or {}).active~=true
+    local me=(obs.players or {})[r.body] or {}
+    local u=r.uncertainPose
+    if u then
+        local fresh=position(me,r.map) and (newer_revision(me.positionRevision,u.revision) or
+            me.positionEstimated==true and newer_revision(me.writtenPositionRevision,u.written))
+        if not fresh or not ready then
+            resume_pose_wait(r,u,"floor_outcome_unknown",frame,me)
+            -- Other automatic steps need the same pose evidence, even for
+            -- a retired receipt. Defense and owner commands remain free.
+            if not fresh then return u.actionId end
+            return
+        end
+        r.uncertainPose=nil
+    end
+    if c then
+        -- Let the task settle its own receipt. A canceled or interrupted
+        -- step cannot continue walking, nor replay an uncertain move.
+        if c.clearPose and not ready then finish(c,"canceled") end
+        return
+    end
+    if not ready or not can_act or not host_ledger_idle(frame) then return end
+    local q=o.stuckPose
+    if not o.anchor and not (me.movementKnown==true and q and guid(q.positionRevision)) then
+        -- Missing movement flags cannot establish that the body is at rest.
+        -- Alternating gaps still belong to the same unavailable anchor.
+        local why=me.positionKnown~=true and "position_unknown" or me.movementKnown~=true and "movement_unknown" or "anchor_not_witnessed"
+        r.missingPose=r.missingPose or {}
+        resume_pose_wait(r,r.missingPose,why,frame,me)
+        return
+    end
+    r.missingPose=nil
+    if not o.anchor then pose_escalate(r.command,r);return end
+    if o.anchor.sessionId~=r.session or o.anchor.visitId~=r.visit then return end
+    -- Rebuild from the new witnessed anchor. No old child, route, signal,
+    -- engagement, lease or receipt can become an action in this session.
+    state.clearResume=nil
+    local plan=plan_request(r.command)
+    if not plan then return end
+    plan.pulls,plan.advances,plan.explores=r.pulls,r.advances,r.explores
+    plan.goalId,plan.resumedFrom=r.goalId,r.previous
+    plan_note(plan,{event="clear_resumed",previous=r.previous,advances=r.advances})
+    state.plan=plan
+end
+
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    local uncertainPoseAction=resume_clear(obs,frame,sequence,in_combat,can_act)
     -- Evasion can record a retry before a movement stop returns early.
     local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
     if clock then state.clockMs=clock end
@@ -7072,6 +7237,13 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         return recovery
     end
     local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    view.uncertainPoseAction=uncertainPoseAction
+    local r=state.clearResume
+    local wait=r and (r.uncertainPose or r.missingPose)
+    if wait and wait.fault and not state.current and not state.next then
+        view.status={kind=r.uncertainPose and "regain_floor" or "clear_area",id=r.uncertainPose and r.pose or r.command.id,
+            phase=wait.fault.reason,poseFault=wait.fault}
+    end
     local plan=state.plan
     local top=plan_top(plan)
     if plan and not state.current and not state.next then
@@ -7362,7 +7534,39 @@ local function restore_pull_cooldowns(s,restored)
     if restored then s.clockMs=0 end
 end
 
-function M.import_state(checkpoint,restored)
+-- Detach only the old clear's own relog child. The restored VM cannot
+-- receive its predecessor's action receipts. Keep just a one-shot candidate
+-- until the host's start event arrives, never the old execution state.
+local function detach_relogging_clear(from,session)
+    state.clearResume=nil
+    local p,c=state.plan,state.current
+    if not p or p.kind~="clear_area" or not c or c.kind~="regain_floor" or c.floorStage~="relog" or
+       c.relogReason~="never_stop_ladder" or p.child~=c.id or p.ladderChild~=c.id or p.childKind~="regain_floor" then return end
+    state.retired[c.id]="body_changed"
+    state.current,state.plan=nil,nil
+    state.lastPlan={id=p.id,kind=p.kind,stage="ended",result="body_changed",pulls=p.pulls,advances=p.advances}
+    if not id(from) or not id(session) or from==session or p.sessionId~=from or c.sessionId~=from or
+       type(p.ladderSince)~="table" or p.ladderSince.id~=c.id or p.ladderSince.relog~=true or c.relogCounted~=true or
+       not guid(p.selfGuid) or p.selfGuid~=c.selfGuid or p.visitId~=c.visitId or p.mapId~=c.mapId or not guid(c.relogGroup) or
+       p.stage~="gather" or p.ownerEnded or p.abortReason or p.endReason or p.dryRun or p.sub or p.current or
+       p.pendingSignal or p.signal and not p.signal.settled or state.next or c.floorUnknown or not uint32(c.floorSerial) or
+       not number(p.pulls) or not number(p.maxPulls) or p.pulls>=p.maxPulls or not number(p.advances) or not number(p.maxAdvances) or p.advances>p.maxAdvances then return end
+    local request="floor:"..c.id..":"..tostring(c.floorSerial)
+    local op,receipt=c.floorPending,c.floorReceipt
+    local payload=type(receipt)=="table" and receipt.payload
+    if op then
+        if type(op)~="table" or op.capability~="self_relog" or op.id~=request or c.finishing or receipt then return end
+    elseif c.finishing~="relog_requested" or type(payload)~="table" or payload.policy_request_id~=request or payload.capability~="self_relog" or
+           receipt.outcome~="settled_unverified" or payload.phase~="relog_requested" or payload.reason~=c.relogReason or
+           not guid(receipt.action_id) or not id(payload.relogId) then return end
+    restored_clear={from=from,session=session,body=p.selfGuid,map=p.mapId,group=c.relogGroup,child=c.id,
+        actionId=receipt and receipt.action_id,relogId=payload and payload.relogId,previous=p.id,goalId=p.goalId or p.id,
+        pulls=p.pulls,advances=p.advances,explores=p.explores,
+        command={task="clear_area",spellId=p.spellId,areaYards=p.areaYards,maxPulls=p.maxPulls,maxAdvances=p.maxAdvances,
+            markIcon=p.icon,responseYards=p.responseYards,settleMs=p.settleMs,bossUnseenMs=p.bossUnseenMs,excludeEntries=p.exclude}}
+end
+
+function M.import_state(checkpoint,restored,session)
     if type(checkpoint)~="table" or checkpoint.version~=1 or type(checkpoint.data)~="table" or
        type(checkpoint.data.retired)~="table" then return false end
     for _,task in pairs({checkpoint.data.current,checkpoint.data.next}) do
@@ -7431,6 +7635,7 @@ function M.import_state(checkpoint,restored)
     end
     state=checkpoint.data
     restore_pull_cooldowns(state,restored)
+    if restored then detach_relogging_clear(restored,session) end
     return true
 end
 return M

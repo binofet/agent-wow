@@ -39,7 +39,7 @@ func (e *exitCodeError) Unwrap() error { return e.err }
 // relogRuntime is the part of the module runtime a self relog uses.
 type relogRuntime interface {
 	SetSelfRelogHandler(modrt.SelfRelogHandler)
-	CapturePolicy(context.Context) (modrt.PolicyCapture, bool, error)
+	BeginPolicyRelog(context.Context) (modrt.PolicyCapture, func(), error)
 	SetPolicyStartEvent(kind string, value map[string]any)
 	EnqueuePolicyEvent(kind string, value map[string]any) error
 }
@@ -262,15 +262,16 @@ func stringsToAny(values []string) []any {
 
 func (c *relogSession) run(record *relogRecord, old relogBody, finished chan struct{}) {
 	defer close(finished)
-	capture, hasPolicy, err := func() (modrt.PolicyCapture, bool, error) {
+	capture, resume, err := func() (modrt.PolicyCapture, func(), error) {
 		ctx, cancel := context.WithTimeout(c.lifetime, 5*time.Second)
 		defer cancel()
-		return old.runtime.CapturePolicy(ctx)
+		return old.runtime.BeginPolicyRelog(ctx)
 	}()
 	if err != nil {
 		c.failInPlace(record, old, "capture", err)
 		return
 	}
+	hasPolicy := resume != nil
 	// A normal logout: the server must confirm it with SMSG_LOGOUT_COMPLETE,
 	// so the next login loads the character from the database instead of
 	// reusing the in-world Player (and its movement state).
@@ -310,6 +311,9 @@ func (c *relogSession) run(record *relogRecord, old relogBody, finished chan str
 		// and this session keeps running. Lua hears about it and decides.
 		record.owned = false
 		c.mu.Unlock()
+		if resume != nil {
+			resume()
+		}
 		c.failInPlace(record, old, "logout", err)
 		return
 	}
@@ -471,6 +475,7 @@ func (c *relogSession) restore(record *relogRecord, next relogBody, capture modr
 		event := record.event()
 		c.mu.Unlock()
 		event["outcome"], event["phase"], event["stateRestored"] = "completed", "policy_restored", restore
+		event["policyCommandsCommitted"] = restore
 		event["relogCount"] = record.relogCount + 1
 		event["phases"] = append(event["phases"].([]any), "policy_restored")
 		// Queued before the first decision of the restored policy.
