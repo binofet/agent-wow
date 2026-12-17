@@ -180,14 +180,21 @@ end
 
 -- task-stack supplies callRejected only for a confirmed pre-write refusal.
 local precondition = "rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = "
+local tooFar = "rpc_rejected(-32000): rpc error: code = InvalidArgument desc = exploration destination must be within200yards"
+
+local function same_point(a, b)
+    return math.abs(a.x - num(b.x, 0)) < 1 and math.abs(a.y - num(b.y, 0)) < 1 and math.abs(a.z - num(b.z, 0)) < 1
+end
 
 local function match(context, frame, d, enc, bg, now, p, t)
+    local route = type(p.route) == "table" and p.route or {}
     local reply, kind = d.reply, d.matchPress
     d.reply, d.matchPress = nil, nil
     local rejection = type(reply) == "table" and reply.callRejected or nil
     if kind == "lease" then
         if type(reply) == "table" and type(reply.token) == "string" and reply.token ~= "" then
-            d.lease = {token = reply.token, at = now}
+            local same = d.lease and d.lease.token == reply.token and d.lease.visit == enc.visitId
+            d.lease = {token = reply.token, at = now, visit = enc.visitId, refused = same and d.lease.refused or nil}
             d.leaseRefusedAt = nil
         elseif d.lease and rejection == precondition .. "interaction lease expired; acquire a new lease" then
             d.lease, d.leaseRefusedAt = nil, nil
@@ -203,6 +210,19 @@ local function match(context, frame, d, enc, bg, now, p, t)
         -- Check ownership by renewing only if this tick still chooses to walk.
         if d.lease and rejection == precondition .. "exclusive owned exploration lease is required" then
             d.lease.check = "needed"
+        elseif d.lease and rejection == tooFar and d.travelTo then
+            -- TravelTo checks its own position before planning. Ask for that
+            -- position on the held lease if we still want to walk this tick.
+            -- Bound the history to route points and the last off-route goal,
+            -- even when a moving carrier gives us a new aim every tick.
+            local refused, key = d.lease.refused or {}, "target"
+            for i, r in ipairs(route) do
+                if same_point(d.travelTo, r) then key = tostring(i) break end
+            end
+            refused[key] = d.travelTo
+            d.lease.refused, d.lease.check = refused, "needed"
+        elseif d.lease and not rejection then
+            d.lease.refused = nil
         end
     elseif kind == "unlease" and reply then
         d.lease = nil
@@ -263,11 +283,20 @@ local function match(context, frame, d, enc, bg, now, p, t)
             d.lease.check = "pending"
             return press("lease", {owner = "exploration", token = d.lease.token, leaseMs = 30000}, "renewing_movement")
         end
+        -- Use only this renewal's movement estimate for choosing a route leg.
+        -- Flag use, capture and combat still require the encounter observation.
+        local refused = d.lease.refused
+        local state = refused and kind == "lease" and reply and reply.state
+        local pos = state and state.position
+        if pos and pos.known and pos.mapKnown and pos.mapId == enc.mapId and not state.motionUnconfirmed
+            and state.sessionId == enc.sessionId and tostring(state.selfGuid) == selfGuid then
+            here = {positionKnown = true, x = pos.x, y = pos.y, z = pos.z}
+            distance = range(here, point)
+        end
         -- Never invent a point: the planner needs real ground. Far targets are
         -- reached along goal.route, whose neighbours are known to be walkable
         -- in both directions; near ones and routeless goals are walked to directly.
         local to = point
-        local route = type(p.route) == "table" and p.route or {}
         if #route > 1 and distance > num(p.directYards, t.directYards) then
             local near, far, nearD, farD
             for i, r in ipairs(route) do
@@ -295,6 +324,34 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 end                                           -- at the last point: straight to the target
             end
         end
+        if refused then
+            -- Two runners pressed the same out-of-range waypoint 63 times.
+            -- If the refreshed route still picks it, take the nearest other
+            -- recorded step that closes on the current objective.
+            local function leg_distances(r)
+                local spot = {positionKnown = true, x = r.x, y = r.y, z = r.z}
+                for _, old in pairs(refused) do
+                    if same_point(old, spot) then return nil end
+                end
+                local yards = range(here, spot)
+                if yards <= 200 then return yards, range(spot, point) end
+            end
+            if not leg_distances(to) then
+                local step, best
+                for _, r in ipairs(route) do
+                    local yards, remaining = leg_distances(r)
+                    if yards and yards > num(p.onRouteYards, t.onRouteYards) and remaining < distance
+                        and (not best or yards < best) then step, best = r, yards end
+                end
+                if step then
+                    to = step
+                elseif leg_distances(point) then
+                    to = point
+                else
+                    return press("unlease", {owner = "exploration", token = d.lease.token}, "replanning_out_of_range_walk")
+                end
+            end
+        end
         -- The planner refused this very destination a moment ago, in so many
         -- words. Asking again every tick changes nothing: ask again after a
         -- pause, or at once for any other destination. Any other answer, or
@@ -302,8 +359,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         local last = d.travel
         if last and last.to and last.reason == "exploration_navigation_unavailable"
             and now - last.at < num(p.walkAgainSeconds, t.walkAgainSeconds)
-            and math.abs(last.to.x - num(to.x, 0)) < 1 and math.abs(last.to.y - num(to.y, 0)) < 1
-            and math.abs(last.to.z - num(to.z, 0)) < 1 then
+            and same_point(last.to, to) then
             return tasks.await(context, "walk_refused_waiting")
         end
         d.travelTo = {x = num(to.x, 0), y = num(to.y, 0), z = num(to.z, 0)}

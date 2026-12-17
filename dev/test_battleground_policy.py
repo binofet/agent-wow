@@ -2,6 +2,7 @@
 import copy
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -200,24 +201,29 @@ class MatchEndpoint(Endpoint):
             self.swinging, self.victim = not params.get('stop', False), params.get('targetGuid', '0')
             self.melee_op = dict(phase='confirmed_attack_start', enabled=not params.get('stop', False), targetGuid=params.get('targetGuid'))
         if self.reject and method == self.reject[0]:
-            _, reason = self.reject
+            _, reason, *codes = self.reject
+            status = codes[0] if codes else 'FailedPrecondition'
             self.reject = None
             module, alias = method.split('.')
             raise host.RPCRejected(method, self.url, len(self.calls), -32000,
-                                   'rpc error: code = FailedPrecondition desc = ' + reason,
-                                   dict(module=module, method=alias, grpc_status='FailedPrecondition'))
+                                   'rpc error: code = ' + status + ' desc = ' + reason,
+                                   dict(module=module, method=alias, grpc_status=status))
         if method == self.fail: raise host.Error('rpc_error: FailedPrecondition')
-        if method == 'buddy-actions.acquire_interaction': return dict(token=params.get('token') or 'lease-%d' % len(self.calls))
+        if method == 'buddy-actions.acquire_interaction':
+            lease = dict(token=params.get('token') or 'lease-%d' % len(self.calls))
+            if self.lease_state: lease['state'] = copy.deepcopy(self.lease_state)
+            return lease
         if method == 'buddy-actions.travel_to':
             if self.refuse_walk: return dict(reason='exploration_navigation_unavailable')
             if self.short_walk:  # accepted, moved part of the way, and says nothing about why it returned
                 self.players['97']['x'] += 5.
                 return dict()
-            self.players['97'].update(x=params.get('x', 0.), y=params.get('y', 0.))
+            self.players['97'].update(x=params.get('x', 0.), y=params.get('y', 0.), z=params.get('z', 0.))
             return dict(reason='exploration_within_distance')
         return dict(transportWritten=True)
 
     reject = None
+    lease_state = None
     refuse_walk = False
     short_walk = False
     swinging = False
@@ -510,6 +516,115 @@ class BattlegroundMatchTests(unittest.TestCase):
                              capturePoint=dict(x=120., y=0., z=0.), captureTrigger=3647)
         for _ in range(3): self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
         self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {45})
+
+    RANGE_REJECTION = ('buddy-actions.travel_to', 'exploration destination must be within200yards', 'InvalidArgument')
+
+    def test_out_of_range_walk_rejoins_the_recorded_route_from_the_movement_position(self):
+        # Dec 17, two runners kept pressing waypoint 7 for over 70s. Reproduce
+        # the refusal with a disagreement between the two position observations.
+        wsg = json.loads((ROOT/'dev/data/wsg_points.json').read_text())
+        route, stand = wsg['route'], wsg['flag']['alliance']['capturePoint']
+        self.rpc.players['97'].update(route[5])
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, **stand)]
+        runner = self.runner(route=route)
+        self.tick(runner)
+        self.rpc.reject = self.RANGE_REJECTION
+        self.tick(runner)
+        self.assertEqual(runner.data['last']['outcome'], 'rejected_before_write')
+        self.rpc.lease_state = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid,
+                                    position=dict(known=True, mapKnown=True, mapId=489, **route[0]))
+        self.assertEqual(self.tick(runner)['phase'], 'renewing_movement')
+        for _ in range(18): self.tick(runner)
+        walks = self.rpc.did('travel_to')
+        expected = [route[6], *route[1:16], stand]
+        self.assertEqual([tuple(round(p[k], 2) for k in 'xyz') for p in walks],
+                         [tuple(r[k] for k in 'xyz') for r in expected])
+        self.assertEqual({p['token'] for p in walks}, {walks[0]['token']})
+        self.assertEqual([p['objectGuid'] for p in self.rpc.did('use_game_object')], [FLAG])
+        self.assertFalse(runner.data['pending'])
+
+    def test_repeated_range_refusals_try_distinct_steps_toward_the_flag(self):
+        route = [dict(x=x, y=0., z=0.) for x in (0., 40., 80., 120., 160., 200., 240.)]
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        runner = self.runner(route=route, capturePoint=route[-1], captureTrigger=3647)
+        self.tick(runner)
+        # A position from another map must never steer this walk.
+        self.rpc.lease_state = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid,
+                                    position=dict(known=True, mapKnown=True, mapId=0, **route[4]))
+        for _ in range(2):
+            self.rpc.reject = self.RANGE_REJECTION
+            self.tick(runner)
+            self.tick(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
+        self.assertEqual([p['x'] for p in self.rpc.did('travel_to')], [40., 80., 120.])
+        self.assertEqual(self.rpc.players['97']['x'], 120.)
+        self.assertFalse(self.rpc.did('press_area_trigger'))
+
+    def test_range_refusal_does_not_preempt_a_new_carrier_in_combat_reach(self):
+        runner = self.runner(role='hunter', enemyBase=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = self.RANGE_REJECTION
+        self.tick(runner)
+        self.rpc.hostile = {'201': body(201, x=12.)}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.assertEqual(self.tick(runner)['phase'], 'releasing_movement_for_combat')
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_flag_carrier')
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 1)
+
+    def test_range_recovery_turns_toward_a_newly_seen_carrier(self):
+        route = [dict(x=x, y=0., z=0.) for x in (-80., -40., 0., 40., 80.)]
+        runner = self.runner(role='hunter', route=route, enemyBase=route[-1])
+        self.tick(runner)
+        self.rpc.reject = self.RANGE_REJECTION
+        self.tick(runner)
+        self.tick(runner)
+        self.rpc.hostile = {'201': body(201, x=-80.)}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.assertEqual(self.tick(runner)['phase'], 'hunting_flag_carrier')
+        self.assertEqual([p['x'] for p in self.rpc.did('travel_to')], [40., -40.])
+
+    def test_range_check_unknown_stays_with_the_old_request(self):
+        runner = self.runner(enemyBase=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = self.RANGE_REJECTION
+        self.tick(runner)
+        self.rpc.fail = 'buddy-actions.acquire_interaction'
+        self.assertEqual(self.tick(runner)['phase'], 'renewing_movement')
+        pending, = runner.data['pending']
+        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
+        self.assertEqual(self.tick(runner)['phase'], 'movement_lease_unconfirmed')
+        self.assertEqual(runner.data['attempts'][-1]['id'], pending['id'])
+        self.assertEqual(runner.data['attempts'][-1]['resolution']['outcome'], 'outcome_unknown_not_replayed')
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+
+    def test_unroutable_flag_run_frees_the_body_instead_of_repeating_the_point(self):
+        runner = self.runner(enemyBase=dict(x=250., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = self.RANGE_REJECTION
+        self.tick(runner)
+        self.tick(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'replanning_out_of_range_walk')
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+        self.assertEqual(self.rpc.did('release_interaction')[0]['token'], self.rpc.did('travel_to')[0]['token'])
+        self.rpc.hostile = {'201': body(201, x=12.)}
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['201'])
+
+    def test_range_recovery_is_scoped_to_the_current_visit(self):
+        route = [dict(x=x, y=0., z=0.) for x in (0., 40., 80., 120.)]
+        runner = self.runner(route=route, enemyBase=route[-1])
+        self.tick(runner)
+        self.rpc.reject = self.RANGE_REJECTION
+        self.tick(runner)
+        self.rpc.lease_state = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid,
+                                    position=dict(known=True, mapKnown=True, mapId=489, **route[1]))
+        self.tick(runner)
+        self.rpc.visit = '6'
+        self.tick(runner)
+        self.assertEqual([p['x'] for p in self.rpc.did('travel_to')], [40., 40.])
+        self.assertEqual(self.rpc.players['97']['x'], 40.)
 
     def test_a_refused_walk_is_asked_again_after_a_pause_not_every_tick(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
