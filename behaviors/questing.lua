@@ -1305,6 +1305,56 @@ function M.quest_objective(context, frame)
     return wait
 end
 
+-- A visit belongs to the place, even if several party members request
+-- different quests there. Match the travel handler's 3D arrival radius.
+local function same_stop(a, b)
+    return equal(a.mapId or 0, b.mapId or 0)
+        and (number(a.x)-b.x)^2 + (number(a.y)-b.y)^2 + (number(a.z)-b.z)^2 <= 9
+end
+
+local function update_turnin_trip(state)
+    local memory = state.memory
+    local stack = memory.stack or {}
+    local frame = #stack == 2 and stack[2]
+    local trip = frame and frame.kind == "travel" and frame.data
+    local binding = trip and not trip.toward and trip.turnin
+    local visit = memory.turninVisit
+    if not binding and not visit then return end
+    if visit then
+        local previous = visit.point.turnin
+        local current = expedition.turnin_binding(state)
+        if not current or not current.grouped or not equal(current.groupGuid,previous.groupGuid)
+           or not equal(current.visitId,previous.visitId) or number(state.now)-visit.at >= 300 then
+            memory.turninVisit, visit = nil, nil
+        end
+    end
+    if visit or (binding and binding.member) then
+        local _, reports = M.party_needs(state)
+        local wanted = false
+        for _,report in ipairs(reports) do
+            if visit and same_stop(visit.point, report) and expedition.turnin_binding(state, report.member) then
+                local key = tostring(report.member) .. ":" .. tostring(report.questId)
+                memory.partyTurninTrips = memory.partyTurninTrips or {}
+                memory.partyTurninTrips[key] = visit.at
+            end
+            if binding and equal(binding.member, report.member) and equal(trip.questId, report.questId)
+               and same_stop(trip, report) then wanted = true end
+        end
+        -- DONE or a replacement report cancels only the unissued steps.
+        -- The travel handler still settles any reserved call and its lease.
+        if binding and binding.member and not wanted then frame.turninWithdrawn = true end
+    end
+    if not binding or frame.stage ~= "start" or frame.waiting or frame.child or frame.token then return end
+    local log = quest_log(state.observations)
+    if not log then return end
+    local row = M.next_objective(state)
+    if M.role(state) == "leader" then row = party_first(state, row, M.next_party_need(state)) end
+    if expedition.has_auto_work(state, log) or (row and inside(own_pose(state), row, 0)) then
+        -- Between legs there is no movement reservation to abandon.
+        stack[2] = nil
+    end
+end
+
 expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
@@ -1316,6 +1366,7 @@ function policy.decide(state)
     learn_drop_sources(state)
     if (state.goal.params or {}).autoQuests == true then  -- Also while travelling.
         M.remember_givers(state); M.rate_towns(state)
+        if #(state.pending or {}) == 0 then update_turnin_trip(state) end
     end
     local stack = memory.stack
     local root = stack and #stack == 1 and stack[1]

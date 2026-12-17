@@ -2,6 +2,7 @@
 import copy
 import importlib.machinery
 import importlib.util
+import math
 from pathlib import Path
 import tempfile
 import time
@@ -280,6 +281,168 @@ class QuestingTests(unittest.TestCase):
             self.rpc.quest['questLog'][0] = dict(questId=7, complete=True)
             if source == 'solo':
                 self.rpc.group_guid = None
+
+    def road_turnins(self, at_giver=False):
+        self.final_turnin('reported')
+        rpc = self.rpc
+        rpc.extra_members = ['89', '90', '91']
+        south, north = ['0', '-9463', '16', '64'], ['0', '-8869', '-163', '80.4']
+        reports = [('91', '18', ['0', '-8934', '-137', '83.6']), ('91', '5261', north), ('89', '33', north)]
+        reports += [(str(i), '2158', south) for i in range(88, 92)]
+        rpc.pose.update(x=-9468.83, y=28.81, z=56.44)
+        if at_giver:
+            rpc.pose.update(x=-9463, y=16, z=64)
+            reports = [reports[i] for i in (3, 2, 4, 5, 6, 1, 0)]
+        rpc.party_messages = [dict(senderGuid=s, sequence=str(7-i), ageMs=i*1000,
+                                   fields=['TURNIN', q] + point) for i, (s, q, point) in enumerate(reports)]
+        original = rpc.call
+        rpc.moving = False
+
+        def call(method, params, timeout=5):
+            before = rpc.pose.copy()
+            if method == 'buddy-actions.plan_route_leg':
+                # The two actual road endpoints, then ordinary bounded legs.
+                index = self.count_calls(method)
+                if index < 2 and not at_giver:
+                    endpoint = [(-9334.31, 8.25, 62.51), (-9258.58, -21.38, 72.81)][index]
+                    rpc.plan_endpoints = [dict(zip('xyz', endpoint))]
+                else:
+                    delta = [params[k] - before[k] for k in 'xyz']
+                    scale = min(1, 150 / max(1, math.hypot(*delta)))
+                    rpc.plan_endpoints = [{k: before[k]+d*scale for k, d in zip('xyz', delta)}]
+            reply = original(method, params, timeout)
+            if method == 'buddy-actions.status':
+                reply['moving'] = rpc.moving
+            if method == 'buddy-actions.travel_to':
+                move = self.count_calls(method)
+                if move == 1 and not at_giver:
+                    rpc.pose.update(x=-9334.64, y=8.33, z=62.50)
+                    return dict(rpc.actions(), reason='exploration_within_distance')
+                if move == 2:
+                    if at_giver:
+                        rpc.pose.update(before)
+                        return dict(rpc.actions(), reason='exploration_step_limit')
+                    rpc.pose.update(x=-9292.08, y=-4.63, z=68.91)
+                    return dict(rpc.actions(), reason='exploration_movement_prewrite_refused')
+            if method == 'buddy-actions.release_interaction' and self.count_calls(method) == 1 and not at_giver:
+                # The release succeeded. A separate retreat then moved the body.
+                rpc.pose.update(x=-9399.79, y=21.76, z=59.14, revision='7')
+            return reply
+        rpc.call = call
+
+    def test_reported_trip_rebinds_after_release_and_verified_partial_stop(self):
+        self.road_turnins()
+        with host.Store(self.folder / 'road') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 2, limit=25)
+            self.rpc.moving = True
+            for _ in range(2):
+                runner.tick()
+            self.assertFalse(self.rpc.lease)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 2)
+            self.rpc.moving = False
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 3, limit=12)
+            plans = [p for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg']
+            self.assertEqual([p['x'] for p in plans], [-8934, -8934, -8934])
+            self.assertEqual([p['expectedPositionRevision'] for p in plans], ['5', '7', '8'])
+            self.assertEqual(runner.data['memory']['verifiedPartialLegs'], 2)
+            self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 3)
+            self.until(runner, lambda: abs(self.rpc.pose['x'] + 8934) < .01 and not self.rpc.lease, limit=30)
+            self.assertFalse(runner.data['pending'])
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+
+    def test_shared_turnin_destination_is_visited_once_for_four_reports(self):
+        self.road_turnins(at_giver=True)
+        with host.Store(self.folder / 'cohort') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 3, limit=30)
+            plans = [p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg']
+            self.assertEqual(plans, [-8869, -8869, -8869])
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+            self.assertFalse(runner.data['memory'].get('completed'))
+            self.assertFalse(runner.data['memory'].get('verifiedPartialLegs'))
+
+    def test_turnin_rebind_yields_to_nearby_own_hand_in(self):
+        self.road_turnins()
+        with host.Store(self.folder / 'nearby') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: runner.data['phase'] == 'partial_progress_replan')
+            self.rpc.quest['questLog'][0] = dict(questId=701, complete=True)
+            p = self.rpc.pose
+            self.rpc.giver_x = p['x']
+            discover = self.rpc.discover
+            def nearby():
+                discover()
+                self.rpc.quest['nearby'][0]['creature'].update(y=p['y'], z=p['z'])
+            self.rpc.discover = nearby
+            self.rpc.discover()
+            memory = runner.data['memory']
+            memory['discoveredAt'] = time.time()
+            memory['autoTodo'] = [dict(kind='hand_in', data=dict(questId=701, npcEntry=1234, mapId=0,
+                                                                  x=p['x'], y=p['y'], z=p['z']))]
+            self.until(runner, lambda: self.count_calls('buddy-quests.turn_in') or self.rpc.lease)
+            self.assertEqual([p['questId'] for m, p in self.rpc.calls if m == 'buddy-quests.turn_in'], [701])
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
+    def test_turnin_rebind_yields_to_nearby_objective(self):
+        self.road_turnins()
+        self.goal['params']['objectives'] = [dict(questId=7, mapId=0, x=-9400, y=22, z=59, radiusYards=30)]
+        with host.Store(self.folder / 'objective') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: runner.data['phase'] == 'partial_progress_replan')
+            self.rpc.quest['questLog'][0] = dict(questId=7)
+            self.rpc.quest['questLogRevision'] = '2'
+            runner.data['memory']['poi'] = {'7': dict(sessionId=self.rpc.sid, state='located')}
+            self.until(runner, lambda: self.rpc.events or self.rpc.lease)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.rpc.events[0]['value']['task'], 'lead_objective')
+
+    def test_turnin_rebind_requires_retained_progress(self):
+        self.road_turnins()
+        start = self.rpc.pose.copy()
+        with host.Store(self.folder / 'retreat') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+            self.rpc.pose.update(start, revision='8')
+            runner.tick()
+            memory = runner.data['memory']
+            self.assertFalse(memory.get('verifiedPartialLegs'))
+            self.assertFalse(memory.get('turninVisit'))
+            self.assertNotIn('travel', [frame['kind'] for frame in memory['stack']])
+            self.assertFalse(self.rpc.lease)
+            self.assertFalse(runner.data['pending'])
+
+    def test_turnin_rebind_stops_on_withdrawal_or_handoff_and_keeps_unknown(self):
+        for change in ('done', 'handoff', 'unknown'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                self.road_turnins()
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.acquire_interaction') == 2)
+                if change == 'done':
+                    self.rpc.party_messages.append(dict(senderGuid='91', sequence='8', ageMs=0, fields=['DONE', '18', '0']))
+                elif change == 'handoff':
+                    self.rpc.leader = '88'
+                else:
+                    original = self.rpc.call
+                    def uncertain(method, params, timeout=5):
+                        if method == 'buddy-actions.travel_to':
+                            self.rpc.calls.append((method, copy.deepcopy(params)))
+                            raise host.Error('rpc_result_unconfirmed')
+                        return original(method, params, timeout)
+                    self.rpc.call = uncertain
+                    runner.tick()
+                    receipt = runner.data['pending'][0]['id']
+                    for _ in range(3):
+                        runner.tick()
+                    self.assertEqual([p['id'] for p in runner.data['pending']], [receipt])
+                    self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 2)
+                    continue
+                self.until(runner, lambda: not self.rpc.lease)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+                self.assertFalse(runner.data['pending'])
 
     def test_final_turnin_rechecks_party_and_visit_after_acquire(self):
         for source in ('own', 'reported'):

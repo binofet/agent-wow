@@ -258,10 +258,18 @@ local function turnin_current(context,frame,plan)
        or (plan and not equal(plan.visitId,binding.visitId))
        or (frame.token and not same_point(position(context),frame.planStart)) then return false end
     -- A member reports a place to visit. Only our own trip requires our quest.
-    if binding.member then return true end
+    if binding.member then return not frame.turninWithdrawn end
     local _,log=journal(context)
     local own=log and log[tostring(frame.data.questId)]
     return own and own.complete and not own.failed
+end
+local function travel_arrived(context,frame)
+    -- A visit can cover several members' requests for the same place.
+    -- An intermediate approach point says nothing about the final giver.
+    if frame.data.turnin and frame.data.turnin.grouped and not frame.data.toward then
+        context.memory.turninVisit={at=context.state.now,point=frame.data}
+    end
+    tasks.pop(context,{status="arrived"})
 end
 local leader_near
 -- Only an optional giver browse yields its trip when the leader moves on.
@@ -306,12 +314,12 @@ handlers.travel=function(context,frame)
             if not quiet(context,false) then return tasks.await(context,"travel_waiting_for_safe_idle") end
             local p=position(context)
             if not equal(p.mapId or 0,frame.data.mapId or 0) then travel_blocked(context,"travel_map_change_required");return end
-            if distance(p,frame.data)<=3 then tasks.pop(context,{status="arrived"});return end
+            if distance(p,frame.data)<=3 then travel_arrived(context,frame);return end
             -- Ground beside an off-ground destination can sit a yard above
             -- its sample; standing on the verified ring point is arrival.
             local n=frame.nearPoint
             if n and math.sqrt((number(p.x)-n.x)^2+(number(p.y)-n.y)^2)<=1.5 and math.abs(number(p.z)-n.z)<=4 then
-                tasks.pop(context,{status="arrived"});return
+                travel_arrived(context,frame);return
             end
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
             frame.planGoal=frame.nearPoint or frame.data;frame.planAnchor=nil
@@ -422,6 +430,9 @@ handlers.travel=function(context,frame)
             end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil;frame.legs=number(frame.legs)+1
+        frame.stage="settled"
+    end
+    if frame.stage=="settled" then
         local p=position(context)
         if frame.blocked=="travel_arrival_not_confirmed" and frame.safetyInterrupted and frame.legs<32
            and equal(a.sessionId,context.state.body.sessionId) and equal(a.selfGuid,context.state.body.selfGuid)
@@ -431,6 +442,26 @@ handlers.travel=function(context,frame)
             frame.destination=nil;frame.planStart=nil;frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil
             frame.stage="start"
             return tasks.await(context,"travel_waiting_for_safe_idle")
+        end
+        -- Other movement can start as soon as the lease is released. Keep
+        -- the selected turn-in through that movement, never the old lease.
+        -- A previously reached leg may now be only partial progress.
+        if frame.data.turnin and not frame.data.toward and frame.partialReplyKnown
+           and (not frame.blocked or frame.blocked=="travel_arrival_not_confirmed") then
+            if not turnin_current(context,frame) then travel_blocked(context,"turnin_changed");return end
+            if not quiet(context,false) or number(a.interactionLeaseRemainingMs)~=0 then
+                return tasks.await(context,"travel_waiting_for_safe_idle")
+            end
+            if not geometry(p,frame.destination.mapId) or number(p.revision)<=0 then
+                travel_blocked(context,"travel_arrival_not_observed");return
+            end
+            if not frame.blocked and distance(p,frame.destination)>0.75 then
+                if not geometry(frame.planStart,frame.destination.mapId)
+                   or distance(frame.planStart,frame.data)-distance(p,frame.data)<3 then
+                    travel_blocked(context,"travel_arrival_not_observed");return
+                end
+                frame.blocked="travel_arrival_not_confirmed"
+            end
         end
         if frame.blocked=="travel_arrival_not_confirmed" and frame.partialReplyKnown
            and frame.legs<32 and quiet(context,false) and number(a.interactionLeaseRemainingMs)==0
