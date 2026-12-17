@@ -35,7 +35,7 @@ func TestLeaderPlanNudgesAStragglerBeforeGoingBack(t *testing.T) {
 // The old spot may be a dead pocket: after each grace the straggler is
 // nudged again, straggler_nudges times, and only then does the party go back.
 func TestLeaderPlanNudgesAgainBeforeRevertingToADeadPocket(t *testing.T) {
-	bodies, reverted, _ := nudgeRun(t, "straggler_nudge_grace_ms=0,straggler_nudges=2", nil)
+	bodies, reverted, _ := nudgeRun(t, "straggler_nudge_grace_ms=0,\n    straggler_nudges=2", nil)
 	if len(bodies) != 2 || !reverted {
 		t.Fatalf("want two nudges, then the revert: %q reverted %v", bodies, reverted)
 	}
@@ -56,7 +56,7 @@ func nudgeRun(t *testing.T, tuning string, member func(*actionsv1.EncounterPlaye
 	src = strings.Replace(src, "straggler_ms=45000", "straggler_ms=0", 1)
 	src = strings.Replace(src, "straggler_nudge_ms=20000", "straggler_nudge_ms=0", 1)
 	if tuning != "" {
-		src = strings.Replace(src, "straggler_nudge_grace_ms=150000,straggler_nudges=3", tuning, 1)
+		src = strings.Replace(src, "straggler_nudge_grace_ms=150000,\n    straggler_nudges=3", tuning, 1)
 	}
 	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
 	if err != nil {
