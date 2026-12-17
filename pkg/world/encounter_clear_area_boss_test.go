@@ -788,3 +788,43 @@ func TestBodyPullWayUsesTheLevelAdjustedClearance(t *testing.T) {
 		t.Fatalf("want the walk past the level 66 pack refused: %s", all[max(0, len(all)-1500):])
 	}
 }
+
+// DMW 16 Dec 16:18 wipe: the party was already fighting when the tank's
+// walk ended short, and the step ended boss_unreachable 3 s into the fight.
+// A fight the party is in is the step's fight: it does not end unreachable.
+func TestClearAreaBodyPullKeepsItsStepWhenThePartyIsFighting(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	plan := planOf(t, decideSettling(t, p, o).Output)
+	step, _ := plan["boss"].(map[string]any)
+	id, _ := step["id"].(string)
+	if step == nil || step["phase"] != "walking_to_boss" {
+		t.Fatalf("want the body pull walking out: %+v", plan)
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w2"})
+	for i := 0; i < 4 && !strings.Contains(fmt.Sprint(plan["boss"]), "event:boss_walk_retarget"); i++ {
+		plan = planOf(t, decideSettling(t, p, o).Output)
+	}
+	// A party member is in combat (something came to the party) as the
+	// second walk ends short.
+	o.Players["3"].CombatKnown, o.Players["3"].InCombat = true, true
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w3"})
+	for i := 0; i < 6; i++ {
+		plan = planOf(t, decideSettling(t, p, o).Output)
+	}
+	if planHistoryHas(plan, "boss_step_ended", "boss_unreachable") {
+		t.Fatalf("want the step kept while the party is fighting: %+v", plan)
+	}
+	if s, _ := plan["boss"].(map[string]any); s == nil || s["phase"] != "fighting_boss" {
+		t.Fatalf("want the step fighting: %+v", plan)
+	}
+}
