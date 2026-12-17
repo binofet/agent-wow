@@ -75,6 +75,7 @@ jobs:
             ExpeditionTests.test_reward_value_tie_uses_omitted_zero_index_and_composition_catalog \
             ExpeditionTests.test_shared_useful_reward_policy_claims_exact_choice_and_keeps_uncertain_receipt
           python3 -B dev/test_task_runtime.py
+          python3 -B dev/test_party_mana_discover.py
           python3 -B dev/test_secondary_professions.py
 
       - name: Test in-game conversation loop
@@ -140,6 +141,13 @@ jobs:
           lua5.1 dev/test_protection31.lua addons/WarcraftBuddyQuestSync/GearSwap.lua
           lua5.1 dev/test_prep_audit.lua addons/WarcraftBuddyQuestSync/PrepAudit.lua
           lua5.1 dev/test_warrior_action_bars.lua addons/WarcraftBuddyQuestSync/GearSwap.lua
+
+      - name: Compile complete encounter policies with Lua 5.1
+        if: matrix.partition == 'core'
+        run: |
+          python3 -B dev/encounter-bundle > "$RUNNER_TEMP/encounter.lua"
+          python3 -B dev/encounter-bundle --control > "$RUNNER_TEMP/control.lua"
+          luac5.1 -p "$RUNNER_TEMP/encounter.lua" "$RUNNER_TEMP/control.lua"
 
       - name: Test spectator owned-window capture
         if: matrix.partition == 'core'
