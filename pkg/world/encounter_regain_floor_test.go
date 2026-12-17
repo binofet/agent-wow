@@ -865,6 +865,8 @@ func TestEstimatedStandingPoseClimbsThePoseLadder(t *testing.T) {
 			}
 		})
 	}
+}
+
 // DMW 15 Dec 18:45 and 17 Dec 00:15-00:25: the never-stop ladder's step rung
 // (a regain_floor with a walkable point, not an unstick) wrote its step, the
 // step settled, and the body showed no evidence of moving. The child sat in
