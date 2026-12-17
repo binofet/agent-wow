@@ -15,6 +15,8 @@ local M = {tuning = {
     directYards = 25,           -- walk straight to a target this near; farther ones go along goal.route
     onRouteYards = 8,           -- this near a route point counts as standing on it
     walkAgainSeconds = 4,       -- pause before asking the planner again for a destination it just refused
+    defenderQuietSeconds = 60,  -- a defender with no threat to its flag room this long goes out to intercept
+    sortieSeconds = 90,         -- how long that sortie lasts before it walks back to guard
     useYards = 4,               -- close enough to press a flag
     guideAgainSeconds = 10,     -- ask the spirit guide again while still a ghost
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
@@ -502,6 +504,37 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local hunter = (role == "hunter" or (ourFlagCarried and p.raider == true and role ~= "defender" and role ~= "escort")) and not carrying
     local hunting = hunter and nearest ~= nil and nearest.carrier == true
     local raiding = hunter and not hunting and ourFlagCarried and type(p.enemyBase) == "table"
+
+    -- Defender sortie (Khadgar, 17 Dec, Joel's never-stop rule): Gorzul guarded
+    -- an empty flag room for a whole match (02:18-02:45) with 0 damage. A
+    -- defender at its guard point with no threat for defenderQuietSeconds goes
+    -- out as an attacker for sortieSeconds, then walks back. A threat ends the
+    -- sortie at once: an enemy seen within guardYards of the guard point, our
+    -- flag carried (ownFlagState) or our flag dropped.
+    if defending then
+        local threat = ourFlagCarried or ownDropped ~= nil
+        for _, guid in ipairs(sorted_keys(type(enc.hostilePlayers) == "table" and enc.hostilePlayers or {})) do
+            local u = enc.hostilePlayers[guid]
+            if living(u) and (range(guard, u) or math.huge) <= guardYards then threat = true end
+        end
+        if threat then
+            d.sortieUntil, d.quietSince = nil, nil
+        elseif d.sortieUntil and now < d.sortieUntil then
+            defending = false
+        elseif d.sortieUntil then
+            d.sortieUntil, d.quietSince = nil, nil
+        elseif (range(me, guard) or math.huge) <= guardYards and me.inCombat ~= true then
+            d.quietSince = d.quietSince or now
+            if now - d.quietSince >= num(p.defenderQuietSeconds, t.defenderQuietSeconds) then
+                d.sortieUntil, d.quietSince = now + num(p.sortieSeconds, t.sortieSeconds), nil
+                defending = false
+            end
+        else
+            d.quietSince = nil
+        end
+    else
+        d.sortieUntil, d.quietSince = nil, nil
+    end
 
     -- A held fight beyond engageYards continues only where the in-combat
     -- aggression close would: not for a returner near our dropped flag, the

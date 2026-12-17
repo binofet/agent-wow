@@ -971,7 +971,7 @@ function explore_observe(o)
     -- away): enemies actually observed alive and attackable on this visit to
     -- the map, by guid, at their last observed position. Never an invented
     -- spawn. Dropped on an observed death, or when this body stands within
-    -- remembered_gone_yards of the last-seen spot and the enemy is not there.
+    -- the search radius on the same floor and the enemy is no longer there.
     -- Leaving the map (a fresh instance) starts a new record.
     -- Enemy players are never remembered (they move; 963). At most
     -- remembered_max enemies; the one seen longest ago goes first.
@@ -991,9 +991,6 @@ function explore_observe(o)
             end
         end
     end
-    local count,oldest,og=0
-    for g,e in pairs(m.enemies) do count=count+1;if not oldest or (e.seq or 0)<oldest then oldest,og=e.seq or 0,g end end
-    if count>(T0.remembered_max or 128) and og then m.enemies[og]=nil end
     -- Grommash, review of 971: gone means not in view while this body stands
     -- within remembered_gone_yards of the last-seen spot, whatever the
     -- coverage flag says (release 18 never reports full coverage, and a
@@ -1010,9 +1007,24 @@ function explore_observe(o)
                 local l=e.levelKnown and number(e.level) and e.level or lv
                 local aggro=math.min(45,math.max(5,(T0.aggro_base or 20)+(l-lv)))+(T0.aggro_margin or 3)
                 local gone=aggro+(T0.advance_clear_yards or 8)+(T0.remembered_gone_yards or 5)
-                if not alive((o.targets or {})[g]) and math.sqrt((e.x-mp.x)^2+(e.y-mp.y)^2)<=gone then m.enemies[g]=nil end
+                -- Looking down from a balcony cannot clear the room below.
+                if not alive((o.targets or {})[g]) and math.abs(e.z-mp.z)<=(T0.advance_floor_yards or 6) and
+                   (e.x-mp.x)^2+(e.y-mp.y)^2+(e.z-mp.z)^2<=gone*gone then m.enemies[g]=nil end
             end
         end
+    end
+    -- A single observation can reveal a whole room. Evict all overflow in
+    -- this observation, after dropping the dead and missing creatures.
+    local limit=math.max(0,T0.remembered_max or 128)
+    local count=0
+    for _ in pairs(m.enemies) do count=count+1 end
+    while count>limit do
+        local oldest,og
+        for g,e in pairs(m.enemies) do
+            if not oldest or (e.seq or 0)<oldest then oldest,og=e.seq or 0,g end
+        end
+        m.enemies[og]=nil
+        count=count-1
     end
     if m.fromOtherMap and not m.arrival then
         local me=(o.players or {})[o.selfGuid]
@@ -2136,8 +2148,11 @@ local function floor_step(task,obs,sequence,frame,can_act)
             math.sqrt((p.x-t.x)^2+(p.y-t.y)^2)<=.5
         if sequence==op.sequence or not written and not received and not landed then
             -- An unstick never waits forever on a step that left no evidence:
-            -- the ladder climbs instead.
-            if task.unstick and sequence~=op.sequence then
+            -- the ladder climbs instead. DMW 15 Dec 18:45 and 17 Dec
+            -- 00:15-00:25: neither does the never-stop ladder's step child
+            -- (no unstick), which held its plan with no pull for ten minutes.
+            -- Every floor step's wait is bounded; the plan's ladder moves on.
+            if sequence~=op.sequence then
                 task.evidenceWaits=(task.evidenceWaits or 0)+1
                 if task.evidenceWaits>=M.tuning.unstick_evidence_waits then task.floorStepFrom=nil;finish(task,"floor_step_evidence_missing");return view end
             end
@@ -2766,6 +2781,7 @@ M.plan_tuning={
     survey_columns=32,
     overhead_yards=3,
     max_attempts=2,
+    retry_skip_limit=1,
     mark_icon=8,
     response_yards=30,
     area_yards=50,
@@ -2825,6 +2841,10 @@ M.plan_tuning={
     explore_yards=60,
     explore_directions=12,
     explore_max=12,
+    explore_new_yards=30,
+    remembered_tries=3,
+    remembered_gone_yards=5,
+    remembered_max=128,
     explore_entry_yards=30,
     straggler_nudge_ms=20000,
     straggler_nudge_grace_ms=150000,
@@ -2903,10 +2923,8 @@ M.plan_tuning={
     boss_wait_progress_yards=2,
     boss_wait_cap_ms=30000,
     way_blocker_depth=3,
-    explore_new_yards=30,
-    remembered_tries=3,
-    remembered_gone_yards=5,
-    remembered_max=128,
+    ladder_child_ms=30000,
+    ladder_relog_child_ms=60000,
 }
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
@@ -3395,21 +3413,26 @@ end
 local function remembered_goal(plan,obs)
     local T=M.plan_tuning;local a=plan.anchor
     local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
-    if not a or not mem or type(mem.enemies)~="table" then return end
-    local best,bd
+    if not a or not mem or type(mem.enemies)~="table" or T.explore_when_empty==false or
+       (plan.explores or 0)>=(T.explore_max or 12) then return end
+    local best,bd,other
     for g,e in pairs(mem.enemies) do
         -- Only an enemy out of view: one in view is the frontier's to judge
         -- (and a skipped or refused one stays skipped).
-        if number(e.x) and number(e.y) and not excluded(plan,e) and not (plan.skipped or {})[g] and
-           not (plan.frontierSkipped or {})[g] and not alive((obs.targets or {})[g]) and
+        local seen=(obs.targets or {})[g]
+        if number(e.x) and number(e.y) and number(e.z) and not excluded(plan,e) and not (plan.skipped or {})[g] and
+           not (plan.frontierSkipped or {})[g] and not (seen and seen.present==true) and
            (number(e.tries) and e.tries or 0)<(T.remembered_tries or 3) then
-            local d=flat(e,a)
-            if not bd or d<bd then best,bd=g,d end
+            local different=math.abs(e.z-a.z)>T.advance_floor_yards
+            local d=dist3(e,a)
+            if (not different or T.advance_other_floors==true) and (not bd or d<bd or d==bd and g<best) then
+                best,bd,other=g,d,different
+            end
         end
     end
     if best then
         local e=mem.enemies[best]
-        return best,{x=e.x,y=e.y,z=number(e.z) and e.z or a.z}
+        return best,{x=e.x,y=e.y,z=e.z},other
     end
 end
 -- The nearest anchor this plan's party already reached (or its start) that is
@@ -4249,9 +4272,27 @@ local function ladder_rung(plan,obs,rung,now)
         if not any then return end
         -- Remember what this retry cleared: the flank rung acts on a target
         -- the next pass skips again.
+        -- Khadgar, DMW 17 Dec 03:54-04:12 (c1504, c1505): Eldreth with no
+        -- navmesh within 60 yd and no sight firing point were skipped, the
+        -- retry cleared the skips, and the same survey skipped them again,
+        -- for 17 min with no pull. From one anchor a target is retried at
+        -- most retry_skip_limit times; after that it stays skipped (and is
+        -- remembered as unreachable at the plan's end), and a retry with
+        -- nothing else to clear falls through to the next rung.
+        local T=M.plan_tuning
+        local key=plan.anchor and number(plan.anchor.x) and number(plan.anchor.y) and
+            (math.floor(plan.anchor.x+.5)..":"..math.floor(plan.anchor.y+.5)) or "none"
+        if plan.retryAnchor~=key or type(plan.retryCounts)~="table" then plan.retryAnchor,plan.retryCounts=key,{} end
+        local keep,cleared={},false
+        for g,why in pairs(plan.skipped or {}) do
+            local n=(plan.retryCounts[g] or 0)+1
+            if n>(T.retry_skip_limit or 1) then keep[g]=why else plan.retryCounts[g]=n;cleared=true end
+        end
+        if not cleared and next(plan.frontierSkipped or {})==nil and
+           not (type(plan.ambushFailures)=="table" and next(plan.ambushFailures)~=nil) and plan.patrolWait==nil then return end
         plan.retried={}
         for g in pairs(plan.skipped or {}) do plan.retried[g]=true end
-        plan.skipped={};plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
+        plan.skipped=keep;plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
         return "retry"
     elseif rung=="flank" then
         -- Khadgar, DMW 16 Dec 20:57-21:07: retry, step and intercept were
@@ -4396,8 +4437,14 @@ local function ladder_rung(plan,obs,rung,now)
         cmd.relog="never_stop_ladder"
     end
     plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
+    -- Khadgar, 17 Dec 00:26: a ladder child never holds the plan; see the
+    -- ladder_child_ms deadline in plan_child_watchdog. Grommash, review of
+    -- 970: the relog rung too, with ladder_relog_child_ms (a relog that
+    -- happens ends this VM first).
+    plan.ladderChild=cmd.id
+    plan.ladderSince=number(now) and {id=cmd.id,at=now,relog=cmd.relog and true or nil} or nil
     M.on_event({kind="command",value=cmd})
-    if not state.next or state.next.id~=plan.child then plan.child=nil;return end
+    if not state.next or state.next.id~=plan.child then plan.child=nil;plan.ladderChild=nil;return end
     return "child"
 end
 -- Returns "child" when a rung started a child, "retry" when the plan should
@@ -5537,6 +5584,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local pw=plan.patrolWait
         if not target and pw and number(now) and now-pw.at<T.patrol_wait_retry_ms then return wait("waiting_for_blocking_patrol") end
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
+            local remembered
             local toward,tp,other,group=plan_frontier(plan,obs)
             if not toward then
                 local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
@@ -5544,7 +5592,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     plan_note(plan,{event="final_boss_dead",entry=mem.finalBossDead})
                     plan_end(plan,"instance_complete");return
                 end
-                local rg,rp=remembered_goal(plan,obs)
+                local rg,rp,otherFloor=remembered_goal(plan,obs)
                 if rg then
                     -- Tries count per map visit, on the memory entry (a
                     -- new sighting writes a fresh entry): a ghost is not
@@ -5552,7 +5600,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     local e=state.explored.enemies[rg]
                     e.tries=(number(e.tries) and e.tries or 0)+1
                     plan.explores=(plan.explores or 0)+1
-                    toward="remembered:"..rg;tp=rp;other=false;group=nil;plan.rememberWalk=toward;plan.rememberGuid=rg
+                    toward="remembered:"..rg;tp=rp;other=otherFloor;remembered=rg
                     plan_note(plan,{event="advance_to_remembered",guid=rg,entry=e.entry,goal=rp,n=e.tries})
                 else
                     local goal=T.explore_when_empty~=false and explore_goal(plan,obs)
@@ -5585,8 +5633,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- exploreTried, never in frontierSkipped (that turned on the
             -- walk back to a known anchor, and the plan ping-ponged between
             -- two anchors, DMW 16 Dec 05:04-05:07).
-            if plan.explores and (toward=="explore:"..plan.explores or toward==plan.rememberWalk) then plan.advanceToward=nil;plan.current.explore=true end
-            if toward==plan.rememberWalk then plan.current.remembered=plan.rememberGuid end
+            if remembered or plan.explores and toward=="explore:"..plan.explores then
+                plan.advanceToward=nil;plan.current.explore=true;plan.current.remembered=remembered
+            end
             plan.advanceTriedAt=number(now) and now or nil;state.lastAdvanceTriedAt=plan.advanceTriedAt
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -6110,6 +6159,23 @@ local function plan_child_watchdog(plan,frame,obs)
         M.on_event({kind="command",value={task="cancel_task",id=walk}})
         return
     end
+    -- Khadgar, 17 Dec 00:26 (DMW 00:15-00:25, and 15 Dec 18:45): the
+    -- never-stop ladder's step child sat in waiting_for_floor_step_evidence
+    -- and held the plan, so no other rung could act. Every ladder child has
+    -- a hard deadline, ladder_child_ms from its start on the frame clock: on
+    -- expiry the plan stops waiting on it (ladder_child_deadline), cancels
+    -- it, and the ladder moves on.
+    if plan and plan.child and plan.ladderChild==plan.child and number(now) then
+        plan.ladderSince=plan.ladderSince and plan.ladderSince.id==plan.child and plan.ladderSince or {id=plan.child,at=now}
+        local limit=plan.ladderSince.relog and (M.plan_tuning.ladder_relog_child_ms or 60000) or (M.plan_tuning.ladder_child_ms or 30000)
+        if now-plan.ladderSince.at>=limit then
+            local child=plan.child
+            plan_note(plan,{event="ladder_child_deadline",child=child,ms=now-plan.ladderSince.at,idleMs=number(plan.idleSince) and now-plan.idleSince or nil})
+            plan.child=nil;plan.childKind=nil;plan.ladderChild=nil;plan.ladderSince=nil
+            M.on_event({kind="command",value={task="cancel_task",id=child}})
+        end
+        return
+    end
     -- DMW 16 Dec 03:21-03:32: an ended plan's walk home whose body input was
     -- refused every time never finished, and the plan sat at stage "end" for
     -- 11 minutes (the driver waits for no plan). A walk home is bounded by
@@ -6515,6 +6581,7 @@ local function engaged_npc(obs,g,npc)
     return type(a)=="table" and a.victimKnown==true and guid(a.victimGuid) or false
 end
 M.engaged_npc=engaged_npc
+M.ladder_rung=ladder_rung
 -- Healing and actual attacks on a player at the anchor remain ordinary
 -- encounter decisions. A distant pull is allowed to come to the held area.
 function M.allow(view,obs,proposed,ordered_control)

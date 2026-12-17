@@ -201,3 +201,49 @@ func TestLeaderPlanRememberedWalkStopsOutsideItsAggroRange(t *testing.T) {
 		t.Fatalf("want the walk to stop outside the remembered enemy's aggro range: advanceTo %+v %+v", to, plan["history"])
 	}
 }
+
+// Seen on a lower floor and no longer visible from above. Walking over
+// the same horizontal coordinates cannot prove that room is empty.
+func TestLeaderPlanRemembersEnemyOnAnotherFloor(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["3"].X = 12
+	g := fallbackGUID(fallbackNPC)
+	o.Targets[g].X, o.Targets[g].Z = 20, -48
+	p.decide(observeSparseEncounter(t, p, o))
+	delete(o.Targets, g)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if e := rememberedEvent(planOf(t, d.Output)); e == nil || e["guid"] != g {
+		t.Fatal("forgot the unseen enemy on a different floor")
+	}
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{70, 10, -20}, [3]float64{20, 10, -48})
+	for _, raw := range plan["history"].([]any) {
+		h := raw.(map[string]any)
+		if h["event"] == "advance_route" && h["otherFloor"] == true {
+			return
+		}
+	}
+	t.Fatalf("want a route to the lower floor: %+v", plan["history"])
+}
+
+func TestRememberedEnemiesBoundAnEntireObservation(t *testing.T) {
+	host := urgencyModule(t, "encounter-tasks.lua", `
+        module.plan_tuning.remembered_max=2
+        local o={mapId=429,visitId="1",selfGuid="4",players={},targets={}}
+        for i=1,6 do
+            o.targets[tostring(100+i)]={present=true,aliveKnown=true,alive=true,attackable=true,
+                factionTemplateHostileToSelf=true,positionKnown=true,mapKnown=true,mapId=429,x=10*i,y=0,z=0}
+        end
+        module.on_event({kind="encounter_observation",value=o})
+        local n=0
+        for _ in pairs(module.export_state().data.explored.enemies) do n=n+1 end
+        return {count=n}`)
+	d, err := host.Decide(context.Background(), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Output["count"] != float64(2) {
+		t.Fatalf("remembered_max should apply on the first observation, got %v", d.Output)
+	}
+}

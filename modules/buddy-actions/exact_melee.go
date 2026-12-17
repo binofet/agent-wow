@@ -158,14 +158,13 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 // press or swing: switching or repeating an attack is the player's choice.
 func (s *Service) exactMeleeStartAdmissibleLocked(target uint64) bool {
 	return s.spellbookKnown && s.state.KnownAutoAttack && !s.clientControlLost && !s.clientControlRestoring &&
-		!s.state.CastPending && !s.state.MotionUnconfirmed && s.state.InteractionOwner == "" &&
+		s.state.InteractionOwner == "" &&
 		!s.state.Practicing && !s.fargodeep.active && !s.recovery.state.Active &&
 		!s.targetProtection.blocks(target, s.now())
 }
 
 func (s *Service) exactMeleeStartAvailableLocked(target uint64) bool {
 	return s.spellbookKnown && s.state.KnownAutoAttack && !s.clientControlLost && !s.clientControlRestoring &&
-		!s.state.CastPending && !s.state.MotionUnconfirmed &&
 		!s.state.AutoAttackRequested && !s.state.AutoAttacking && s.autoTarget == 0 && s.state.InteractionOwner == "" &&
 		!s.state.Practicing && !s.fargodeep.active && !s.recovery.state.Active &&
 		!s.targetProtection.blocks(target, s.now())
