@@ -1,6 +1,6 @@
 api_version: 1
 enabled: true
-description: Explicit nearby mailbox listing and bounded exact GM stipend and Party bags claims
+description: Nearby mailbox listing that exposes every listed mail, general money and attachment takes from listed mail with per-request custody, plus the bounded exact GM stipend and Party bags claims
 requires: [buddy-world, buddy-actions]
 compose:
   file: compose.yaml
@@ -11,7 +11,14 @@ rpc:
   list: /warcraftbuddy.mail.v1.BuddyMail/List
   claim_stipend: /warcraftbuddy.mail.v1.BuddyMail/ClaimStipend
   claim_bag_attachment: /warcraftbuddy.mail.v1.BuddyMail/ClaimBagAttachment
+  take_money: /warcraftbuddy.mail.v1.BuddyMail/TakeMoney
+  take_item: /warcraftbuddy.mail.v1.BuddyMail/TakeItem
   state: /warcraftbuddy.mail.v1.BuddyMail/GetState
+script_api:
+  state: {effect: read, description: 'Observe the cached mailbox list and take receipts with current wallet and inventory evidence'}
+  list: {effect: mutation, description: 'List nearby mailbox mail and return every listed entry with money, cod, stationery, sender, subject, expiry and attachments; which mail to take is a Lua decision'}
+  take_money: {effect: mutation, description: 'Take money from one listed mail only when its listed money equals expected_copper and cod is zero; COD mail is refused, never paid silently; bound to request id, list revision and mailbox; never auto-replays an uncertain write'}
+  take_item: {effect: mutation, description: 'Take one attachment of any listed mail bound to request id, list revision, mailbox, mail id, attachment index, item guid low, expected count and inventory revision; confirmed by server ack and inventory observation; never auto-replays an uncertain write'}
 packets:
   SMSG_MAIL_LIST_RESULT: /warcraftbuddy.mail.v1.BuddyMail/OnPacket
   SMSG_SEND_MAIL_RESULT: /warcraftbuddy.mail.v1.BuddyMail/OnPacket

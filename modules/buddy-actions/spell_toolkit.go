@@ -69,6 +69,9 @@ func (s *Service) observeInitialCooldownsLocked(p []byte) {
 		category := uint32(binary.LittleEndian.Uint16(p[at+6:]))
 		spellMs, categoryMs := binary.LittleEndian.Uint32(p[at+8:]), binary.LittleEndian.Uint32(p[at+12:])
 		expires := now.Add(time.Duration(max(spellMs, categoryMs)) * time.Millisecond)
+		if id != 0 {
+			s.noteOwnSpellDeadlineLocked(id, expires)
+		}
 		if id != 0 && expires.After(s.serverSpellReady[id]) {
 			s.serverSpellReady[id] = expires
 		}

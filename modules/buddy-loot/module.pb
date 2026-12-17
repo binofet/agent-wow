@@ -1057,7 +1057,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-ÿ¹
+ù¼
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2317,7 +2317,7 @@ candidates"ö
 group (2.warcraftbuddy.party.v1.GroupRgroupJ
 raid_targets (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargets
 revision (RrevisionG
-messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"ò
+messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"Ž
 EncounterPlayer
 guid (Rguid
 present (Rpresent
@@ -2374,11 +2374,22 @@ comboKnown*
 detected_range_aura_base_yards, (RdetectedRangeAuraBaseYards:
 written_position_revision- (RwrittenPositionRevision
 melee_ready. (R
-meleeReadyB	
+meleeReadyJ
+casting/ (2+.warcraftbuddy.actions.v1.EncounterSelfCastHRcastingˆ-
+gcd_remaining_ms0 (HRgcdRemainingMsˆB	
 _map_idB
 _aliveB
 _ground_run_speedB
-_selected_target_guid"‚
+_selected_target_guidB
+
+_castingB
+_gcd_remaining_ms"ˆ
+EncounterSelfCast
+spell_id (RspellId&
+remaining_ms (H RremainingMsˆ
+target_guid (R
+targetGuidB
+_remaining_ms"‚
 EncounterCreatureTemplate
 entry (Rentry
 name (	Rname
@@ -2500,7 +2511,7 @@ targetGuid"M
 EncounterEngagement
 victim_guid (R
 victimGuid
-age_ms (RageMs"×
+age_ms (RageMs"ª
 EncounterSpell
 known (Rknown
 ready (Rready
@@ -2546,7 +2557,9 @@ targetRule
 family_set" (R	familySet!
 family_flags# (RfamilyFlagsP
 aura_effects$ (2-.warcraftbuddy.actions.v1.EncounterAuraEffectRauraEffects;
-ground_mount_speed_percent% (RgroundMountSpeedPercent"m
+ground_mount_speed_percent% (RgroundMountSpeedPercent7
+cooldown_remaining_ms& (H RcooldownRemainingMsˆB
+_cooldown_remaining_ms"m
 EncounterAuraEffect
 kind (Rkind
 a (Ra
