@@ -8,6 +8,7 @@ import (
 
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -107,5 +108,38 @@ func TestStandingPlacementReportUsesExistingPrivateForcedMotionReader(t *testing
 	}
 	if _, err := read("buddy-party", order); status.Code(err) != codes.PermissionDenied {
 		t.Fatal("unexpected foreign caller result", err)
+	}
+}
+
+// A realm-retained fall (the body's own received airborne frame, held without
+// an opcode) is reported only to World, which retains that frame.
+func TestRetainedFallReportIsPrivateToWorld(t *testing.T) {
+	m := catalogManager(t, 4, "aw-4")
+	scope := &modv1.TransportScope{ConnectionId: "actual", SelfGuid: 4, VisitBound: true, VisitRevision: 8, MotionRevision: 22}
+	fall, err := movementinfo.MoverFrame(4, movementinfo.Info{Flags: 0x1001, X: 1, Y: 2, Z: 3, FallTime: 250, JumpPresent: true, Jump: movementinfo.Jump{Velocity: -7.955547, CosAngle: 1, XYSpeed: 7}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := &modv1.WorldPacket{Payload: fall, TransportScope: scope}
+	m.session.KnockbackReport = func(in *modv1.WorldPacket, land bool) *modv1.WorldPacket {
+		if !proto.Equal(in, order) || !land {
+			return nil
+		}
+		return &modv1.WorldPacket{Opcode: opcode.MSGMoveFallLand, TransportScope: scope}
+	}
+	read := func(caller string, p *modv1.WorldPacket) error {
+		req, _ := anypb.New(p)
+		_, err := m.invokeModule(context.Background(), caller, &modv1.InvokeModuleRequest{Module: "session", Method: modcb.KnockbackReportMethod, Request: req})
+		return err
+	}
+	if err := read("buddy-world", order); err != nil {
+		t.Fatal("World could not read its retained fall's landing", err)
+	}
+	if err := read(actionsModule, order); err == nil {
+		t.Fatal("retained fall report escaped World")
+	}
+	grounded, _ := movementinfo.MoverFrame(4, movementinfo.Info{X: 1, Y: 2, Z: 3})
+	if err := read("buddy-world", &modv1.WorldPacket{Payload: grounded, TransportScope: scope}); err == nil {
+		t.Fatal("a grounded frame was accepted as a retained fall")
 	}
 }

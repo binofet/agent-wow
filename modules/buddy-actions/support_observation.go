@@ -61,9 +61,10 @@ func (s *Service) encounterSupportLocked(ctx context.Context, w *worldv1.Snapsho
 			continue
 		}
 		for owner := range owners {
-			if s.resurrectionBindings[owner] {
-				continue
-			}
+			// A press on this death (resurrectionBindings) never hides the
+			// option: an accepted press whose offer and rejection both stay
+			// unobserved would otherwise remove the patient from Lua for good
+			// (DMW 16 Dec). Lua owns whether to press again.
 			target, pos, ok := s.resurrectionBodyLocked(w, owner, team)
 			if !ok {
 				continue

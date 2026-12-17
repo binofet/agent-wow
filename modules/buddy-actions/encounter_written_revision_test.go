@@ -80,8 +80,14 @@ func TestEncounterWrittenPositionRevisionRequiresScopedConfirmedProjection(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
-			if own := out.Players["1"]; own == nil || own.WrittenPositionRevision != 0 || own.PositionEstimated {
+			if own := out.Players["1"]; own == nil || own.WrittenPositionRevision != 0 {
 				t.Fatal("unconfirmed/replaced scope inherited a write counter", out)
+			}
+			// An unconfirmed write or a control update keeps the written pose
+			// (estimated, no write counter; see own_pose_transient_guard_test);
+			// a realm correction or a new visit publishes the realm's pose.
+			if own := out.Players["1"]; (mode == "raw_correction" || mode == "visit_changed") && own.PositionEstimated {
+				t.Fatal("replaced scope kept the written pose", out)
 			}
 		})
 	}

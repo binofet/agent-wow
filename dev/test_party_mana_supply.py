@@ -251,15 +251,70 @@ class SupplyTest(unittest.TestCase):
         self.toolkit['spells'].insert(0,dict(familyId=5504,createdItemEntry=2136,rank=9,spellId=123456))
         self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[0][2]['spellId'],123456)
 
-    def test_current_rank_cost_and_matching_resource_choose_usable_spell_at_exact_boundary(self):
+    def test_best_rank_cost_and_matching_resource_wait_at_exact_boundary(self):
         self.toolkit['spells'][0].update(flatCost=20)
         self.toolkit['spells'][1].update(flatCost=2,manaPercent=20,mechanics=dict(costPerLevel=1))
         self.mira['world']['self'].update(power=41,baseManaKnown=True,baseMana=100)
-        self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5505)
+        # One mana short of the best rank: wait for it, never conjure a lower water.
+        self.assertEqual(self.turn(),'waiting_for_mana_to_conjure');self.assertEqual(self.calls,[])
         self.mira['world']['self']['power']=42
         self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
         self.mira['world']['self']['powerType']=1;self.calls.clear()
         self.assertEqual(self.turn(),'waiting_for_mana_to_conjure');self.assertEqual(self.calls,[])
+
+    def lower_water(self,view,entry,count):
+        view['inventory']['manaDrinkCount']=count;bag=view['inventory']['inventoryBags'][0]
+        bag['slots'][0].update(entry=entry,stackCount=count,metadataKnown=True,itemGuid='31')
+        bag['slotCount']=2;bag['slots'].append(dict(bag=0,slot=1))
+
+    def test_unanswered_higher_rank_template_waits_instead_of_conjuring_a_lower_water(self):
+        # DMW 15 Dec: right after a client restart the item lookup had answered
+        # only the low entries, and the mage conjured rank 4 at full mana.
+        self.metadata[2136]=dict(itemId=2136,pending=True,reason='item_query_rate_limited')
+        state={};self.assertEqual(self.turn(state),'waiting_for_water_rank_metadata');self.assertEqual(self.calls,[])
+        self.assertEqual(self.turn(state,now=60999),'waiting_for_water_rank_metadata');self.assertEqual(self.calls,[])
+        self.metadata[2136]=dict(itemId=2136,available=True,requiredLevel=15,rawTemplateFacts=dict(maxStackCount=20))
+        self.assertEqual(self.turn(state,now=65000),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
+
+    def test_unanswered_top_template_past_the_wait_never_makes_or_gives_lower_water(self):
+        # Review 865: past 60 s the supply still makes and gives nothing lower;
+        # the phase names the missing template. Mana full, bags empty.
+        self.metadata[2136]=dict(itemId=2136,reason='server_item_query_unconfirmed')
+        carried(self.mira,2288,8);self.mira['world']['self']['power']=100
+        state={}
+        for now in (1000,65000,200000):
+            self.assertEqual(self.turn(state,now=now),
+                'waiting_for_water_rank_metadata' if now<61000 else 'water_rank_metadata_unavailable')
+        self.assertEqual(self.calls,[])
+        memory=state['memory'];self.assertEqual(memory['phase'],'water_rank_metadata_unavailable')
+        self.assertEqual(memory['missingTemplate'],dict(rank=3,spellId=5506,entry=2136))
+        self.metadata[2136]=dict(itemId=2136,available=True,requiredLevel=15,rawTemplateFacts=dict(maxStackCount=20))
+        self.assertEqual(self.turn(state,now=205000),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
+        self.assertNotIn('missingTemplate',state['memory'])
+
+    def test_a_definite_server_absence_does_not_wait(self):
+        self.metadata[2136]=dict(itemId=2136,reason='server_item_unavailable');self.calls.clear()
+        self.mira['actions'].pop('lastSpellOperation',None)
+        self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5505)
+
+    def test_caster_holding_only_lower_water_receives_the_best_water(self):
+        self.lower_water(self.arlen,2288,18);carried(self.mira,2136,8)
+        self.gift();self.assertEqual((self.calls[1][2]['itemEntry'],self.calls[1][2]['itemCount']),(2136,8))
+
+    def test_lower_water_is_not_given_to_a_caster_who_needs_the_best(self):
+        self.lower_water(self.arlen,2288,18);carried(self.mira,2288,8)
+        self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls,[(8087,'buddy-actions.create_item',dict(sessionId='aw-4',selfGuid='4',spellId=5506))])
+
+    def test_mage_holding_only_lower_water_conjures_the_best_for_herself(self):
+        self.arlen['inventory']['manaDrinkCount']=18;self.lower_water(self.mira,2288,18)
+        self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
+
+    def test_caster_with_no_water_is_never_handed_lower_water(self):
+        # Joel, 15 Dec: Mira hands over only the top water. Arlen has none;
+        # Mira carries only lower water, so she conjures the best instead.
+        carried(self.mira,2288,8)
+        self.assertEqual(self.turn(),'conjure_requested')
+        self.assertEqual(self.calls,[(8087,'buddy-actions.create_item',dict(sessionId='aw-4',selfGuid='4',spellId=5506))])
 
     def test_actual_action_position_is_used_instead_of_stale_world_self_pose(self):
         carried(self.mira,2136,8);self.mira['world']['self']['x']=500
@@ -271,8 +326,11 @@ class SupplyTest(unittest.TestCase):
         self.mira['inventory']['manaDrinkCount']=0
         self.mira['inventory']['inventoryBags'][0]['slots'][0].update(entry=117,stackCount=3,metadataKnown=True,itemGuid='11')
         state={};self.assertEqual(self.turn(state),'cleanup_facts_unknown_or_items_retained')
+        # A partial lower stack is no reason to conjure that lower water.
         self.mira['inventory']['inventoryBags'][0]['slots'][0].update(entry=2288,stackCount=5)
-        self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5505)
+        self.assertEqual(self.turn(),'cleanup_facts_unknown_or_items_retained');self.assertEqual(self.calls,[])
+        self.mira['inventory']['inventoryBags'][0]['slots'][0].update(entry=2136,stackCount=5)
+        self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
         self.calls.clear();self.mira['actions']['lastSpellOperation']=dict(capability='create_item',phase='waiting_created_item')
         self.assertEqual(self.turn(),'conjure_pending');self.assertEqual(self.calls,[])
 
@@ -953,6 +1011,28 @@ class SupplyTest(unittest.TestCase):
         self.assertEqual(self.turn(),'water_stock_sufficient');self.assertEqual(self.calls,[])
         self.arlen['world']['self']['channelSpellId']=0;self.arlen['inventory']['active']=True
         self.assertEqual(self.turn(),'water_stock_sufficient');self.assertEqual(self.calls,[])
+
+    def test_stuck_mage_trade_does_not_stop_the_supply(self):
+        # DMW 15 Dec 23:47: Mira's trade stayed CANCEL_SENT until a relog, the
+        # supply reported mage_busy throughout and Arlen ran dry. A trade busy
+        # past the wait leaves conjuring running and names the stuck trade.
+        self.mira['trade'].update(phase='CANCEL_SENT',reason='server_closed_or_rejected_trade')
+        state={}
+        self.assertEqual(self.turn(state,now=1000),'mage_busy');self.assertEqual(self.calls,[])
+        self.assertEqual(self.turn(state,now=56000),'mage_busy');self.assertEqual(self.calls,[])
+        self.assertEqual(self.turn(state,now=62000),'conjure_requested')
+        self.assertEqual([c[1] for c in self.calls],['buddy-actions.create_item'])
+        # With no room to conjure, the phase names the trade instead of
+        # starting a bag cleanup through the busy trade service.
+        self.calls.clear();self.mira['actions'].pop('lastSpellOperation',None)
+        state['memory'].pop('pending',None)
+        for bag in self.mira['world']['inventoryBags']:bag['slotCount']=0;bag['slots']=[]
+        out=self.turn(state,now=70000)
+        self.assertEqual(out,'mage_trade_stuck');self.assertEqual(self.calls,[])
+        # A settled trade gives again at once.
+        self.mira['trade'].update(phase='IDLE',reason='party_gift_server_canceled',revision='9')
+        self.setUp();carried(self.mira,2136,8);self.mira['trade'].update(reason='party_gift_server_canceled');state={}
+        self.assertEqual(self.turn(state,now=80000),'recipient_water_reservation_requested')
 
     def test_existing_native_uncertain_disposal_is_not_overwritten_by_fresh_supply_memory(self):
         self.cleanup_fixture()

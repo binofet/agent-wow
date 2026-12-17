@@ -97,6 +97,9 @@ func TestPaidTaxiBodyUsesMatureOwnSplineThenYieldsToNewReceivedPose(t *testing.T
 			got := ownMovementSnapshot(t, x.s)
 			switch event {
 			case "mature", "after clear correction":
+				if got.Self.PositionInference != "realm_taxi_destination" {
+					t.Fatalf("taxi end pose source = %q", got.Self.PositionInference)
+				}
 				if !got.Self.PositionKnown || !got.Self.PositionInferred || !got.Self.MovementFlagsKnown || got.Self.X != 14 || got.Self.Y != 24 || got.Self.Z != 34 ||
 					!proto.Equal(got.SelfMovementFacts.Info, during.SelfMovementFacts.Info) || got.SelfMovementFacts.Revision != during.SelfMovementFacts.Revision || got.SplineCompletion.Operation != nil {
 					t.Fatal("separate current projected motion and raw departure facts required", got.Self, got.SelfMotionAuthority)

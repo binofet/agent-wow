@@ -368,7 +368,15 @@ func TestRangedPullRejectsUnwitnessedOrDifferentAnchor(t *testing.T) {
 			if mode == "unknown_movement" {
 				o.Players["4"].MovementKnown = false
 			}
-			p.decide(observeSparseEncounter(t, p, o))
+			if d := p.decide(observeSparseEncounter(t, p, o)); mode == "inferred" {
+				// The proactive witness_pose press for an inferred pose: refused
+				// here, so the pose stays inferred and the anchor unwitnessed.
+				if a, _ := d.Output["action"].(map[string]any); a == nil || a["witnessPose"] != true {
+					t.Fatalf("want the proactive witness press: %+v", d.Output)
+				}
+				settleRangedBody(t, p, d, behavior.ActionNotDispatched)
+				p.decide(observeSparseEncounter(t, p, o))
+			}
 			a := map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": 0, "positionRevision": "11", "x": 10, "y": 10, "z": 10}
 			switch mode {
 			case "revision":

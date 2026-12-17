@@ -216,6 +216,13 @@ func pullAction(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObs
 	t.Helper()
 	d := p.decide(observeSparseEncounter(t, p, obs))
 	a, _ := d.Output["action"].(map[string]any)
+	// An ambush reads line of sight to its hit point before the press; an
+	// unrelated test answers it clear.
+	if a["capability"] == "line_of_sight" && capability != "line_of_sight" {
+		settleSight(t, p, d, allClear)
+		d = p.decide(observeSparseEncounter(t, p, obs))
+		a, _ = d.Output["action"].(map[string]any)
+	}
 	if a["capability"] != capability {
 		t.Fatalf("want %s, got %+v", capability, d.Output)
 	}

@@ -19,6 +19,9 @@ type SessionCatalog struct {
 	moddisc.Catalog
 	HostMethods                   []HostMethod `json:"hostMethods"`
 	SelectedCommandScopeSupported bool         `json:"selectedCommandScopeSupported,omitempty"`
+	// SelfRelogSupported reports that a Lua action {capability="self_relog",
+	// sessionId, selfGuid, reason} reaches a host that can relog this body.
+	SelfRelogSupported bool `json:"selfRelogSupported,omitempty"`
 }
 
 func (m *Manager) describe(params json.RawMessage) (json.RawMessage, error) {
@@ -64,7 +67,7 @@ func (m *Manager) observedSession() (SessionCatalog, PolicyObserver, error) {
 	if err := m.observedSessionStateLocked(); err != nil {
 		return SessionCatalog{}, nil, err
 	}
-	return SessionCatalog{SessionID: filepath.Base(m.dir), CharacterGUID: strconv.FormatUint(m.session.Identity.CharacterGUID, 10), Catalog: m.registry.Catalog(), HostMethods: hostMethods(), SelectedCommandScopeSupported: m.session.SelectedCommandScopeSupported && m.session.SendScopedPacket != nil}, m.policyObserver, nil
+	return SessionCatalog{SessionID: filepath.Base(m.dir), CharacterGUID: strconv.FormatUint(m.session.Identity.CharacterGUID, 10), Catalog: m.registry.Catalog(), HostMethods: hostMethods(m.selfRelog != nil), SelectedCommandScopeSupported: m.session.SelectedCommandScopeSupported && m.session.SendScopedPacket != nil, SelfRelogSupported: m.selfRelog != nil}, m.policyObserver, nil
 }
 
 // observedSessionIdentity runs exactly the same live-session checks as

@@ -30,6 +30,17 @@ local proposed_preparation
 local idleCastSequence
 local encounterSequence
 local function id(s) return type(s)=="string" and #s>0 and #s<=128 end
+-- The host has nothing in flight only when its frame says so. pending_active
+-- counts reserved and accepted actions; a retained UNKNOWN stays in
+-- frame.pending and pending_total for good, and fitPendingFrame can trim the
+-- rows to zero while actions are in flight. An older host without
+-- pending_active is read conservatively: every row listed, nothing trimmed.
+local function host_idle(frame)
+    if type(frame)~="table" then return false end
+    if frame.pending_active~=nil then return tostring(frame.pending_active)=="0" end
+    return type(frame.pending)=="table" and next(frame.pending)==nil and frame.pending_truncated~=true and
+        (frame.pending_total==nil or tostring(frame.pending_total)=="0")
+end
 local function uint32(n) return type(n)=="number" and n>0 and n<=4294967295 and n%1==0 end
 local function copy(value)
     if type(value)~="table" then return value end
@@ -147,7 +158,8 @@ function M.on_event(event)
                           grpcMessage=p.grpc_message,admissionPhase=p.admissionPhase,error=p.error,
                           prerequisiteOutcomeUnverified=p.prerequisiteOutcomeUnverified,
                           targetGuid=p.target_guid,transportWritten=p.transport_written,
-                          serverCastGo=p.server_cast_go,effectObserved=p.effect_observed}
+                          serverCastGo=p.server_cast_go,effectObserved=p.effect_observed,
+                          serverFailure=p.server_failure_known==true and p.server_failure or nil}
             if receipt.outcome=="confirmed" or receipt.outcome=="failed" or
                receipt.outcome=="not_dispatched" or receipt.outcome=="settled_unverified" then
                 -- A receipt outcome is not an invented damage/aura/channel
@@ -273,7 +285,7 @@ function M.propose(frame,obs,sequence,geometry)
         finish(task.issued and "body_died_after_dispatch" or "body_died_before_dispatch")
         return nil,copy(state.last)
     end
-    if task.issued or #frame.pending~=0 then return nil,status(task) end
+    if task.issued or not host_idle(frame) then return nil,status(task) end
     if state.releasing then task.phase="waiting_for_prior_movement_release";return nil,status(task) end
     local position=(task.requirements or {}).position
     local now=(frame.clock or {}).monotonicMs
@@ -426,7 +438,7 @@ function M.maintain(frame,obs,sequence)
     if reason then prep.phase=reason;return nil,status(task) end
     -- An older issued request can lack a reservation and receipt. With no
     -- outstanding native action, its caller can withdraw only its movement grant.
-    if task.cancelRequested and not task.actionId and not task.receipt and #frame.pending==0 and
+    if task.cancelRequested and not task.actionId and not task.receipt and host_idle(frame) and
        idleCastSequence and idleCastSequence==((frame.input or {}).observationSequences or {}).corpse_loot and stopped(obs) then
         if prep.token and owner.active==true and owner.owner==prep.owner then
             prep.phase="releasing_unreceipted_cast_preparation"
@@ -451,8 +463,7 @@ function M.capture(frame)
     local reads=frame.input.observationSequences or {}
     local sameBody=obs and obs.sessionId==frame.session_id and bound(incoming,obs) and incoming.binding.visitId==obs.visitId
     local idle=sameBody and encounterSequence and encounterSequence==frame.input.observationSequence and
-        idleCastSequence and idleCastSequence==reads.corpse_loot and type(frame.pending)=="table" and
-        next(frame.pending)==nil and not state.cancel
+        idleCastSequence and idleCastSequence==reads.corpse_loot and host_idle(frame) and not state.cancel
     local prep=old and old.preparation
     if old and old.id==incoming.after and id(old.actionId) and idle and bound(old,obs) and old.binding.visitId==obs.visitId and
        not state.releasing and not (prep and (prep.operation or prep.uncertainUntil or prep.stopWaiting)) then

@@ -111,9 +111,25 @@ func (m *Manager) StartPolicyWithOptions(ctx context.Context, source string, opt
 	m.policyObserver = host.observe
 	m.policy = host
 	record, act := m.policyRecord, m.policyAct
+	starting := m.policyStartEvents
+	m.policyStartEvents = nil
+	// A policy attaching on a policy-less body ends the external recording; the
+	// normal policy recording takes over from here.
+	external := m.policyExternal
+	m.policyExternal = nil
 	m.mu.Unlock()
+	if external != nil {
+		external.close("policy_attached")
+	}
 	host.startRecording(record)
 	host.startActing(act)
+	// Host notices for this policy, such as a completed self relog, precede
+	// every observation, so its first decision already sees them.
+	for _, event := range starting {
+		if _, err := host.Enqueue(event); err != nil {
+			m.logger.Warn("policy start event not queued", "kind", event.Kind, "error", err)
+		}
+	}
 	context.AfterFunc(m.ctx, host.close)
 	return host, nil
 }

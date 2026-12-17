@@ -131,6 +131,9 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	if !r.Stop {
 		writeCtx = modcb.WithMeleeStartRevision(writeCtx, revision)
 	}
+	// Direct send, without transportSequence: an attack swing or stop is
+	// pose-neutral, so it cannot invalidate an owed STOP (knownMotionStop). A
+	// movement write must never use this path; use sendPacketLocked.
 	if _, err := s.session.SendPacket(writeCtx, &modv1.SendPacketRequest{Opcode: code, Payload: payload}); err != nil {
 		op.view.Phase = "transport_unconfirmed_no_retry"
 		s.state.AutoAttackUnconfirmed = true
@@ -155,14 +158,13 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 // press or swing: switching or repeating an attack is the player's choice.
 func (s *Service) exactMeleeStartAdmissibleLocked(target uint64) bool {
 	return s.spellbookKnown && s.state.KnownAutoAttack && !s.clientControlLost && !s.clientControlRestoring &&
-		!s.state.CastPending && !s.state.MotionUnconfirmed && s.state.InteractionOwner == "" &&
+		s.state.InteractionOwner == "" &&
 		!s.state.Practicing && !s.fargodeep.active && !s.recovery.state.Active &&
 		!s.targetProtection.blocks(target, s.now())
 }
 
 func (s *Service) exactMeleeStartAvailableLocked(target uint64) bool {
 	return s.spellbookKnown && s.state.KnownAutoAttack && !s.clientControlLost && !s.clientControlRestoring &&
-		!s.state.CastPending && !s.state.MotionUnconfirmed &&
 		!s.state.AutoAttackRequested && !s.state.AutoAttacking && s.autoTarget == 0 && s.state.InteractionOwner == "" &&
 		!s.state.Practicing && !s.fargodeep.active && !s.recovery.state.Active &&
 		!s.targetProtection.blocks(target, s.now())
