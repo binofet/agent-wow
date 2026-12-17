@@ -166,6 +166,10 @@ def build(row, spells, wsg, route, missing, role=None, raider=False):
     else:
         missing.append('%s: no ownFlagState for faction %r' % (name, faction))
     enemy_flag = wsg.get('flag', {}).get('horde' if faction == 'alliance' else 'alliance', {})
+    if enemy_flag.get('ownFlagState') is not None:
+        params['enemyFlagState'] = enemy_flag['ownFlagState']
+    else:
+        missing.append('%s: no enemy flag state for faction %r' % (name, faction))
     if enemy_flag.get('capturePoint'):
         params['enemyBase'] = enemy_flag['capturePoint']
     else:
