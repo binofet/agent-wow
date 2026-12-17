@@ -1,8 +1,11 @@
 """The mana worker wires itself from what the connected clients report."""
+import fcntl
 import importlib.machinery
 import importlib.util
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 DEV = Path(__file__).resolve().parent
@@ -19,6 +22,35 @@ BODIES = {  # warrior, priest, mage, rogue, warlock
     8613: dict(guid='94', classId=4, powerType=3, maxPower=100),
     8614: dict(guid='95', classId=9, maxPower=4348),
 }
+
+
+class WorkerOwnership(unittest.TestCase):
+    def test_duplicate_never_polls_or_touches_party_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with (root / 'worker.lock').open('a') as owner, \
+                    patch.object(worker, 'discover', side_effect=AssertionError('duplicate polled')), \
+                    patch.object(worker.runtime, 'Store', side_effect=AssertionError('duplicate opened state')):
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                worker.run(root, [8610])
+                worker.run(root)
+            self.assertFalse((root / 'party.json').exists())
+
+    def test_waiting_owner_holds_lock_and_releases_it_on_exit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with (root / 'worker.lock').open('a') as probe:
+                def unavailable(ports):
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return None
+
+                with patch.object(worker, 'discover', side_effect=unavailable) as discover, \
+                        patch.object(worker.time, 'sleep', side_effect=[None, KeyboardInterrupt]):
+                    with self.assertRaises(KeyboardInterrupt):
+                        worker.run(root, [8610])
+                self.assertEqual(discover.call_count, 2)
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class Discover(unittest.TestCase):
