@@ -47,6 +47,17 @@ func TestLeaderPlanRegroupIgnoresBodiesAndOtherVisits(t *testing.T) {
 			t.Fatalf("want no walk to a ghost: %v %+v", walk, plan)
 		}
 	})
+	// Grommash, 952: seen alive, then seen dead there, then out of view.
+	t.Run("member seen dead after the sighting", func(t *testing.T) {
+		walk, plan := regroupAfter(t, func(o *actionsv1.EncounterObservationResponse) {
+			o.Players["3"].AliveKnown, o.Players["3"].Alive = true, proto.Bool(true)
+		}, func(o *actionsv1.EncounterObservationResponse) {
+			o.Players["3"].Alive = proto.Bool(false)
+		})
+		if walk != nil {
+			t.Fatalf("want no walk to a member since seen dead: %v %+v", walk, plan)
+		}
+	})
 	t.Run("other visit", func(t *testing.T) {
 		walk, plan := regroupAfter(t, nil)
 		if walk != nil {
@@ -58,7 +69,7 @@ func TestLeaderPlanRegroupIgnoresBodiesAndOtherVisits(t *testing.T) {
 // regroupAfter: the leader sees member 3 at (12,10) (seen adjusts it first),
 // then is moved to (200,10) and sees nobody. A nil seen moves the leader into
 // a new visit of the same map instead.
-func regroupAfter(t *testing.T, seen func(*actionsv1.EncounterObservationResponse)) (map[string]any, map[string]any) {
+func regroupAfter(t *testing.T, seen func(*actionsv1.EncounterObservationResponse), then ...func(*actionsv1.EncounterObservationResponse)) (map[string]any, map[string]any) {
 	t.Helper()
 	src := strings.Replace(rangedRouteSource(t, ""), "regroup_unseen_ms=20000", "regroup_unseen_ms=0", 1)
 	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
@@ -74,6 +85,10 @@ func regroupAfter(t *testing.T, seen func(*actionsv1.EncounterObservationRespons
 		seen(o)
 	}
 	p.decide(observeSparseEncounter(t, p, o)) // the party seen at (12,10)
+	for _, f := range then {
+		f(o)
+		p.decide(observeSparseEncounter(t, p, o))
+	}
 	// Revived far away: the leader no longer sees any member.
 	o.Players["4"].X, o.Players["4"].Y = 200, 10
 	o.Players["3"].Present = false

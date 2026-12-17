@@ -939,21 +939,26 @@ function M.on_event(event)
             end
             local self=(o.players or {})[o.selfGuid]
             local mine=self and position(self,o.mapId)
+            -- The member it came from, seen dead or a ghost since, is no
+            -- place to walk to: its body and its killer (Grommash, 952).
+            local ps=state.partySeen
+            local was=type(ps)=="table" and ps.guid and (o.players or {})[ps.guid]
+            if was and was.present==true and not living(was) then state.partySeen=nil end
             if self and self.aliveKnown==true and not living(self) then state.partySeen=nil
             else
-                local best,bd,n=nil,math.huge,0
+                local best,bd,n,bg=nil,math.huge,0,nil
                 for _,m in ipairs(((o.party or {}).group or {}).members or {}) do
                     local q=m.guid~=o.selfGuid and (o.players or {})[m.guid]
                     local qp=q and q.present==true and living(q) and position(q,o.mapId)
                     if qp then
                         n=n+1
                         local d=mine and math.sqrt((mine.x-qp.x)^2+(mine.y-qp.y)^2) or 0
-                        if d<bd then best,bd=qp,d end
+                        if d<bd then best,bd,bg=qp,d,m.guid end
                     end
                 end
                 local now=event.clock and event.clock.monotonicMs
                 if best and number(o.mapId) then
-                    state.partySeen={mapId=o.mapId,visitId=o.visitId,x=best.x,y=best.y,z=best.z,members=n,at=number(now) and now or nil}
+                    state.partySeen={mapId=o.mapId,visitId=o.visitId,guid=bg,x=best.x,y=best.y,z=best.z,members=n,at=number(now) and now or nil}
                 end
             end
         end
