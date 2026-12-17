@@ -2503,8 +2503,6 @@ local function ranged_unsettled_stop(task,obs,frame,sequence,can_act)
         observationSequence=sequence,targetGuid=task.targetGuid,rangeYards=0}
 end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
-    local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
-    if clock then state.clockMs=clock end
     local pf=state.packFault
     if type(pf)=="table" and (pf.mapId~=obs.mapId or pf.visitId~=obs.visitId) then state.packFault=nil end
     local unix=frame and frame.clock and tonumber(frame.clock.unixMs)
@@ -3452,7 +3450,10 @@ local function plan_idle_clock(obs,frame,in_combat)
     -- ladder off). A clock that went backwards resumes from the idle time
     -- already counted.
     if not number(k.at) or now<k.at or k.since>now then
+        local since=k.since
         k.since=now-(number(k.idleMs) and math.max(k.idleMs,0) or 0)
+        -- The same idle period keeps its recovery attempts after a relog.
+        if type(state.ladder)=="table" and state.ladder.since==since then state.ladder.since=k.since end
     end
     k.at=now;k.idleMs=now-k.since
     if plan then plan.idleSince=k.since end
@@ -6933,6 +6934,9 @@ local function member_unrouted(obs,frame,in_combat)
 end
 
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    -- Evasion can record a retry before a movement stop returns early.
+    local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
+    if clock then state.clockMs=clock end
     plan_idle_clock(obs,frame,in_combat)
     member_unrouted(obs,frame,in_combat)
     -- Seen-alive and seen-dead creatures for the boss step decay, every step.
@@ -7201,7 +7205,34 @@ local function valid_route_checkpoint(task)
     return true
 end
 
-function M.import_state(checkpoint)
+-- Only a restored session gets a new monotonic origin. Carry the age of
+-- each cross-plan retry at the last decision, without charging offline time.
+-- A future stamp in an older, already restored checkpoint predates this
+-- session. Its uptime is the minimum known age, even on a plain Lua reload.
+local function restore_pull_cooldowns(s,restored)
+    local last=s.clockMs
+    if not number(last) then return end
+    local function stamp(at)
+        if not number(at) then return at end
+        if at>last then at=0 end
+        return restored and at-last or at
+    end
+    for _,book in pairs({s.bossIdleCut,s.interceptMiss}) do
+        if type(book)=="table" then
+            for g,at in pairs(book) do book[g]=stamp(at) end
+        end
+    end
+    s.evadeAt=stamp(s.evadeAt)
+    s.ladderRelogAt=stamp(s.ladderRelogAt)
+    if type(s.offMesh)=="table" then s.offMesh.at=stamp(s.offMesh.at) end
+    local ladder=s.ladder
+    if type(ladder)=="table" then
+        ladder.at,ladder.exhaustedAt=stamp(ladder.at),stamp(ladder.exhaustedAt)
+    end
+    if restored then s.clockMs=0 end
+end
+
+function M.import_state(checkpoint,restored)
     if type(checkpoint)~="table" or checkpoint.version~=1 or type(checkpoint.data)~="table" or
        type(checkpoint.data.retired)~="table" then return false end
     for _,task in pairs({checkpoint.data.current,checkpoint.data.next}) do
@@ -7269,6 +7300,7 @@ function M.import_state(checkpoint)
         plan,depth=plan.sub,depth+1
     end
     state=checkpoint.data
+    restore_pull_cooldowns(state,restored)
     return true
 end
 return M
