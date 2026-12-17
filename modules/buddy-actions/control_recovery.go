@@ -59,7 +59,13 @@ func (s *Service) controlRecoveryLocked(ctx context.Context) bool {
 		return true
 	}
 	s.clientControlRestoring = false
-	s.posKnown = false
+	// The realm moved the body only if World received a new own position
+	// (a settled fear spline, a teleport): refreshPositionLocked adopts a
+	// changed World revision or map. Otherwise the realm still holds this
+	// client's last written heartbeat, and World's unchanged self row can be
+	// hours older (the realm never echoes own movement): adopting it would
+	// send the next write from the wrong origin, which the realm adopts
+	// uncorrected (DMW 16 Dec 14:17, Arlen 400 yd off her body).
 	s.refreshPositionLocked(w)
 	s.state.MotionUnconfirmed = false
 	return false

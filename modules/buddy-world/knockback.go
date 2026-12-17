@@ -26,7 +26,10 @@ func (s *Service) observeKnockbackLocked(ctx context.Context, packet *modv1.Worl
 		guid, n := movementinfo.CanonicalMover(packet.Payload)
 		root = guid == p.guid && guid != 0 && n+4 == len(packet.Payload) && packet.TransportScope.MotionRevision > s.knockback.TransportScope.MotionRevision
 	}
-	if !bound || p.receivedMotionInvalid && !root || p.receivedPosition || p.receivedOwnCreate || p.known[unitHealth] && p.fields[unitHealth] == 0 {
+	// A realm order that invalidates a trajectory (a rate change, say)
+	// cannot change a retained fall; only a received position replaces it.
+	heldFall := s.knockback != nil && s.knockback.Opcode == 0
+	if !bound || p.receivedMotionInvalid && !root && !heldFall || p.receivedPosition || p.receivedOwnCreate || p.known[unitHealth] && p.fields[unitHealth] == 0 {
 		s.knockback = nil
 		s.knockbackControlRevision = 0
 	} else if root {
@@ -34,10 +37,21 @@ func (s *Service) observeKnockbackLocked(ctx context.Context, packet *modv1.Worl
 		// Only a later physical terminal frame matching that mode can settle it.
 		s.knockbackControlRevision = packet.TransportScope.MotionRevision
 	}
+	if bound && p.receivedMovement && s.knockback != nil && s.knockback.Opcode == 0 {
+		s.knockback = nil // A newer received own frame replaces a held fall.
+	}
 	if bound && p.receivedMovement && p.positionKnown && p.known[unitHealth] && p.fields[unitHealth] > 0 && p.receivedMovementInfo.AllFinite() {
 		wire, err := movementinfo.MoverFrame(p.guid, p.receivedMovementInfo)
 		if err == nil {
 			_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.KnockbackPoseTrailer, string(wire)))
+			if receivedPlainFall(p.receivedMovementInfo) && s.knockback == nil {
+				// The realm reports this body falling (a reconnect keeps the
+				// airborne frame of a stalled jump). Only the client's own
+				// landing can end it; the session reports that landing for
+				// exactly this parsed pose, which it holds without an opcode.
+				s.knockback = &modv1.WorldPacket{Payload: wire, TransportScope: proto.Clone(packet.TransportScope).(*modv1.TransportScope)}
+				s.knockbackControlRevision = 0
+			}
 		}
 	}
 	if bound && packet.Opcode == opcode.MSGMoveTeleportAck && p.receivedMovement && p.positionKnown && !p.positionInferred {
@@ -105,6 +119,21 @@ func (s *Service) settleKnockback(ctx context.Context) {
 	if controlRevision == 0 && i.Flags&0x800 != 0 || controlRevision != 0 && (r.TransportScope.MotionRevision <= controlRevision || i.Flags&0x800 != p.movementFlags&0x800) {
 		return
 	}
+	fall := order.Opcode == 0
+	if fall {
+		// Only the realm's mode was stale. Its position stays the received
+		// one; adopt the landing only at that same point.
+		raw := s.state.ownMovement
+		if !p.positionKnown || p.positionInferred || !p.movementKnown || p.movementFlags&0x1000 == 0 || !raw.known ||
+			!proto.Equal(raw.scope, order.TransportScope) || p.x != i.X || p.y != i.Y || p.z != i.Z {
+			return
+		}
+		p.movementFlags, p.extraFlags, p.movementTime = i.Flags, uint32(i.ExtraFlags), i.Time
+		p.positionRevision++
+		s.knockback = nil
+		s.knockbackControlRevision = 0
+		return
+	}
 	if order.Opcode == opcode.MSGMoveTeleportAck {
 		raw := s.state.ownMovement
 		_, _, alive := p.life()
@@ -117,6 +146,7 @@ func (s *Service) settleKnockback(ctx context.Context) {
 	now := s.now()
 	p.x, p.y, p.z, p.orientation = i.X, i.Y, i.Z, i.Orientation
 	p.positionKnown, p.positionInferred, p.movementKnown = true, true, true
+	p.inference = "knockback_ack"
 	p.movementFlags, p.extraFlags, p.movementTime = i.Flags, uint32(i.ExtraFlags), i.Time
 	p.positionRevision++
 	p.positionAt = now.Add(-time.Duration(elapsed) * time.Millisecond)
@@ -125,4 +155,10 @@ func (s *Service) settleKnockback(ctx context.Context) {
 	}
 	s.knockback = nil
 	s.knockbackControlRevision = 0
+}
+
+// MOVEMENTFLAG_FALLING, optionally with FORWARD and passive modifiers only.
+func receivedPlainFall(i movementinfo.Info) bool {
+	return i.Flags&0x1000 != 0 && i.Flags&^(0x1000|1|movementflags.PassiveModifiers) == 0 && i.ExtraFlags == 0 &&
+		!i.TransportPresent && !i.PitchPresent && !i.SplineElevationPresent
 }

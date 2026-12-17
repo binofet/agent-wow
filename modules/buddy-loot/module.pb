@@ -81,8 +81,8 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-ùÞ
-modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"¤
+¨ß
+modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ó
 PlayerState
 guid (Rguid
 present (Rpresent
@@ -157,7 +157,8 @@ race_known9 (R	raceKnown
 aura_state_known; (RauraStateKnown
 
 aura_state< (R	auraState+
-position_inferred= (RpositionInferred]
+position_inferred= (RpositionInferred-
+position_inferenceA (	RpositionInference]
 passenger_movement> (2..warcraftbuddy.world.v1.PassengerMovementFactsRpassengerMovementH
 
 appearance? (2(.warcraftbuddy.world.v1.PlayerAppearanceR
@@ -1056,7 +1057,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-¾¢
+ÿ¹
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1330,7 +1331,7 @@ session_id (	R	sessionId
 map_id (RmapId
 x (Rx
 y (Ry
-z (Rz"–
+z (Rz"ã
 RouteLeg
 
 session_id (	R	sessionId
@@ -1347,13 +1348,62 @@ pointCount!
 planned_points
  (2'.warcraftbuddy.actions.v1.RouteLegPointRplannedPoints
 visit_id (RvisitId'
-guidance_status (	RguidanceStatus"©
+guidance_status (	RguidanceStatusK
+unwalked_edge (2&.warcraftbuddy.actions.v1.RouteLegEdgeRunwalkedEdge"ª
+RouteLegEdge;
+from (2'.warcraftbuddy.actions.v1.RouteLegPointRfrom7
+to (2'.warcraftbuddy.actions.v1.RouteLegPointRto
+rise (Rrise
+run (Rrun"©
 GroundLayersRequest
 
 session_id (	R	sessionId
 	self_guid (RselfGuid
 map_id (RmapId?
-points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints"‚
+points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints"ñ
+WalkablePointsRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId
+
+min_radius (R	minRadius
+
+max_radius (R	maxRadius
+
+floor_band (R	floorBand
+count (Rcount
+seed (Rseed"†
+WalkablePointsResponse
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId
+visit_id (RvisitId=
+start (2'.warcraftbuddy.actions.v1.RouteLegPointRstart?
+points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints"ã
+NearestWalkableRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId?
+points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints
+radius (Rradius
+
+floor_band (R	floorBand"é
+NearestWalkableColumn=
+point (2'.warcraftbuddy.actions.v1.RouteLegPointRpointA
+nearest (2'.warcraftbuddy.actions.v1.RouteLegPointRnearest
+distance (Rdistance
+error (	Rerror
+	truncated (R	truncated"Ò
+NearestWalkableResponse
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId
+visit_id (RvisitIdI
+columns (2/.warcraftbuddy.actions.v1.NearestWalkableColumnRcolumns"‚
 GroundLayerColumn=
 point (2'.warcraftbuddy.actions.v1.RouteLegPointRpoint
 heights (Rheights
@@ -1661,7 +1711,7 @@ targetGuid
 
 session_id (	R	sessionId
 	self_guid (RselfGuidF
-targeted_resurrection_supported (RtargetedResurrectionSupported"’+
+targeted_resurrection_supported (RtargetedResurrectionSupported"Á,
 State
 	following (R	following
 moving (Rmoving*
@@ -1777,7 +1827,17 @@ followPlan=
 follow_plan_failed_attemptsƒ (RfollowPlanFailedAttemptsN
 melee_presses„ (2(.warcraftbuddy.actions.v1.MeleeOperationRmeleePresses7
 melee_presses_truncated… (RmeleePressesTruncatedB
-melee_press_ambiguous_results† (RmeleePressAmbiguousResultsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
+melee_press_ambiguous_results† (RmeleePressAmbiguousResults^
+last_movement_refusal‡ (2).warcraftbuddy.actions.v1.MovementRefusalRlastMovementRefusalM
+#last_movement_accepted_monotonic_msˆ (RlastMovementAcceptedMonotonicMsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"ñ
+MovementRefusal
+method (	Rmethod
+code (	Rcode
+reason (	Rreason
+binding (	Rbinding5
+first_seen_monotonic_ms (RfirstSeenMonotonicMs3
+last_seen_monotonic_ms (RlastSeenMonotonicMs
+count (Rcount"…
 TransportFailure
 sequence (Rsequence
 opcode (Ropcode
@@ -1969,7 +2029,7 @@ session_id (	R	sessionId
 threat (2(.warcraftbuddy.actions.v1.SelfManaThreatRthreat?
 spells (2'.warcraftbuddy.actions.v1.SelfManaSpellRspells
 
-host_owned (R	hostOwned"ó
+host_owned (R	hostOwned"Ó
 EncounterObservationResponse
 
 session_id (	R	sessionId
@@ -2018,7 +2078,8 @@ flightpath# (27.warcraftbuddy.actions.v1.FlightpathObservationResponseR
 flightpath|
 creature_templates$ (2M.warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntryRcreatureTemplatess
 hostile_players% (2J.warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntryRhostilePlayers:
-pet& (2(.warcraftbuddy.actions.v1.PetObservationRpete
+pet& (2(.warcraftbuddy.actions.v1.PetObservationRpet^
+self_movement_health' (2,.warcraftbuddy.actions.v1.SelfMovementHealthRselfMovementHealthe
 PlayersEntry
 key (	Rkey?
 value (2).warcraftbuddy.actions.v1.EncounterPlayerRvalue:8g
@@ -2039,7 +2100,31 @@ flightpath|
 value (2).warcraftbuddy.actions.v1.EncounterPlayerRvalue:8B	
 _map_idB
 _host_ownedB
-_host_requested"Ñ
+_host_requested"‘
+SelfMovementHealth
+known (RknownL
+held_orders (2+.warcraftbuddy.actions.v1.HeldMovementOrderR
+heldOrders
+
+ack_source (	R	ackSource
+ack_resyncs (R
+ackResyncs!
+ack_releases (RackReleases&
+own_flags_known (RownFlagsKnown
+	own_flags (RownFlags(
+own_frame_source (	RownFrameSource
+own_falling	 (R
+ownFalling$
+own_falling_ms
+ (RownFallingMs-
+knockback_unlanded (RknockbackUnlanded,
+server_flags_known (RserverFlagsKnown!
+server_flags (RserverFlags"v
+HeldMovementOrder
+kind (	Rkind
+pending (Rpending
+held_ms (RheldMs
+released (Rreleased"Ñ
 PetObservation
 known (Rknown
 pet_guid (RpetGuid
@@ -2093,7 +2178,7 @@ targetGuid
 transport_written	 (RtransportWritten
 phase
  (	Rphase
-sequence (Rsequence"ä
+sequence (Rsequence"‡
 BodyMovementRequest
 
 session_id (	R	sessionId
@@ -2109,7 +2194,8 @@ durationMs
 idle_token (	R	idleToken
 landing	 (	Rlanding>
 respect_creature_clearances
- (RrespectCreatureClearances"ƒ
+ (RrespectCreatureClearances!
+witness_pose (RwitnessPose"ƒ
 BodyMovementState
 sequence_id (R
 sequenceId
@@ -2231,7 +2317,7 @@ candidates"ö
 group (2.warcraftbuddy.party.v1.GroupRgroupJ
 raid_targets (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargets
 revision (RrevisionG
-messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"Ñ
+messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"ò
 EncounterPlayer
 guid (Rguid
 present (Rpresent
@@ -2286,7 +2372,9 @@ comboKnown*
 selected_target_guid* (HRselectedTargetGuidˆ
 swimming+ (RswimmingB
 detected_range_aura_base_yards, (RdetectedRangeAuraBaseYards:
-written_position_revision- (RwrittenPositionRevisionB	
+written_position_revision- (RwrittenPositionRevision
+melee_ready. (R
+meleeReadyB	
 _map_idB
 _aliveB
 _ground_run_speedB
@@ -2484,7 +2572,7 @@ requireLos
 min_range_yards	 (RminRangeYards4
 clearance_target_guids
  (RclearanceTargetGuids'
-clearance_yards (RclearanceYards"Þ
+clearance_yards (RclearanceYards"Á
 TargetMovementState
 target_guid (R
 targetGuid
@@ -2499,7 +2587,9 @@ requireLos
 min_range_yards (RminRangeYards4
 clearance_target_guids	 (RclearanceTargetGuids'
 clearance_yards
- (RclearanceYards"¥
+ (RclearanceYards'
+clearance_block (	RclearanceBlock8
+clearance_blocking_guids (RclearanceBlockingGuids"¥
 EncounterSupport(
 caster_in_combat (RcasterInCombatR
 resurrections (2,.warcraftbuddy.actions.v1.ResurrectionOptionRresurrectionsI
@@ -3062,7 +3152,7 @@ last_phase (	R	lastPhase9
 RouteLegPoint
 x (Rx
 y (Ry
-z (Rz2¤?
+z (Rz2‘A
 BuddyActionsy
 PressAreaTrigger1.warcraftbuddy.actions.v1.PressAreaTriggerRequest2.warcraftbuddy.actions.v1.PressAreaTriggerResponsep
 UseGameObject..warcraftbuddy.actions.v1.UseGameObjectRequest/.warcraftbuddy.actions.v1.UseGameObjectResponse~
@@ -3113,7 +3203,9 @@ last_phase (	R	lastPhase9
 TravelVendor..warcraftbuddy.actions.v1.ApproachQuestRequest.warcraftbuddy.actions.v1.StateV
 TravelTo).warcraftbuddy.actions.v1.TravelToRequest.warcraftbuddy.actions.v1.Statea
 PlanRouteLeg-.warcraftbuddy.actions.v1.PlanRouteLegRequest".warcraftbuddy.actions.v1.RouteLegm
-GroundLayers-.warcraftbuddy.actions.v1.GroundLayersRequest..warcraftbuddy.actions.v1.GroundLayersResponsej
+GroundLayers-.warcraftbuddy.actions.v1.GroundLayersRequest..warcraftbuddy.actions.v1.GroundLayersResponses
+WalkablePoints/.warcraftbuddy.actions.v1.WalkablePointsRequest0.warcraftbuddy.actions.v1.WalkablePointsResponsev
+NearestWalkable0.warcraftbuddy.actions.v1.NearestWalkableRequest1.warcraftbuddy.actions.v1.NearestWalkableResponsej
 LineOfSight,.warcraftbuddy.actions.v1.LineOfSightRequest-.warcraftbuddy.actions.v1.LineOfSightResponseX
 	ExitCrypt*.warcraftbuddy.actions.v1.ExitCryptRequest.warcraftbuddy.actions.v1.StateT
 Practice'.warcraftbuddy.actions.v1.ToggleRequest.warcraftbuddy.actions.v1.Statej

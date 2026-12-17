@@ -76,6 +76,7 @@ func (s *Service) giftStatusLocked(g *partyGift, code uint32, peer uint64) {
 			}
 			return
 		}
+		g.serverClosed = true
 		s.pendingCancel = true
 		s.state.WaterGiftArmed = false
 		s.state.Reason = "server_closed_or_rejected_trade"
@@ -91,7 +92,7 @@ func (s *Service) finishGiftLocked(g *partyGift) {
 	if g.completeObserved && s.state.Phase == "ACCEPT_SENT" && g.accepted && !s.pendingCancel && !g.cancelAttempted && (s.state.AcceptTransportWritten || g.unknown) {
 		s.state.CompletedTrades++
 		s.state.Phase, s.state.Reason = "COMPLETE", "server_confirmed_trade_complete"
-	} else if g.cancelObserved && s.state.Phase == "CANCEL_SENT" && s.cancelWritten {
+	} else if (g.cancelObserved || g.serverClosed) && s.state.Phase == "CANCEL_SENT" && s.cancelWritten {
 		s.pendingCancel = false
 		s.state.Phase, s.state.Reason = "IDLE", "party_gift_server_canceled"
 	} else {
@@ -184,6 +185,14 @@ func (s *Service) cancelGift(ctx context.Context, g *partyGift) {
 func (s *Service) giftTick(ctx context.Context, g *partyGift) {
 	s.mu.Lock()
 	phase := s.state.Phase
+	if phase == "CANCEL_SENT" && g.cancelAttempted && s.cancelWritten && !g.writing && !g.cancelWrittenAt.IsZero() &&
+		!s.now().Before(g.cancelWrittenAt.Add(giftCancelSettleWait)) {
+		s.pendingCancel = false
+		s.endGiftArmLocked("party_gift_cancel_unanswered")
+		s.mu.Unlock()
+		s.release(ctx)
+		return
+	}
 	expired := !s.now().Before(s.deadline)
 	if phase == "IDLE" && expired {
 		s.endGiftArmLocked("water_gift_reservation_expired")

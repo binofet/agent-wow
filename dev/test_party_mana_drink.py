@@ -132,6 +132,19 @@ end}
         self.assertTrue(self.actions['following'])
         self.assertEqual({method for method, _ in self.calls}, {'session.policy_state', 'session.attach'})
 
+    def test_mage_drinks_her_top_water_before_an_older_lower_stack(self):
+        # DMW 15 Dec: Mira carried Conjured Spring Water (Drink 1133) beside
+        # Crystal Water (Drink 22734). The lower stack sits first in her bags.
+        self.inventory['items'] = [
+            dict(metadataKnown=True, item=dict(itemGuid='4611686018427387905', entry=3772, stackCount=11, bag=0, slot=0),
+                consumable=dict(usable=True, spells=[dict(spellId=1133, drinkSupported=True, manaPerTick=249)])),
+            dict(metadataKnown=True, item=dict(itemGuid='4611686018427387906', entry=8079, stackCount=19, bag=1, slot=5),
+                consumable=dict(usable=True, spells=[dict(spellId=22734, drinkSupported=True, manaPerTick=700)]))]
+        lease = self.lua()['action']
+        self.observation['navigation']['movementOwner'] = dict(active=True, owner=lease['owner'], remainingMs='2000')
+        use = self.lua([self.receipt(lease, result=dict(token='rest-token'))])['action']
+        self.assertEqual((use['kind'], use['source']['entry'], use['spellId']), ('drink', 8079, 22734))
+
     def test_same_body_accepted_lua_tuning_is_only_rest_threshold(self):
         self.lua(source=self.source.replace('drink_below_percent=95', 'drink_below_percent=40'))
         self.assertEqual(self.observe(), 'no_consumable_needed_or_available')
