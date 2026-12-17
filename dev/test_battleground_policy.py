@@ -318,6 +318,192 @@ class BattlegroundMatchTests(unittest.TestCase):
     def engaged(self):
         return [e['targetGuid'] for e in self.events() if e.get('task') == 'engage' and e.get('enabled') is not False]
 
+    def hate(self, runner):
+        return runner.data['memory']['stack'][-1]['data'].get('hate')
+
+    def death(self, runner, killer, epoch=None, repeat=False):
+        r = self.rpc.recovery
+        r.update(deathEpoch=str(epoch or int(r.get('deathEpoch', 0)) + 1), ghostObserved=True)
+        if killer is None: r.pop('deathOverkillSourceGuid', None)
+        else: r['deathOverkillSourceGuid'] = str(killer)
+        self.rpc.players['97'].update(alive=False, health=0)
+        self.tick(runner)
+        if repeat: self.tick(runner)
+        self.rpc.players['97'].update(alive=True, health=1000)
+        r['ghostObserved'] = False
+        self.tick(runner)
+
+    def grudge(self, count=3, **params):
+        self.rpc.recovery = dict(combatVisitId=self.rpc.visit)
+        runner = self.runner(**params)
+        self.tick(runner)
+        for _ in range(count): self.death(runner, 201)
+        return runner
+
+    def contact(self, size=5):
+        self.rpc.players.update({str(i): body(i, x=20.) for i in range(100, 100+size-1)})
+        self.rpc.hostile = {str(i): body(i, x=60.) for i in range(201, 201+size)}
+        self.rpc.hostile['201'].update(x=7., mapKnown=True, mapId=489, positionAgeKnown=True)
+        self.rpc.hostile['202'].update(x=6., health=100, classId=5)
+
+    def reload_runner(self, runner):
+        return host.Runner(runner.store, self.bridge, self.rpc, int(self.rpc.guid), self.rpc.sid,
+                           runner.goal, self.source, ROOT/'behaviors/task-stack.lua', rpc_timeout=5)
+
+    def test_hate_two_deaths_even_with_duplicate_observations_keep_the_normal_choice(self):
+        runner = self.grudge(1)
+        self.death(runner, 201, repeat=True)
+        runner = self.reload_runner(runner)
+        self.contact()
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['202'])
+        self.assertEqual(self.hate(runner)['streak'], 2)
+        self.assertNotIn('draw', self.hate(runner))
+
+    def test_hate_5v5_three_deaths_one_draw_then_the_shared_fight_returns_to_the_healer(self):
+        runner = self.grudge()
+        self.contact(5)
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_nemesis')
+        draw = self.hate(runner)['draw']
+        self.assertEqual((draw['roll'], draw['percent']), (3, 70))
+        runner = self.reload_runner(runner)
+        for _ in range(3): self.assertEqual(self.tick(runner)['phase'], 'fighting_nemesis')
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.tick(runner, seconds=60)
+        self.assertEqual(self.hate(runner)['draw'], draw)
+        self.assertEqual(self.hate(runner)['state'], 'handback')
+        self.assertEqual(self.engaged(), ['201', '202'])
+        self.assertFalse([m for m, _ in self.rpc.calls if m.split('.')[-1] in self.COMBAT])
+
+    def test_hate_10v10_an_urgent_draw_can_briefly_override_a_better_carrier_target(self):
+        runner = self.grudge(role='hunter')
+        self.contact(10)
+        self.rpc.auras = [dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_nemesis')
+        self.assertEqual(self.hate(runner)['draw']['percent'], 15)
+        self.assertEqual(self.tick(runner, seconds=4)['phase'], 'fighting_flag_carrier')
+        self.assertEqual(self.engaged(), ['201', '202'])
+
+    def test_hate_decline_survives_urgency_change_reload_and_another_death(self):
+        runner = self.grudge()
+        self.tick(runner)  # the following first contact produces a different roll
+        self.contact()
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=1., y=0., z=0.)]
+        self.assertEqual(self.tick(runner)['phase'], 'taking_enemy_flag')
+        self.assertEqual(len(self.rpc.did('use_game_object')), 1)
+        draw = self.hate(runner)['draw']
+        self.assertEqual((draw['roll'], draw['percent']), (74, 15))
+        self.rpc.objects.clear()
+        runner = self.reload_runner(runner)
+        for _ in range(5): self.tick(runner)
+        self.assertEqual(self.hate(runner)['state'], 'declined')
+        self.assertEqual(self.hate(runner)['draw'], draw)
+        self.death(runner, 201)
+        self.assertEqual(self.hate(runner)['state'], 'spent')
+        self.assertNotIn('201', self.engaged())
+
+    def test_hate_no_target_walks_release_preserves_draw_and_lost_target_gets_no_chase(self):
+        runner = self.grudge(hatePercent=100)
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        self.rpc.short_walk = True
+        self.tick(runner)
+        self.tick(runner)
+        self.assertEqual(self.rpc.players['97']['x'], 5.)
+        self.contact()
+        self.assertEqual(self.tick(runner)['phase'], 'releasing_movement_for_combat')
+        draw = self.hate(runner)['draw']
+        runner = self.reload_runner(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_nemesis')
+        self.assertEqual(self.hate(runner)['draw'], draw)
+        self.rpc.hostile['201']['x'] = 42.  # inside a normal fight's extra chase leash
+        self.rpc.hostile.pop('202')
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.hate(runner)['state'], 'lost_sight')
+        self.assertEqual(self.tick(runner)['phase'], 'taking_enemy_flag')
+        self.tick(runner)
+        self.assertEqual([p['x'] for p in self.rpc.did('travel_to')], [70., 70.])
+        self.assertEqual(self.engaged(), ['201'])
+
+    def test_hate_only_a_fresh_personal_kill_clears_the_streak(self):
+        runner = self.grudge(0)
+        self.rpc.recovery.update(personalKillRevision='1', personalKillTargetGuid='201')
+        self.tick(runner)
+        for _ in range(3): self.death(runner, 201)
+        self.contact()
+        self.rpc.recovery.update(personalKillRevision='2', personalKillTargetGuid='299')
+        self.tick(runner)
+        self.assertEqual(self.hate(runner)['streak'], 3)
+        self.rpc.recovery.update(personalKillRevision='3', personalKillTargetGuid='201')
+        self.rpc.hostile['201'].update(alive=False, health=0)
+        self.tick(runner)
+        self.assertEqual(self.hate(runner)['state'], 'avenged')
+        self.rpc.hostile['201'].update(alive=True, health=800)
+        self.tick(runner)
+        self.assertEqual(self.hate(runner)['streak'], 0)
+        self.assertEqual(self.engaged()[-1], '202')
+
+    def test_hate_unknown_engage_is_not_replayed_or_confused_with_handback(self):
+        runner = self.grudge()
+        self.contact()
+        self.rpc.fail = 'session.send_event'
+        self.tick(runner)
+        pending, = runner.data['pending']
+        self.rpc.fail = ''
+        runner = self.reload_runner(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
+        for _ in range(3): self.tick(runner)
+        old, new = runner.data['attempts']
+        self.assertEqual(old['id'], pending['id'])
+        self.assertEqual(old['resolution']['outcome'], 'outcome_unknown_not_replayed')
+        self.assertNotEqual(new['id'], old['id'])
+        self.assertEqual(self.engaged(), ['201', '202'])
+
+    def test_hate_interleaved_unattributed_skipped_stale_and_other_visit_deaths(self):
+        runner = self.grudge(2)
+        self.death(runner, 202)
+        self.assertEqual((self.hate(runner)['killer'], self.hate(runner)['streak']), ('202', 1))
+        self.death(runner, None)
+        self.assertEqual(self.hate(runner)['streak'], 0)
+        self.death(runner, 201)
+        self.death(runner, 201, epoch=7)
+        self.assertEqual(self.hate(runner)['streak'], 1)
+        self.death(runner, 201, epoch=6)
+        self.assertEqual(self.hate(runner)['streak'], 0)
+        self.death(runner, 201, epoch=8)
+        self.rpc.visit = '6'
+        self.death(runner, 201)
+        self.assertIsNone(self.hate(runner))
+        self.rpc.recovery['combatVisitId'] = '6'
+        self.tick(runner)
+        self.assertEqual(self.hate(runner)['streak'], 0)
+
+    def test_hate_requires_a_live_verified_nearby_opponent(self):
+        runner = self.grudge(hatePercent=100)
+        self.contact()
+        enemy = self.rpc.hostile['201']
+        for invalid in (dict(health=0, alive=False), dict(present=False), dict(positionKnown=False),
+                        dict(x=20.), dict(positionInferred=True), dict(positionAgeMs='4500'),
+                        dict(mapId=0), dict(guid='202'), dict(healthKnown=False)):
+            self.rpc.hostile['201'] = dict(enemy, **invalid)
+            self.tick(runner)
+            self.assertNotIn('draw', self.hate(runner))
+        self.assertEqual(self.engaged(), ['202'])
+
+    def test_hate_immediate_defense_uses_lower_odds_and_can_be_tuned_off(self):
+        runner = self.grudge(hateUrgentPercent=0)
+        self.contact()
+        self.rpc.hostile['202'].update(x=2., selectedTargetGuid='97')
+        self.tick(runner)
+        self.assertEqual(self.hate(runner)['draw']['percent'], 0)
+        self.assertEqual(self.engaged(), ['202'])
+
+    def test_hate_disabled_leaves_ordinary_targets_and_no_meter(self):
+        runner = self.grudge(hateEnabled=False)
+        self.contact()
+        self.tick(runner)
+        self.assertIsNone(self.hate(runner))
+        self.assertEqual(self.engaged(), ['202'])
+
     COMBAT = ('cast_spell', 'cast_heal', 'melee', 'approach_target', 'break_control', 'use_item')
 
     def test_combat_is_handed_to_the_encounter_session_and_never_pressed_here(self):
