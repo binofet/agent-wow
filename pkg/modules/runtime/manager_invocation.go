@@ -142,6 +142,9 @@ func (m *Manager) invokeModule(ctx context.Context, callerName string, req *modv
 	if req.GetModule() == actionsModule && req.GetMethod() == modcb.OwnedKeyGuardMethod {
 		return m.invokeOwnedKeyGuard(ctx, callerName, req)
 	}
+	if req.GetModule() == "session" && req.GetMethod() == modcb.MovementHealthMethod {
+		return m.readMovementHealth(ctx, callerName, req)
+	}
 	if req.GetModule() == "session" && req.GetMethod() == modcb.KnockbackReportMethod {
 		return m.readKnockback(ctx, callerName, req)
 	}
@@ -175,6 +178,24 @@ func (m *Manager) invokeModule(ctx context.Context, callerName string, req *modv
 	if err := anypb.UnmarshalTo(req.Request, input, proto.UnmarshalOptions{Resolver: inst.definition.Types()}); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if req.GetModule() == "buddy-world" && md.Path() == worldSnapshotPath && proto.Size(input) == 0 {
+		m.mu.Lock()
+		allowed := m.invocationAllowed(inst, false)
+		m.mu.Unlock()
+		if !allowed {
+			return nil, status.Error(codes.FailedPrecondition, "module invocation unavailable in current session state")
+		}
+		return m.sharedWorldSnapshot(ctx, inst, func() (*anypb.Any, error) {
+			forward := &forwardAnswer{}
+			if err := m.invoke(ctx, internalCall, callerName, req.Module, inst, md, input, newCallMessage(md.Descriptor().Output()), grpc.ForceCodecV2(forward)); err != nil {
+				return nil, err
+			}
+			if !forward.received {
+				return nil, status.Error(codes.Internal, "world snapshot answer was not received")
+			}
+			return forward.any(anyTypeURL(md.Descriptor().Output().FullName())), nil
+		})
+	}
 	result := newCallMessage(md.Descriptor().Output())
 	var forward *forwardAnswer
 	var opts []grpc.CallOption
@@ -200,6 +221,11 @@ func (m *Manager) invoke(ctx context.Context, kind callKind, caller, name string
 	defer func() {
 		m.logCall(caller, name, md.Path(), time.Since(started), err)
 	}()
+	if name == "buddy-world" && md.Path() != worldSnapshotPath {
+		// Packets and calls can change what a Snapshot reports; a reply
+		// fetched while one ran must not outlive it.
+		defer m.worldChanged()
+	}
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	stop := context.AfterFunc(m.ctx, cancel)

@@ -23,7 +23,7 @@ func TestEntryPartialGuidanceKeepsOriginalGoalAndNeedsActualArrival(t *testing.T
             position={known=true,mapKnown=true,mapId=1,x=x,y=0,z=0,revision=revision}}
     end
     task.actions=status(0,"7")
-    local function step(combat) return e.step(task,obs,{pending={}},"1",combat==true,true) end
+    local function step(combat) return e.step(task,obs,{pending={},pending_total="0"},"1",combat==true,true) end
     local function receipt(result)
         e.on_event(task,{kind="action_result",receipt={outcome="confirmed",payload={capability=task.operation.capability,result=result}}})
     end
@@ -103,7 +103,7 @@ func TestEntryNoSafeLegRequestsExistingGoalPlannerWithoutRetiringChild(t *testin
     task.operation={capability="plan_route_leg",sessionId="s",selfGuid="1",visitId="9",expectedPositionRevision="7"}
     local oldReceipt={outcome="failed",payload={capability="plan_route_leg",grpc_message="no verified physical prefix"}}
     e.on_event(task,{kind="action_result",receipt=oldReceipt})
-    local v=e.step(task,obs,{pending={}},"1",false,true)
+    local v=e.step(task,obs,{pending={},pending_total="0"},"1",false,true)
     assert(v.status.goalStatus=="blocked" and v.status.phase=="entry_refused_inspect_before_retry" and not v.action)
     local function decorate()
         local out={task=v.status}

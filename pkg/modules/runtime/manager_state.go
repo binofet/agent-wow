@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"log/slog"
 	"sync"
@@ -30,6 +31,7 @@ type instance struct {
 // Manager implements Runtime for one session's fixed module registry. Construct it
 // with New and call Close after Start returns, including when startup fails.
 type Manager struct {
+	worldShare   worldSnapshotShare
 	registry     *moddisc.Registry
 	order        []string
 	runner       modrunner.Runner
@@ -70,6 +72,9 @@ type Manager struct {
 	policyObserver                        PolicyObserver
 	policy                                *SessionPolicy
 	policySpells                          policySpellRegistry
+	selfRelog                             SelfRelogHandler // guarded by mu
+	policyStartEvents                     []behavior.Event // guarded by mu; queued once to the next attached policy
+	unsettledSerial                       uint64           // guarded by policySpells.mu
 }
 
 // New constructs a manager. Nil arguments select no modules, the Compose runner, and discarded logs.

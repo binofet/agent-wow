@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Build one Warsong Gulch battleground goal per roster row, from checked-in data.
 
-The policy (behaviors/battleground.lua) takes everything class- and side-specific
-from its goal: healSpells, offenseSpells, route, capturePoint, captureTrigger,
-rallyPoint, role, guardPoint, plus the class combat lists (emergencySpells,
-closeSpells, controlSpells, shieldSpells, chaseSpells, buffSpells, dotSpells).
-This generator turns a roster row into that goal using three data tables under
-dev/data/ (class_spells_level19.json, wsg_points.json, class_actions_level19.json)
-plus the recorded Warsong route. It is preparation only: nothing is sent to the
+The policy (behaviors/battleground.lua) takes everything side-specific from its
+goal: route, capturePoint, captureTrigger, rallyPoint, role, guardPoint. It has
+no spells: all combat is the attached encounter session's shared class library,
+which the policy hands enemies to with an `engage` command (Joel, 16 Dec: one
+combat code for questing, dungeons and PvP). This generator turns a roster row
+into that goal using two data tables under dev/data/ (class_spells_level19.json,
+read only to plan roles, and wsg_points.json) plus the recorded Warsong route. It is preparation only: nothing is sent to the
 realm here.
 
 Usage:
@@ -29,19 +29,14 @@ DATA = Path(__file__).resolve().parent / 'data'
 # reproducible from a fresh checkout; nothing is read from a private artifact dir.
 CLASS_SPELLS = DATA / 'class_spells_level19.json'
 WSG_POINTS = DATA / 'wsg_points.json'
-# Hand-curated per class: which learned level-19 spells are emergency, close,
-# control, shield, buff or dot. Judgment, not effect classification, so it is a
-# separate table that gen_battleground_data.py does not regenerate.
-CLASS_ACTIONS = DATA / 'class_actions_level19.json'
 
 ALLOW = [
     'buddy-actions.status', 'buddy-battleground.state', 'buddy-battleground.queue_join',
     'buddy-battleground.port', 'buddy-battleground.leave', 'buddy-actions.encounter_observation',
-    'buddy-world.snapshot', 'buddy-actions.cast_spell', 'buddy-actions.use_game_object',
+    'buddy-world.snapshot', 'session.send_event', 'buddy-actions.use_game_object',
     'buddy-actions.press_area_trigger', 'buddy-actions.release_spirit',
     'buddy-battleground.spirit_healer_queue', 'buddy-actions.acquire_interaction',
     'buddy-actions.travel_to', 'buddy-actions.release_interaction',
-    'buddy-actions.melee',
 ]
 
 
@@ -49,17 +44,6 @@ def load_data():
     spells = json.loads(CLASS_SPELLS.read_text())
     wsg = json.loads(WSG_POINTS.read_text())
     return spells, wsg
-
-
-_ACTIONS = None
-
-
-def load_actions():
-    """The curated class combat lists, read once per process."""
-    global _ACTIONS
-    if _ACTIONS is None:
-        _ACTIONS = json.loads(CLASS_ACTIONS.read_text())
-    return _ACTIONS
 
 
 def load_route():
@@ -141,9 +125,8 @@ def world(gameObjectEntry=None, creatureEntry=None):
                 select=['requestedGameObjects', 'requestedCreatures'])
 
 
-def build(row, spells, wsg, route, missing, role=None, raider=False, actions=None):
+def build(row, spells, wsg, route, missing, role=None, raider=False):
     """One goal dict for a roster row. Records every value it could not fill."""
-    cls = row.get('class')
     faction = row.get('faction')
     name = row.get('name') or row.get('account')
 
@@ -152,17 +135,7 @@ def build(row, spells, wsg, route, missing, role=None, raider=False, actions=Non
     flag = wsg.get('flag', {}).get(faction, {})
     trigger = wsg.get('captureTrigger', {}).get(faction)
 
-    known = spells.get(cls)
-    if known is None:
-        missing.append('%s: no level-19 spell table for class %r' % (name, cls))
-        heal, offense = [], []
-    else:
-        heal = list(known.get('heal', []))
-        offense = list(known.get('offense', []))
-    if not offense:
-        missing.append('%s: class %r has no level-19 offense spell in the table' % (name, cls))
-
-    params = dict(bgTypeId=2, offenseSpells=offense, healSpells=heal, role=role or 'attacker')
+    params = dict(bgTypeId=2, role=role or 'attacker')
     if flag.get('capturePoint'):
         params['capturePoint'] = flag['capturePoint']
         # Defenders hold their own flag room; guardPoint is the own capture point.
@@ -182,14 +155,10 @@ def build(row, spells, wsg, route, missing, role=None, raider=False, actions=Non
     else:
         missing.append('%s: no route points' % name)
 
-    # Live match params (mirrors bg.py match_goal): the melee flag + chase range for
-    # the melee classes, the raider overlay, own-flag world state, the enemy base,
-    # and the raid-gather tuning. All read from the checked-in data tables.
+    # Live match params (mirrors bg.py match_goal): the raider overlay, own-flag
+    # world state, the enemy base, and the raid-gather tuning. All read from the
+    # checked-in data tables.
     match = wsg.get('match', {})
-    if cls in match.get('meleeClasses', []):
-        params['melee'] = True
-        if match.get('meleeChaseYards') is not None:
-            params['meleeChaseYards'] = match['meleeChaseYards']
     if raider:
         params['raider'] = True
     if flag.get('ownFlagState') is not None:
@@ -205,25 +174,6 @@ def build(row, spells, wsg, route, missing, role=None, raider=False, actions=Non
         if match.get(key) is not None:
             params[key] = match[key]
 
-    # Class combat priorities: only lists the curated table actually supplies
-    # are emitted, so a class with nothing to add stays exactly as before.
-    class_actions = (load_actions() if actions is None else actions).get(cls) or {}
-    # Grommash, 14 Dec (match 7): rogues lost kiting targets at 4 yd, so the
-    # rogue closes with Sprint when nothing can reach the enemy. Kidney Shot is
-    # not learned at 19 on this realm (earliest catalog row is level 20), and
-    # the stealth-gated openers (Ambush/Garrote/Sap) need a stealth observation
-    # the policy does not have; Gouge is already the rogue's offense spell.
-    if cls == 'rogue':
-        class_actions = dict(class_actions)
-        class_actions.setdefault('chaseSpells', [2983])
-    for key in ('emergencySpells', 'closeSpells', 'controlSpells', 'shieldSpells', 'chaseSpells', 'dotSpells'):
-        if class_actions.get(key):
-            params[key] = class_actions[key]
-    if class_actions.get('closeSpellTarget'):
-        params['closeSpellTarget'] = class_actions['closeSpellTarget']
-    if class_actions.get('buffSpells'):
-        params['buffSpells'] = class_actions['buffSpells']
-
     goal = dict(id='wsg-' + str(name).lower(), kind='battleground_cycle', params=params,
                 allow=ALLOW,
                 observations=dict(
@@ -231,7 +181,7 @@ def build(row, spells, wsg, route, missing, role=None, raider=False, actions=Non
                             select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer']),
                     enc=dict(method='buddy-actions.encounter_observation', params={},
                              select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers',
-                                     'spells', 'support.playerAuras', 'recovery']),
+                                     'spells', 'support.playerAuras', 'recovery', 'healing']),
                     enemyFlagStand=world(gameObjectEntry=flag.get('enemyFlagStand')),
                     enemyFlagDropped=world(gameObjectEntry=flag.get('enemyFlagDropped')),
                     ownFlagDropped=world(gameObjectEntry=flag.get('ownFlagDropped')),
