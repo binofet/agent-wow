@@ -4498,6 +4498,23 @@ local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
     for k,v in pairs(extra or {}) do plan.pendingSignal[k]=v end
 end
+-- A reload between proposing an advance read and reserving it fences
+-- even its rejection. Nothing can answer that read. Use the same quiet
+-- interval as travel, and never retire a write or invent a receipt.
+local function waiting_for_plan_signal(plan,frame)
+    local op=plan.signal
+    if not op or op.settled then return false end
+    if op.uncertain or op.capability~="instance_entry_status" and op.capability~="plan_route_leg" then return true end
+    local now=frame.clock and frame.clock.monotonicMs
+    if not number(now) or not host_ledger_idle(frame) then op.quietSinceMs=nil;return true end
+    if not number(op.quietSinceMs) or now<op.quietSinceMs then op.quietSinceMs=now end
+    local tuning=instance_entry and instance_entry.tuning
+    if now-op.quietSinceMs<(tuning and tuning.unanswered_read_ms or 3000) then return true end
+    plan_note(plan,{event="advance_read_unanswered",requestId=op.requestId,capability=op.capability,ms=now-op.quietSinceMs})
+    plan.signal=nil
+    if plan.current and plan.current.advance then plan.current.readUnanswered=true end
+    return false
+end
 -- One decision for the plan while no ordinary task owns the slot.
 local plan_step,fallback_anchor
 -- Push a boss step as this clear_area's child plan; plan_step awaits it and
@@ -5248,7 +5265,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         end
     end
-    if plan.signal and not plan.signal.settled then return wait("waiting_for_signal_receipt") end
+    if waiting_for_plan_signal(plan,frame) then return wait("waiting_for_signal_receipt") end
     if plan.child then return end
     -- Pending signal presses.
     local ps=plan.pendingSignal
@@ -6150,6 +6167,14 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
         plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
         return wait(reason)
+    end
+    if cur and cur.advance and cur.readUnanswered then
+        -- Recheck the body before asking for any route, even if only the
+        -- leg was lost. A second interruption skips this advance as usual.
+        if cur.readRestarted then return advance_skipped("advance_read_unanswered") end
+        cur.readRestarted=true;cur.readUnanswered=nil;cur.from=nil
+        next_signal(plan,"advance_status","instance_entry_status",{})
+        return plan_step(plan,obs,frame,sequence,in_combat,can_act)
     end
     if plan.stage=="advance_status" then
         local st=cur.status;cur.status=nil
