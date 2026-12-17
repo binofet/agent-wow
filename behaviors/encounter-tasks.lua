@@ -973,7 +973,8 @@ function explore_observe(o)
                 local p=position(n,o.mapId)
                 if p then
                     m.enemySeq=m.enemySeq+1
-                    m.enemies[g]={entry=n.entry,templateEntry=n.templateEntry,x=p.x,y=p.y,z=p.z,visitId=o.visitId,seq=m.enemySeq}
+                    m.enemies[g]={entry=n.entry,templateEntry=n.templateEntry,x=p.x,y=p.y,z=p.z,visitId=o.visitId,seq=m.enemySeq,
+                        levelKnown=n.levelKnown==true or nil,level=n.levelKnown==true and number(n.level) and n.level or nil}
                 end
             end
         end
@@ -988,9 +989,15 @@ function explore_observe(o)
     do
         local me=(o.players or {})[o.selfGuid]
         local mp=alive(me) and me.positionInferred~=true and me.positionEstimated~=true and position(me,o.mapId)
-        local gone=T0.remembered_gone_yards or 20
+        -- Grommash, 971: gone is measured from where a remembered walk
+        -- stops (its aggro range plus advance_clear_yards), plus
+        -- remembered_gone_yards.
         if mp then
+            local lv=me.levelKnown==true and number(me.level) and me.level or 1
             for g,e in pairs(m.enemies) do
+                local l=e.levelKnown and number(e.level) and e.level or lv
+                local aggro=math.min(45,math.max(5,(T0.aggro_base or 20)+(l-lv)))+(T0.aggro_margin or 3)
+                local gone=aggro+(T0.advance_clear_yards or 8)+(T0.remembered_gone_yards or 5)
                 if not alive((o.targets or {})[g]) and math.sqrt((e.x-mp.x)^2+(e.y-mp.y)^2)<=gone then m.enemies[g]=nil end
             end
         end
@@ -2717,7 +2724,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,cycle_fail_limit=2,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,explore_new_yards=30,remembered_tries=3,remembered_gone_yards=20,remembered_max=128,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,cycle_fail_limit=2,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,explore_new_yards=30,remembered_tries=3,remembered_gone_yards=5,remembered_max=128,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3482,6 +3489,17 @@ local function advance_along_route(plan,obs,points,otherFloor)
         if i>1 then
             local clear,g=advance_clear(obs,level,q,points[1],leaving)
             if not clear then stop="aggro_range";blocker=g;break end
+            -- Grommash, 971: a walk toward a remembered enemy stops outside
+            -- its aggro range plus advance_clear_yards even when the client
+            -- does not report it (release 18 coverage): its remembered spot
+            -- stands in for it.
+            local rg=plan.current and plan.current.remembered
+            local mem=rg and type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
+            local e=mem and type(mem.enemies)=="table" and mem.enemies[rg]
+            if e and not alive((obs.targets or {})[rg]) and number(e.z) then
+                local r=floor_radius(e,plan_aggro(e,level)+T.advance_clear_yards,q.z)
+                if r and flat(e,q)<r then stop="aggro_range";blocker=rg;break end
+            end
         end
         -- Never across, or into, an observed patrol's path.
         local pg=i>1 and patrol_hit(obs,q,level)
@@ -5366,7 +5384,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     local e=state.explored.enemies[rg]
                     e.tries=(number(e.tries) and e.tries or 0)+1
                     plan.explores=(plan.explores or 0)+1
-                    toward="remembered:"..rg;tp=rp;other=false;group=nil;plan.rememberWalk=toward
+                    toward="remembered:"..rg;tp=rp;other=false;group=nil;plan.rememberWalk=toward;plan.rememberGuid=rg
                     plan_note(plan,{event="advance_to_remembered",guid=rg,entry=e.entry,goal=rp,n=e.tries})
                 else
                     local goal=T.explore_when_empty~=false and explore_goal(plan,obs)
@@ -5400,6 +5418,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- walk back to a known anchor, and the plan ping-ponged between
             -- two anchors, DMW 16 Dec 05:04-05:07).
             if plan.explores and (toward=="explore:"..plan.explores or toward==plan.rememberWalk) then plan.advanceToward=nil;plan.current.explore=true end
+            if toward==plan.rememberWalk then plan.current.remembered=plan.rememberGuid end
             plan.advanceTriedAt=number(now) and now or nil;state.lastAdvanceTriedAt=plan.advanceTriedAt
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)

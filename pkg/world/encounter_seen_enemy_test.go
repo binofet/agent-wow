@@ -175,3 +175,29 @@ func TestLeaderPlanWalksTowardAGhostAFewTimesAVisit(t *testing.T) {
 		t.Fatalf("want 1-3 walks toward the ghost in six plans, then explore: %d walks, explored %v", walks, explored)
 	}
 }
+
+// Grommash, review of 971: on release 18 a still-present enemy can be
+// missing from the observed targets. A walk toward its remembered spot must
+// still stop outside its aggro range plus advance_clear_yards, not walk into
+// it and body-pull its group.
+func TestLeaderPlanRememberedWalkStopsOutsideItsAggroRange(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["3"].X = 12
+	g := fallbackGUID(fallbackNPC)
+	o.Targets[g].X = 80 // seen alive 70 yd away
+	p.decide(observeSparseEncounter(t, p, o))
+	delete(o.Targets, g) // present in game, missing from the targets
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if e := rememberedEvent(planOf(t, d.Output)); e == nil {
+		t.Fatalf("fixture: want a remembered walk: %+v", planOf(t, d.Output)["history"])
+	}
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{80, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	// The tightest aggro the plan uses is 5 yd plus its margin; with
+	// advance_clear_yards (8) a stop must be at least 13 yd short.
+	if to == nil || to["x"].(float64) > 80-13 {
+		t.Fatalf("want the walk to stop outside the remembered enemy's aggro range: advanceTo %+v %+v", to, plan["history"])
+	}
+}
