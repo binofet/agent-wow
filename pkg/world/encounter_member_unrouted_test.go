@@ -211,3 +211,40 @@ func TestMovingMemberDoesNotClimbTheLadder(t *testing.T) {
 		t.Fatalf("want no ladder while the member walks on, got %d regain_floor ticks", steps)
 	}
 }
+
+// Grommash, re-review of 954: the ladder's own steps along a ledge (no closer
+// to the leader) are not progress; the ladder still climbs to its relog rung
+// and the published routeFault.
+func TestLadderStepsAlongALedgeStillReachTheRouteFault(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "M.unrouted_tuning={start_ms=20000,rung_ms=15000,", "M.unrouted_tuning={start_ms=0,rung_ms=0,", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, pullBackObservation()
+	o.Players["3"].X, o.Players["3"].Y = 200, 10
+	o.Navigation.OwnerGuid = 3
+	o.Navigation.Phase = "last_seen_follow_replan_wait"
+	self := o.Players["4"]
+	for i := 0; i < 24; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			if a["capability"] == "walkable_points" {
+				// The step lands 10 yd along the ledge: no closer to the leader.
+				self.Y += 10
+				self.PositionRevision++
+			}
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	st, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, _ := st.Checkpoint["data"].(map[string]any)["tasks"].(map[string]any)
+	data, _ := tasks["data"].(map[string]any)
+	if data["routeFault"] == nil {
+		t.Fatalf("want the ladder to reach its routeFault despite its own steps: %v", data["unrouted"])
+	}
+}

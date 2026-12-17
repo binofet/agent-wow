@@ -5012,7 +5012,11 @@ local function member_unrouted(obs,frame,in_combat)
         U.since=now-was;U.lastAt=nil
     end
     if type(U)=="table" then U.at=now end
-    local moved=type(U)=="table" and mine and U.start and math.sqrt((mine.x-U.start.x)^2+(mine.y-U.start.y)^2)>(T.progress_yards or 5)
+    -- Progress is getting closer to the leader, not moving: the ladder's own
+    -- steps along a ledge must not end the episode (Grommash, re-review of
+    -- 954). With the leader unseen, nothing counts as progress.
+    local lead=mine and lp and math.sqrt((lp.x-mine.x)^2+(lp.y-mine.y)^2)
+    local moved=type(U)=="table" and lead and number(U.lead) and lead<U.lead-(T.progress_yards or 5)
     if not failing or moved then
         if type(U)=="table" then
             U.goodSince=U.goodSince or now
@@ -5029,7 +5033,7 @@ local function member_unrouted(obs,frame,in_combat)
         return
     end
     if type(U)~="table" then
-        U={selfGuid=obs.selfGuid,mapId=obs.mapId,visitId=obs.visitId,since=now,at=now,rung=0,relogs=0,start={x=mine.x,y=mine.y}};state.unrouted=U
+        U={selfGuid=obs.selfGuid,mapId=obs.mapId,visitId=obs.visitId,since=now,at=now,rung=0,relogs=0,start={x=mine.x,y=mine.y},lead=lead};state.unrouted=U
     end
     U.goodSince=nil
     if now-U.since<T.start_ms or state.current or state.next or (number(U.lastAt) and now-U.lastAt<T.rung_ms) then return end
