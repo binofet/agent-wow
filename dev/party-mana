@@ -6,6 +6,7 @@ import fcntl
 import json
 from pathlib import Path
 import signal
+import sys
 import time
 
 import party_bag_pressure
@@ -113,6 +114,18 @@ def observe(port):
 
 def run(state_dir, ports=None):
     state_dir.mkdir(parents=True, exist_ok=True)
+    # A missing body can keep discovery waiting across many launcher retries.
+    # Only the owner may poll, publish party.json or open the bag store.
+    with (state_dir / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Party worker already running for this state directory.", file=sys.stderr)
+            return
+        _run_locked(state_dir, ports)
+
+
+def _run_locked(state_dir, ports):
     while ports:
         found = discover(ports)
         if found:
@@ -120,8 +133,7 @@ def run(state_dir, ports=None):
             (state_dir / "party.json").write_text(json.dumps(found, sort_keys=True) + "\n")
             break
         time.sleep(2)
-    with (state_dir / "worker.lock").open("a") as lock, runtime.Store(state_dir / "bag-pressure") as bag_store:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with runtime.Store(state_dir / "bag-pressure") as bag_store:
         stop = False
 
         def stopping(*_):
