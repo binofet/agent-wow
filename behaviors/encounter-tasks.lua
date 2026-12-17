@@ -709,6 +709,15 @@ local function patrol_observe(o)
                     row.entry=uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or row.entry
                     if npc.levelKnown==true and number(npc.level) then row.level=npc.level end
                     patrol_sample(row,p,T)
+                    -- Heading of travel, from the last point 2 yd back: the
+                    -- intercept tells a companion from a passing patrol by it
+                    -- (Grommash, re-review of 951).
+                    local hp=row.hp
+                    if type(hp)~="table" or not number(hp.x) or not number(hp.y) then row.hp={x=p.x,y=p.y}
+                    else
+                        local dx,dy=p.x-hp.x,p.y-hp.y;local d=math.sqrt(dx*dx+dy*dy)
+                        if d>=(T.patrol_move_yards or 2) then row.heading={x=dx/d,y=dy/d};row.hp={x=p.x,y=p.y} end
+                    end
                     -- DMW 15 Dec 20:55: the server's own move packet names the
                     -- waypoints the patroller is walking: its route ahead. A patrol seen
                     -- only on the far side of its loop otherwise looks like
@@ -3362,6 +3371,9 @@ local function ladder_rung(plan,obs,rung,now)
         if #cands==0 then return end
         local unresolved={}
         for g in pairs(type(plan.ambushFailures)=="table" and plan.ambushFailures or {}) do unresolved[g]=true end
+        -- The plan's own pending target counts too, by position and path:
+        -- 16:18, the intercept went for a second patrol while this one was
+        -- still unpulled, and both came (nit, 951).
         if plan.targetGuid and (plan.pulls or 0)==0 then unresolved[plan.targetGuid]=true end
         if type(plan.patrolWait)=="table" and plan.patrolWait.guid then unresolved[plan.patrolWait.guid]=true end
         local danger=(T.aggro_base or 20)+(T.aggro_margin or 3)
@@ -3377,11 +3389,17 @@ local function ladder_rung(plan,obs,rung,now)
             -- Creatures walking with this patrol come with it anyway: part of
             -- the same pull, not a second one (DMW 16 Dec 17:09: a group of
             -- four patrollers each blocked the others' meet points for good).
+            -- Walking with it means beside it now AND heading the same way:
+            -- a separate patrol passing close in another direction still
+            -- blocks (Grommash, re-review of 951; the 16:18 shape).
             local here=position(npc,obs.mapId)
+            local hd=row and type(row.heading)=="table" and row.heading
             local others={}
             for g,o in pairs(obs.targets or {}) do
                 local op0=position(o,obs.mapId)
-                local with=here and op0 and flat(here,op0)<=(T.pack_with_yards or 12) and math.abs(here.z-op0.z)<=(T.patrol_floor_yards or 10)
+                local oh=book[g] and type(book[g].heading)=="table" and book[g].heading
+                local with=hd and oh and here and op0 and flat(here,op0)<=(T.pack_with_yards or 12) and math.abs(here.z-op0.z)<=(T.patrol_floor_yards or 10) and
+                    hd.x*oh.x+hd.y*oh.y>=(T.pack_with_heading or 0.7)
                 if g~=best and not with and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true then
                     local reach=reach_of(g)
                     local pts={}
@@ -3423,7 +3441,13 @@ local function ladder_rung(plan,obs,rung,now)
                     returnHome=true,meet=meet,meetYards=T.intercept_meet_yards or 27,goGetMs=T.ladder_go_get_ms or 45000,
                     avoidYards=danger,floorYards=T.advance_floor_yards}
             end
-            plan_note(plan,{event="intercept_skipped",targetGuid=best,blocker=blocker})
+            -- Noted when the blocker changes, not on every rung pass, so a
+            -- patrol-heavy area does not push older history out (nit, 951).
+            plan.interceptBlockers=type(plan.interceptBlockers)=="table" and plan.interceptBlockers or {}
+            if plan.interceptBlockers[best]~=blocker then
+                plan.interceptBlockers[best]=blocker
+                plan_note(plan,{event="intercept_skipped",targetGuid=best,blocker=blocker})
+            end
         end
         return
     end

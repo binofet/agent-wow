@@ -559,3 +559,54 @@ func TestNeverStopInterceptTakesAPatrolWithItsCompanion(t *testing.T) {
 		t.Fatal("want the intercept to go for the pair walking together")
 	}
 }
+
+// Grommash, re-review of 951: a separate patrol walking the other way on a
+// parallel path, caught passing 6 yd beside the candidate, is not walking
+// with it: its path still blocks the meet points.
+func TestNeverStopInterceptRefusesAPatrolPassingTheOtherWay(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	o.Players["4"].X = -60
+	const b = 0xf130002cca000999
+	addFallbackTarget(o, b, 0, 1000)
+	q := o.Targets[fallbackGUID(b)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(60)
+	q.Z = 10
+	// The same loop, 6 yd off, walked the opposite way.
+	loop := patrolLoop()
+	for i, y := range loop {
+		c.X, c.Y = 30, y
+		q.X, q.Y = 36, loop[len(loop)-1-i]
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	// Caught passing: c walking toward +y, q toward -y, side by side.
+	for _, y := range []float32{148, 151, 154, 157, 160} {
+		c.X, c.Y = 10, y
+		c.PositionRevision++
+		q.X, q.Y = 16, 320-y
+		q.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.Players["4"].X = 10
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	for i := 0; i < 12; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		if task["kind"] == "go_to" {
+			t.Fatalf("want no intercept while a patrol passes the other way: %v", task)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+}
