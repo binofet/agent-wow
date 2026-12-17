@@ -283,8 +283,8 @@ func (s *Service) castPressEffectPacketLocked(code uint32, p []byte) (bool, erro
 		}
 		op.view.EffectObserved = true
 		op.effectLogConsumed = true
-		delete(s.resurrectionBindings, op.owner)
 		s.finishCastPressEffectLocked(op, "confirmed_resurrection_offer_effect")
+		s.retireResurrectionBindingLocked(op)
 		return true, nil
 	}
 	if code == opcode.SMSGSpelldispellog {
@@ -501,7 +501,10 @@ func (s *Service) observeCastPressSelfAuraLocked(guid uint64, a observedBuffAura
 	}
 }
 
-func (s *Service) retireRejectedResurrectionBindingLocked(rejected *supportAttempt) {
+// retireResurrectionBindingLocked ends the death binding when this press has
+// resolved (a rejection or its confirmed offer) and no other press on the
+// same death is still open; that other press's own later log still needs it.
+func (s *Service) retireResurrectionBindingLocked(rejected *supportAttempt) {
 	if rejected.view.Capability != "resurrect" || rejected.owner == 0 {
 		return
 	}
