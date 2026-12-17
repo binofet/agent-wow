@@ -130,7 +130,7 @@ func TestCheckWithUnreadableWorldOwesNoStop(t *testing.T) {
 // which invalidated the owed STOP: the body waited forever. A melee swing and
 // pose-neutral presses must not stop the owed STOP; a movement write still does.
 func TestCheckRefusedMidSwingSettlesThroughPresses(t *testing.T) {
-	for _, after := range []string{"cast_press", "movement_write"} {
+	for _, after := range []string{"cast_press", "movement_write", "charge_press", "control_lost", "death_recovery"} {
 		t.Run(after, func(t *testing.T) { checkRefusedMidSwing(t, after) })
 	}
 }
@@ -164,7 +164,8 @@ func checkRefusedMidSwing(t *testing.T, after string) {
 	s.encounterSwing.target = enemyGUID
 	switch after {
 	case "cast_press":
-		if err := s.sendCastPressPacketLocked(ctx, opcode.CMSGCastSpell, []byte{1, 0xd2, 0x1c, 0, 0, 0}); err != nil {
+		// Sunder Armor (7386): no effect moves the caster.
+		if err := s.sendCastPressPacketLocked(ctx, opcode.CMSGCastSpell, []byte{1, 0xda, 0x1c, 0, 0, 0}); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.sendPacketLocked(ctx, opcode.CMSGAttackswing, make([]byte, 8)); err != nil {
@@ -176,17 +177,41 @@ func checkRefusedMidSwing(t *testing.T, after string) {
 		if err := s.sendPacketLocked(ctx, opcode.MSGMoveSetFacing, []byte{1}); err != nil {
 			t.Fatal(err)
 		}
+	case "charge_press":
+		// Charge (100) moves the caster server-side (effect CHARGE). A tick
+		// before its self spline arrives must not write a STOP at the
+		// pre-Charge pose (Tyrande, review of 974).
+		if err := s.sendCastPressPacketLocked(ctx, opcode.CMSGCastSpell, []byte{1, 100, 0, 0, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+	case "control_lost":
+		// Fear, charm or stun: the server owns movement, so no STOP is written
+		// until control returns (Tyrande, review of 974).
+		s.clientControlLost = true
+	case "death_recovery":
+		// Death recovery owns the body: no STOP from this record.
+		s.recovery.state.Active = true
 	}
 	stops := countPackets(f, opcode.MSGMoveStop)
 	for range 3 {
 		advance(200 * time.Millisecond)
 		s.Tick(context.Background())
 	}
-	if after == "movement_write" {
+	switch after {
+	case "movement_write", "charge_press", "death_recovery":
 		if countPackets(f, opcode.MSGMoveStop) != stops {
-			t.Fatal("a STOP was written over a later movement write", f.packets)
+			t.Fatal("a STOP was written after", after, f.packets)
 		}
 		return
+	case "control_lost":
+		if countPackets(f, opcode.MSGMoveStop) != stops {
+			t.Fatal("a STOP was written while client control was lost", f.packets)
+		}
+		s.clientControlLost = false
+		for range 2 {
+			advance(200 * time.Millisecond)
+			s.Tick(context.Background())
+		}
 	}
 	if s.state.MotionUnconfirmed || countPackets(f, opcode.MSGMoveStop) != stops+1 {
 		t.Fatal("owed STOP not settled during melee with presses", s.stateLocked(), f.packets)
