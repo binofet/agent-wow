@@ -414,7 +414,10 @@ local function floor_event(task,event)
         else finish(task,"witness_refused") end
         return
     end
-    if r.outcome=="not_dispatched" or r.outcome=="failed" then finish(task,"floor_"..op.capability.."_refused");return end
+    if r.outcome=="not_dispatched" or r.outcome=="failed" then
+        task.floorError=type(p.error)=="string" and p.error or type(p.grpc_message)=="string" and p.grpc_message or nil
+        finish(task,"floor_"..op.capability.."_refused");return
+    end
     if op.capability=="self_relog" then finish(task,"relog_requested");return end
     if op.capability=="walkable_points" then
         local pts=r.outcome=="confirmed" and type(p.result)=="table" and p.result.points
@@ -2044,7 +2047,7 @@ local function floor_step(task,obs,sequence,frame,can_act)
     if task.floorUnknown and not task.finishing then finish(task,"floor_outcome_unknown") end
     if task.floorPending then return view end
     if task.finishing then
-        pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget})
+        pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget,error=task.floorError})
         local after=task.after
         local why=task.finishing
         local wt=state.witnessTry
@@ -2880,13 +2883,24 @@ function plan_request(v)
     end
     return p
 end
--- Refusals a body off the ground mesh draws (offmesh_step); counted per plan
+-- Refusals a body off the ground mesh draws (offmesh_step), counted per plan
 -- as they are noted, since the history keeps only the latest entries.
-local offmesh_reasons={route_read_refused=true,floor_ground_layers_refused=true,floor_move_body_refused=true,
-    floor_walkable_points_refused=true,no_floor_nearby=true,floor_survey_failed=true}
+-- Grommash, review of 975: only the route reader's start-ground refusal
+-- (pkg/buddynav errOutsideGroundPolygon / errNoGroundPolygon at "start:"),
+-- by exact text, since policy Lua has no string methods; a destination,
+-- partial or ledge refusal is not evidence. A confirmed route read or a
+-- pull's contact resets the count.
+local offmesh_errors={}
+for _,prefix in ipairs({"","complete recovery corridor: ","client navmesh planner: ","ground access at ",
+                        "rpc error: code = FailedPrecondition desc = complete recovery corridor: "}) do
+    for _,e in ipairs({"start: sample is outside ground polygon","start: no nearby ground polygon"}) do offmesh_errors[prefix..e]=true end
+end
 local function plan_note(plan,entry)
-    if offmesh_reasons[entry.reason] or entry.event=="return_home_failed" and entry.phase=="blocked" then
+    if offmesh_errors[entry.routeError] or offmesh_errors[entry.error] or offmesh_errors[entry.reason] then
         plan.offMeshEvidence=(plan.offMeshEvidence or 0)+1
+    elseif entry.event=="advance_route" or entry.event=="anchor_advanced" or entry.contact==true or
+           entry.event=="floor_survey" and entry.error==nil then
+        plan.offMeshEvidence=nil
     end
     -- A published pack fault ends with a kill, an anchor move or the pack's
     -- target pulled (Grommash, review of 958).
@@ -4198,7 +4212,8 @@ end
 -- the ladder's clearance-checked steps were refused ("start: sample is
 -- outside ground polygon"), plan after plan. A hand-sent jumping move_body
 -- step toward the party fixed it. Off-mesh evidence is offmesh_evidence (2)
--- such refusals noted in this plan (plan_note); then, first on the ladder, a
+-- start-ground refusals noted in this plan since its last confirmed route
+-- (plan_note); then, first on the ladder, a
 -- straight jumping step (regain_floor toward, offmesh) toward the nearest
 -- living teammate observed 3-40 yd away (they stand on walkable ground),
 -- else the anchor. At most offmesh_steps (3) per pose: the count starts
@@ -4225,6 +4240,8 @@ local function offmesh_step(plan,obs,now)
     M.on_event({kind="command",value=cmd})
     if not state.next or state.next.id~=plan.child then plan.child=nil;return end
     S.n=S.n+1;S.at=now
+    -- never_stop's caller reports plan.ladder.rung for a started child.
+    plan.ladder={rung="offmesh_step",n=S.n,idleMs=number(now) and number(plan.idleSince) and now-plan.idleSince or nil}
     plan_note(plan,{event="never_stop",rung="offmesh_step",n=S.n,idleMs=number(now) and number(plan.idleSince) and now-plan.idleSince or nil,
         to={x=best.x,y=best.y,z=best.z}})
     return "child"
@@ -4541,7 +4558,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
             plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=nil
         elseif plan.childKind=="regain_floor" then
-            plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
+            plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps,error=report.error})
         elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" or plan.childKind=="boss_return" then
             -- The boss step reads where the body is; the walk's report is history.
             plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
