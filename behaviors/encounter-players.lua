@@ -59,7 +59,8 @@ local function row(key, player, side, obs)
     out.factionTemplateHostileToSelf, out.factionTemplateFriendlyToSelf = true, false
     out.factionTemplateKnown = true
     out.player = true
-    out.meleeReady = melee_ready(obs, player)
+    -- Go's own fact wins once it reports one for a player row.
+    if type(player.meleeReady) ~= "boolean" then out.meleeReady = melee_ready(obs, player) end
     local victim = guid(player.selectedTargetGuid)
     if victim and side[victim] and player.combatKnown == true and player.inCombat == true then
         out.attackObservation = {victimKnown = true, victimGuid = victim, ageMs = "0",

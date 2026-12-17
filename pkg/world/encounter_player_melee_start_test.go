@@ -1,6 +1,7 @@
 package world
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -50,5 +51,27 @@ func TestAWarriorStartsASwingOnAnEnemyPlayerInReach(t *testing.T) {
 	d = q.decide(q.observe(obs))
 	if a, _ := d.Output["action"].(map[string]any); a["capability"] == "melee_start" {
 		t.Fatalf("melee_start with motion unconfirmed: %+v", d.Output)
+	}
+}
+
+// Gazlowe, review of 973: once Go reports meleeReady on a player row, its
+// value wins over the one derived in Lua.
+func TestAPlayerRowKeepsGoMeleeReadiness(t *testing.T) {
+	host := urgencyModule(t, "encounter-players.lua", `local o=module.admit(frame.input.obs) return {a=o.targets["9"].meleeReady,b=o.targets["10"].meleeReady}`)
+	enemy := func(goReady any) map[string]any {
+		p := map[string]any{"present": true, "aliveKnown": true, "alive": true, "healthKnown": true, "health": 900}
+		if goReady != nil {
+			p["meleeReady"] = goReady
+		}
+		return p
+	}
+	obs := map[string]any{"selfGuid": "4", "meleeKnown": true,
+		"hostilePlayers": map[string]any{"9": enemy(false), "10": enemy(nil)}}
+	out, err := host.Decide(context.Background(), map[string]any{"obs": obs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Output["a"] != false || out.Output["b"] != true {
+		t.Fatalf("Go's false must win and a missing value is derived: %v", out.Output)
 	}
 }
