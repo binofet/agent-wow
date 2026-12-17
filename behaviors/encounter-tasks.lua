@@ -991,16 +991,19 @@ end
 -- Recorded patrols an advance may route past after its hold expired
 -- (plan.patrolPassed); set only while that advance is planned.
 local patrol_skip
-local function patrol_hit(obs,q,level)
+local function patrol_aggro(row,level,T)
+    local l=number(row.level) and row.level or level
+    return math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin
+end
+local function patrol_hit(obs,q,level,nearby)
     local b=state.patrols
     if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
     local T=M.plan_tuning
     for g,row in pairs(b.creatures) do
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
-        if not dead and not (patrol_skip and patrol_skip[g]) and patrol_moving(row) then
-            local l=number(row.level) and row.level or level
-            local aggro=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin
+        if (not nearby or nearby[row]) and not dead and not (patrol_skip and patrol_skip[g]) and patrol_moving(row) then
+            local aggro=patrol_aggro(row,level,T)
             local floor=T.patrol_floor_yards or 10
             local cp=type(npc)=="table" and alive(npc) and position(npc,obs.mapId)
             local wanderer=cp and patrol_wanderer(row,T)
@@ -1035,8 +1038,7 @@ local function patrol_legs(obs,level)
         local npc=(obs.targets or {})[g]
         local at=alive(npc) and position(npc,obs.mapId)
         if at and not (patrol_skip and patrol_skip[g]) and not patrol_in_combat(obs,g,npc) and is_patrol(row) then
-            local l=number(row.level) and row.level or level
-            local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
+            local r=patrol_aggro(row,level,T)+T.patrol_margin_yards
             local t,h=npc.trajectory,row.heading
             local d=T.patrol_leg_yards or 60
             local heading=type(h)=="table" and number(h.x) and number(h.y)
@@ -3957,9 +3959,9 @@ end
 -- from the start than the radius itself. Any straight walk that keeps
 -- leaving exits within that (at most sqrt(r^2-d0^2) <= r); a route that
 -- slides along the inside of the radius does not, and is refused there.
-local function advance_clear(obs,level,q,start,leaving)
+local function advance_clear(obs,level,q,start,leaving,nearby)
     for g,other in pairs(obs.targets or {}) do
-        local p=alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+        local p=(not nearby or nearby[other]) and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
         local r=p and floor_radius(p,plan_aggro(other,level)+M.plan_tuning.advance_clear_yards,q.z)
         if r and flat(p,q)<r then
             local d0=start and flat(p,start)
@@ -4042,6 +4044,44 @@ local function floor_ready(plan,obs,hint)
         not party_fighting(obs) and floor_detour(plan,obs,hint.goal)
 end
 
+-- A 256-point scan of the whole patrol history exceeded the 50 ms
+-- callback budget. Exclude only hazards outside the box around every
+-- waypoint. Rebuild on each observation. Keep patrol legs independent
+-- because a segment with both ends outside the box can still cross it.
+local function advance_nearby(obs,level,points)
+    local a=points[1];if not a then return end
+    local x0,y0,z0,x1,y1,z1=a.x,a.y,a.z,a.x,a.y,a.z
+    for _,p in ipairs(points) do
+        x0,y0,z0=math.min(x0,p.x),math.min(y0,p.y),math.min(z0,p.z)
+        x1,y1,z1=math.max(x1,p.x),math.max(y1,p.y),math.max(z1,p.z)
+    end
+    local function touches(p,r,h)
+        return p and p.x>=x0-r and p.x<=x1+r and p.y>=y0-r and p.y<=y1+r and p.z>=z0-h and p.z<=z1+h
+    end
+    local T,nearby=M.plan_tuning,{}
+    for _,npc in pairs(obs.targets or {}) do
+        local p=type(npc)=="table" and position(npc,obs.mapId)
+        if p then
+            local r=plan_aggro(npc,level)+T.advance_clear_yards
+            if touches(p,r,r) then nearby[npc]=true end
+        end
+    end
+    local b=state.patrols
+    if type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" then
+        local h=T.patrol_floor_yards or 10
+        for g,row in pairs(b.creatures) do
+            if patrol_moving(row) then
+                local r=patrol_aggro(row,level,T)+math.max(0,T.patrol_margin_yards)
+                if touches(position((obs.targets or {})[g],obs.mapId),r,h) then nearby[row]=true
+                else
+                    for _,s in ipairs(row.samples) do if touches(s,r,h) then nearby[row]=true;break end end
+                end
+            end
+        end
+    end
+    return nearby
+end
+
 -- The farthest point along a validated route leg toward the frontier whose
 -- walk from the anchor stays outside every observed creature's aggro range plus
 -- advance_clear_yards, within advance_yards of path, at least min_advance_yards
@@ -4056,6 +4096,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local legs=patrol_legs(obs,level)
+    local nearby=advance_nearby(obs,level,points)
     local to,walked,prev,stop,blocker=nil,0,nil,nil,nil
     local z0=points[1] and points[1].z
     local leftAt
@@ -4068,7 +4109,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
         if walked>cap then stop="advance_yards";break end
         -- The start is where the tank already stands.
         if i>1 then
-            local clear,g=advance_clear(obs,level,q,points[1],leaving)
+            local clear,g=advance_clear(obs,level,q,points[1],leaving,nearby)
             if not clear then stop="aggro_range";blocker=g;break end
             -- Grommash, 971: a walk toward a remembered enemy stops outside
             -- its aggro range plus advance_clear_yards even when the client
@@ -4083,7 +4124,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
             end
         end
         -- Never across, or into, an observed patrol's path.
-        local pg=i>1 and patrol_hit(obs,q,level)
+        local pg=i>1 and patrol_hit(obs,q,level,nearby)
         if pg then stop="patrol_path";blocker=pg;break end
         local lg=i>1 and patrol_leg_hit(legs,q)
         if lg then stop="patrol_leg";blocker=lg;break end
@@ -7103,16 +7144,17 @@ local function plan_advance_watch(plan,obs)
     if not p then return end
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local route=plan.advanceRoute
+    local nearby=advance_nearby(obs,level,route)
     local at,best=1,nil
     for i,q in ipairs(route) do
         local d=dist3(q,p)
         if not best or d<best then at,best=i,d end
     end
     local leaving={}
-    for i=2,at do advance_clear(obs,level,route[i],route[1],leaving) end
+    for i=2,at do advance_clear(obs,level,route[i],route[1],leaving,nearby) end
     for i=at+1,#route do
         local q=route[i]
-        local clear,g=advance_clear(obs,level,q,route[1],leaving)
+        local clear,g=advance_clear(obs,level,q,route[1],leaving,nearby)
         local stop=not clear and "aggro_range" or nil
         if clear then
             -- A patrol this advance is walking past unseen (870) stays passed
@@ -7122,7 +7164,7 @@ local function plan_advance_watch(plan,obs)
                 if not (obs.targets or {})[pg] then skip=skip or {};skip[pg]=true end
             end
             patrol_skip=skip
-            local pg=patrol_hit(obs,q,level)
+            local pg=patrol_hit(obs,q,level,nearby)
             patrol_skip=nil
             if pg then stop,g="patrol_path",pg end
         end

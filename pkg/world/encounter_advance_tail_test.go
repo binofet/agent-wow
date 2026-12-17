@@ -97,3 +97,79 @@ func checkAdvanceTail(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Encounte
 		t.Fatal("continued into new blocker", a)
 	}
 }
+
+// c1512 had 33 targets and 293 remembered samples across ten patrols.
+// Exercise selection and the next observation at the 256-point limit.
+// Only the route's middle bend can be close to the unseen patrol.
+func TestLeaderPlanFullAdvanceWithPatrolHistory(t *testing.T) {
+	for _, tc := range []string{"clear until a late blocker", "sample beside bend"} {
+		t.Run(tc, func(t *testing.T) {
+			o := leaderPlanObservation()
+			o.Players["3"].X = 12
+			o.Targets[fallbackGUID(fallbackNPC)].X = 220
+			for i := 0; i < 32; i++ {
+				g := fallbackNPC + uint64(100+i)
+				addFallbackTarget(o, g, 0, 1000)
+				n := o.Targets[fallbackGUID(g)]
+				n.X, n.Y, n.Z = 100+float32(i), 170, 10
+				n.FactionTemplateHostileToSelf = proto.Bool(true)
+			}
+			seed := newRangedRoutePolicy(t, "")
+			seed.decide(observeSparseEncounter(t, seed, o))
+			st, err := seed.host.State(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tasks := st.Checkpoint["data"].(map[string]any)["tasks"].(map[string]any)["data"].(map[string]any)
+			rows := map[string]any{}
+			for i := 0; i < 10; i++ {
+				samples := make([]any, 29)
+				if i < 3 {
+					samples = append(samples, nil)
+				}
+				for j := range samples {
+					samples[j] = map[string]any{"x": float64(5 * j), "y": float64(120 + i*5), "z": 10.}
+				}
+				if i == 0 && tc == "sample beside bend" {
+					samples[20] = map[string]any{"x": 37.5, "y": 76., "z": 10.}
+				}
+				rows[fallbackGUID(fallbackNPC+uint64(200+i))] = map[string]any{"level": 60., "samples": samples}
+			}
+			tasks["patrols"].(map[string]any)["creatures"] = rows
+			src := rangedRouteSource(t, "")
+			host, err := behavior.NewSessionWithOptions(t.Context(), fallbackSession, src, behavior.SessionOptions{
+				ExecutionLimit: raceBudgetFactor * behavior.DefaultSessionExecutionLimit,
+				Restore:        &behavior.SessionRestore{Checkpoint: st.Checkpoint, FromSessionID: fallbackSession},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(host.Close)
+			p := &fallbackPolicyTest{t: t, host: host}
+			tick := func() behavior.Decision { return p.decide(observeSparseEncounter(t, p, o)) }
+			tick()
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "busy", "spellId": 3018, "areaYards": 20, "maxAdvances": 2})
+			rangedReadReceipt(t, p, tick(), rangedStatusReply(o), behavior.ActionConfirmed)
+			points := make([][3]float32, 256)
+			for i := range points {
+				f := float32(i) / 255
+				points[i] = [3]float32{10 + 55*f, 10 + 68*min(f, 1-f), 10}
+			}
+			r := rangedLegReply(o, points)
+			r["goalReached"], r["guidanceStatus"] = false, "partial_corridor"
+			rangedReadReceipt(t, p, tick(), r, behavior.ActionConfirmed)
+			pl := planOf(t, tick().Output)
+			q, _ := pl["advanceTo"].(map[string]any)
+			if pl["phase"] != "advancing_anchor" || q == nil || len(pl["patrols"].([]any)) != 10 {
+				t.Fatal("missing patrol history or advance", pl["phase"])
+			}
+			if tc == "sample beside bend" {
+				if q["x"].(float64) >= 37.5 || q["y"].(float64) < 40 {
+					t.Fatal("missed patrol on inside bend", q)
+				}
+				return
+			}
+			checkAdvanceTail(t, p, o, tick, src, 256, points[64], [3]float32{95.9, 10, 10})
+		})
+	}
+}
