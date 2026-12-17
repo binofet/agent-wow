@@ -2906,18 +2906,100 @@ end
 -- point entering an observed creature's aggro range plus advance_clear_yards.
 -- A straight lane is not used: walls make it unwalkable, and the real route
 -- can detour past other packs. The party follows the tank there natively.
-M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
-    aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
-    mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,cycle_fail_limit=2,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,explore_entry_yards=30,explore_new_yards=30,remembered_tries=3,remembered_gone_yards=5,remembered_max=128,ladder_child_ms=30000,ladder_relog_child_ms=60000,straggler_nudge_ms=20000,straggler_nudge_grace_ms=150000,straggler_nudges=3,
-    boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
+M.plan_tuning={
+    gather_yards=10,
+    home_yards=3,
+    settle_ms=1500,
+    engage_wait_ms=8000,
+    shot_margin=.5,
+    lane_yards=29,
+    aggro_base=20,
+    aggro_margin=3,
+    pack_yards=15,
+    max_pack=3,
+    max_firing_points=5,
+    survey_columns=32,
+    overhead_yards=3,
+    max_attempts=2,
+    retry_skip_limit=1,
+    mark_icon=8,
+    response_yards=30,
+    area_yards=50,
+    eye_yards=1.6,
+    target_sight_yards=1.5,
+    max_pulls=40,
+    history=12,
+    advance_yards=100,
+    min_advance_yards=5,
+    pull_child_ms=45000,
+    ambush_child_ms=50000,
+    patrol_wait_ms=50000,
+    idle_budget_ms=60000,
+    idle_reserve_ms=15000,
+    rest_cap_ms=30000,
+    ladder_start_ms=30000,
+    ladder_rung_ms=15000,
+    ladder_repeat_max=3,
+    ladder_reset_ms=45000,
+    flank_candidates=6,
+    ladder_intercept_ms=20000,
+    ladder_go_get_ms=45000,
+    intercept_meet_yards=27,
+    intercept_walks=4,
+    intercept_miss_ms=180000,
+    way_step_yards=3,
+    ladder_relog_ms=300000,
+    ladder_relog_gap_ms=600000,
+    never_stop_step_yards=8,
+    patrol_ambush_first=true,
+    patrol_ambush_min_passes=2,
+    ambush_retries=1,
+    patrol_wait_retry_ms=5000,
+    patrol_ambush_yards=40,
+    patrol_ambush_max_yards=100,
+    patrol_ambush_avoid_yards=30,
+    straggler_ms=45000,
+    blocked_anchor_yards=5,
+    advance_clear_yards=8,
+    advance_floor_yards=6,
+    advance_floor_max_yards=300,
+    end_home_ms=30000,
+    advance_sample_yards=1,
+    advance_other_floors=true,
+    gather_walk_yps=5,
+    home_progress_yards=2,
+    timeout_skip_ms=120000,
+    regroup_unseen_ms=20000,
+    regroup_retry_ms=60000,
+    regroup_seen_max_ms=300000,
+    unreachable_memory_ms=1200000,
+    dead_anchor_ms=120000,
+    straggler_block_ms=1200000,
+    fight_anchor_reuse_ms=600000,
+    cycle_fail_limit=2,
+    explore_when_empty=true,
+    explore_yards=60,
+    explore_directions=12,
+    explore_max=12,
+    explore_entry_yards=30,
+    straggler_nudge_ms=20000,
+    straggler_nudge_grace_ms=150000,
+    straggler_nudges=3,
+    boss_control_wait_ms=12000,
+    boss_quiet_ms=15000,
+    boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
     -- of a boss_mana_classes class (or of unknown class) at boss_ready_mana.
     -- A target skipped for a body_pull_reasons reason is body pulled; each
     -- boss step is tried at most boss_step_attempts times per visit.
-    boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
-    boss_stop_yards=5,boss_step_attempts=2,refused_shot_limit=2,-- DMW 16 Dec 20:57-21:07: ten minutes with no fight in the courtyard,
+    boss_ready_health=90,
+    boss_ready_mana=90,
+    boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
+    boss_stop_yards=5,
+    boss_step_attempts=2,
+    refused_shot_limit=2,
+    -- DMW 16 Dec 20:57-21:07: ten minutes with no fight in the courtyard,
     -- every target skipped for want of a floor firing point; those reasons
     -- body pull too, guarded by body_pull_unsafe (pack size, party reach).
     body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true,
@@ -2927,9 +3009,12 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- body_pull_max_pack is pulled only with the party ready at the anchor,
     -- and a larger one is skipped with a pack fault. A pull waiting for the
     -- party to gather gives up after body_pull_gather_wait_ms.
-    body_pull_max_pack=4,body_pull_gather_wait_ms=45000,
+    body_pull_max_pack=4,
+    body_pull_gather_wait_ms=45000,
     pack_control_order={"sap","shackle","banish","polymorph","hibernate","hex","scare_beast","turn_evil"},
-    body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,boss_unseen_ms=20000,
+    body_pull_patrol_path_yards=20,
+    body_pull_patrol_clear_yards=80,
+    boss_unseen_ms=20000,
     -- Observed patrols (see patrol_observe): a creature observed
     -- patrol_move_yards from where it was first seen out of combat is a
     -- patrol once it has been observed at patrol_min_samples distinct
@@ -2940,7 +3025,17 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,offmesh_evidence=2,offmesh_steps=3,offmesh_step_ms=500,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_min_span_yards=35,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,patrol_leg_yards=60,patrol_horizon_yards=45,patrol_floor_yards=10,patrol_zone_min_span_yards=20,
+    patrol_evade_yards=20,
+    patrol_evade_retry_ms=4000,
+    patrol_evade_regroup_yards=8,
+    patrol_move_yards=2,
+    patrol_min_samples=3,
+    patrol_min_span_yards=35,
+    patrol_sample_yards=4,
+    patrol_samples=48,
+    patrol_route_samples=160,
+    patrol_creatures=16,
+    patrol_margin_yards=10,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -2955,9 +3050,29 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
         {entry=11480,mapId=429}, -- Dire Maul West pylon guard: Arcane Aberration
         {entry=11483,mapId=429}, -- Dire Maul West pylon guard: Mana Remnant
     },
-    frontier_prefer_objectives=true,frontier_pull_blockers=true,patrol_pass_wait_ms=30000,
-    boss_wait_idle_ms=45000,boss_wait_min_ms=10000,boss_idle_cut_ms=120000,
-    boss_wait_progress_yards=2,boss_wait_cap_ms=30000,way_blocker_depth=3}
+    frontier_prefer_objectives=true,
+    frontier_pull_blockers=true,
+    patrol_pass_wait_ms=30000,
+    boss_wait_idle_ms=45000,
+    boss_wait_min_ms=10000,
+    boss_idle_cut_ms=120000,
+    boss_wait_progress_yards=2,
+    boss_wait_cap_ms=30000,
+    way_blocker_depth=3,
+    explore_new_yards=30,
+    remembered_tries=3,
+    remembered_gone_yards=5,
+    remembered_max=128,
+    ladder_child_ms=30000,
+    ladder_relog_child_ms=60000,
+    offmesh_evidence=2,
+    offmesh_steps=3,
+    offmesh_step_ms=500,
+    patrol_leg_yards=60,
+    patrol_horizon_yards=45,
+    patrol_floor_yards=10,
+    patrol_zone_min_span_yards=20,
+}
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
 -- engage order. Registered boss_scripts (encounter-commands) come first.
@@ -4332,9 +4447,27 @@ local function ladder_rung(plan,obs,rung,now)
         if not any then return end
         -- Remember what this retry cleared: the flank rung acts on a target
         -- the next pass skips again.
+        -- Khadgar, DMW 17 Dec 03:54-04:12 (c1504, c1505): Eldreth with no
+        -- navmesh within 60 yd and no sight firing point were skipped, the
+        -- retry cleared the skips, and the same survey skipped them again,
+        -- for 17 min with no pull. From one anchor a target is retried at
+        -- most retry_skip_limit times; after that it stays skipped (and is
+        -- remembered as unreachable at the plan's end), and a retry with
+        -- nothing else to clear falls through to the next rung.
+        local T=M.plan_tuning
+        local key=plan.anchor and number(plan.anchor.x) and number(plan.anchor.y) and
+            (math.floor(plan.anchor.x+.5)..":"..math.floor(plan.anchor.y+.5)) or "none"
+        if plan.retryAnchor~=key or type(plan.retryCounts)~="table" then plan.retryAnchor,plan.retryCounts=key,{} end
+        local keep,cleared={},false
+        for g,why in pairs(plan.skipped or {}) do
+            local n=(plan.retryCounts[g] or 0)+1
+            if n>(T.retry_skip_limit or 1) then keep[g]=why else plan.retryCounts[g]=n;cleared=true end
+        end
+        if not cleared and next(plan.frontierSkipped or {})==nil and
+           not (type(plan.ambushFailures)=="table" and next(plan.ambushFailures)~=nil) and plan.patrolWait==nil then return end
         plan.retried={}
         for g in pairs(plan.skipped or {}) do plan.retried[g]=true end
-        plan.skipped={};plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
+        plan.skipped=keep;plan.frontierSkipped={};plan.timeoutSkips=nil;plan.ambushFailures=nil;plan.patrolWait=nil
         return "retry"
     elseif rung=="flank" then
         -- Khadgar, DMW 16 Dec 20:57-21:07: retry, step and intercept were
@@ -6664,6 +6797,7 @@ local function engaged_npc(obs,g,npc)
     return type(a)=="table" and a.victimKnown==true and guid(a.victimGuid) or false
 end
 M.engaged_npc=engaged_npc
+M.ladder_rung=ladder_rung
 -- Healing and actual attacks on a player at the anchor remain ordinary
 -- encounter decisions. A distant pull is allowed to come to the held area.
 function M.allow(view,obs,proposed,ordered_control)

@@ -11380,8 +11380,12 @@ type EncounterPlayer struct {
 	// Actions' monotonic counter for the actual scoped client-written pose.
 	// Does not replace/refresh the separate raw World position_revision.
 	WrittenPositionRevision uint64 `protobuf:"varint,45,opt,name=written_position_revision,json=writtenPositionRevision,proto3" json:"written_position_revision,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// On enemy player rows (hostile_players): admission to start autoattack on
+	// that player, the same rule as EncounterCreature.melee_ready. The realm
+	// decides whether the swing is legal (faction, duel, battleground).
+	MeleeReady    bool `protobuf:"varint,46,opt,name=melee_ready,json=meleeReady,proto3" json:"melee_ready,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EncounterPlayer) Reset() {
@@ -11727,6 +11731,13 @@ func (x *EncounterPlayer) GetWrittenPositionRevision() uint64 {
 		return x.WrittenPositionRevision
 	}
 	return 0
+}
+
+func (x *EncounterPlayer) GetMeleeReady() bool {
+	if x != nil {
+		return x.MeleeReady
+	}
+	return false
 }
 
 // Static tooltip facts from SMSG_CREATURE_QUERY_RESPONSE, never a sighting or a level.
@@ -19881,7 +19892,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x05group\x18\x01 \x01(\v2\x1d.warcraftbuddy.party.v1.GroupR\x05group\x12J\n" +
 	"\fraid_targets\x18\x02 \x01(\v2'.warcraftbuddy.party.v1.RaidTargetStateR\vraidTargets\x12\x1a\n" +
 	"\brevision\x18\x03 \x01(\x04R\brevision\x12G\n" +
-	"\bmessages\x18\x04 \x03(\v2+.warcraftbuddy.actions.v1.PartyAddonMessageR\bmessages\"\xd1\f\n" +
+	"\bmessages\x18\x04 \x03(\v2+.warcraftbuddy.actions.v1.PartyAddonMessageR\bmessages\"\xf2\f\n" +
 	"\x0fEncounterPlayer\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x18\n" +
 	"\apresent\x18\x02 \x01(\bR\apresent\x12\x1b\n" +
@@ -19936,7 +19947,9 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x14selected_target_guid\x18* \x01(\x04H\x03R\x12selectedTargetGuid\x88\x01\x01\x12\x1a\n" +
 	"\bswimming\x18+ \x01(\bR\bswimming\x12B\n" +
 	"\x1edetected_range_aura_base_yards\x18, \x01(\x05R\x1adetectedRangeAuraBaseYards\x12:\n" +
-	"\x19written_position_revision\x18- \x01(\x04R\x17writtenPositionRevisionB\t\n" +
+	"\x19written_position_revision\x18- \x01(\x04R\x17writtenPositionRevision\x12\x1f\n" +
+	"\vmelee_ready\x18. \x01(\bR\n" +
+	"meleeReadyB\t\n" +
 	"\a_map_idB\b\n" +
 	"\x06_aliveB\x13\n" +
 	"\x11_ground_run_speedB\x17\n" +
