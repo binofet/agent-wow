@@ -82,6 +82,12 @@ func (s *Service) approachBodyUnavailableLocked(w *worldv1.SnapshotResponse, sto
 // behind are caller inputs, not a second Go combat/CC policy. Autoswing is
 // deliberately preserved: closing on a runner must not cancel its attack.
 func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTargetRequest) (*actionsv1.State, error) {
+	out, err := s.approachTarget(ctx, r)
+	s.noteMovementCall(ctx, "approach_target", err)
+	return out, err
+}
+
+func (s *Service) approachTarget(ctx context.Context, r *actionsv1.ApproachTargetRequest) (*actionsv1.State, error) {
 	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetTargetGuid() == 0 || r.GetVisitId() == 0 ||
 		!validTargetBandRequest(r) || math.IsNaN(float64(r.RangeYards)) || math.IsInf(float64(r.RangeYards), 0) || !r.Stop && r.RangeYards <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "current session, body, visit, exact target and finite positive range required")
@@ -216,8 +222,11 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		movement.transitActive = transit != nil
 	}
 	goal := targetMovementGoal(s.pos, target, float64(r.RangeYards), r.Behind && transit == nil, los)
-	regions := s.routeClearances(ctx, w)
+	regions, regionGUIDs := s.routeClearanceSet(ctx, w)
 	clearanceBlocked := false
+	// Which creatures' clearances refused the routes tried, as facts for Lua.
+	// The goal is inside one only when every refused goal was.
+	goalInside, blocking := true, map[uint64]bool{}
 	plan := func(from, to position) []position {
 		path, err := s.mapNavigationPath(ctx, s.navDataDir, s.posMap, from, to)
 		if err != nil {
@@ -225,10 +234,34 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		}
 		path, err = routeAroundCreatures(ctx, s.navDataDir, s.posMap, path, regions, true)
 		if err != nil {
-			clearanceBlocked = clearanceBlocked || errors.Is(err, buddynav.ErrGroundClearance)
+			if errors.Is(err, buddynav.ErrGroundClearance) {
+				clearanceBlocked = true
+				var block *buddynav.ClearanceBlock
+				if errors.As(err, &block) {
+					goalInside = goalInside && block.GoalInside
+					for _, i := range block.Regions {
+						blocking[regionGUIDs[i]] = true
+					}
+				} else {
+					goalInside = false
+				}
+			}
 			return nil
 		}
 		return path
+	}
+	reportClearance := func() {
+		movement.view.ClearanceBlock = "route_through_clearance"
+		if goalInside {
+			movement.view.ClearanceBlock = "goal_inside_clearance"
+		}
+		movement.view.ClearanceBlockingGuids = make([]uint64, 0, len(blocking))
+		for _, guid := range regionGUIDs {
+			if blocking[guid] {
+				movement.view.ClearanceBlockingGuids = append(movement.view.ClearanceBlockingGuids, guid)
+				delete(blocking, guid)
+			}
+		}
 	}
 	if constrained {
 		remaining := append([]position{s.pos}, movement.nav.path[min(movement.nav.index, len(movement.nav.path)):]...)
@@ -293,12 +326,14 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 				movement.view.Phase = "positioning_route_unavailable"
 				if clearanceBlocked {
 					movement.view.Phase = "rear_route_blocked_by_creature_clearance"
+					reportClearance()
 				}
 				s.stopLocked(ctx)
 				return s.stateLocked(), nil
 			} else if clearanceBlocked {
 				movement.nav.Reset()
 				movement.view.Phase = "creature_clearance_route_unavailable"
+				reportClearance()
 				s.stopLocked(ctx)
 				return s.stateLocked(), nil
 			}

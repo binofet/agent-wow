@@ -407,7 +407,9 @@ return {on_event=function(e)if e.kind=='encounter_observation' then current=e.va
 decide=function(f)local v=tasks.step(current,f,'99',{},false,true);return {task=v.status}end,
 export_state=tasks.export_state,import_state=tasks.import_state}`
 	// The limit is named so a CI-widened default cannot loosen this test: its subject is the 50 ms budget.
-	h, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
+	// Under -race only, it scales with the detector's slowdown (race_on_test.go): 50 ms of wall clock
+	// under the detector on a shared runner failed at random on 16 Dec, with or without the change under test.
+	h, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: raceBudgetFactor * behavior.DefaultSessionExecutionLimit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,5 +567,24 @@ func TestLeaderPlanEndsWhenTheOwnerSendsTheBodyElsewhere(t *testing.T) {
 	}
 	if plan["result"] != "superseded_by_owner_task" {
 		t.Fatalf("want the plan superseded by the owner's travel: %+v", plan)
+	}
+}
+
+// DMW 15 Dec 12:17: at high load the encounter observation alternated with
+// world_observation_unavailable, the group was unknown for a tick, and two
+// plans ended not_party_leader while the tank led an intact party. An unknown
+// group waits; the next known observation carries on.
+func TestLeaderPlanWaitsWhileThePartyIsUnknown(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "clear1"})
+	o.Players["3"].X = 12
+	o.Party.Group.Known = false
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["action"] != nil || planOf(t, out)["phase"] != "party_unknown" {
+		t.Fatalf("an unknown group should wait, not end or pull: %+v", out)
+	}
+	o.Party.Group.Known = true
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "set_raid_mark" {
+		t.Fatalf("want the plan to carry on once the group is known again: %+v", d.Output)
 	}
 }

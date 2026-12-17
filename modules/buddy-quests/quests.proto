@@ -88,6 +88,10 @@ message StateResponse {
   // Summary of cached quest map POI replies; blocks are read with QuestPoi so
   // map polygons never enter every state reply.
   QuestPoiSummary quest_poi = 22;
+  // Quest-giver marks the server reported, keyed by the giver's guid (decimal
+  // string in JSON). See GiverStatusesSummary for how a full list replaces them.
+  map<uint64, GiverStatusObservation> giver_statuses = 23;
+  GiverStatusesSummary giver_statuses_summary = 24;
 }
 // Fixed client area triggers: Fargodeep quest62/88 and Jasperlode quest76/87.
 // Callers select neither a raw trigger nor coordinates.
@@ -490,5 +494,75 @@ service BuddyQuests {
   rpc CompletedQuests(CompletedQuestsRequest) returns (CompletedQuestsResponse);
   rpc QueryQuestPoi(QueryQuestPoiRequest) returns (QueryQuestPoiResult);
   rpc QuestPoi(QuestPoiRequest) returns (QuestPoiResponse);
+  rpc QueryGiverStatuses(QueryGiverStatusesRequest) returns (QueryGiverStatusesResult);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
+}
+
+// One quest-giver mark as AzerothCore sends it: Player::GetQuestDialogStatus,
+// the QuestGiverStatus enum in QuestDef.h, written as uint8.
+message GiverStatusObservation {
+  uint64 npc_guid = 1;
+  // 0 none, 1 unavailable, 2 low_level_available, 3 low_level_reward_rep,
+  // 4 low_level_available_rep, 5 incomplete, 6 reward_rep, 7 available_rep,
+  // 8 available, 9 reward2 (no minimap dot), 10 reward.
+  uint32 status = 2;
+  // The enum name above in lower case; "unknown_<n>" for any other value.
+  string status_name = 3;
+  // Local receipt time of the frame that carried this mark.
+  uint64 received_unix_ms = 4;
+  // "status_multiple" (SMSG_QUESTGIVER_STATUS_MULTIPLE) or "status"
+  // (SMSG_QUESTGIVER_STATUS for one giver).
+  string source = 5;
+  // Creature or game object, from the guid's high bits.
+  string object_kind = 6;
+}
+// One press of CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY. The reply carries no
+// request identity.
+message GiverStatusQuery {
+  string request_id = 1;
+  // Local press order within this body's session.
+  uint64 sequence = 2;
+  bool transport_written = 3;
+  // The write returned an error; whether the server received it is unknown.
+  bool write_unconfirmed = 4;
+  string failure = 5;
+  // A SMSG_QUESTGIVER_STATUS_MULTIPLE arrived after this press's write began
+  // and before any later press's write began. AzerothCore also pushes that
+  // frame unasked (quest reward, level up), so this is not proof the frame
+  // answered this press.
+  bool response_received = 6;
+  // A later press began before any reply reached this one.
+  bool superseded = 7;
+}
+message GiverStatusesSummary {
+  // Increments whenever the marks or a query receipt change.
+  uint64 revision = 1;
+  // Marks currently held (at most 256).
+  uint32 known = 2;
+  // Well-formed full lists applied in this session.
+  uint64 multiple_responses = 3;
+  // Local receipt time and giver count of the last full list, 0 before any.
+  // AzerothCore Player::SendQuestGiverStatusMultiple lists every visible,
+  // non-hostile creature with the quest-giver flag and every visible
+  // quest-giver game object, with no distance check; a full list replaces all
+  // earlier marks, so a giver absent from it was out of view, hostile or no
+  // longer a quest giver. The server sends nothing when no object is visible.
+  uint64 last_multiple_received_unix_ms = 4;
+  uint32 last_multiple_count = 5;
+  // Well-formed single-giver frames applied in this session.
+  uint64 single_responses = 6;
+  // Marks dropped to stay within the bound.
+  uint64 evicted = 7;
+  GiverStatusQuery last_query = 8;
+}
+message QueryGiverStatusesRequest {
+  string session_id = 1;
+  string request_id = 2;
+}
+message QueryGiverStatusesResult {
+  bool transport_written = 1;
+  bool server_response_received = 2;
+  GiverStatusQuery receipt = 3;
+  GiverStatusesSummary summary = 4;
+  map<uint64, GiverStatusObservation> giver_statuses = 5;
 }

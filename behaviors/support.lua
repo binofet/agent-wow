@@ -1,7 +1,20 @@
 -- Shared support decisions. Go supplies observed bodies, active casts and
 -- mechanical spell eligibility; all ordering and movement choices live here.
-local state={blocked={},resurrections={}}
-local resurrection_tuning={enabled=true,retry_ms=500}
+local state={blocked={},resurrections={},rezRoutes={}}
+-- A resurrection approach the host refuses for want of a route climbs a
+-- ladder instead of repeating the identical press: the standard outer band,
+-- then any standing spot inside spell range, then a published block that
+-- names the hazards and holds (healing and defense keep running) until the
+-- hazards change or blocked_retry_ms passes. Live DMW 2026-12-16 04:22-04:30:
+-- 1,841 identical refused approaches in 8 minutes.
+local resurrection_tuning={enabled=true,retry_ms=500,offer_wait_ms=30000,route_refusals_per_rung=3,blocked_retry_ms=15000,blocked_retry_steps=60}
+-- Every route refusal the host reports before writing an approach
+-- (policy_movement.go approachRefusedBeforeWrite). Each rung changes the band
+-- or clearance, so its refusal can carry any of these phases.
+local route_refusal={range_band_route_unavailable=true,creature_clearance_route_unavailable=true,
+  positioning_route_unavailable=true,rear_route_blocked_by_creature_clearance=true,
+  follow_navigation_unavailable=true,follow_navigation_timeout=true,transit_route_changed=true,
+  follow_navigation_invalid_target=true,follow_navigation_invalid_step=true,follow_speed_unknown=true}
 local landing_check
 local cleanse_tuning={aura_weights={[3]=2,[5]=5,[6]=5,[7]=5,[12]=4,[26]=3,[27]=4},spell_weights={}}
 local function guid(value)
@@ -45,14 +58,33 @@ local function party_online(obs, patient)
   return true
 end
 
+local function number_or_nil(v) return type(v)=="number" and v or nil end
 local function resurrection_ready(option,frame)
   local prior=state.resurrections[option.patientGuid]
   if not prior then return true end
-  if prior.blocked then return false end
-  if prior.retry then
-    local now=frame and frame.clock and frame.clock.monotonicMs
+  local now=frame and frame.clock and frame.clock.monotonicMs
+  if prior.blocked then
+    -- DMW 16 Dec 16:20: a resurrect the transport accepted never reached the
+    -- tank as an offer (it waited at waiting_for_resurrection_offer), and the
+    -- healer held "blocked" for good. A patient still dead offer_wait_ms after
+    -- the press gets one new, distinct press (its own action and receipt; the
+    -- old press is never replayed), with a reposition first. Gazlowe's #950
+    -- keeps the harness publishing the option meanwhile. AzerothCore repops an
+    -- unreleased corpse after 6 min, so the new press must come well inside
+    -- that. The client's own re-offer of a declined rez comes after about 31 s;
+    -- the 30 s wait is about the same. A late receipt of the old press can
+    -- re-arm the hold: a delay only.
     if type(now)~="number" then return false end
-    if not prior.at then prior.at=now+resurrection_tuning.retry_ms end
+    -- Grommash, review of 949: the behavior clock restarts at 0 after a
+    -- watchdog restore, but this state survives it (it resets only on a new
+    -- game session). A stamp ahead of now restarts the wait from now.
+    if not number_or_nil(prior.blockedAt) or prior.blockedAt>now then prior.blockedAt=now end
+    if now-prior.blockedAt<resurrection_tuning.offer_wait_ms then return false end
+    prior.blocked=nil;prior.blockedAt=nil;prior.retry=true;prior.at=nil;prior.reposition=true;prior.checked=nil
+  end
+  if prior.retry then
+    if type(now)~="number" then return false end
+    if type(prior.at)~="number" or prior.at>now+resurrection_tuning.retry_ms then prior.at=now+resurrection_tuning.retry_ms end
     if now<prior.at then return false end
   end
   return true
@@ -91,6 +123,39 @@ local function remember_levels(obs)
   end
 end
 
+local now_ms
+local function frame_clock() return now_ms end
+local function table_key(list)
+  local key=""
+  for i,id in ipairs(list) do key=key..(i>1 and "," or "")..id end
+  return key
+end
+local function patient_point(obs,option,movement)
+  local body=(obs.players or {})[option.patientGuid] or (obs.targets or {})[option.castTargetGuid]
+  return body and movement.current_pose(body)
+end
+-- Hazards whose clearance reaches into the corpse's spell-range disc: the
+-- units the tank would have to clear or pull. Ones the party can attack come
+-- first (the tank can pull those), then nearest to the corpse.
+local function band_blockers(obs,hazards,corpse,range,clearance,movement)
+  local rows={}
+  for _,id in ipairs(hazards) do
+    local p=movement.current_pose((obs.targets or {})[id])
+    if p and corpse then
+      local d=math.sqrt((p.x-corpse.x)^2+(p.y-corpse.y)^2+(p.z-corpse.z)^2)
+      if d<range+clearance then rows[#rows+1]={id=id,d=d,a=obs.targets[id].attackable==true and 0 or 1} end
+    end
+  end
+  for i=2,#rows do
+    local v,j=rows[i],i-1
+    while j>0 and (rows[j].a>v.a or rows[j].a==v.a and (rows[j].d>v.d or rows[j].d==v.d and rows[j].id>v.id)) do rows[j+1]=rows[j];j=j-1 end
+    rows[j+1]=v
+  end
+  local out={}
+  for i,row in ipairs(rows) do out[i]=row.id end
+  return out
+end
+
 -- The realm offers the caster's position to the patient. A caster can be
 -- immune to aggro even while a normal player would be attacked at that spot.
 local function resurrection_position(obs,option,movement,aggro)
@@ -108,6 +173,8 @@ local function resurrection_position(obs,option,movement,aggro)
   local patient=obs.players[option.patientGuid]
   local faction=patient and patient.factionTemplate or 0
   local hazards,clearance={},0
+  -- Rung 3 may pass idle NON_ATTACKABLE units; their clearance is kept apart.
+  local relaxed,relaxedClearance={},0
   for id,npc in pairs(obs.targets or {}) do
     -- A negative reaction against the caster says nothing about a patient
     -- whose faction is unknown or different. The older adapter exposes no
@@ -118,7 +185,20 @@ local function resurrection_position(obs,option,movement,aggro)
     local age=tonumber(attack.ageMs or "0")
     local attacking_patient=attack.victimKnown==true and attack.victimGuid==option.patientGuid and
       age and age>=0 and age<=5000 and (attack.targetKnown~=true or attack.targetGuid==option.patientGuid)
-    if npc.present==true and not (npc.aliveKnown==true and npc.alive~=true) and
+    -- Observed realm flags, never an entry ID. AzerothCore
+    -- Creature::CanStartAttack refuses a player only for a civilian or an
+    -- IMMUNE_TO_PC (0x100) creature: such a unit, idle, is no landing hazard.
+    -- NON_ATTACKABLE (0x2, e.g. the DMW Highborne Summoners) only stops the
+    -- party targeting it; the server can still let it aggro, so it stays a
+    -- hazard until the stricter rungs have failed. Engagement or an observed
+    -- attack always admits a unit again.
+    local attacking_any=attack.victimKnown==true and attack.victimGuid~=nil and attack.victimGuid~="0" and
+      age and age>=0 and age<=5000
+    local flags=npc.unitFlagsKnown==true and type(npc.unitFlags)=="number" and npc.unitFlags or nil
+    local idle=npc.engaged~=true and not attacking_any and not attacking_patient
+    local immune=idle and flags and math.floor(flags/256)%2==1
+    local passable=idle and flags and math.floor(flags/2)%2==1
+    if npc.present==true and not (npc.aliveKnown==true and npc.alive~=true) and not immune and
        (npc.engaged==true or attacking_patient or not friendly) then
       if not guid(id) or npc.mapKnown~=true or npc.mapId~=obs.mapId or not movement.current_pose(npc) then
         landing_check=nil
@@ -138,6 +218,12 @@ local function resurrection_position(obs,option,movement,aggro)
       local i=#hazards+1
       while i>1 and hazards[i-1]>id do hazards[i]=hazards[i-1];i=i-1 end
       hazards[i]=id
+      if not passable then
+        relaxedClearance=math.max(relaxedClearance,radius*(aggro and aggro.realm_rate or 1))
+        i=#relaxed+1
+        while i>1 and relaxed[i-1]>id do relaxed[i]=relaxed[i-1];i=i-1 end
+        relaxed[i]=id
+      end
     end
   end
   -- Some clients omit completeness. An empty partial list alone cannot
@@ -147,9 +233,57 @@ local function resurrection_position(obs,option,movement,aggro)
     landing_check=nil
     return nil,false,"partial_nearby_view_without_standing_witness"
   end
-  local options={rangeYards=range,minRangeYards=range*.75,requireLos=true}
-  if #hazards>0 then options.clearanceTargetGuids=hazards;options.clearanceYards=clearance end
   local target=option.castTargetGuid
+  local route=state.rezRoutes[option.patientGuid]
+  -- The ladder is keyed on the hazards that reach the corpse's range disc:
+  -- one dying, leaving or being pulled away restarts it.
+  local blockers=band_blockers(obs,hazards,patient_point(obs,option,movement),range,clearance,movement)
+  local reach={}
+  for _,id in ipairs(hazards) do
+    for _,b in ipairs(blockers) do if b==id then reach[#reach+1]=id end end
+  end
+  local key=target..":"..table_key(reach)
+  if not route or route.target~=target then
+    route={target=target,refused=0,hazards=key};state.rezRoutes[option.patientGuid]=route
+  elseif route.hazards~=key then
+    -- The hazards changed (a blocker died, moved or was pulled): start again.
+    route.refused,route.hazards,route.blockedAt,route.blockedSteps=0,key,nil,nil
+  end
+  local per=resurrection_tuning.route_refusals_per_rung
+  -- Rung 3 exists only when some hazard is an idle NON_ATTACKABLE unit.
+  local rungs=#relaxed<#hazards and 3 or 2
+  if route.refused>=rungs*per then
+    -- Hold for blocked_retry_ms, or blocked_retry_steps decisions where the
+    -- frame has no clock, then try the ladder again from rung 1.
+    local now=frame_clock()
+    if not route.blockedAt then route.blockedAt=now end
+    route.blockedSteps=(route.blockedSteps or 0)+1
+    local expired=now and route.blockedAt and now-route.blockedAt>=resurrection_tuning.blocked_retry_ms or
+      not (now and route.blockedAt) and route.blockedSteps>resurrection_tuning.blocked_retry_steps
+    if expired then
+      route.refused,route.blockedAt,route.blockedSteps=0,nil,nil
+    else
+      landing_check=nil
+      route.blockedBy=blockers
+      -- Name a blocker once; publish again only when the named one changes.
+      local named=blockers[1] or "route"
+      if route.published~=named then
+        route.published=named
+        local group=(obs.party or {}).group or {}
+        local message={capability="send_party_message",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+          expectedGroupGuid=group.groupGuid,body="rezblock|"..option.patientGuid.."|"..named}
+        return message,false,"resurrection_blocked_by_hazard"
+      end
+      return nil,false,"resurrection_blocked_by_hazard"
+    end
+  end
+  -- Rung 1 keeps the outer band; rung 2 accepts any standing spot in range;
+  -- rung 3 also passes idle NON_ATTACKABLE units.
+  route.rung=math.min(rungs,math.floor(route.refused/per)+1)
+  local options={rangeYards=range,minRangeYards=route.rung==1 and range*.75 or nil,requireLos=true}
+  local avoid,yards=hazards,clearance
+  if route.rung==3 then avoid,yards=relaxed,relaxedClearance end
+  if #avoid>0 then options.clearanceTargetGuids=avoid;options.clearanceYards=yards end
   local result=movement.decide(obs,nil,target,options)
   local view=obs.targetMovement or {}
   local existing=view.targetGuid==target and view.visitId==obs.visitId and view.ready==true and view.phase=="in_position"
@@ -165,11 +299,13 @@ local function resurrection_position(obs,option,movement,aggro)
   end
   landing_check=not existing and {session=obs.sessionId,self=obs.selfGuid,visit=obs.visitId,patient=option.patientGuid,
     target=target,range=range,revision=own.positionRevision,x=here.x,y=here.y,z=here.z} or nil
-  return result.action,false,"positioning_in_outer_band"
+  return result.action,false,route.rung==1 and "positioning_in_outer_band" or
+    route.rung==2 and "positioning_anywhere_in_range" or "positioning_past_idle_non_attackable"
 end
 
 local function resurrect(obs,frame,requested_only,movement,aggro)
   if type(obs)=="table" then remember_levels(obs) end
+  now_ms=type(frame)=="table" and type(frame.clock)=="table" and tonumber(frame.clock.monotonicMs) or nil
   if resurrection_tuning.enabled==false then landing_check=nil;return nil,{phase="policy_paused"} end
   if not current(obs) or obs.support.casterInCombat == true then
     landing_check=nil
@@ -210,8 +346,11 @@ local function resurrect(obs,frame,requested_only,movement,aggro)
     landing={phase="in_range_no_movement_needed",patientGuid=best.patientGuid,castTargetGuid=best.castTargetGuid}
   elseif movement then
     local move,ready,phase=resurrection_position(obs,best,movement,aggro)
+    local route=state.rezRoutes[best.patientGuid]
     landing={phase=phase,patientGuid=best.patientGuid,castTargetGuid=best.castTargetGuid,
-      nearbyCreaturesComplete=obs.nearbyCreaturesComplete==true}
+      nearbyCreaturesComplete=obs.nearbyCreaturesComplete==true,
+      routeRefusals=route and route.refused or nil,rung=route and route.rung or nil,
+      blockedBy=phase=="resurrection_blocked_by_hazard" and route and route.blockedBy or nil}
     if not ready then return move,landing end
   elseif prior and prior.reposition then
     local position=obs.targetMovement or {}
@@ -272,7 +411,8 @@ local function on_event(event)
   end
   if event.kind=="encounter_observation" and type(event.value)=="table" then
     local obs=event.value
-    if state.sessionId and state.sessionId~=obs.sessionId then state.blocked={};state.resurrections={};state.requestedPatient=nil end
+    if state.sessionId and state.sessionId~=obs.sessionId then state.blocked={};state.resurrections={};state.rezRoutes={};state.requestedPatient=nil end
+    state.rezRoutes=state.rezRoutes or {}
     state.sessionId=obs.sessionId
     local requested=(obs.players or {})[state.requestedPatient]
     if requested and requested.present==true and requested.aliveKnown==true and requested.alive==true then state.requestedPatient=nil end
@@ -281,6 +421,10 @@ local function on_event(event)
       if body and body.present==true and body.aliveKnown==true and body.alive==true then
         state.resurrections[patient]=nil
       end
+    end
+    for patient in pairs(state.rezRoutes) do
+      local body=(obs.players or {})[patient]
+      if body and body.present==true and body.aliveKnown==true and body.alive==true then state.rezRoutes[patient]=nil end
     end
     for _,set in ipairs((obs.support or {}).playerAuras or {}) do
       local prior=state.blocked[set.targetGuid]
@@ -303,10 +447,18 @@ local function on_event(event)
         prior.blocked=nil;prior.retry=true;prior.at=nil;prior.reposition=true;prior.checked=nil
       elseif r.outcome=="transport_accepted" or r.outcome=="unknown" or
              r.outcome=="settled_unverified" or r.outcome=="confirmed" then
-        prior.blocked=true
+        prior.blocked=true;prior.blockedAt=nil
       end
     end
   elseif p.capability=="approach_target" and guid(p.target_guid) then
+    -- A refused route climbs that corpse's ladder; any written approach
+    -- resets it.
+    for _,route in pairs(state.rezRoutes) do
+      if route.target==p.target_guid then
+        if r.outcome=="not_dispatched" and route_refusal[p.phase] and p.transport_written~=true then route.refused=route.refused+1
+        elseif p.transport_written==true then route.refused,route.blockedAt,route.blockedSteps,route.published=0,nil,nil,nil end
+      end
+    end
     for _,prior in pairs(state.resurrections) do
       if prior.reposition and prior.castTarget==p.target_guid and r.outcome=="settled_unverified" then
         prior.checked=true
@@ -398,6 +550,7 @@ local function import_state(saved)
   if type(saved)~="table" or saved.version~=1 or type(saved.data)~="table" or type(saved.data.blocked)~="table" then return false end
   state=saved.data
   state.resurrections=state.resurrections or {}
+  state.rezRoutes=state.rezRoutes or {}
   return true
 end
 return {resurrect=resurrect,interrupt=interrupt,cleanse=cleanse,on_event=on_event,

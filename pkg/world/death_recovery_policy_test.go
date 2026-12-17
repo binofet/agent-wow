@@ -224,3 +224,42 @@ func TestDeathRecoveryHoldFilteredProposalDoesNotInventPrivatePacketCustody(t *t
 		t.Fatal("actual uncertain action receipt lost no-replay custody", d.Output)
 	}
 }
+
+// A battleground death is answered by the battleground's graveyard and spirit
+// guide (pressed by behaviors/battleground.lua); the shared lifecycle neither
+// releases nor runs a ghost to its corpse there. Elsewhere it releases.
+func TestDeathRecoveryStandsDownOnBattlegroundMaps(t *testing.T) {
+	module, err := os.ReadFile(filepath.Join("..", "..", "behaviors", "death-recovery.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := "local encounter_death_recovery=(function()\n" + string(module) + "\nend)()\n" + readEncounterBundle(t)
+	for _, tc := range []struct {
+		mapID   uint32
+		release bool
+	}{{489, false}, {30, false}, {429, true}} {
+		host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &fallbackPolicyTest{t: t, host: host}
+		obs := positionedHealObservation()
+		obs.MapId = proto.Uint32(tc.mapID)
+		for _, player := range obs.Players {
+			player.MapId = proto.Uint32(tc.mapID)
+		}
+		self := obs.Players[fallbackGUID(fallbackSelf)]
+		self.Alive = proto.Bool(false)
+		self.HealthKnown, self.Health, self.MaxHealth = true, 0, 100
+		obs.Recovery = &actionsv1.RecoveryState{Enabled: true, DeathEpoch: 1}
+		d, err := host.Decide(context.Background(), map[string]any{"observationSequence": p.observe(obs)})
+		host.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		action, _ := d.Output["action"].(map[string]any)
+		if released := action["capability"] == "release_spirit"; released != tc.release {
+			t.Fatal("map", tc.mapID, "release", released, d.Output)
+		}
+	}
+}

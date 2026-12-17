@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"log/slog"
 	"sync"
@@ -30,15 +31,23 @@ type instance struct {
 // Manager implements Runtime for one session's fixed module registry. Construct it
 // with New and call Close after Start returns, including when startup fails.
 type Manager struct {
-	registry                              *moddisc.Registry
-	order                                 []string
-	runner                                modrunner.Runner
-	logger                                *slog.Logger
-	slowPackets                           uint64
-	policyWakes                           atomic.Uint64 // server packets that wake an idle policy; see policy_wake.go
-	calls                                 callLog
-	policyRecord                          *policyrecord.Options // guarded by mu
-	policyAct                             *PolicyActOptions     // guarded by mu
+	worldShare   worldSnapshotShare
+	registry     *moddisc.Registry
+	order        []string
+	runner       modrunner.Runner
+	logger       *slog.Logger
+	slowPackets  uint64
+	policyWakes  atomic.Uint64 // server packets that wake an idle policy; see policy_wake.go
+	calls        callLog
+	policyRecord *policyrecord.Options // guarded by mu
+	policyAct    *PolicyActOptions     // guarded by mu
+	// policyExternal is the policy-less external recorder, active only while
+	// policyRecord is set and no policy is attached. It is created lazily on the
+	// first external call and closed when a policy attaches or the manager closes.
+	// policyExternalFailed records an unrecoverable open error so a bad
+	// configuration is logged once instead of on every call. Guarded by mu.
+	policyExternal                        *externalRecording
+	policyExternalFailed                  bool
 	mu                                    sync.Mutex
 	instances                             map[string]*instance
 	session                               modsession.Session
@@ -63,6 +72,9 @@ type Manager struct {
 	policyObserver                        PolicyObserver
 	policy                                *SessionPolicy
 	policySpells                          policySpellRegistry
+	selfRelog                             SelfRelogHandler // guarded by mu
+	policyStartEvents                     []behavior.Event // guarded by mu; queued once to the next attached policy
+	unsettledSerial                       uint64           // guarded by policySpells.mu
 }
 
 // New constructs a manager. Nil arguments select no modules, the Compose runner, and discarded logs.

@@ -388,8 +388,12 @@ function M.anchor_step(obs,sequence,anchor,ownHold,opts)
         ownHold.sessionId==obs.sessionId and ownHold.selfGuid==obs.selfGuid and ownHold.visitId==obs.visitId and ownHold.mapId==obs.mapId and
         not ownHold.operation and not ownHold.uncertain and not ownHold.released and type(nav.movementOwner)=="table" and
         nav.movementOwner.active==true and nav.movementOwner.owner==ownHold.owner
-    if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.positionKnown~=true or self.positionInferred==true or
-       self.mapKnown~=true or (self.mapId or 0)~=(obs.mapId or 0) or self.movementKnown~=true or self.moving==true or
+    -- opts.inferredPose: a re-witnessing step may start from an inferred own
+    -- pose (a settled realm spline); its written pose is the new witness.
+    if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.positionKnown~=true or
+       self.positionInferred==true and opts.inferredPose~=true or
+       self.mapKnown~=true or (self.mapId or 0)~=(obs.mapId or 0) or self.movementKnown~=true or
+       self.moving==true and not (opts.frozenMovingMs and (tonumber(self.positionAgeMs) or 0)>=opts.frozenMovingMs) or
        nav.bodyMovementSupported~=true or nav.creatureClearancesSupported~=true or nav.motionUnconfirmed==true or
        type(nav.movementOwner)~="table" or nav.movementOwner.active==true and not owns or
        (obs.interaction or {}).owner and (obs.interaction or {}).owner~="" or (obs.recovery or {}).active or
@@ -420,6 +424,19 @@ function M.anchor_step(obs,sequence,anchor,ownHold,opts)
         jump=false,respectCreatureClearances=true}
     if opts.backpedal then step.landing="backpedal" end
     return step
+end
+
+-- A zero-distance witness_pose press: one heartbeat at the body's current
+-- pose, recorded as its written pose. It re-witnesses an own pose the realm
+-- left inferred (a settled self spline) without moving. Go reports the real
+-- outcome (witness_pose_written, or witness_pose_refused and why).
+function M.witness_press(obs,sequence)
+    local self=(obs.players or {})[obs.selfGuid];local nav=obs.navigation or {}
+    if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.positionKnown~=true or
+       self.mapKnown~=true or (self.mapId or 0)~=(obs.mapId or 0) or self.moving==true or
+       nav.bodyMovementSupported~=true or nav.motionUnconfirmed==true then return end
+    return {capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+        observationSequence=sequence,sequenceId=sequence,jump=false,witnessPose=true}
 end
 
 function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHold)

@@ -551,3 +551,28 @@ func TestFlightpathRepliesBeforeSendEntryCannotSettleReservedOperation(t *testin
 		})
 	}
 }
+
+// A query whose write was uncertain keeps its own record; Lua's next query is
+// admitted and written once. The flightmaster's next reply may answer either,
+// so it is marked ambiguous instead of credited.
+func TestUncertainFlightpathQueryAdmitsANewPress(t *testing.T) {
+	x := newFlightpathRig(t)
+	x.f.failSend = true
+	unknown, _ := x.query(t, "status")
+	x.f.failSend = false
+	if !unknown.Operation.Pending || !unknown.Operation.TransportUnknown {
+		t.Fatal("fixture must hold an uncertain query", unknown)
+	}
+	sends := x.client.sendCalls
+	view, _ := x.query(t, "status")
+	if x.client.sendCalls != sends+1 || !view.Operation.Pending || !view.Operation.TransportWritten || view.Operation.Revision == unknown.Operation.Revision {
+		t.Fatal("a new query press was refused or reused the old identity", view)
+	}
+	if old := view.SupersededQueries; len(old) != 1 || old[0].Revision != unknown.Operation.Revision || old[0].Phase != "superseded_unresolved" || !old[0].TransportUnknown {
+		t.Fatal("the uncertain query lost its own record", old)
+	}
+	x.packet(t, opcode.SMSGTaxinodeStatus, flightpathStatusPayload(x.npc, 1))
+	if got := x.observation(t).Operation; got.Pending || got.Phase != "status_observed" || !got.CorrelationAmbiguous {
+		t.Fatal("the same-NPC reply was credited to the new query alone", got)
+	}
+}

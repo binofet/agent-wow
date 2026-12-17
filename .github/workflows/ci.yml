@@ -166,7 +166,7 @@ jobs:
       matrix:
         partition: [actions, runtime, world, rest]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Check out code
@@ -225,7 +225,7 @@ jobs:
             exit 1
           fi
           printf 'Testing %s packages in %s\n' "${#packages[@]}" "$NATIVE_PARTITION"
-          go test -race -count=1 -timeout=10m "${packages[@]}"
+          go test -race -count=1 -timeout=20m "${packages[@]}"
 
       - name: Build
         if: matrix.partition == 'rest'

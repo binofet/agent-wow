@@ -79,9 +79,18 @@ local function range(self,target,row,point,margin)
 end
 -- An engaged enemy is loose when its observed target (or, without a target
 -- observation, its witnessed victim) is a living, online party member other
--- than this tank. The list is ranked for the peel: the lowest observed health
--- fraction on the ally first, then the squishiest ally (lowest maximum
--- health), then the shared kill order. Only existing observations are used.
+-- than this tank. The list is ranked for the peel: an ally at or below
+-- challenging_shout_ally_health_fraction first, then the party's healer, then
+-- the lowest observed health fraction on the ally, then the squishiest ally
+-- (lowest maximum health), then the shared kill order. Only existing
+-- observations are used. Party rows carry no role, so a healer is an ally of
+-- a healing class (M.healer_classes) observed on mana: a feral druid on rage
+-- or energy is not one. DMW 16 Dec 20:24: two of five went to Arlen on
+-- healing threat while Taunt went to others, and she died.
+M.healer_classes={[2]=true,[5]=true,[7]=true,[11]=true}
+local function healer(ally)
+ return ally.classKnown==true and M.healer_classes[ally.classId]==true and ally.powerKnown==true and ally.powerType==0
+end
 local function loose_enemies(obs,focus,queue)
  local group=(obs.party or {}).group or {}
  if group.known~=true or group.inGroup~=true then return {} end
@@ -105,12 +114,13 @@ local function loose_enemies(obs,focus,queue)
   if ally.healthKnown==true and (number(ally.maxHealth) or 0)>0 then
    fraction,maxHealth=(number(ally.health) or 0)/ally.maxHealth,ally.maxHealth
   end
-  local row={npc=npc,ally=ally,fraction=fraction,maxHealth=maxHealth,order=order}
+  local tier=fraction<=M.tuning.challenging_shout_ally_health_fraction and 0 or healer(ally) and 1 or 2
+  local row={npc=npc,ally=ally,fraction=fraction,maxHealth=maxHealth,order=order,tier=tier}
   -- Insertion order: no table library in the policy sandbox.
   local i=#out+1
   while i>1 do
    local o=out[i-1]
-   if o.fraction<fraction or o.fraction==fraction and (o.maxHealth<maxHealth or o.maxHealth==maxHealth and o.order<=order) then break end
+   if o.tier<tier or o.tier==tier and (o.fraction<fraction or o.fraction==fraction and (o.maxHealth<maxHealth or o.maxHealth==maxHealth and o.order<=order)) then break end
    out[i]=o;i=i-1
   end
   out[i]=row
@@ -429,6 +439,16 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   if (number(self.power) or 0)<M.tuning.bloodrage_below_rage then
    local b=action(2687,true);if b then return b end
   end
+ else
+  -- A warrior that is not the tank (a damage warrior in a party, a solo
+  -- quester, a flag carrier) answers observed health while enemies are on it
+  -- with learned spells: Victory Rush while it is usable, and with two or more
+  -- on it Intimidating Shout when badly hurt (not against creatures while the
+  -- group has a living tank) and Demoralizing Shout, both only where the pack
+  -- guard allows an area effect. Shield Wall and Last Stand stay
+  -- the tank's. Grukmar (Warsong Gulch 17 Dec) pressed none of these.
+  local a=M.non_tank_survival(obs,self,focus,targets,current_pose,action,intent)
+  if a then return a end
  end
  if not active_melee then return end -- begin ordinary autoswing first
  if tank and victim==obs.selfGuid and self.healthKnown==true and (self.maxHealth or 0)>0 and self.health/self.maxHealth<=M.tuning.shield_block_health_fraction then
@@ -464,6 +484,64 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  for _,family in ipairs(M.profiles[spec]) do
   if family==78 and cleave then local a=action(845,false,travel);if a then return a end end
   local a=action(family);if a then return a end
+ end
+end
+M.tuning.victory_rush_health_fraction=0.90
+M.tuning.intimidating_shout_health_fraction=0.35
+-- Enemies observed attacking this body: the creature engagement victim, or an
+-- attack observation (an enemy player's selection while in combat).
+-- Also whether any of them is a creature (players carry no threat table).
+local function attackers_on(obs)
+ local n,creature=0,false
+ for g,t in pairs(obs.targets or {}) do
+  local e=(obs.engagement or {})[g]
+  local a=type(t)=='table' and t.attackObservation
+  if type(t)=='table' and t.alive~=false and (type(e)=='table' and e.victimGuid==obs.selfGuid or
+     type(a)=='table' and a.victimKnown==true and a.victimGuid==obs.selfGuid) then
+   n=n+1
+   if t.player~=true then creature=true end
+  end
+ end
+ return n,creature
+end
+-- A living tank in this body's group: the intent's explicit tankGuid, else a
+-- living online member of a tanking class (warrior, paladin, death knight,
+-- druid), as warlock.lua reads the party. Party rows carry no role.
+local tank_classes={[1]=true,[2]=true,[6]=true,[11]=true}
+local function group_has_tank(obs,intent)
+ local group=(obs.party or {}).group or {}
+ if group.known~=true or group.inGroup~=true then return false end
+ local want=intent and intent.tankGuid and tostring(intent.tankGuid)
+ for _,m in ipairs(group.members or {}) do
+  local id=tostring(m.guid)
+  local row=(obs.players or {})[id]
+  if m.online==true and id~=tostring(obs.selfGuid) and row and row.alive~=false and
+     (want and id==want or not want and row.classKnown==true and tank_classes[row.classId]) then return true end
+ end
+ return false
+end
+-- Fear scatters creatures off a tank's threat and can run them into unpulled
+-- packs (Tyrande, review of 982): not while a living tank is in the group,
+-- unless everyone on this body is an enemy player (no threat table).
+function M.fear_allowed(obs,intent)
+ local _,creature=attackers_on(obs)
+ return not (creature and group_has_tank(obs,intent))
+end
+function M.non_tank_survival(obs,self,focus,targets,current_pose,action,intent)
+ if self.healthKnown~=true or (self.maxHealth or 0)<=0 then return end
+ local on_me=attackers_on(obs)
+ if on_me==0 then return end
+ local fraction=self.health/self.maxHealth
+ local a
+ if fraction<=M.tuning.victory_rush_health_fraction then a=action(34428);if a then return a end end
+ if on_me>=2 then
+  local _,_,_,aoe_safe=pack_choices(obs,self,focus,targets,current_pose)
+  if aoe_safe then
+   if fraction<=M.tuning.intimidating_shout_health_fraction and M.fear_allowed(obs,intent) then
+    a=action(5246,true);if a then return a end
+   end
+   a=action(1160,true);if a then return a end
+  end
  end
 end
 -- Yield ordinary attacks to a safer tank anchor; keep reactive Taunt, Shield

@@ -144,3 +144,42 @@ func TestEmptyBaselineAndUnrelatedPacketsCannotInventRecipes(t *testing.T) {
 		}
 	}
 }
+
+// AzerothCore spell_pvp_trinket_wotf_shared_cd sends Horde players a
+// cooldown-only SMSG_INITIAL_SPELLS (zero spells, one cooldown).
+func TestSpellBookKeepsRecipesAcrossTheWotfCooldownNotice(t *testing.T) {
+	b := spellBook{}
+	if err := b.onPacket(opcode.SMSGInitialSpells, initialBookFixture(3275, 2538)); err != nil || !b.has(3275) {
+		t.Fatal(b, err)
+	}
+	notice := []byte{0, 0, 0, 1, 0}
+	notice = binary.LittleEndian.AppendUint32(notice, 42292)
+	notice = append(notice, 0, 0, 0x9e, 0x04, 0, 0, 0, 0, 0xc0, 0xd4, 0x01, 0)
+	if err := b.onPacket(opcode.SMSGInitialSpells, notice); err != nil || !b.known || !b.has(3275) || !b.has(2538) {
+		t.Fatal("cooldown notice dropped recipes", b, err)
+	}
+}
+
+// Any complete zero-spell packet keeps recipes (no cooldowns, or several);
+// an incomplete one still invalidates the baseline.
+func TestSpellBookKeepsRecipesAcrossAnyCompleteZeroSpellPacket(t *testing.T) {
+	record := append(binary.LittleEndian.AppendUint32(nil, 42292), make([]byte, 12)...)
+	for cooldowns := 0; cooldowns <= 3; cooldowns++ {
+		b := spellBook{}
+		if err := b.onPacket(opcode.SMSGInitialSpells, initialBookFixture(3275, 2538)); err != nil {
+			t.Fatal(err)
+		}
+		notice := []byte{0, 0, 0, byte(cooldowns), 0}
+		for i := 0; i < cooldowns; i++ {
+			notice = append(notice, record...)
+		}
+		if err := b.onPacket(opcode.SMSGInitialSpells, notice); err != nil || !b.known || !b.has(3275) || !b.has(2538) {
+			t.Fatal("zero-spell packet dropped recipes", cooldowns, b, err)
+		}
+		if cooldowns > 0 {
+			if err := b.onPacket(opcode.SMSGInitialSpells, notice[:len(notice)-1]); err == nil || b.known {
+				t.Fatal("incomplete zero-spell packet kept the baseline", cooldowns, b)
+			}
+		}
+	}
+}

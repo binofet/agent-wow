@@ -12,6 +12,7 @@ import (
 
 	buddyparty "github.com/agent-wow/agent-wow/modules/buddy-party"
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
+	"github.com/agent-wow/agent-wow/pkg/modules/profiling"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -26,6 +27,7 @@ func main() {
 	}
 }
 func run() error {
+	defer profiling.Serve()()
 	moduleSocket, sessionSocket := os.Getenv("AGENT_WOW_MODULE_SOCKET"), os.Getenv("AGENT_WOW_SESSION_SOCKET")
 	sessionID, selfName := os.Getenv("AGENT_WOW_SESSION_ID"), os.Getenv("AGENT_WOW_CHARACTER_NAME")
 	selfGUID, err := strconv.ParseUint(os.Getenv("AGENT_WOW_CHARACTER_GUID"), 10, 64)

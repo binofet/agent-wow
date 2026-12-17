@@ -94,6 +94,11 @@ local function prefer_patient(patient, best, selfGuid)
   if best == nil then return true end
   local a, b = patient_priority(patient, selfGuid), patient_priority(best, selfGuid)
   if a ~= b then return a < b end
+  -- Generic patient weight: a caller-declared rank that breaks ties between
+  -- patients of equal need (for example a flag carrier). Higher wins; patients
+  -- without a weight compare as zero. This is policy input, never a game name.
+  local wa, wb = patient.weight or 0, best.weight or 0
+  if wa ~= wb then return wa > wb end
   local left = projected_health(patient) * best.maxHealth
   local right = projected_health(best) * patient.maxHealth
   if left ~= right then return left < right end
@@ -174,7 +179,7 @@ end
 local function needs_heal(patient, explicit)
   return type(patient)=="table" and type(patient.guid)=="string" and
     type(patient.health)=="number" and patient.health>0 and type(patient.maxHealth)=="number" and
-    (explicit and patient.health<patient.maxHealth or not explicit and below(patient, tuning.heal_below_percent))
+    (explicit and patient.health<patient.maxHealth or not explicit and below(patient, patient.healBelow or tuning.heal_below_percent))
 end
 
 -- A healer's damage is opportunistic. Any living patient below the standing
@@ -256,6 +261,18 @@ end
 
 return {
   resource_reserve = resource_reserve,
+  -- Caller-supplied tuning overrides (for example a PvP offense-hold
+  -- threshold). Known keys only; anything a caller does not set keeps the
+  -- module default, so dungeons are untouched by a caller that tunes nothing.
+  tune = function(params)
+    if type(params) ~= "table" then return false end
+    for key, value in pairs(params) do
+      if tuning[key] ~= nil and (type(value) == "number" or type(value) == "boolean" or type(value) == "string") then
+        tuning[key] = value
+      end
+    end
+    return true
+  end,
   -- The reason the last consumed observation holds healer damage presses, or
   -- nil. Evidence older than the damage window no longer holds damage.
   offense_hold = function(now)
@@ -338,13 +355,42 @@ return {
     return {action = action}
   end,
   export_state = function()
-    return {version = 1, data = {requestPending=request_pending, visit=visit, proposed=proposed}}
+    return {version = 1, data = {requestPending=request_pending, visit=visit, proposed=proposed,
+      history=history, rates=rates}}
   end,
   import_state = function(checkpoint)
     if checkpoint.version ~= 1 or type(checkpoint.data) ~= "table" then return false end
     request_pending = checkpoint.data.requestPending == true
     visit, proposed = checkpoint.data.visit, checkpoint.data.proposed
     if proposed ~= nil and type(proposed) ~= "table" then return false end
+    -- Incoming-damage evidence (768) is this policy's own state. A host that
+    -- re-evaluates the source fresh each tick carries it through the checkpoint;
+    -- only well-formed rows are restored, and a checkpoint without them simply
+    -- starts history empty.
+    history, rates = {}, {}
+    local saved_history, saved_rates = checkpoint.data.history, checkpoint.data.rates
+    if type(saved_history) == "table" then
+      for guid, entry in pairs(saved_history) do
+        if type(guid) == "string" and type(entry) == "table" and type(entry.maxHealth) == "number" and
+            entry.maxHealth > 0 and type(entry.samples) == "table" then
+          local samples = {}
+          for _, sample in ipairs(entry.samples) do
+            if type(sample) == "table" and type(sample.t) == "number" and type(sample.h) == "number" then
+              samples[#samples + 1] = {t = sample.t, h = sample.h}
+            end
+          end
+          history[guid] = {maxHealth = entry.maxHealth, samples = samples}
+        end
+      end
+    end
+    if type(saved_rates) == "table" then
+      for guid, rate in pairs(saved_rates) do
+        if type(guid) == "string" and type(rate) == "table" and type(rate.maxHealth) == "number" and
+            type(rate.perSecond) == "number" then
+          rates[guid] = {maxHealth = rate.maxHealth, perSecond = rate.perSecond}
+        end
+      end
+    end
     -- Legacy refused/refusalOverflow fields are discarded. They describe
     -- previous failures, never permission to abandon a still-injured patient.
     return true
