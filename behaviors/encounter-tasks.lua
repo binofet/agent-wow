@@ -652,8 +652,25 @@ local function rez_signal(o)
         if q and q.present==true and q.aliveKnown==true and q.alive==true then blocks[patient]=nil end
     end
 end
+-- Grommash, review of 958: a leader's control order (cc/ccp, maintain=true)
+-- must not outlive its pull. One order at a time: any later order or signal
+-- with another id withdraws it, and it ends by itself after hold_ms (a
+-- leader who relogs or drops mid-pull never sends the done/abort).
+local function drop_signal_control(o,why)
+    local sid=state.signalControl
+    if not sid then return end
+    if encounter_commands then
+        encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
+            value={task="control",id=sid,cancel=true}},o)
+    end
+    state.signalControl=nil;state.signalControlAt=nil
+    state.signalControlDropped={id=sid,reason=why}
+end
 local function party_signal(o)
     local party=o.party or {};local group=party.group or {};local leader=group.leaderGuid
+    local now=tonumber(state.clockMs)
+    if state.signalControl and now and tonumber(state.signalControlAt) and
+       now-state.signalControlAt>=(M.signal_tuning.hold_ms or 90000) then drop_signal_control(o,"deadline") end
     if not guid(leader) or leader==o.selfGuid or type(party.messages)~="table" then return end
     local seen=state.signals or {};state.signals=seen
     -- Sequences are local to the module epoch. If every received sequence is
@@ -674,6 +691,10 @@ local function party_signal(o)
     local f=pick.fields
     if not key_task_id(f[2] or "") or #f[2]>40 then return end
     local sid="sig:"..f[2]
+    if state.signalControl and state.signalControl~=sid and
+       (f[1]=="cc" or f[1]=="ccp" or f[1]=="pull" or f[1]=="done" or f[1]=="abort") then
+        drop_signal_control(o,"superseded")
+    end
     local busy=state.current and not signal_task(state.current) or state.next and not signal_task(state.next)
     if f[1]=="pull" and #f>=3 and guid(f[3]) then
         if busy then state.signalIgnored={id=sid,reason="owner_task_active"};return end
@@ -694,14 +715,27 @@ local function party_signal(o)
         if encounter_commands and own and type(own.controls)=="table" and own.controls[f[4]] then
             encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
-            state.signalControl=sid
+            state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
+        end
+    elseif f[1]=="ccp" and #f>=5 then
+        -- A pack's crowd control, one message for the whole pack (a second
+        -- message in the same poll would be lost): target|technique|member
+        -- triplets. This body takes the triplet that names it, if its class
+        -- has that technique.
+        local own=encounter_classes and encounter_classes.for_player((o.players or {})[o.selfGuid])
+        local i=3
+        while encounter_commands and own and type(own.controls)=="table" and i+2<=#f do
+            local g,tech,who=f[i],f[i+1],f[i+2]
+            if who==o.selfGuid and guid(g) and key_task_id(tech) and #tech<=24 and own.controls[tech] then
+                encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
+                    value={task="control",id=sid,technique=tech,targetGuid=g,maintain=true}},o)
+                state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
+                break
+            end
+            i=i+3
         end
     elseif f[1]=="done" or f[1]=="abort" then
-        if state.signalControl==sid and encounter_commands then
-            encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
-                value={task="control",id=sid,cancel=true}},o)
-            state.signalControl=nil
-        end
+        if state.signalControl==sid then drop_signal_control(o,f[1]) end
         return {task="cancel_task",id=sid}
     end
 end
@@ -2105,6 +2139,8 @@ end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
     if clock then state.clockMs=clock end
+    local pf=state.packFault
+    if type(pf)=="table" and (pf.mapId~=obs.mapId or pf.visitId~=obs.visitId) then state.packFault=nil end
     local unix=frame and frame.clock and tonumber(frame.clock.unixMs)
     if unix then state.clockUnixMs=unix end
     if not state.current and state.next then state.current,state.next=state.next,nil end
@@ -2584,7 +2620,18 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- A target skipped for a body_pull_reasons reason is body pulled; each
     -- boss step is tried at most boss_step_attempts times per visit.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
-    boss_stop_yards=5,boss_step_attempts=2,refused_shot_limit=2,body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true},
+    boss_stop_yards=5,boss_step_attempts=2,refused_shot_limit=2,-- DMW 16 Dec 20:57-21:07: ten minutes with no fight in the courtyard,
+    -- every target skipped for want of a floor firing point; those reasons
+    -- body pull too, guarded by body_pull_unsafe (pack size, party reach).
+    body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true,
+        no_floor_firing_point=true,no_floor_point_in_shot_range_outside_aggro=true},
+    -- A pack larger than max_pack: a learned crowd control in the party takes
+    -- the extra members first; without one, a pack of at most
+    -- body_pull_max_pack is pulled only with the party ready at the anchor,
+    -- and a larger one is skipped with a pack fault. A pull waiting for the
+    -- party to gather gives up after body_pull_gather_wait_ms.
+    body_pull_max_pack=4,body_pull_gather_wait_ms=45000,
+    pack_control_order={"sap","shackle","banish","polymorph","hibernate","hex","scare_beast","turn_evil"},
     body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,boss_unseen_ms=20000,
     -- Observed patrols (see patrol_observe): a creature observed
     -- patrol_move_yards from where it was first seen out of combat is a
@@ -2733,6 +2780,12 @@ function plan_request(v)
     return p
 end
 local function plan_note(plan,entry)
+    -- A published pack fault ends with a kill, an anchor move or the pack's
+    -- target pulled (Grommash, review of 958).
+    local pf=state.packFault
+    if type(pf)=="table" and (entry.event=="pull_done" and entry.targetDead==true or entry.event=="anchor_advanced" or
+       entry.event=="anchor_back_to_fight" or entry.event=="pull_planned" and entry.targetGuid==pf.targetGuid or
+       entry.event=="boss_step_started" and entry.targetGuid==pf.targetGuid) then state.packFault=nil end
     entry.pull=plan.pulls
     local h=plan.history;h[#h+1]=entry
     if #h>M.plan_tuning.history then
@@ -3521,7 +3574,11 @@ local function body_pull_unsafe(plan,obs,g,npc)
         local p=og~=g and alive(other) and other.factionTemplateHostileToSelf==true and other.engaged~=true and position(other,obs.mapId)
         if p and dist3(p,tp)<=assist then pack[#pack+1]={p=p,npc=other} end
     end
-    if #pack>T.max_pack then return "pack_too_big" end
+    -- Grommash, review of 955: a pack above max_pack is walked into only up
+    -- to body_pull_max_pack and with the party ready at the anchor (else the
+    -- pull waits for the gather); a larger one is a pack fault.
+    if #pack>(T.body_pull_max_pack or T.max_pack) then return "pack_too_big",#pack end
+    if #pack>T.max_pack and plan_unready(plan,obs) then return "pack_waits_for_party",#pack end
     for _,m in ipairs(((obs.party or {}).group or {}).members or {}) do
         local q=m.guid~=obs.selfGuid and (obs.players or {})[m.guid]
         local qp=q and q.present==true and alive(q) and position(q,obs.mapId)
@@ -3533,6 +3590,86 @@ local function body_pull_unsafe(plan,obs,g,npc)
             end
         end
     end
+end
+-- A pack fault: a pack no pull the party has can take. Published for a
+-- recovery host or a person (state.packFault) and noted in the plan.
+local function pack_fault(plan,obs,g,size,reason)
+    state.packFault={targetGuid=g,pack=size,reason=reason,mapId=obs.mapId,visitId=obs.visitId,at=state.clockMs,planId=plan.id}
+    plan_note(plan,{event="pack_fault",targetGuid=g,pack=size,reason=reason})
+end
+-- A body pull that waits for the party to gather (a member inside the pack's
+-- reach, or a big pack and a party not ready at the anchor), at most
+-- body_pull_gather_wait_ms per target; then it is refused as before.
+local function body_pull_wait(plan,g,why)
+    local T=M.plan_tuning
+    local now=state.clockMs
+    local w=plan.bodyPullWait
+    if type(w)~="table" or w.targetGuid~=g then w={targetGuid=g,since=now};plan.bodyPullWait=w end
+    if number(now) and number(w.since) and now-w.since>=(T.body_pull_gather_wait_ms or 45000) then
+        plan.bodyPullWait=nil;return false
+    end
+    w.reason=why
+    return true
+end
+local function body_pull_waiting(plan,g)
+    local w=plan.bodyPullWait
+    return type(w)=="table" and w.targetGuid==g and w.reason or nil
+end
+-- The pack around a pull's target (creatures within pack_yards, 3D, as
+-- firing_points counts it), with a learned crowd control in the party for
+-- enough of them that at most max_pack come with the pull. A technique is
+-- what a present, living member's class offers (the class registry's
+-- controls), on a creature the control catalog does not refuse. One
+-- technique per member; at most 3 controls. Nil when the party has too few.
+local function pack_control_plan(plan,obs,target,size)
+    local T=M.plan_tuning
+    local need=size-T.max_pack
+    if need<=0 then return {} end
+    if need>3 or not encounter_classes then return nil end
+    local npc=(obs.targets or {})[target]
+    local tp=npc and position(npc,obs.mapId)
+    if not tp then return nil end
+    local mates={}
+    for g,other in pairs(obs.targets or {}) do
+        local p=g~=target and alive(other) and other.factionTemplateHostileToSelf~=false and other.engaged~=true and position(other,obs.mapId)
+        if p and dist3(p,tp)<=T.pack_yards then
+            local i=#mates+1
+            mates[i]={guid=g,npc=other}
+            while i>1 and mates[i-1].guid>g do mates[i]=mates[i-1];i=i-1 end
+            mates[i]={guid=g,npc=other}
+        end
+    end
+    local members={}
+    for _,m in ipairs(((obs.party or {}).group or {}).members or {}) do
+        local q=m.guid~=obs.selfGuid and m.online~=false and (obs.players or {})[m.guid]
+        local cls=q and q.present==true and alive(q) and (q.mapKnown~=true or q.mapId==obs.mapId) and encounter_classes.for_player(q)
+        if cls and type(cls.controls)=="table" then members[#members+1]={guid=m.guid,controls=cls.controls} end
+    end
+    local cc=type(encounter_creature_control)=="table" and encounter_creature_control or nil
+    local used,out={},{}
+    for _,mate in ipairs(mates) do
+        if #out>=need then break end
+        local done=false
+        for _,tech in ipairs(T.pack_control_order or {}) do
+            if done then break end
+            local ok=true
+            if cc and cc.can then ok=cc.can(tech,npc_entry(mate.npc),mate.npc.template)~=false end
+            if ok then
+                for _,m in ipairs(members) do
+                    if not used[m.guid] and m.controls[tech] then
+                        used[m.guid]=true;out[#out+1]={targetGuid=mate.guid,technique=tech,memberGuid=m.guid};done=true;break
+                    end
+                end
+            end
+        end
+    end
+    if #out<need then return nil end
+    return out
+end
+local function control_held(obs,g)
+    if ((obs.targets or {})[g] or {}).protected==true then return true end
+    for _,aura in ipairs(obs.protectedAuras or {}) do if aura.targetGuid==g then return true end end
+    return false
 end
 local function boss_step_for(plan,obs,g,why)
     local T=M.plan_tuning
@@ -3571,11 +3708,20 @@ local function boss_step_for(plan,obs,g,why)
         -- creatures (the pull allowed max_pack) with the party 25 yd away.
         -- Re-check before walking: the observed creatures within assist
         -- reach of the target, and the party's distance to them.
-        local why_not=body_pull_unsafe(plan,obs,g,npc)
+        local why_not,size=body_pull_unsafe(plan,obs,g,npc)
+        if (why_not=="party_in_reach" or why_not=="pack_waits_for_party") and body_pull_wait(plan,g,why_not) then
+            if not plan.bodyPullWait.noted then
+                plan.bodyPullWait.noted=true
+                plan_note(plan,{event="body_pull_waits",targetGuid=g,reason=why_not})
+            end
+            return
+        end
         if why_not then
+            if why_not=="pack_too_big" then pack_fault(plan,obs,g,size,why_not) end
             plan_note(plan,{event="body_pull_refused",targetGuid=g,reason=why_not})
             return
         end
+        plan.bodyPullWait=nil
         return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards,returnHome=true}
     end
 end
@@ -5090,6 +5236,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             why2=why2 or "no_safe_firing_point"
             local bstep=boss_step_for(plan,obs,target,why2)
             if bstep then plan.current=nil;return push_boss_step(plan,obs,bstep,why2,frame,sequence,in_combat,can_act) end
+            if body_pull_waiting(plan,target) then plan.current=nil;plan.stage="gather";return wait("body_pull_waits_for_party") end
             plan.skipped[target]=why2;plan_note(plan,{event="target_skipped",targetGuid=target,reason=why2});plan.current=nil
             if plan.targetGuid then plan.endReason=why2;plan.stage="end";return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
             -- One firing point search per decision: the next target waits for
@@ -5100,10 +5247,80 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan_note(plan,{event="dry_run",targetGuid=target,firingPoints=points,zones=#zones,unready=plan.unready})
             plan.current=nil;plan_end(plan,"dry_run");return
         end
+        -- DMW 16 Dec 20:24: a shot pulled a pack of five home to the
+        -- anchor; two went to the healer and killed her. A pack above
+        -- max_pack has its extra members crowd-controlled first by learned
+        -- controls in the party; without enough, a pack of at most
+        -- body_pull_max_pack is pulled only with the party ready at the
+        -- anchor; a larger one is skipped as a pack fault.
+        local size=cur.limits and cur.limits.packSize or 1
+        if size>T.max_pack then
+            local control=pack_control_plan(plan,obs,target,size)
+            if control and #control>0 then
+                cur.control=control
+                plan_note(plan,{event="pack_control_planned",targetGuid=target,pack=size,controls=#control})
+                local body="ccp|"..cur.pullId
+                for _,c in ipairs(control) do body=body.."|"..c.targetGuid.."|"..c.technique.."|"..c.memberGuid end
+                next_signal(plan,"pack_control","send_party_message",{body=body})
+                return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            end
+            local reason=size>(T.body_pull_max_pack or T.max_pack) and "pack_too_big" or plan_unready(plan,obs) and "pack_waits_for_party"
+            if reason=="pack_waits_for_party" and body_pull_wait(plan,target,reason) then
+                plan.current=nil;plan.stage="gather";return wait("pack_waits_for_party")
+            end
+            if reason then
+                if reason=="pack_too_big" then pack_fault(plan,obs,target,size,reason) end
+                plan.skipped[target]=reason;plan_note(plan,{event="target_skipped",targetGuid=target,reason=reason,pack=size});plan.current=nil
+                if plan.targetGuid then plan.endReason=reason;plan.stage="end";return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
+                plan.stage="gather";return wait(reason)
+            end
+            plan.bodyPullWait=nil
+        end
         plan_note(plan,{event="pull_planned",targetGuid=target,points=#points,pack=cur.limits and cur.limits.packSize or nil})
         if plan.icon~=0 then next_signal(plan,"announce","set_raid_mark",{icon=plan.icon,targetGuid=target})
         else plan.stage="announce" end
         return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+    end
+    if plan.stage=="pack_control" then
+        -- Wait to observe every ordered control land, as a boss pull's
+        -- control does; then pull. A control not observed skips the target
+        -- (its order is cancelled by the abort); a fight that starts meanwhile
+        -- is fought, the controls kept.
+        if not number(now) then return wait("task_clock_unavailable") end
+        -- The target died or left (a fight that started meanwhile, which the
+        -- plan fights before any stage): the pull is over; withdraw the order.
+        local tn=(obs.targets or {})[cur.targetGuid]
+        if not alive(tn) or tn.attackable~=true then
+            plan_note(plan,{event="target_gone",targetGuid=cur.targetGuid})
+            if plan.targetGuid then plan.endReason="target_gone" end
+            next_signal(plan,plan.targetGuid and "end" or "gather","send_party_message",{body="abort|"..cur.pullId})
+            plan.current=nil;return wait("target_gone")
+        end
+        cur.ccAt=cur.ccAt or now
+        local held=0
+        for _,c in ipairs(cur.control or {}) do if control_held(obs,c.targetGuid) then held=held+1 end end
+        local all=held==#(cur.control or {})
+        if not all and not in_combat and now-cur.ccAt<T.boss_control_wait_ms then return wait("waiting_for_pack_control") end
+        plan_note(plan,{event=all and "pack_control_observed" or "pack_control_not_observed",targetGuid=cur.targetGuid,held=held,waitedMs=now-cur.ccAt})
+        if all then
+            plan_note(plan,{event="pull_planned",targetGuid=cur.targetGuid,points=#cur.points,pack=cur.limits and cur.limits.packSize or nil,controlled=held})
+            if plan.icon~=0 then next_signal(plan,"announce","set_raid_mark",{icon=plan.icon,targetGuid=cur.targetGuid})
+            else plan.stage="announce" end
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
+        local target=cur.targetGuid
+        plan.skipped[target]="pack_control_not_observed"
+        plan_note(plan,{event="target_skipped",targetGuid=target,reason="pack_control_not_observed"})
+        -- Grommash, review of 958: the abort goes out in combat too, so no
+        -- member keeps a maintained control on a pack nobody pulls; a control
+        -- already holding breaks no later than the fight needs it to.
+        if in_combat then
+            next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
+            plan.current=nil;return wait("pack_control_not_observed")
+        end
+        if plan.targetGuid then plan.endReason="pack_control_not_observed" end
+        next_signal(plan,plan.targetGuid and "end" or "gather","send_party_message",{body="abort|"..cur.pullId})
+        plan.current=nil;return wait("pack_control_not_observed")
     end
     if plan.stage=="announce" then
         cur.announced=true
@@ -5160,6 +5377,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if bstep then
                 next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
                 plan.current=nil;return push_boss_step(plan,obs,bstep,"no_firing_point_worked",frame,sequence,in_combat,can_act)
+            end
+            if body_pull_waiting(plan,cur.targetGuid) then
+                -- The failed shots stay counted: the next pass body pulls.
+                next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
+                plan.current=nil;return wait("body_pull_waits_for_party")
             end
             plan.skipped[cur.targetGuid]="no_firing_point_worked"
             plan_note(plan,{event="target_skipped",targetGuid=cur.targetGuid,reason="no_firing_point_worked"})
