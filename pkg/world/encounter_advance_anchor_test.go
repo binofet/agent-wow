@@ -498,203 +498,6 @@ func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
 	}
 }
 
-// Joel, 15 Dec: companions never stop. DMW 16 Dec 04:00, 04:50-04:58: with no
-// hostile in view every plan ended nothing_left_to_advance_toward and the
-// party stood still. A clear with nothing observed explores: it advances
-// toward a point away from where it has been.
-func TestLeaderPlanExploresWhenNothingIsObserved(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
-	delete(o.Targets, fallbackGUID(fallbackNPC))
-	o.Players["3"].X = 12
-	p.decide(observeSparseEncounter(t, p, o))
-	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
-	got, err := p.host.Decide(context.Background(), map[string]any{"kind": "encounter", "observationSequence": observeSparseEncounter(t, p, o)})
-	if err != nil {
-		st := p.host.Status()
-		t.Fatalf("%v %q %+v", err, st.Fault, st.LastExecutionFault)
-	}
-	d := got
-	plan := planOf(t, d.Output)
-	if plan["stage"] == "end" || plan["result"] != nil || !planHistoryHas(plan, "explore", "") {
-		t.Fatalf("want an explore advance, not the end: %+v", plan)
-	}
-	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "instance_entry_status" {
-		t.Fatalf("want the explore advance to read its start: %+v", d.Output)
-	}
-}
-
-// noExplorePolicy is the ranged route policy with explore_when_empty off: the
-// plan ends when nothing is left to pull or advance toward, as before.
-func noExplorePolicy(t *testing.T) *fallbackPolicyTest {
-	t.Helper()
-	src := rangedRouteSource(t, "")
-	if !strings.Contains(src, "explore_when_empty=true") {
-		t.Fatal("explore_when_empty tuning missing")
-	}
-	host, err := behavior.NewSession(context.Background(), fallbackSession, strings.Replace(src, "explore_when_empty=true", "explore_when_empty=false", 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(host.Close)
-	return &fallbackPolicyTest{t: t, host: host}
-}
-
-// DMW 16 Dec 05:04-05:07: a refused explore goal went into frontierSkipped,
-// which reads as a creature skipped for now. An explore goal stays out of it.
-func TestLeaderPlanRefusedExploreIsNotASkippedCreature(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
-	delete(o.Targets, fallbackGUID(fallbackNPC))
-	o.Players["3"].X = 12
-	p.decide(observeSparseEncounter(t, p, o))
-	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
-	d := p.decide(observeSparseEncounter(t, p, o))
-	rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
-	d = p.decide(observeSparseEncounter(t, p, o))
-	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "plan_route_leg" {
-		t.Fatalf("fixture: want the explore route read: %+v", d.Output)
-	}
-	rangedReadReceipt(t, p, d, nil, behavior.ActionFailed)
-	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
-	if !planHistoryHas(plan, "advance_skipped", "") {
-		t.Fatalf("fixture: want the refused explore skipped: %+v", plan)
-	}
-	// advance_skipped marks frontierSkipped[towards]; an explore goal has none.
-	for _, h := range plan["history"].([]any) {
-		if e := h.(map[string]any); e["event"] == "advance_skipped" && e["towards"] != nil {
-			t.Fatalf("a refused explore goal was skipped as a creature: %+v", e)
-		}
-	}
-}
-
-// Grommash, review of 915: from the entry anchor all twelve explore
-// directions tie, and the first (+x) could walk the party into the entrance's
-// area trigger. The arrival point faces into the instance; the entrance is
-// behind it. Here the party arrives facing +x; among the tied directions the
-// old pick (by float noise) was -x, toward the entrance.
-func TestLeaderPlanExploresAwayFromTheEntrance(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
-	delete(o.Targets, fallbackGUID(fallbackNPC))
-	o.Players["3"].X = 12
-	self := o.Players["4"]
-	self.Orientation = 0
-	inside := o.GetMapId()
-	o.MapId = proto.Uint32(inside + 1) // outside: another map
-	o.VisitId++
-	for i := 0; i < 3; i++ {
-		p.decide(observeSparseEncounter(t, p, o))
-	}
-	o.MapId = proto.Uint32(inside) // the first witnessed pose inside is the arrival
-	o.VisitId++
-	for i := 0; i < 3; i++ {
-		p.decide(observeSparseEncounter(t, p, o))
-	}
-	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
-	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
-	var goal map[string]any
-	for _, h := range plan["history"].([]any) {
-		if e := h.(map[string]any); e["event"] == "explore" {
-			goal, _ = e["goal"].(map[string]any)
-		}
-	}
-	if goal == nil || goal["x"].(float64) <= float64(self.X) {
-		t.Fatalf("want the explore ahead of the arrival facing (+x), away from the entrance: %+v", plan["history"])
-	}
-}
-
-// Grommash, review of 915: a relog starts a new visitId in the same instance.
-// The explore memory, arrival point included, is the map's and survives it.
-func TestLeaderPlanExploreMemorySurvivesANewVisit(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
-	inside := o.GetMapId()
-	o.MapId = proto.Uint32(inside + 1)
-	o.VisitId++
-	for i := 0; i < 3; i++ {
-		p.decide(observeSparseEncounter(t, p, o))
-	}
-	o.MapId = proto.Uint32(inside)
-	o.VisitId++
-	for i := 0; i < 3; i++ {
-		p.decide(observeSparseEncounter(t, p, o))
-	}
-	arrival := func() string {
-		st, err := p.host.State(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		s := fmt.Sprint(st.Checkpoint)
-		if i := strings.Index(s, "arrival:"); i >= 0 {
-			return s[i : i+40]
-		}
-		return ""
-	}
-	before := arrival()
-	if before == "" {
-		st, _ := p.host.State(context.Background())
-		s := fmt.Sprint(st.Checkpoint)
-		if i := strings.Index(s, "explored"); i >= 0 {
-			s = s[i:]
-		}
-		t.Fatalf("fixture: want an arrival point recorded: %.300s", s)
-	}
-	o.VisitId++
-	o.Players["4"].X += 20
-	p.decide(observeSparseEncounter(t, p, o))
-	if after := arrival(); after != before {
-		t.Fatalf("a new visit reset the explore memory: %q -> %q", before, after)
-	}
-}
-
-// Grommash, review of 915: right after a map change the observation often
-// has no self yet, exactly while the arrival point is unset. Decide must not
-// fault on it, and the arrival is taken once self appears.
-func TestLeaderPlanArrivalWaitsForSelfAfterAMapChange(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
-	inside := o.GetMapId()
-	o.MapId = proto.Uint32(inside + 1)
-	o.VisitId++
-	p.decide(observeSparseEncounter(t, p, o))
-	o.MapId = proto.Uint32(inside)
-	o.VisitId++
-	self := o.Players["4"]
-	delete(o.Players, "4")
-	for i := 0; i < 3; i++ {
-		p.decide(observeSparseEncounter(t, p, o))
-	}
-	o.Players["4"] = self
-	for i := 0; i < 3; i++ {
-		p.decide(observeSparseEncounter(t, p, o))
-	}
-	st, err := p.host.State(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s := fmt.Sprint(st.Checkpoint); !strings.Contains(s, "arrival:") {
-		t.Fatalf("want the arrival taken once self appears: %.300s", s)
-	}
-}
-
-// DMW 16 Dec 05:37-07:00: after Prince Tortheldrin (the West wing's last
-// boss) died, the clear explored through the library into Dire Maul North,
-// on the same map. A dead wing-final boss completes the clear: no explore.
-func TestLeaderPlanEndsWhenTheWingsFinalBossIsDead(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
-	o.MapId = proto.Uint32(429)
-	for _, pl := range o.Players {
-		pl.MapId = proto.Uint32(429)
-	}
-	npc := o.Targets[fallbackGUID(fallbackNPC)]
-	npc.MapId = proto.Uint32(429)
-	npc.Entry = 11486
-	npc.Alive = proto.Bool(false)
-	o.Players["3"].X = 12
-	p.decide(observeSparseEncounter(t, p, o))
-	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
-	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
-	if plan["result"] != "instance_complete" || planHistoryHas(plan, "explore", "") {
-		t.Fatalf("want the clear complete after the final boss, not an explore: %+v", plan)
-	}
-}
-
 // DMW 16 Dec 12:49-12:58: after a relog the new plan's anchor was the tank's
 // spot, a floor below the party, which could not route to it. With no
 // earlier anchor to go back to, the plan waited for them until a relog, and
@@ -1087,5 +890,202 @@ func TestLeaderPlanRegroupsOncePerPlan(t *testing.T) {
 	}
 	if regroups["9"] {
 		t.Fatalf("want at most one regroup per plan; it moved again onto the second straggler: %v", regroups)
+	}
+}
+
+// Joel, 15 Dec: companions never stop. DMW 16 Dec 04:00, 04:50-04:58: with no
+// hostile in view every plan ended nothing_left_to_advance_toward and the
+// party stood still. A clear with nothing observed explores: it advances
+// toward a point away from where it has been.
+func TestLeaderPlanExploresWhenNothingIsObserved(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	got, err := p.host.Decide(context.Background(), map[string]any{"kind": "encounter", "observationSequence": observeSparseEncounter(t, p, o)})
+	if err != nil {
+		st := p.host.Status()
+		t.Fatalf("%v %q %+v", err, st.Fault, st.LastExecutionFault)
+	}
+	d := got
+	plan := planOf(t, d.Output)
+	if plan["stage"] == "end" || plan["result"] != nil || !planHistoryHas(plan, "explore", "") {
+		t.Fatalf("want an explore advance, not the end: %+v", plan)
+	}
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "instance_entry_status" {
+		t.Fatalf("want the explore advance to read its start: %+v", d.Output)
+	}
+}
+
+// noExplorePolicy is the ranged route policy with explore_when_empty off: the
+// plan ends when nothing is left to pull or advance toward, as before.
+func noExplorePolicy(t *testing.T) *fallbackPolicyTest {
+	t.Helper()
+	src := rangedRouteSource(t, "")
+	if !strings.Contains(src, "explore_when_empty=true") {
+		t.Fatal("explore_when_empty tuning missing")
+	}
+	host, err := behavior.NewSession(context.Background(), fallbackSession, strings.Replace(src, "explore_when_empty=true", "explore_when_empty=false", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	return &fallbackPolicyTest{t: t, host: host}
+}
+
+// DMW 16 Dec 05:04-05:07: a refused explore goal went into frontierSkipped,
+// which reads as a creature skipped for now. An explore goal stays out of it.
+func TestLeaderPlanRefusedExploreIsNotASkippedCreature(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+	d = p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "plan_route_leg" {
+		t.Fatalf("fixture: want the explore route read: %+v", d.Output)
+	}
+	rangedReadReceipt(t, p, d, nil, behavior.ActionFailed)
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if !planHistoryHas(plan, "advance_skipped", "") {
+		t.Fatalf("fixture: want the refused explore skipped: %+v", plan)
+	}
+	// advance_skipped marks frontierSkipped[towards]; an explore goal has none.
+	for _, h := range plan["history"].([]any) {
+		if e := h.(map[string]any); e["event"] == "advance_skipped" && e["towards"] != nil {
+			t.Fatalf("a refused explore goal was skipped as a creature: %+v", e)
+		}
+	}
+}
+
+// Grommash, review of 915: from the entry anchor all twelve explore
+// directions tie, and the first (+x) could walk the party into the entrance's
+// area trigger. The arrival point faces into the instance; the entrance is
+// behind it. Here the party arrives facing +x; among the tied directions the
+// old pick (by float noise) was -x, toward the entrance.
+func TestLeaderPlanExploresAwayFromTheEntrance(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	self := o.Players["4"]
+	self.Orientation = 0
+	inside := o.GetMapId()
+	o.MapId = proto.Uint32(inside + 1) // outside: another map
+	o.VisitId++
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.MapId = proto.Uint32(inside) // the first witnessed pose inside is the arrival
+	o.VisitId++
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	var goal map[string]any
+	for _, h := range plan["history"].([]any) {
+		if e := h.(map[string]any); e["event"] == "explore" {
+			goal, _ = e["goal"].(map[string]any)
+		}
+	}
+	if goal == nil || goal["x"].(float64) <= float64(self.X) {
+		t.Fatalf("want the explore ahead of the arrival facing (+x), away from the entrance: %+v", plan["history"])
+	}
+}
+
+// Grommash, review of 915: a relog starts a new visitId in the same instance.
+// The explore memory, arrival point included, is the map's and survives it.
+func TestLeaderPlanExploreMemorySurvivesANewVisit(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	inside := o.GetMapId()
+	o.MapId = proto.Uint32(inside + 1)
+	o.VisitId++
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.MapId = proto.Uint32(inside)
+	o.VisitId++
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	arrival := func() string {
+		st, err := p.host.State(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := fmt.Sprint(st.Checkpoint)
+		if i := strings.Index(s, "arrival:"); i >= 0 {
+			return s[i : i+40]
+		}
+		return ""
+	}
+	before := arrival()
+	if before == "" {
+		st, _ := p.host.State(context.Background())
+		s := fmt.Sprint(st.Checkpoint)
+		if i := strings.Index(s, "explored"); i >= 0 {
+			s = s[i:]
+		}
+		t.Fatalf("fixture: want an arrival point recorded: %.300s", s)
+	}
+	o.VisitId++
+	o.Players["4"].X += 20
+	p.decide(observeSparseEncounter(t, p, o))
+	if after := arrival(); after != before {
+		t.Fatalf("a new visit reset the explore memory: %q -> %q", before, after)
+	}
+}
+
+// Grommash, review of 915: right after a map change the observation often
+// has no self yet, exactly while the arrival point is unset. Decide must not
+// fault on it, and the arrival is taken once self appears.
+func TestLeaderPlanArrivalWaitsForSelfAfterAMapChange(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	inside := o.GetMapId()
+	o.MapId = proto.Uint32(inside + 1)
+	o.VisitId++
+	p.decide(observeSparseEncounter(t, p, o))
+	o.MapId = proto.Uint32(inside)
+	o.VisitId++
+	self := o.Players["4"]
+	delete(o.Players, "4")
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.Players["4"] = self
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	st, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := fmt.Sprint(st.Checkpoint); !strings.Contains(s, "arrival:") {
+		t.Fatalf("want the arrival taken once self appears: %.300s", s)
+	}
+}
+
+// DMW 16 Dec 05:37-07:00: after Prince Tortheldrin (the West wing's last
+// boss) died, the clear explored through the library into Dire Maul North,
+// on the same map. A dead wing-final boss completes the clear: no explore.
+func TestLeaderPlanEndsWhenTheWingsFinalBossIsDead(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.MapId = proto.Uint32(429)
+	for _, pl := range o.Players {
+		pl.MapId = proto.Uint32(429)
+	}
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.MapId = proto.Uint32(429)
+	npc.Entry = 11486
+	npc.Alive = proto.Bool(false)
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if plan["result"] != "instance_complete" || planHistoryHas(plan, "explore", "") {
+		t.Fatalf("want the clear complete after the final boss, not an explore: %+v", plan)
 	}
 }
