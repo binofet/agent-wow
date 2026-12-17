@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -124,5 +125,132 @@ func TestClearAreaIdleClockSurvivesAPlanRebuild(t *testing.T) {
 	}
 	if again != since {
 		t.Fatalf("want the rebuilt plan on the same idle clock: first %v, rebuilt %v", since, again)
+	}
+}
+
+// Grommash, review of 953: drive2's tank relog restores the checkpoint into a
+// NEW session whose clock starts again near zero. The idle clock must never
+// read negative there (the ladder, rest cap and boss wait would be off): it
+// continues from the idle time already counted.
+func TestClearAreaIdleClockSurvivesARealRestore(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "one", "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
+	healer := o.Players["3"]
+	healer.PowerKnown, healer.PowerType, healer.Power, healer.MaxPower = true, 0, 100, 1000
+	p.decide(observeSparseEncounter(t, p, o))
+	time.Sleep(300 * time.Millisecond)
+	p.decide(observeSparseEncounter(t, p, o))
+	st, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(readEncounterBundle(t)),
+		behavior.SessionOptions{Restore: &behavior.SessionRestore{Checkpoint: st.Checkpoint, FromSessionID: fallbackSession}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	q := &fallbackPolicyTest{t: t, host: host}
+	o.VisitId++ // relogged: a new visit, same map
+	for i := 0; i < 3; i++ {
+		q.decide(observeSparseEncounter(t, q, o))
+	}
+	// The restored plan ends on the visit change (drive2 starts the next
+	// one); the idle clock is the session's, read from its checkpoint.
+	rs, err := host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, _ := rs.Checkpoint["data"].(map[string]any)["tasks"].(map[string]any)
+	idle, _ := tasks["data"].(map[string]any)["idle"].(map[string]any)
+	since, _ := idle["since"].(float64)
+	if idle == nil {
+		t.Fatal("want the idle clock kept across the restore")
+	}
+	now, err := host.Clock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if since > float64(now.MonotonicMs) {
+		t.Fatalf("want a non-negative idle after the restore: since %v, now %v", since, now.MonotonicMs)
+	}
+	if float64(now.MonotonicMs)-since < 250 {
+		t.Fatalf("want the idle counted before the relog kept: since %v, now %v", since, now.MonotonicMs)
+	}
+}
+
+// Grommash, review of 953: leaving the map and coming back on a new visit (a
+// fresh copy: the same map id) starts a fresh idle clock.
+func TestClearAreaIdleClockStartsFreshAfterLeavingTheMap(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "one", "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
+	healer := o.Players["3"]
+	healer.PowerKnown, healer.PowerType, healer.Power, healer.MaxPower = true, 0, 100, 1000
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "one"})
+	time.Sleep(200 * time.Millisecond)
+	away := proto.Clone(o).(*actionsv1.EncounterObservationResponse)
+	away.MapId = proto.Uint32(1)
+	for _, pl := range away.Players {
+		pl.MapId = proto.Uint32(1)
+	}
+	for _, c := range away.Targets {
+		c.MapId = proto.Uint32(1)
+	}
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, away))
+	}
+	o.VisitId++
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "two", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
+	var since float64
+	for i := 0; i < 3; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" && task["id"] == "two" {
+			plan, _ := task["plan"].(map[string]any)
+			since, _ = plan["idleSince"].(float64)
+		}
+	}
+	now, err := p.host.Clock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if float64(now.MonotonicMs)-since > 150 {
+		t.Fatalf("want a fresh idle clock on the new copy: since %v, now %v", since, now.MonotonicMs)
+	}
+}
+
+// Khadgar, DMW 16 Dec 17:19: drive2's tank relog starts a new visit in the
+// same instance. Joel's idle is time since combat ended: the clock keeps
+// running across the relog instead of starting again.
+func TestClearAreaIdleClockSurvivesARelogInTheSameInstance(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "one", "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
+	healer := o.Players["3"]
+	healer.PowerKnown, healer.PowerType, healer.Power, healer.MaxPower = true, 0, 100, 1000
+	var since any
+	for i := 0; i < 3; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" {
+			plan, _ := task["plan"].(map[string]any)
+			since = plan["idleSince"]
+		}
+	}
+	if since == nil {
+		t.Fatal("want an idle clock on the first plan")
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "one"})
+	p.decide(observeSparseEncounter(t, p, o))
+	o.VisitId++ // relogged: a new visit, same map
+	p.decide(observeSparseEncounter(t, p, o))
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "two", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
+	var again any
+	for i := 0; i < 3; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" && task["id"] == "two" {
+			plan, _ := task["plan"].(map[string]any)
+			again = plan["idleSince"]
+		}
+	}
+	if again == nil || again != since {
+		t.Fatalf("want the relogged plan on the same idle clock: first %v, after relog %v", since, again)
 	}
 }
