@@ -4073,7 +4073,7 @@ go_to_leg=function(task,obs,st)
         end
         return false
     end
-    if st.phase~="blocked" or st.blockedBy~="plan_route_leg" and st.blockedBy~="stopped_no_progress" then return false end
+    if st.phase~="blocked" or st.blockedBy~="plan_route_leg" then return false end
     local depth=(task.legGoal and task.legDepth or 0)+1
     local cap=T.leg_yards[depth]
     if not cap then return false end
@@ -6736,7 +6736,8 @@ local function stale_motion_stop(obs,frame,sequence,can_act)
     local surface=nav.movingSurface or {}
     local recovery=obs.recovery or {}
     local held=(obs.interaction or {}).owner=="recovery"
-    local cancel=task and task.kind=="go_to" and task.finishing and task.uncertain
+    local cancel=task and task.kind=="go_to" and (task.finishing=="canceled" or task.finishing=="superseded")
+       and task.uncertain and task.uncertain.capability=="travel_to" and not held
     if not (host_ledger_idle(frame) or frame.motionLedgerIdle) or self.moving==true or
        cancel and not (task.travelCleanup or {}).entered or
        self.guid~=obs.selfGuid or self.positionInferred==true or

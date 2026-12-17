@@ -24,13 +24,14 @@ type refusedRouteStop struct {
 	f         *fakeSession
 	refused   int
 	interrupt bool
+	first     bool
 }
 
 func (r *refusedRouteStop) SendPacket(ctx context.Context, p *modv1.SendPacketRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
-	if r.interrupt && p.Opcode == opcode.MSGMoveHeartbeat && countPackets(r.f, opcode.MSGMoveHeartbeat) > 0 {
+	if r.interrupt && p.Opcode == opcode.MSGMoveHeartbeat && (r.first || countPackets(r.f, opcode.MSGMoveHeartbeat) > 0) {
 		return nil, modcb.PacketNotDispatchedError("test interrupted heartbeat")
 	}
-	if p.Opcode == opcode.MSGMoveStop && countPackets(r.f, opcode.MSGMoveHeartbeat) > 0 {
+	if p.Opcode == opcode.MSGMoveStop && countPackets(r.f, opcode.MSGMoveStartForward) > 0 {
 		r.refused++
 		return nil, modcb.PacketNotDispatchedError("ground STOP transport scope is absent or no longer current")
 	}
@@ -52,11 +53,18 @@ func walkClock(t *testing.T, p *instanceEntryPolicyFixture, ms int) {
 }
 
 func TestMovementRecoveredWithoutStationaryProof(t *testing.T) {
-	for _, distance := range []float32{8, 16, 7} {
+	for _, distance := range []float32{8, 16, 7, 5, 6} {
 		t.Run(fmt.Sprint(distance), func(t *testing.T) {
-			p := prepareGoTo(t, distance)
+			deadline := distance == 6
+			p := prepareGoToWith(t, distance, func(cmd map[string]any) {
+				if deadline {
+					cmd["onArrival"] = map[string]any{"task": "wait_here", "id": "no-late-hold"}
+					cmd["deadlineMonotonicMs"] = 9000
+				}
+			})
+			goalX := p.s.pos.x + distance
 			p.dispatch("plan_route_leg")
-			gate := &refusedRouteStop{sessionAPI: p.s.session, f: p.f, interrupt: distance == 7}
+			gate := &refusedRouteStop{sessionAPI: p.s.session, f: p.f, interrupt: distance <= 7, first: distance == 5}
 			p.s.session = gate
 			state := p.dispatch("travel_to").(*actionsv1.State)
 			p.s.session = gate.sessionAPI
@@ -113,10 +121,12 @@ func TestMovementRecoveredWithoutStationaryProof(t *testing.T) {
 				}
 				switch a["capability"] {
 				case "travel_to":
-					if legs != 1 || distance == 8 || a["x"].(float64) <= float64(stopX) {
+					if deadline || legs == 1 && distance == 5 && a["x"].(float64) >= float64(goalX) || distance == 8 || a["x"].(float64) <= float64(stopX) {
+
 						t.Fatal("replayed or did not advance past the stalled leg", a)
 					}
 					legs++
+					stopX = float32(a["x"].(float64))
 					key := p.reserve()
 					p.receipt(key, a, p.native(a), false)
 				case "instance_entry_status", "release_interaction", "plan_route_leg":
@@ -127,8 +137,16 @@ func TestMovementRecoveredWithoutStationaryProof(t *testing.T) {
 				}
 			}
 			want := 1
-			if distance != 8 {
+			if distance == 5 {
+				want = 3
+			} else if distance != 8 && !deadline {
 				want = 2
+			}
+			last, _ := p.taskState()["last"].(map[string]any)
+			rec, _ := p.taskState()["lastMotionRecovery"].(map[string]any)
+			wantReason := map[float32]string{7: "fresh_stop_observed", 8: "settled_at_goal_after_uncertain_travel", 16: "settled_at_leg_after_uncertain_travel", 5: "fresh_stop_observed", 6: "fresh_stop_observed"}[distance]
+			if rec["reason"] != wantReason || rec["stopAction"] == nil || rec["travelAction"] == nil || last["id"] != "trip-1" || deadline && last["reason"] != "deadline" || !deadline && (last["phase"] != "complete" || p.s.pos.x < goalX-1.5 || p.s.pos.x > goalX+1.5) {
+				t.Fatalf("arrival, termination or recovery evidence missing, goalX=%f actual=%f legs=%d last=%v recovery=%v", goalX, p.s.pos.x, legs, last, rec)
 			}
 			if legs != want || p.currentTask() != nil || p.s.interactionToken != "" || countPackets(p.f, opcode.MSGMoveStartForward) != want || countPackets(p.f, opcode.MSGMoveStop) != want {
 				t.Fatal("goal never closed or motion was replayed", p.methods)

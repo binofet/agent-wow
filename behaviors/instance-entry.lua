@@ -132,6 +132,9 @@ function M.validate(task)
                 c.proof.sessionId~=task.sessionId or c.proof.selfGuid~=task.selfGuid or c.proof.visitId~=task.visitId or
                 c.proof.mapId~=task.mapId) then return false end
         end
+        local detour=task.recoveryLeg
+        if detour and (type(detour)~="table" or not bounded_point(detour.from) or not bounded_point(detour.refused)
+           or not bounded_point(detour.goal)) then return false end
         return taskid(task.id) and ident(task.selfGuid) and ident(task.visitId) and type(task.sessionId)=="string" and
             uint(task.mapId) and bounded_point(task.routeGoal) and arrival_radius(task.arrivalDistance) and
             type(task.history)=="table" and type(task.serial)=="number" and
@@ -669,6 +672,11 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         local endpoint=route.endpoint
         -- Native TravelTo can already be within a half yard of a projected
         -- leg endpoint while the requested destination remains out of range.
+        local detour=task.recoveryLeg
+        if detour and distance2(p,detour.from)<=.05^2 and distance2(endpoint,detour.refused)<=.05^2 then
+            task.error="unchanged_interrupted_leg";task.blocked=true
+            return view(task,"refused_destination_leg")
+        end
         if distance2(p,endpoint)<=.25 then
             task.error="destination_leg_no_progress";task.blocked=true
             return view(task,"refused_destination_leg")
@@ -678,7 +686,10 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         return propose("traveling_verified_destination_leg",a)
     end
     local a=request(task,obs,"plan_route_leg");a.expectedPositionRevision=p.revision;a.mapId=task.mapId
-    local goal=task.routeGoal;a.x,a.y,a.z=goal.x,goal.y,goal.z
+    local leg=task.recoveryLeg
+    if leg and distance2(p,leg.from)>.05^2 then task.recoveryLeg=nil end
+    local goal=task.recoveryLeg and task.recoveryLeg.goal or task.routeGoal
+    a.x,a.y,a.z=goal.x,goal.y,goal.z
     return propose("planning_verified_destination_leg",a)
 end
 function M.step(task,obs,frame,sequence,in_combat,can_act)
@@ -748,17 +759,26 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
         task.history[#task.history+1]={reconciled=reason,operation=u,
             position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
         task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.stage="status";task.motionStop=nil
+        task.recoveryLeg=nil
         if stopped and not finish and not task.finishing and (not point(start) or distance2(self,start)<=.05^2) then
-            -- Never send an unchanged uncertain leg again. Return the reason
-            -- to the parent, which can choose a shorter leg or another route.
-            task.blocked,task.blockedBy,task.error=true,"stopped_no_progress","stopped_no_progress"
+            -- No forward heartbeat was written. Ask for a shorter route from
+            -- the new pose, keeping the original goal, cancellation ID and
+            -- hold deadline. Only a freshly planned leg may produce movement.
+            local d=point(u) and math.sqrt(distance2(self,u))
+            if d and d>.65 then
+                local f=math.max(.55,d/2)/d
+                task.recoveryLeg={from={x=self.x,y=self.y,z=self.z},refused={x=u.x,y=u.y,z=u.z},
+                    goal={x=self.x+(u.x-self.x)*f,y=self.y+(u.y-self.y)*f,z=self.z+(u.z-self.z)*f}}
+            else
+                task.blocked,task.error=true,"no_shorter_destination_leg"
+            end
         end
     end
     local old=task.uncertain
     if task.kind=="go_to" and old and not task.operation and
        (task.finishing=="canceled" or task.finishing=="superseded") and destination_self(task,obs) and
        self.aliveKnown==true and self.alive==true and
-       (task.travelCleanup or host_ledger_empty(frame)) and
+       (task.travelCleanup or host_ledger_empty(frame) or frame.motionLedgerIdle) and
        old.capability=="travel_to" and old.sessionId==task.sessionId and old.selfGuid==task.selfGuid and
        old.visitId==task.visitId and old.mapId==task.mapId and old.token==task.token and task.token then
         local c=task.travelCleanup
