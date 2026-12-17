@@ -215,6 +215,60 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (-60, 0), limit=40)
             self.assertEqual(self.rpc.events, [])  # No objective lead for a complete quest.
 
+    def browsed_giver_with_other_trip(self, store, followup=False):
+        self.auto_goal()
+        self.rpc.quest['questLog'][:2] = [dict(questId=i, complete=True) for i in (701, 703)]
+        self.rpc.offer_quests = [dict(questId=701, icon=4, available=False)]
+        if followup:
+            self.rpc.offer_quests.append(dict(questId=702, icon=2, available=True))
+        self.rpc.poi_blocks = []
+        self.rpc.giver_x = 100
+        runner = self.runner(store)
+        self.until(runner, lambda: runner.data['memory'].get('haveSent'))
+        self.rpc.giver_x = self.rpc.pose['x']
+        self.rpc.discover()
+        self.until(runner, lambda: runner.data['memory'].get('autoTodo'), limit=30)
+        memory = runner.data['memory']
+        self.assertEqual(memory['autoTodo'][0]['data']['questId'], 701)
+        # A due discovery between the browse result and the next task leaves
+        # the root free for the other completed quest's turn-in trip.
+        memory['discoveredAt'] = 0
+        memory['poi']['703'] = dict(sessionId=self.rpc.sid, state='located',
+                                    turnin=dict(mapId=0, x=-60, y=0, z=5))
+        return runner
+
+    def test_auto_leader_finishes_nearby_hand_in_and_followup_before_other_trip(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.browsed_giver_with_other_trip(store, followup=True)
+            self.until(runner, lambda: self.rpc.lease or self.count_calls('buddy-quests.claim_reward'))
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 1)
+            self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 1)
+            self.assertNotIn('703', runner.data['memory'].get('turninTrips', {}))
+            self.rpc.confirm_reward()
+            runner.data['memory']['discoveredAt'] = 0
+            self.until(runner, lambda: self.rpc.lease or self.rpc.accept_requested)
+            self.assertTrue(self.rpc.accept_requested)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+            self.rpc.confirm_acceptance()
+            self.until(runner, lambda: self.rpc.pose['x'] == -60, limit=35)
+            self.assertEqual(self.count_calls('buddy-quests.accept'), 1)
+
+    def test_auto_leader_skips_inapplicable_giver_work_for_other_trip(self):
+        for change in ('remote', 'incomplete', 'deferred'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                self.rpc = Endpoint()
+                runner = self.browsed_giver_with_other_trip(store)
+                if change == 'remote':
+                    self.rpc.giver_x = 200
+                    self.rpc.discover()
+                elif change == 'deferred':
+                    runner.data['memory']['deferredQuests'] = {'hand_in:701': dict(retryAfter=time.time() + 60)}
+                else:
+                    self.rpc.quest['questLog'][0]['complete'] = False
+                self.until(runner, lambda: self.rpc.pose['x'] == -60, limit=25)
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
     def final_turnin(self, source):
         self.rpc = Endpoint()
         self.auto_goal()
