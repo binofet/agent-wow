@@ -2425,7 +2425,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,straggler_block_ms=1200000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,straggler_block_ms=1200000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2673,8 +2673,10 @@ local function plan_idle_clock(obs,frame,in_combat)
         if plan then plan.idleSince=nil end
         return
     end
+    -- Keyed by map, not visit: drive2's tank relog starts a new visit in the
+    -- same instance, and must not restart Joel's clock (Khadgar, 17:19).
     local k=state.idle
-    if type(k)~="table" or k.visitId~=obs.visitId or k.mapId~=obs.mapId or not number(k.since) then
+    if type(k)~="table" or k.mapId~=obs.mapId or not number(k.since) then
         state.idle={visitId=obs.visitId,mapId=obs.mapId,since=now};k=state.idle
     end
     if plan then plan.idleSince=k.since end
@@ -3680,8 +3682,12 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 if reason=="dead" or reason=="body_changed" or reason=="visit_changed" then plan_end(plan,plan.abortReason);return end
                 next_signal(plan,"end","send_party_message",{body="abort|"..cur.pullId})
             elseif go or in_combat then
-                cur.shotAt=now;plan.stage="fight";if state.plan then state.plan.idleSince=now end
-                if type(state.idle)=="table" then state.idle.since=now end
+                -- Khadgar, DMW 16 Dec 17:09-17:19: an ambush whose patrol never
+                -- came ended "go" with no fight, and restarting the idle clock
+                -- here hid ten idle minutes from the ladder. Joel's idle is
+                -- time since combat ended; combat itself clears the clock
+                -- (plan_idle_clock), so a shot that lands needs no reset here.
+                cur.shotAt=now;plan.stage="fight"
             else
                 cur.index=cur.index+1;plan.stage="pull"
                 -- Khadgar, DMW 16 Dec 11:20: a treant's shot was refused from

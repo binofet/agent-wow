@@ -126,3 +126,40 @@ func TestClearAreaIdleClockSurvivesAPlanRebuild(t *testing.T) {
 		t.Fatalf("want the rebuilt plan on the same idle clock: first %v, rebuilt %v", since, again)
 	}
 }
+
+// Khadgar, DMW 16 Dec 17:19: drive2's tank relog starts a new visit in the
+// same instance. Joel's idle is time since combat ended: the clock keeps
+// running across the relog instead of starting again.
+func TestClearAreaIdleClockSurvivesARelogInTheSameInstance(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "one", "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
+	healer := o.Players["3"]
+	healer.PowerKnown, healer.PowerType, healer.Power, healer.MaxPower = true, 0, 100, 1000
+	var since any
+	for i := 0; i < 3; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" {
+			plan, _ := task["plan"].(map[string]any)
+			since = plan["idleSince"]
+		}
+	}
+	if since == nil {
+		t.Fatal("want an idle clock on the first plan")
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "one"})
+	p.decide(observeSparseEncounter(t, p, o))
+	o.VisitId++ // relogged: a new visit, same map
+	p.decide(observeSparseEncounter(t, p, o))
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "two", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
+	var again any
+	for i := 0; i < 3; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" && task["id"] == "two" {
+			plan, _ := task["plan"].(map[string]any)
+			again = plan["idleSince"]
+		}
+	}
+	if again == nil || again != since {
+		t.Fatalf("want the relogged plan on the same idle clock: first %v, after relog %v", since, again)
+	}
+}
