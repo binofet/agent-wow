@@ -14,6 +14,7 @@ const encounterObservationMethod = "buddy-actions.encounter_observation"
 type policyEncounterVisitKey struct{}
 
 type policyEncounterObservation struct {
+	group    uint64
 	visit    uint64
 	sequence string
 }
