@@ -19,7 +19,7 @@ local M = {tuning = {
     guideAgainSeconds = 10,     -- ask the spirit guide again while still a ghost
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
     engageYards = 30,           -- an enemy this near is handed to the encounter session to fight
-    engageAgainSeconds = 10,    -- re-send the same engage this often (a restarted body keeps fighting)
+    leashYards = 45,            -- once handed over, it is fought until it dies or is this far (or unseen)
     carrierFightYards = 8,      -- a carrier fights an enemy attacking it this near (it cannot outrun it)
     flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
     peelYards = 40,             -- an enemy focused on our flag carrier this near the carrier is the peel target
@@ -276,6 +276,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local recovery = type(enc.recovery) == "table" and enc.recovery or {}
     if me.alive == false then
         d.gatherSince, d.raidCommitted = nil, nil -- a respawned raider gathers again
+        d.engaged = nil -- the session retires its engage at death; a revived body engages anew
         local ghost = math.floor(num(me.playerFlags, 0) / 16) % 2 == 1 or recovery.ghostObserved == true
         if not ghost then
             if recovery.deathEpoch == nil then return tasks.await(context, "dead_waiting_for_death_epoch") end
@@ -304,18 +305,23 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- Combat is the encounter session's: this policy only tells it which enemy
     -- to fight, with the encounter `engage` command (forced: a battleground
     -- does not wait for the party's readiness). The movement lease blocks the
-    -- session's casts and approach, so it is handed back first. The same
-    -- engage is sent again every engageAgainSeconds; a new choice replaces it.
+    -- session's casts and approach, so it is handed back first. One engage per
+    -- enemy: the session keeps it until the enemy dies, the body dies, or its
+    -- session or visit changes, and each new engage supersedes (restarts) the
+    -- session's pull. So it is sent again only for a new session or visit.
+    -- (Live 16 Dec 20:23-20:50: an engage every 10 s and a drop at 30 yd gave
+    -- 563-853 damage per player in 27 min and no deaths.)
     local function engage(target, phase)
         if d.lease then
             return press("unlease", {owner = "exploration", token = d.lease.token}, "releasing_movement_for_combat")
         end
         local key = tostring(target.guid)
-        if d.engaged and d.engaged.guid == key and now - d.engaged.at < num(p.engageAgainSeconds, t.engageAgainSeconds) then
+        local held = d.engaged
+        if held and held.guid == key and held.session == enc.sessionId and held.visit == tostring(enc.visitId) then
             return tasks.await(context, phase)
         end
         d.engageSerial = (d.engageSerial or 0) + 1
-        d.engaged = {guid = key, at = now,
+        d.engaged = {guid = key, at = now, session = enc.sessionId, visit = tostring(enc.visitId),
                      id = "bg:" .. key .. ":" .. tostring(d.engageSerial) .. ":" .. tostring(math.floor(now))}
         return press("event", {kind = "command", value = {task = "engage", id = d.engaged.id, targetGuid = key,
                                                           force = true}}, phase)
@@ -407,7 +413,23 @@ local function match(context, frame, d, enc, bg, now, p, t)
         enemy, nearest = choose_enemy(enc, me, p, carriers, t)
         local guardAt = p.role == "defender" and type(p.guardPoint) == "table" and
             {positionKnown = true, x = p.guardPoint.x, y = p.guardPoint.y, z = p.guardPoint.z} or nil
-        local outsideGuard = enemy and guardAt and (range(guardAt, enemy.unit) or math.huge) > num(p.guardYards, 40)
+        local guardYards = num(p.guardYards, 40)
+        -- The enemy already handed over is fought to the end: kept while it
+        -- lives, is seen and is within leashYards (a defender's, within its
+        -- guard area plus the same margin). Only a peel or the enemy carrier
+        -- in reach takes over from it, or the enemy flag in sight.
+        local engagedGuid = d.engaged and d.engaged.guid
+        local held = engagedGuid and type(enc.hostilePlayers) == "table" and enc.hostilePlayers[engagedGuid]
+        local heldDistance = living(held) and range(me, held)
+        local leash = num(p.leashYards, t.leashYards)
+        if heldDistance and heldDistance <= leash and
+           not (guardAt and (range(guardAt, held) or math.huge) > guardYards + leash - num(p.engageYards, t.engageYards)) then
+            local heldTier = carriers[engagedGuid] == true and 1 or 2
+            if not enemy or enemy.guid == engagedGuid or enemy.tier >= heldTier then
+                enemy = {guid = engagedGuid, unit = held, carrier = carriers[engagedGuid] == true, tier = heldTier, held = true}
+            end
+        end
+        local outsideGuard = enemy and not enemy.held and guardAt and (range(guardAt, enemy.unit) or math.huge) > guardYards
         if enemy and not flagNear and not outsideGuard then
             return engage(enemy, enemy.carrier and "fighting_flag_carrier" or "fighting_enemy")
         end
