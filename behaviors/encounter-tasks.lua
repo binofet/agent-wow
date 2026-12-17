@@ -1369,15 +1369,19 @@ local function clear_resume_event(event)
     if not r or type(event.value)~="table" then return end
     local v=event.value
     if event.kind=="command" then
-        local cancel=v.task=="cancel_plan" or v.task=="cancel_task"
-        if cancel and (not v.id or v.id==r.goalId or v.id==r.previous or v.id==r.command.id or v.id==r.child) or
-           M.supports(v.task) or v.task=="resume_follow" or v.supersedes==r.previous or v.supersedes==r.goalId then state.clearResume=nil end
+        if v.task=="cancel_plan" or v.task=="cancel_task" then
+            if v.id==nil or v.id==r.goalId or v.id==r.previous or v.id==r.command.id or v.id==r.child then state.clearResume=nil end
+        elseif M.supports(v.task) or v.task=="resume_follow" or v.supersedes==r.previous or v.supersedes==r.goalId then
+            state.clearResume=nil
+        end
     elseif event.kind=="encounter_observation" then
         local me=(v.players or {})[r.body]
         local g=(v.party or {}).group or {}
-        -- A witnessed replacement or recovery ends the old order. Missing
-        -- observations while zoning in cannot establish a new leader.
-        if v.sessionId and v.sessionId~=r.session or v.selfGuid and v.selfGuid~=r.body or number(v.mapId) and v.mapId~=r.map or
+        -- Pin the first new-session visit even if the group or anchor is
+        -- still unknown. A later visit on the same map is a replacement.
+        local visit=guid(v.visitId)
+        r.visit=r.visit or visit
+        if visit and visit~=r.visit or v.sessionId and v.sessionId~=r.session or v.selfGuid and v.selfGuid~=r.body or number(v.mapId) and v.mapId~=r.map or
            me and me.aliveKnown==true and me.alive~=true or (v.interaction or {}).owner=="recovery" or (v.recovery or {}).active==true or
            g.known==true and (g.inGroup~=true or guid(g.leaderGuid) and g.leaderGuid~=r.body or guid(g.groupGuid) and g.groupGuid~=r.group) then
             state.clearResume=nil
@@ -6997,7 +7001,7 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
     local g=(obs.party or {}).group or {}
     local o=state.observed
     if not can_act or in_combat or not host_ledger_idle(frame) or obs.hostOwned~=true or frame.session_id~=r.session or
-       obs.sessionId~=r.session or obs.selfGuid~=r.body or obs.mapId~=r.map or not guid(obs.visitId) or
+       obs.sessionId~=r.session or obs.selfGuid~=r.body or obs.mapId~=r.map or not guid(obs.visitId) or obs.visitId~=r.visit or
        not o or o.sequence~=sequence or not o.anchor or o.anchor.sessionId~=r.session or o.anchor.visitId~=obs.visitId or
        g.known~=true or g.inGroup~=true or g.leaderGuid~=r.body or g.groupGuid~=r.group or not relog_party_safe(obs) or
        (obs.interaction or {}).active==true then return end

@@ -74,7 +74,7 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 		"captured reservation", "admission applied", "new session pending", "retained history", "same visit number",
 		"missing event", "wrong request", "wrong reason", "wrong relog", "unknown relog", "other active", "truncated", "manual",
 		"failed", "unconfirmed logout", "no restore", "other session", "other body", "other map", "other leader", "other group",
-		"death", "gm hold", "active recovery", "cancel before capture", "cancel", "replacement",
+		"death", "gm hold", "active recovery", "cancel before capture", "cancel", "replacement", "replaced visit", "unrelated cancel",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			checkpoint := pending
@@ -170,12 +170,18 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 					t.Fatal("replayed the old relog", a)
 				}
 			}
-			ok := tc == "captured reservation" || tc == "admission applied" || tc == "new session pending" || tc == "retained history" || tc == "same visit number"
-			if ok {
+			ok := tc == "captured reservation" || tc == "admission applied" || tc == "new session pending" || tc == "retained history" || tc == "same visit number" || tc == "unrelated cancel"
+			if ok || tc == "replaced visit" {
 				ob.Party.Group.Known = false
 				tick()
 				if plan, _ := data()["plan"].(map[string]any); plan["sessionId"] == nextID {
 					t.Fatal("started before leadership observed")
+				}
+				switch tc {
+				case "replaced visit":
+					ob.VisitId++
+				case "unrelated cancel":
+					waitTaskCommand(t, q, map[string]any{"task": "cancel_plan", "id": "another-plan"})
 				}
 				ob.Party.Group.Known = true
 				if tc == "new session pending" {
@@ -198,6 +204,9 @@ func TestClearAreaResumesOwnLadderRelog(t *testing.T) {
 			}
 			tick()
 			if !ok {
+				if tc == "replaced visit" && (data()["plan"] != nil || latest.Output["action"] != nil) {
+					t.Fatal("resumed on a replacement visit", latest.Output["action"])
+				}
 				ob = proto.Clone(o).(*actionsv1.EncounterObservationResponse)
 				ob.SessionId = nextID
 				ob.VisitId++
