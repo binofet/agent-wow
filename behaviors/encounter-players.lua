@@ -36,17 +36,17 @@ end
 -- client sees of a player's attack. It is labelled source="player_selection",
 -- but nothing in the encounter session reads that label, so such a selection
 -- counts as an attack. It sets no damage or threat field.
--- Go reports meleeReady (admission to start an autoattack) for creature rows
--- only; its melee_start accepts an enemy player all the same. Without it a
--- player row never got a swing: a warrior at 0 rage, with no instant strike to
--- open with, pressed only approach_target for a whole Warsong Gulch match (17
--- Dec 01:24-01:51, Grukmar and Tinkwyn 0 damage) while the rogues opened with
--- Sinister Strike. The row carries the same fact from this body's own
--- observation: melee known, no swing already active or unconfirmed motion, and
--- a living enemy. The realm decides whether the swing is legal.
+-- Go reports meleeReady (admission to start an autoattack) on enemy player
+-- rows too, with the same rule as creature rows; the row copy below keeps it.
+-- Before that, a player row never got a swing: a warrior at 0 rage, with no
+-- instant strike to open with, pressed only approach_target for a whole
+-- Warsong Gulch match (17 Dec 01:24-01:51, Grukmar and Tinkwyn 0 damage).
+-- An older client without the field falls back to this body's own facts:
+-- melee known, no swing already active, and a living enemy. Movement is not a
+-- condition (AGENTS.md, 6 Dec): the realm admits a swing regardless of motion
+-- and decides whether it is legal.
 local function melee_ready(obs, player)
-    return obs.meleeKnown == true and guid(obs.activeMeleeTargetGuid) == nil and
-        ((obs.navigation or {}).motionUnconfirmed) ~= true and alive(player) and
+    return obs.meleeKnown == true and guid(obs.activeMeleeTargetGuid) == nil and alive(player) and
         player.healthKnown == true and type(player.health) == "number" and player.health > 0
 end
 
