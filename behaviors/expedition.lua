@@ -226,6 +226,43 @@ end
 local function travel_blocked(context,reason)
     tasks.pop(context,{status="blocked",reason=reason})
 end
+-- The party service starts with an empty Group until its first roster
+-- update. Permit that solo case, never a partial roster or a missing read.
+local function turnin_binding(state,member)
+    local obs=state.observations or {}
+    local party=obs.party or {}
+    local group,visit=party.group,(obs.encounter or {}).visitId
+    if not group or not equal(party.sessionId,state.body.sessionId) or number(visit)<=0 then return end
+    if group.inGroup then
+        if not group.known or number(group.groupGuid)<=0 or not equal(group.leaderGuid,state.body.selfGuid) then return end
+    elseif member or number(group.groupGuid)~=0 or number(group.leaderGuid)~=0 or #(group.members or {})>0 then
+        return
+    end
+    if member then
+        local found=false
+        for _,m in ipairs(group.members or {}) do
+            if equal(m.guid,member) and m.online then found=true;break end
+        end
+        if not found then return end
+    end
+    return {visitId=visit,grouped=group.inGroup==true,groupGuid=group.groupGuid,member=member}
+end
+-- Recheck turn-in ownership before planning, on the plan response and
+-- after acquisition. Never interrupt settlement of an already-sent call.
+local function turnin_current(context,frame,plan)
+    local binding=frame.data.turnin
+    if not binding then return not frame.data.toward end
+    local current=turnin_binding(context.state,binding.member)
+    if not current or current.grouped~=binding.grouped or not equal(current.visitId,binding.visitId)
+       or (binding.grouped and not equal(current.groupGuid,binding.groupGuid))
+       or (plan and not equal(plan.visitId,binding.visitId))
+       or (frame.token and not same_point(position(context),frame.planStart)) then return false end
+    -- A member reports a place to visit. Only our own trip requires our quest.
+    if binding.member then return true end
+    local _,log=journal(context)
+    local own=log and log[tostring(frame.data.questId)]
+    return own and own.complete and not own.failed
+end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
@@ -256,6 +293,7 @@ handlers.travel=function(context,frame)
     if frame.stage=="start" then
         if opportunity(context,frame) then return end
         if not frame.waiting then
+            if not turnin_current(context,frame) then travel_blocked(context,"turnin_changed");return end
             if not quiet(context,false) then return tasks.await(context,"travel_waiting_for_safe_idle") end
             local p=position(context)
             if not equal(p.mapId or 0,frame.data.mapId or 0) then travel_blocked(context,"travel_map_change_required");return end
@@ -305,6 +343,16 @@ handlers.travel=function(context,frame)
            or distance(start,endpoint)>180 or distance(start,endpoint)<=1 then
             travel_blocked(context,"travel_route_plan_binding_invalid");return
         end
+        if not turnin_current(context,frame,reply) then travel_blocked(context,"turnin_changed");return end
+        if frame.data.toward then
+            local goal=frame.data.toward
+            local function remaining(point)
+                return math.sqrt((number(point.x)-goal.x)^2+(number(point.y)-goal.y)^2)
+            end
+            if remaining(start)-remaining(endpoint)<3 then
+                travel_blocked(context,"travel_leg_not_closer");return
+            end
+        end
         frame.destination={mapId=endpoint.mapId or 0,x=number(endpoint.x),y=number(endpoint.y),z=number(endpoint.z)}
         frame.stage="acquire"
     end
@@ -319,7 +367,8 @@ handlers.travel=function(context,frame)
         frame.token=reply.token;frame.stage="move"
     end
     if frame.stage=="move" then
-        if not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration") then
+        if not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
+           or not turnin_current(context,frame)) then
             frame.blocked="travel_guard_changed";frame.stage="release"
         else
             local to=frame.destination
@@ -1231,7 +1280,7 @@ handlers.journal_sync=function(context,frame)
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
-local policy={handlers=handlers,rewarded=rewarded_in}
+local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding}
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
