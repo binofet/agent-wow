@@ -2618,7 +2618,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=120000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_repeat_max=3,ladder_reset_ms=45000,flank_candidates=6,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=1,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,regroup_unseen_ms=20000,regroup_retry_ms=60000,regroup_seen_max_ms=300000,unreachable_memory_ms=1200000,dead_anchor_ms=120000,straggler_block_ms=1200000,fight_anchor_reuse_ms=600000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -4060,7 +4060,7 @@ local function never_stop(plan,obs,now,can_act)
     -- to the next rung. With every rung spent, the counts start again after
     -- ladder_reset_ms.
     L.acts=type(L.acts)=="table" and L.acts or {}
-    if L.exhaustedAt and now-L.exhaustedAt>=(T.ladder_reset_ms or 120000) then L.acts={};L.exhaustedAt=nil end
+    if L.exhaustedAt and now-L.exhaustedAt>=(T.ladder_reset_ms or 45000) then L.acts={};L.exhaustedAt=nil end
     local cap=T.ladder_repeat_max or 3
     for _=1,#ladder_rungs do
         L.n=L.n+1
@@ -4078,6 +4078,10 @@ local function never_stop(plan,obs,now,can_act)
     if not L.exhaustedAt then
         L.exhaustedAt=now
         plan_note(plan,{event="ladder_exhausted",n=L.n,acts=L.acts,idleMs=now-plan.idleSince})
+        -- Gazlowe, review of 967 (Joel's 60 s rule): the counts start again
+        -- after ladder_reset_ms (45 s), so a rung acts within a minute. No
+        -- early relog here: DMW 16 Dec 10:12 relogs before ladder_relog_ms
+        -- cost about 30 s each while targets were in reach.
     end
     L.at=now
 end

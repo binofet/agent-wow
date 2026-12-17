@@ -87,8 +87,8 @@ func TestNeverStopStepRungDoesNotRepeatForever(t *testing.T) {
 		}
 		return []any{}
 	}
-	steps, exhausted := map[float64]bool{}, false
-	for i := 0; i < 80 && !exhausted; i++ {
+	steps, exhausted, exhaustedIdle, after := map[float64]bool{}, false, float64(-1), false
+	for i := 0; i < 120 && !after; i++ {
 		d := p.decide(observeSparseEncounter(t, p, o))
 		if a, _ := d.Output["action"].(map[string]any); a != nil {
 			switch a["capability"] {
@@ -113,11 +113,16 @@ func TestNeverStopStepRungDoesNotRepeatForever(t *testing.T) {
 		hist, _ := plan["history"].([]any)
 		for _, h := range hist {
 			m, _ := h.(map[string]any)
-			if m["event"] == "never_stop" && m["rung"] == "step" {
+			if m["event"] == "never_stop" && m["rung"] == "step" && exhaustedIdle < 0 {
 				steps[m["n"].(float64)] = true
 			}
-			if m["event"] == "ladder_exhausted" {
-				exhausted = true
+			if m["event"] == "ladder_exhausted" && exhaustedIdle < 0 {
+				exhausted, exhaustedIdle = true, m["idleMs"].(float64)
+			}
+			if m["event"] == "never_stop" && exhaustedIdle >= 0 {
+				if idle := m["idleMs"].(float64); idle >= exhaustedIdle && idle <= exhaustedIdle+60000 {
+					after = true
+				}
 			}
 		}
 	}
@@ -126,5 +131,8 @@ func TestNeverStopStepRungDoesNotRepeatForever(t *testing.T) {
 	}
 	if len(steps) > 3 {
 		t.Fatalf("want the step rung at most 3 times before the ladder is exhausted, got %d", len(steps))
+	}
+	if !after {
+		t.Fatalf("want some rung to act within 60 s of ladder_exhausted (Joel's 60 s rule)")
 	}
 }
