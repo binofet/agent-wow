@@ -650,8 +650,25 @@ local function rez_signal(o)
         if q and q.present==true and q.aliveKnown==true and q.alive==true then blocks[patient]=nil end
     end
 end
+-- Grommash, review of 958: a leader's control order (cc/ccp, maintain=true)
+-- must not outlive its pull. One order at a time: any later order or signal
+-- with another id withdraws it, and it ends by itself after hold_ms (a
+-- leader who relogs or drops mid-pull never sends the done/abort).
+local function drop_signal_control(o,why)
+    local sid=state.signalControl
+    if not sid then return end
+    if encounter_commands then
+        encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
+            value={task="control",id=sid,cancel=true}},o)
+    end
+    state.signalControl=nil;state.signalControlAt=nil
+    state.signalControlDropped={id=sid,reason=why}
+end
 local function party_signal(o)
     local party=o.party or {};local group=party.group or {};local leader=group.leaderGuid
+    local now=tonumber(state.clockMs)
+    if state.signalControl and now and tonumber(state.signalControlAt) and
+       now-state.signalControlAt>=(M.signal_tuning.hold_ms or 90000) then drop_signal_control(o,"deadline") end
     if not guid(leader) or leader==o.selfGuid or type(party.messages)~="table" then return end
     local seen=state.signals or {};state.signals=seen
     -- Sequences are local to the module epoch. If every received sequence is
@@ -672,6 +689,10 @@ local function party_signal(o)
     local f=pick.fields
     if not key_task_id(f[2] or "") or #f[2]>40 then return end
     local sid="sig:"..f[2]
+    if state.signalControl and state.signalControl~=sid and
+       (f[1]=="cc" or f[1]=="ccp" or f[1]=="pull" or f[1]=="done" or f[1]=="abort") then
+        drop_signal_control(o,"superseded")
+    end
     local busy=state.current and not signal_task(state.current) or state.next and not signal_task(state.next)
     if f[1]=="pull" and #f>=3 and guid(f[3]) then
         if busy then state.signalIgnored={id=sid,reason="owner_task_active"};return end
@@ -692,7 +713,7 @@ local function party_signal(o)
         if encounter_commands and own and type(own.controls)=="table" and own.controls[f[4]] then
             encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
-            state.signalControl=sid
+            state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
         end
     elseif f[1]=="ccp" and #f>=5 then
         -- A pack's crowd control, one message for the whole pack (a second
@@ -706,17 +727,13 @@ local function party_signal(o)
             if who==o.selfGuid and guid(g) and key_task_id(tech) and #tech<=24 and own.controls[tech] then
                 encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
                     value={task="control",id=sid,technique=tech,targetGuid=g,maintain=true}},o)
-                state.signalControl=sid
+                state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
                 break
             end
             i=i+3
         end
     elseif f[1]=="done" or f[1]=="abort" then
-        if state.signalControl==sid and encounter_commands then
-            encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
-                value={task="control",id=sid,cancel=true}},o)
-            state.signalControl=nil
-        end
+        if state.signalControl==sid then drop_signal_control(o,f[1]) end
         return {task="cancel_task",id=sid}
     end
 end
@@ -2115,6 +2132,8 @@ end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
     if clock then state.clockMs=clock end
+    local pf=state.packFault
+    if type(pf)=="table" and (pf.mapId~=obs.mapId or pf.visitId~=obs.visitId) then state.packFault=nil end
     local unix=frame and frame.clock and tonumber(frame.clock.unixMs)
     if unix then state.clockUnixMs=unix end
     if not state.current and state.next then state.current,state.next=state.next,nil end
@@ -2748,6 +2767,12 @@ function plan_request(v)
     return p
 end
 local function plan_note(plan,entry)
+    -- A published pack fault ends with a kill, an anchor move or the pack's
+    -- target pulled (Grommash, review of 958).
+    local pf=state.packFault
+    if type(pf)=="table" and (entry.event=="pull_done" and entry.targetDead==true or entry.event=="anchor_advanced" or
+       entry.event=="anchor_back_to_fight" or entry.event=="pull_planned" and entry.targetGuid==pf.targetGuid or
+       entry.event=="boss_step_started" and entry.targetGuid==pf.targetGuid) then state.packFault=nil end
     entry.pull=plan.pulls
     local h=plan.history;h[#h+1]=entry
     if #h>M.plan_tuning.history then
@@ -5131,6 +5156,15 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         -- (its order is cancelled by the abort); a fight that starts meanwhile
         -- is fought, the controls kept.
         if not number(now) then return wait("task_clock_unavailable") end
+        -- The target died or left (a fight that started meanwhile, which the
+        -- plan fights before any stage): the pull is over; withdraw the order.
+        local tn=(obs.targets or {})[cur.targetGuid]
+        if not alive(tn) or tn.attackable~=true then
+            plan_note(plan,{event="target_gone",targetGuid=cur.targetGuid})
+            if plan.targetGuid then plan.endReason="target_gone" end
+            next_signal(plan,plan.targetGuid and "end" or "gather","send_party_message",{body="abort|"..cur.pullId})
+            plan.current=nil;return wait("target_gone")
+        end
         cur.ccAt=cur.ccAt or now
         local held=0
         for _,c in ipairs(cur.control or {}) do if control_held(obs,c.targetGuid) then held=held+1 end end
@@ -5146,7 +5180,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local target=cur.targetGuid
         plan.skipped[target]="pack_control_not_observed"
         plan_note(plan,{event="target_skipped",targetGuid=target,reason="pack_control_not_observed"})
-        if in_combat then plan.current=nil;plan.stage="gather";return wait("pack_control_not_observed") end
+        -- Grommash, review of 958: the abort goes out in combat too, so no
+        -- member keeps a maintained control on a pack nobody pulls; a control
+        -- already holding breaks no later than the fight needs it to.
+        if in_combat then
+            next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
+            plan.current=nil;return wait("pack_control_not_observed")
+        end
         if plan.targetGuid then plan.endReason="pack_control_not_observed" end
         next_signal(plan,plan.targetGuid and "end" or "gather","send_party_message",{body="abort|"..cur.pullId})
         plan.current=nil;return wait("pack_control_not_observed")

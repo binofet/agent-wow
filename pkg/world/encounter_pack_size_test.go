@@ -204,3 +204,59 @@ func TestClearAreaBodyPullsATargetWithNoFloorFiringPoint(t *testing.T) {
 		})
 	}
 }
+
+// Grommash, review of 958 (probe): a control order whose abort never came
+// stayed alive. ccp p1, then pull p2 and done p2 with no abort p1: the
+// order for p1 is withdrawn when the later id arrives.
+func TestALaterSignalWithdrawsAStaleControlOrder(t *testing.T) {
+	p, obs := newFallbackPolicyTest(t, ""), waitTaskObservation()
+	obs.Players["4"].ClassKnown, obs.Players["4"].ClassId = true, 8
+	obs.Party.Messages = []*actionsv1.PartyAddonMessage{{SenderGuid: fallbackLeader, Sequence: 1,
+		Body: "ccp|clear1-1|" + fallbackGUID(fallbackNPC) + "|polymorph|4"}}
+	withFields(obs)
+	out := p.decide(observeSparseEncounter(t, p, obs)).Output
+	if c, _ := out["controlStatus"].(map[string]any); c == nil || c["requestId"] != "sig:clear1-1" {
+		t.Fatalf("want the control taken first: %+v", out)
+	}
+	obs.Party.Messages = append(obs.Party.Messages,
+		&actionsv1.PartyAddonMessage{SenderGuid: fallbackLeader, Sequence: 2, Body: "pull|clear1-2|17379391151924051999|10"})
+	withFields(obs)
+	p.decide(observeSparseEncounter(t, p, obs))
+	obs.Party.Messages = append(obs.Party.Messages,
+		&actionsv1.PartyAddonMessage{SenderGuid: fallbackLeader, Sequence: 3, Body: "done|clear1-2"})
+	withFields(obs)
+	out = p.decide(observeSparseEncounter(t, p, obs)).Output
+	if c, _ := out["controlStatus"].(map[string]any); c != nil && c["requestId"] == "sig:clear1-1" {
+		t.Fatalf("the stale control order outlived a later pull: %+v", c)
+	}
+}
+
+// Grommash, review of 958: a fight that starts while the pack's control is
+// still unobserved ends that pull with an abort, so no member keeps a
+// maintained control on a pack nobody pulls.
+func TestPackControlNotObservedInCombatSendsTheAbort(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "clear1", "markIcon": 0})
+	packAround(o, [][2]float64{{38, 14}, {38, 6}, {42, 12}})
+	mage := o.Players["3"]
+	mage.X, mage.ClassKnown, mage.ClassId = 12, true, 8
+	plan, _ := planUntil(t, p, o, 14, func(plan map[string]any) bool { return planHistoryHas(plan, "pack_control_planned", "") })
+	if !planHistoryHas(plan, "pack_control_planned", "") {
+		t.Fatalf("want the control ordered: %+v", plan["history"])
+	}
+	// A mate wakes and the tank is fought before the control is observed.
+	self, mate := o.Players["4"], o.Targets[fallbackGUID(fallbackNPC)]
+	mate.Engaged, self.InCombat = true, true
+	_, bodies := planUntil(t, p, o, 6, func(map[string]any) bool { return false })
+	mate.Engaged, mate.Alive, self.InCombat = false, proto.Bool(false), false
+	_, more := planUntil(t, p, o, 6, func(map[string]any) bool { return false })
+	bodies = append(bodies, more...)
+	found := false
+	for _, b := range bodies {
+		if b == "abort|clear1-1" || b == "done|clear1-1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("want the pull's abort or done sent, withdrawing the control: %v", bodies)
+	}
+}
