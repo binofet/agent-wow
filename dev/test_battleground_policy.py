@@ -151,10 +151,12 @@ class BattlegroundLifecycleTests(unittest.TestCase):
 
 
 
-MATCH_ALLOW = ALLOW + ['buddy-actions.encounter_observation', 'buddy-world.snapshot', 'buddy-actions.cast_spell',
+# No combat method is allowed: casts, swings and approaches belong to the body's
+# attached encounter session; this policy only sends it encounter commands.
+MATCH_ALLOW = ALLOW + ['buddy-actions.encounter_observation', 'buddy-world.snapshot',
                        'buddy-actions.use_game_object', 'buddy-actions.press_area_trigger', 'buddy-actions.release_spirit',
                        'buddy-battleground.spirit_healer_queue', 'buddy-actions.acquire_interaction',
-                       'buddy-actions.travel_to', 'buddy-actions.release_interaction', 'buddy-actions.melee']
+                       'buddy-actions.travel_to', 'buddy-actions.release_interaction', 'session.send_event']
 FLAG, GUIDE = str(0xf110 << 48 | 179831 << 24 | 9), str(0xf130 << 48 | 13117 << 24 | 4)
 
 
@@ -165,6 +167,7 @@ def body(guid, x=0., health=1000, **more):
 
 class MatchEndpoint(Endpoint):
     """Adds the fight a body observes. Presses change nothing unless a test changes it."""
+    visit = '5'
     def __init__(self):
         super().__init__()
         self.players, self.hostile, self.auras, self.recovery = {'97': body(97)}, {}, [], {}
@@ -174,9 +177,10 @@ class MatchEndpoint(Endpoint):
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-actions.encounter_observation':
-            out = dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=489, players=copy.deepcopy(self.players),
+            out = dict(sessionId=self.sid, selfGuid=self.guid, visitId=self.visit, mapId=489, players=copy.deepcopy(self.players),
                        spells=self.spells, support=dict(playerAuras=copy.deepcopy(self.auras)), recovery=dict(self.recovery))
             if self.hostile: out['hostilePlayers'] = copy.deepcopy(self.hostile)
+            if self.healing_enabled: out['healing'] = self.healing_view()
             return out
         if method == 'buddy-world.snapshot':
             if params.get('creatureEntry'): return dict(requestedCreatures=copy.deepcopy(self.creatures))
@@ -213,6 +217,39 @@ class MatchEndpoint(Endpoint):
     melee_op = None
     melee_unanswered = False  # the realm never confirms a melee start (target turned, moved, line of sight)
     flag_lies = False  # live: status autoAttacking reads false while the realm swing lands
+    healing_enabled = True  # tests can disable to isolate healing from other behaviors
+    healing_mana = 4000
+    heal_spell_ids = [2050]  # the harness default heal; tests passing healSpells= update this
+
+    def healing_view(self):
+        """Mirror the host's healing view: caster (self), injured allies as patients,
+        and the body's own healSpells as learned heal ranks. Spell 133 is an offense
+        spell, never a heal rank; the heal list defaults to the harness's 2050 and
+        tests that pass healSpells= teach the fake from the goal's first cast."""
+        self_body = self.players.get(self.guid)
+        if not self_body or not self_body.get('alive', False):
+            return None
+        caster = dict(guid=self.guid, mana=self.healing_mana, ready=True)
+        patients = []
+        for guid, p in self.players.items():
+            if guid != self.guid and p.get('alive', False) and p.get('healthKnown', False) and \
+               p.get('health', 0) > 0 and p.get('health', 0) < p.get('maxHealth', 1000):
+                distance = None
+                if p.get('positionKnown', False) and self_body.get('positionKnown', False):
+                    dx = (p.get('x', 0.) - self_body.get('x', 0.))
+                    dy = (p.get('y', 0.) - self_body.get('y', 0.))
+                    dz = (p.get('z', 0.) - self_body.get('z', 0.))
+                    distance = (dx*dx + dy*dy + dz*dz) ** 0.5
+                patients.append(dict(guid=guid, health=p['health'], maxHealth=p['maxHealth'],
+                                     distance=distance, isOwner=False, underAttack=False))
+        spells = []
+        for spell_id in self.heal_spell_ids:
+            spell = self.spells.get(str(spell_id))
+            if spell and spell.get('known', False) and spell.get('ready', False):
+                spells.append(dict(spellId=spell_id, rank=1, cost=100, amount=500,
+                                   castMs=1500, level=1, minRange=0.,
+                                   maxRange=spell.get('maxRange', 30.), selfOnly=False))
+        return dict(caster=caster, patients=patients, spells=spells)
 
     def did(self, method):
         return [p for m, p in self.calls if m.endswith('.' + method)]
@@ -231,7 +268,7 @@ class BattlegroundMatchTests(unittest.TestCase):
                                 select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer', 'worldStates']),
                         enc=dict(method='buddy-actions.encounter_observation', params={},
                                  select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers', 'spells',
-                                         'support.playerAuras', 'recovery']),
+                                         'support.playerAuras', 'recovery', 'healing']),
                         act=dict(method='buddy-actions.status', params={},
                                  select=['autoAttacking', 'autoAttackRequested', 'autoAttackTargetGuid', 'lastMeleeOperation']),
                         enemyFlagStand=world(gameObjectEntry=179831), enemyFlagDropped=world(gameObjectEntry=179786),
@@ -240,32 +277,176 @@ class BattlegroundMatchTests(unittest.TestCase):
         return host.Runner(store, self.bridge, self.rpc, int(self.rpc.guid), self.rpc.sid, goal, self.source,
                            ROOT/'behaviors/task-stack.lua', rpc_timeout=5)
 
-    def test_attacks_the_flag_carrier_before_a_weaker_enemy(self):
+    def test_hands_the_flag_carrier_to_the_encounter_session_before_a_weaker_enemy(self):
         self.rpc.hostile = {'201': body(201, x=20., health=200), '202': body(202, x=25.), '203': body(203, x=90., health=10)}
         self.rpc.auras = [dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
         runner = self.runner()
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_flag_carrier')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets'], cast['visitId']), (133, dict(mask=2, objectGuid='202'), '5'))
-        # Every tick is a new press with its own identity; nothing is held back for a cooldown.
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_flag_carrier')
+        self.assertEqual(self.engaged(), ['202'])
+        command = self.events()[0]
+        self.assertEqual((command['task'], command['force']), ('engage', True))
+        # The session keeps fighting it: the same engage is not re-sent each tick.
         self.tick(runner); self.tick(runner)
-        self.assertEqual(len(self.rpc.did('cast_spell')), 3)
+        self.assertEqual(self.engaged(), ['202'])
+        self.tick(runner, seconds=60)
+        self.assertEqual(self.engaged(), ['202'])
         del self.rpc.hostile['202']
         self.tick(runner)
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['targets']['objectGuid'], '201')
+        self.assertEqual(self.engaged()[-1], '201')
+        # Nobody within reach: the hand-off is retired, then the body walks on.
+        self.rpc.hostile = {}
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.events()[-1], dict(task='engage', enabled=False))
 
-    def test_heals_the_ally_enemies_have_selected_before_attacking(self):
-        self.rpc.players.update({'98': body(98, x=10., health=800), '99': body(99, x=12., health=700)})
-        self.rpc.hostile = {'201': body(201, x=20., selectedTargetGuid='98')}
+    def events(self):
+        return [p['value'] for m, p in self.rpc.calls if m == 'session.send_event']
+
+    def engaged(self):
+        return [e['targetGuid'] for e in self.events() if e.get('task') == 'engage' and e.get('enabled') is not False]
+
+    COMBAT = ('cast_spell', 'cast_heal', 'melee', 'approach_target', 'break_control', 'use_item')
+
+    def test_combat_is_handed_to_the_encounter_session_and_never_pressed_here(self):
+        # A healer next to a hurt ally, an enemy carrier in reach, a feared body:
+        # the battleground only sends encounter commands. Every heal, damage
+        # press, swing, approach and control break is the session's.
+        self.rpc.players['98'] = body(98, x=5., health=200)
+        self.rpc.hostile = {'201': body(201, x=10., selectedTargetGuid='98')}
+        self.rpc.spells['7744'] = dict(known=True, ready=True, available=True, metadataKnown=True, familyId=7744)
         runner = self.runner()
-        # 98 is above the ordinary threshold but is being focused; 99 is not hurt enough.
-        self.assertEqual(self.tick(runner)['phase'], 'healing_focused_ally')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '98')
-        self.rpc.players['98']['health'] = 1000
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
-        self.rpc.players['99']['health'] = 300
-        self.assertEqual(self.tick(runner)['phase'], 'healing_ally')
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 2050)
+        for _ in range(4): self.tick(runner)
+        self.rpc.players['97'].update(unitFlags=0x800000, unitFlagsKnown=True, positionKnown=False)
+        for _ in range(3): self.tick(runner)
+        self.assertEqual(self.engaged()[0], '201')
+        self.assertEqual([m for m, _ in self.rpc.calls if m.split('.')[-1] in self.COMBAT], [])
+
+    # Khadgar, 16 Dec: 27 min of 5v5 with no deaths and 563-853 damage per
+    # player. An engage every 10 s restarted the session's pull, and an enemy
+    # past engageYards ended the fight: lease, walk, unlease, engage again.
+    def test_an_engaged_enemy_is_fought_until_it_dies_or_leaves_the_leash(self):
+        self.rpc.hostile = {'201': body(201, x=20.)}
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        # It backs off past engageYards (30) but stays inside leashYards (45).
+        self.rpc.hostile['201']['x'] = 40.
+        phases = [self.tick(runner, seconds=4)['phase'] for _ in range(3)]
+        self.assertEqual(set(phases), {'fighting_enemy'})
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(self.rpc.did('acquire_interaction'), [])
+        # Back within reach, a closer, ordinary enemy does not take it over.
+        # (Beyond reach it would: an enemy in reach beats one held 40 yd off.)
+        self.rpc.hostile['201']['x'] = 25.
+        self.rpc.hostile['202'] = body(202, x=5.)
+        self.tick(runner)
+        self.assertEqual(self.engaged(), ['201'])
+        # It dies: the next enemy is engaged.
+        self.rpc.hostile['201'].update(alive=False, health=0)
+        self.tick(runner)
+        self.assertEqual(self.engaged(), ['201', '202'])
+        # It runs out of the leash: the fight ends.
+        del self.rpc.hostile['201']
+        self.rpc.hostile['202']['x'] = 50.
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+
+    # Gazlowe, review of 960: a held enemy beyond engageYards must not pin a
+    # body away from the objectives.
+    def held_at_40(self, **params):
+        self.rpc.hostile = {'201': body(201, x=20.)}
+        runner = self.runner(**params)
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.rpc.hostile['201']['x'] = 40.
+        return runner
+
+    def test_a_held_enemy_beyond_reach_yields_to_a_peel_on_our_carrier(self):
+        runner = self.held_at_40()
+        self.rpc.players['98'] = body(98, x=-30.)  # our flag carrier
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.hostile['203'] = body(203, x=-34., selectedTargetGuid='98')
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('closing_on_enemy', phases)
+
+    def test_a_held_enemy_beyond_reach_yields_to_our_dropped_flag(self):
+        runner = self.held_at_40()
+        self.rpc.objects[179785] = [dict(guid=FLAG, present=True, positionKnown=True, x=-10., y=0., z=0.)]
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('returning_own_flag', phases)
+
+    def test_a_held_enemy_beyond_reach_yields_to_a_raid_while_our_flag_is_carried(self):
+        runner = self.held_at_40(raider=True, ownFlagState=2339, enemyBase=dict(x=-300., y=0., z=0.))
+        self.rpc.world_states = {'2339': 2}
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('raiding_enemy_base', phases)
+
+    def test_a_held_enemy_beyond_reach_is_let_go_after_leash_seconds(self):
+        runner = self.held_at_40()
+        phases = [self.tick(runner, seconds=5)['phase'] for _ in range(3)]
+        self.assertEqual(set(phases), {'fighting_enemy'})
+        phases = [self.tick(runner, seconds=5)['phase'] for _ in range(2)]
+        self.assertIn('ending_engagement', phases)
+        # Back within reach, it is a new fight.
+        self.rpc.hostile['201']['x'] = 20.
+        self.tick(runner); self.tick(runner)
+        self.assertEqual(self.engaged(), ['201', '201'])
+
+    def test_the_enemy_carrier_in_reach_takes_over_a_held_fight(self):
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        runner = self.runner()
+        self.tick(runner)
+        self.rpc.hostile['202'] = body(202, x=25.)
+        self.rpc.auras = [dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_flag_carrier')
+        self.assertEqual(self.engaged(), ['201', '202'])
+
+    def test_the_engage_is_sent_again_only_for_a_new_visit_or_after_death(self):
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        runner = self.runner()
+        for _ in range(5): self.tick(runner, seconds=10)
+        self.assertEqual(self.engaged(), ['201'])
+        self.rpc.visit = '6'  # a relogged body: its session dropped the engage
+        self.tick(runner)
+        self.assertEqual(self.engaged(), ['201', '201'])
+        self.rpc.players['97'].update(alive=False, health=0)
+        self.rpc.recovery = dict(deathEpoch='3')
+        self.tick(runner)
+        self.rpc.players['97'].update(alive=True, health=1000)
+        self.tick(runner)
+        self.assertEqual(self.engaged(), ['201', '201', '201'])
+
+    def test_a_held_movement_lease_is_handed_back_before_the_hand_off(self):
+        # The lease blocks the session's casts and approach.
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        runner = self.runner()
+        self.tick(runner)  # takes the lease for the walk to the flag
+        self.assertTrue(self.rpc.did('acquire_interaction'))
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.assertEqual(self.tick(runner)['phase'], 'releasing_movement_for_combat')
+        self.assertEqual(self.engaged(), [])
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['201'])
+
+    def test_a_carrier_runs_from_what_it_can_outrun_and_fights_what_it_cannot(self):
+        # Joel, 16 Dec: fight or run, whatever wins. Carrying the enemy flag:
+        # an attacker 20 yd off is outrun, an enemy beside it that is not on it
+        # is ignored, and one attacking it within carrierFightYards is fought.
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=-20., selectedTargetGuid='97'), '202': body(202, x=-4.)}
+        runner = self.runner(capturePoint=dict(x=300., y=0., z=0.), captureTrigger=3647)
+        phases = [self.tick(runner)['phase'] for _ in range(2)]
+        self.assertIn('carrying_flag_home', phases)
+        self.assertEqual(self.engaged(), [])
+        self.rpc.players['97']['x'] = 0.  # the fake walk moved it; put it back beside them
+        self.rpc.hostile['202']['selectedTargetGuid'] = '97'
+        phases = [self.tick(runner)['phase'] for _ in range(2)]
+        self.assertIn('carrier_fighting', phases)
+        self.assertEqual(self.engaged(), ['202'])
+        # The attacker gone, the carrier ends the hand-off and runs home again.
+        del self.rpc.hostile['202']
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('carrying_flag_home', phases)
 
     def test_death_releases_once_then_asks_the_spirit_guide(self):
         self.rpc.players['97'].update(alive=False, health=0); self.rpc.recovery = dict(deathEpoch='3')
@@ -292,6 +473,24 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual([round(p.get('x', 0)) for p in self.rpc.did('travel_to')], [30, 60, 70])
         self.assertEqual(self.rpc.did('travel_to')[0]['token'], self.rpc.did('release_interaction')[0]['token'])
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
+
+    def test_a_feared_body_reports_feared_not_own_position_unobserved(self):
+        # Grommash 14 Dec: the server holds a feared body (self unit flag 0x800000,
+        # fleeing) and moves it along a spline, so World and Actions report no own
+        # position until the fear ends. The phase must say "feared", never
+        # "own_position_unobserved".
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        self.rpc.players['97'].update(unitFlags=0x800000, unitFlagsKnown=True, positionKnown=False)
+        self.rpc.spells['7744'] = dict(known=True, ready=True, maxRange=30.)
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'feared')
+
+    def test_a_feared_body_without_a_fear_break_awaits_feared_and_presses_nothing(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        self.rpc.players['97'].update(unitFlags=0x800000, unitFlagsKnown=True, positionKnown=False)
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'feared')
+        self.assertEqual(self.rpc.did('cast_spell'), [])
 
     def test_a_route_step_the_body_already_stands_on_is_skipped(self):
         # Live 13 Dec: in the flag room the last two route points are 2.7 yards apart.
@@ -558,288 +757,9 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('returning_own_flag', phases)
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
 
-    def test_a_melee_body_closes_in_starts_its_auto_attack_then_uses_abilities(self):
-        self.rpc.hostile = {'201': body(201, x=20.)}
-        self.rpc.players['97']['inCombat'] = True
-        runner = self.runner(melee=True, meleeYards=4)
-        phases = [self.tick(runner)['phase'] for _ in range(4)]
-        self.assertIn('closing_for_melee', phases)
-        self.assertEqual(self.rpc.did('cast_spell'), [])  # the swing comes first
-        for _ in range(4): phases.append(self.tick(runner)['phase'])
-        self.assertIn('starting_melee', phases)
-        self.assertEqual(self.rpc.did('melee')[0]['targetGuid'], '201')
-        self.assertNotIn('stop', self.rpc.did('melee')[0])
-        for _ in range(2): phases.append(self.tick(runner)['phase'])
-        self.assertIn('attacking_enemy', phases)  # swinging: abilities are pressed too
-
-    def test_a_confirmed_melee_start_counts_as_swinging_when_auto_attacking_reads_false(self):
-        self.rpc.hostile = {'201': body(201, x=2.)}
-        self.rpc.players['97']['inCombat'] = True
-        self.rpc.flag_lies = True
-        runner = self.runner(melee=True, meleeYards=4, meleeRepressSeconds=30)
-        phases = [self.tick(runner)['phase'] for _ in range(6)]
-        self.assertEqual(len(self.rpc.did('melee')), 1)
-        self.assertIn('attacking_enemy', phases)  # abilities are pressed while the confirmed swing runs
-
     # --- melee stall (Grommash 15 Dec: 34-52 min per melee body in starting_melee) ---
-    def test_a_melee_body_beside_an_enemy_uses_its_ability_before_the_swing_is_confirmed(self):
-        self.rpc.hostile = {'201': body(201, x=2.)}
-        self.rpc.players['97']['inCombat'] = True
-        self.rpc.melee_unanswered = True
-        self.rpc.spells = {'133': dict(known=True, ready=True, maxRange=5.)}
-        runner = self.runner(melee=True, meleeYards=4)
-        phases = [self.tick(runner)['phase'] for _ in range(4)]
-        self.assertEqual(len(self.rpc.did('melee')), 1)        # the swing is still pressed first
-        self.assertIn('attacking_enemy', phases)                # then the ability, unconfirmed swing or not
-        self.assertEqual(self.rpc.did('cast_spell')[0]['spellId'], 133)
-
-    def test_an_unconfirmed_melee_start_is_pressed_again_within_two_seconds(self):
-        self.rpc.hostile = {'201': body(201, x=2.)}
-        self.rpc.players['97']['inCombat'] = True
-        self.rpc.melee_unanswered = True
-        self.rpc.spells = {}
-        runner = self.runner(melee=True, meleeYards=4)
-        for _ in range(3): self.tick(runner)
-        first = len(self.rpc.did('melee'))
-        self.assertGreaterEqual(first, 1)
-        for _ in range(3): self.tick(runner)                 # 3 s later, still unconfirmed
-        self.assertGreater(len(self.rpc.did('melee')), first)
-
-    def test_a_melee_body_swinging_at_a_far_body_switches_to_the_near_one(self):
-        self.rpc.hostile = {'201': body(201, x=2.), '202': body(202, x=90.)}
-        self.rpc.swinging, self.rpc.victim = True, '202'
-        self.rpc.spells = {}
-        runner = self.runner(melee=True)
-        phases = [self.tick(runner)['phase'] for _ in range(4)]
-        self.assertIn('switching_melee_target', phases)
-        self.assertEqual(self.rpc.did('melee')[0], dict(sessionId=self.rpc.sid, selfGuid='97', targetGuid='202', visitId='5', stop=True))
-        self.assertIn('starting_melee', phases)
-
-    def test_error_reply_to_a_cast_is_recorded_and_the_fight_goes_on_with_a_new_press(self):
-        self.rpc.hostile = {'201': body(201, x=20.)}
-        self.rpc.fail = 'buddy-actions.cast_spell'
-        runner = self.runner()
-        self.tick(runner)
-        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
-        self.rpc.fail = ''
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
-        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
-        attempts = [a for a in runner.data['attempts'] if a['method'] == 'buddy-actions.cast_spell']
-        self.assertEqual(len({a['id'] for a in attempts}), 2)
-        self.assertIn('FailedPrecondition', attempts[0]['error'])
-
     # --- class combat priorities (choose_class_action), one test per rule -----
-    def test_close_spell_goes_on_self_when_the_spell_needs_it(self):
-        # Rule 2: a mage with a warrior at 5 yards casts Frost Nova on itself.
-        self.rpc.hostile = {'201': body(201, x=5.)}
-        self.rpc.spells['122'] = dict(known=True, ready=True, maxRange=10.)
-        runner = self.runner(closeSpells=[122], closeSpellTarget={'122': 'self'})
-        self.assertEqual(self.tick(runner)['phase'], 'close_defense')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (122, '97'))
-
-    def test_emergency_spell_shields_self_under_emergency_health(self):
-        # Rule 1: a priest under the emergency threshold shields itself.
-        self.rpc.players['97']['health'] = 250
-        self.rpc.spells['600'] = dict(known=True, ready=True, maxRange=40.)
-        runner = self.runner(emergencySpells=[600])
-        self.assertEqual(self.tick(runner)['phase'], 'emergency_defense')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (600, '97'))
-
-    def test_control_spell_hits_the_enemy_carrier_only_once_per_window(self):
-        # Rule 3: the carrier is controlled, not controlled again within
-        # controlAgainSeconds (default 8); the ordinary attack fills the gap.
-        self.rpc.hostile = {'201': body(201, x=10.)}
-        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
-        self.rpc.spells['118'] = dict(known=True, ready=True, maxRange=30.)
-        runner = self.runner(controlSpells=[118])
-        self.assertEqual(self.tick(runner)['phase'], 'controlling_flag_carrier')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (118, '201'))
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_flag_carrier')
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
-        self.assertEqual(self.tick(runner, seconds=9)['phase'], 'controlling_flag_carrier')
-        polymorphs = [p for p in self.rpc.did('cast_spell') if p['spellId'] == 118]
-        self.assertEqual(len(polymorphs), 2)
-
-    def test_shield_spell_goes_on_the_own_flag_carrier(self):
-        # Rule 4: an ally carrying the flag is shielded.
-        self.rpc.players['98'] = body(98, x=10.)
-        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
-        self.rpc.spells['600'] = dict(known=True, ready=True, maxRange=40.)
-        runner = self.runner(shieldSpells=[600])
-        self.assertEqual(self.tick(runner)['phase'], 'shielding_flag_carrier')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (600, '98'))
-
-    def test_out_of_combat_buff_goes_to_the_ally_missing_it_only(self):
-        # Rule 6: self and the ally at 99 already carry the buff; 98 has a
-        # complete observed row that lacks it.
-        self.rpc.players['98'] = body(98, x=10.)
-        self.rpc.players['99'] = body(99, x=12.)
-        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244)]),
-                          dict(targetGuid='98', complete=True, auras=[]),
-                          dict(targetGuid='99', complete=True, auras=[dict(slot=1, spellId=1244)])]
-        self.rpc.spells['1244'] = dict(known=True, ready=True, maxRange=40.)
-        runner = self.runner(buffSpells=[dict(spell=1244, auraIds=[1243, 1244])])
-        self.assertEqual(self.tick(runner)['phase'], 'buffing_ally')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '98')
-        self.tick(runner)
-        for press in self.rpc.did('cast_spell'):
-            self.assertNotEqual(press['targets']['objectGuid'], '99')
-        # In combat the same goal stops buffing entirely.
-        self.rpc.players['97']['inCombat'] = True
-        before = len(self.rpc.did('cast_spell'))
-        self.assertNotIn('buff', self.tick(runner)['phase'])
-        self.assertEqual(len(self.rpc.did('cast_spell')), before)
-
-    def test_buff_requires_a_complete_observed_row_and_waits_out_the_window(self):
-        # Khadgar's review of rule 6: an ally whose auras this body does not
-        # observe is not buffed -- the body must not stand buffing instead of
-        # walking -- and an ally with a complete row lacking the buff is buffed
-        # once, not again inside buffAgainSeconds.
-        self.rpc.players['98'] = body(98, x=10.)   # no aura row at all
-        self.rpc.players['99'] = body(99, x=12.)   # complete row, lacks the buff
-        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244)]),
-                          dict(targetGuid='99', complete=True, auras=[])]
-        self.rpc.spells['1244'] = dict(known=True, ready=True, maxRange=40.)
-        runner = self.runner(buffSpells=[dict(spell=1244, auraIds=[1243, 1244])])
-        # 98 sorts before 99: the first press going to 99 proves the rowless
-        # ally was skipped, not merely outsorted.
-        self.assertEqual(self.tick(runner)['phase'], 'buffing_ally')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '99')
-        # Inside the window: no re-press on the same target and spell.
-        self.tick(runner)
-        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
-        # Past the window the press goes out again: the aura still has not been
-        # observed, so the window -- not the observation -- bounds the loop.
-        self.assertEqual(self.tick(runner, seconds=30)['phase'], 'buffing_ally')
-        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
-        for press in self.rpc.did('cast_spell'):
-            self.assertEqual(press['targets']['objectGuid'], '99')
-
-    def test_dot_is_preferred_only_when_the_targets_auras_are_observed_complete(self):
-        # Rule 6: a complete observed aura row without our dot takes the dot
-        # first; with no row at all there is no evidence and the flat offense
-        # list is used rather than a guess.
-        self.rpc.hostile = {'201': body(201, x=15.)}
-        self.rpc.spells['348'] = dict(known=True, ready=True, maxRange=30.)
-        self.rpc.auras = [dict(targetGuid='201', complete=True, auras=[])]
-        runner = self.runner(dotSpells=[348])
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['spellId'], 348)
-        # No aura row for the next target: the offense spell, never a guessed dot.
-        self.rpc.hostile = {'202': body(202, x=15.)}
-        self.rpc.auras = []
-        self.tick(runner)
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
-        # A complete row that already carries the dot: no re-application.
-        self.rpc.auras = [dict(targetGuid='202', complete=True, auras=[dict(slot=1, spellId=348)])]
-        self.tick(runner)
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
-
-    def test_chase_spell_closes_on_an_enemy_beyond_offense_reach(self):
-        # Grommash's match-7 ask: the rogue's Sprint closes on an enemy no
-        # offense spell can reach but chaseYards still covers, and never again
-        # within chaseAgainSeconds of the last press on that target.
-        self.rpc.hostile = {'201': body(201, x=10.)}
-        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=5.)  # melee-only offense
-        self.rpc.spells['2983'] = dict(known=True, ready=True, maxRange=40.)
-        runner = self.runner(chaseSpells=[2983])
-        self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (2983, '97'))
-        # Inside the window: no re-press on the same target.
-        self.tick(runner)
-        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
-        # Past the window while the body walks: the press is deferred to the
-        # movement release and lands the next tick, without spending the window
-        # on a press that never went out.
-        self.assertEqual(self.tick(runner, seconds=9)['phase'], 'releasing_movement_for_cast')
-        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
-        self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
-        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
-        # An enemy inside offense reach is attacked, not chased.
-        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=30.)
-        before = len(self.rpc.did('cast_spell'))
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
-        self.assertEqual(len(self.rpc.did('cast_spell')), before + 1)
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
-
     # --- Joel's aggressive lean (14 Dec): carrier instants, carrier heal, aggression ---
-    def test_a_carrier_presses_its_own_emergency_and_mobility_while_running_home(self):
-        # The carrier keeps walking home (PR 719), but presses its own non-stopping
-        # instants -- emergency self-defense below emergencyBelow and chase mobility.
-        self.rpc.players['97'].update(health=300)   # 30%: below emergencyBelow
-        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23333)])]
-        self.rpc.spells['2565'] = dict(known=True, ready=True, maxRange=40.)
-        self.rpc.spells['2983'] = dict(known=True, ready=True, maxRange=40.)
-        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=5.)  # offense reach below the chaser
-        self.rpc.hostile = {'201': body(201, x=10.)}
-        runner = self.runner(emergencySpells=[2565], chaseSpells=[2983],
-                             capturePoint=dict(x=500., y=0., z=0.))
-        # Below the emergency line: the self-defense press goes out on the run.
-        self.assertEqual(self.tick(runner)['phase'], 'emergency_defense')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (2565, '97'))
-        # Healthy, with a chaser beyond every offense spell: Sprint on self.
-        self.rpc.players['97']['health'] = 500
-        self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 2983)
-        # Inside the chase window and healthy: the carrier walks home instead.
-        self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
-
-    def test_a_carrier_in_combat_still_presses_its_own_emergency(self):
-        # PR 719 kept a carrier from casting anything in combat; the lean of 14 Dec
-        # adds back only its own non-stopping instants.
-        self.rpc.players['97'].update(health=300, inCombat=True)
-        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
-        self.rpc.spells['2565'] = dict(known=True, ready=True, maxRange=40.)
-        self.rpc.hostile = {'201': body(201, x=10.)}
-        runner = self.runner(emergencySpells=[2565], capturePoint=dict(x=-60., y=0., z=0.))
-        self.assertEqual(self.tick(runner)['phase'], 'emergency_defense')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '97')
-
-    def test_a_nearly_dead_carrier_presses_emergency_then_keeps_walking_home(self):
-        # Khadgar's review of PR 733 point 1: the carrier's emergency spell goes
-        # out first with phase emergency_defense, and the carrier does not stop
-        # walking home on the next tick -- the press does not derail the run.
-        self.rpc.players['97'].update(health=300)   # 30%: below emergencyBelow
-        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23333)])]
-        self.rpc.spells['2565'] = dict(known=True, ready=True, maxRange=40.)
-        runner = self.runner(emergencySpells=[2565], capturePoint=dict(x=500., y=0., z=0.))
-        # Below the emergency line: the self-defense press goes out, on the run.
-        self.assertEqual(self.tick(runner)['phase'], 'emergency_defense')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (2565, '97'))
-        # The press spends the emergency spell (now on cooldown), so the next
-        # tick the carrier walks home instead of standing or fighting.
-        self.rpc.spells['2565'] = dict(known=True, ready=False, maxRange=40.)
-        self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
-
-    def test_a_healer_keeps_our_flag_carrier_up_before_close_and_chase(self):
-        # reviews/724.txt point 1: the carrier heal runs ahead of the close and
-        # chase rules -- a body that can heal does not spend the GCD on a panic
-        # spell while our carrier runs at 80%.
-        self.rpc.players['98'] = body(98, x=10., health=800)  # our carrier at 80%
-        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23333)])]
-        self.rpc.hostile = {'201': body(201, x=5.)}           # an enemy inside close range
-        self.rpc.spells['853'] = dict(known=True, ready=True, maxRange=30.)
-        runner = self.runner(closeSpells=[853])
-        # The heal goes to the carrier, not the close-range enemy.
-        self.assertEqual(self.tick(runner)['phase'], 'healing_flag_carrier')
-        cast = self.rpc.did('cast_spell')[0]
-        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (2050, '98'))
-        # The carrier recovers: the close-range enemy is now the panic target.
-        self.rpc.players['98']['health'] = 1000
-        self.assertEqual(self.tick(runner)['phase'], 'close_defense')
-        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 853)
-        # Out of healing range the carrier heal does not hold the close spell.
-        self.rpc.players['98']['health'] = 800
-        self.rpc.players['98']['x'] = 50.
-        self.assertEqual(self.tick(runner)['phase'], 'close_defense')
-
     def test_an_attacker_in_combat_closes_on_a_visible_enemy_instead_of_waiting(self):
         # Grommash match 17: 28% of living time was in_combat_nothing_in_reach --
         # bodies in combat with a visible enemy they could not reach just stood.
@@ -853,13 +773,21 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.hostile = {'201': body(201, x=45.)}
         self.assertNotEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
 
-    def test_a_melee_body_in_combat_closes_on_an_enemy_beyond_its_chase_yards(self):
-        # The live meleeChaseYards=10 kept melee bodies waiting on an enemy at
-        # 15 yards; the aggression close now walks them in instead.
+    def test_a_body_hands_over_an_enemy_in_reach_and_walks_toward_one_beyond_it(self):
+        # Within engageYards the session fights (and approaches) the enemy,
+        # and keeps it as it backs off inside leashYards. Once it is dead, a
+        # visible enemy beyond reach in combat is walked toward, not waited for.
         self.rpc.players['97']['inCombat'] = True
         self.rpc.hostile = {'201': body(201, x=15.)}
-        runner = self.runner(melee=True, meleeChaseYards=10)
-        self.assertEqual(self.tick(runner)['phase'], 'closing_on_enemy')
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.rpc.hostile = {'201': body(201, x=35.), '202': body(202, x=35.)}
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertEqual(set(phases), {'fighting_enemy'})
+        del self.rpc.hostile['201']
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('closing_on_enemy', phases)
 
     def test_a_long_walk_renews_its_lease_in_place_instead_of_stopping(self):
         # Releasing the lease every 20 s stopped the body; on a loaded machine
@@ -893,13 +821,13 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
         # A flag farther than flagFirstYards holds nothing: the enemy is fought.
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=60., y=0., z=0.)]
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        phases = [self.tick(runner)['phase'] for _ in range(2)]
+        self.assertIn('fighting_enemy', phases)
+        self.assertEqual(self.engaged(), ['201'])
 
     # --- Grommash's peel brief (14 Dec): peel for our carrier, then the enemy healer ---
     def test_an_enemy_attacking_our_carrier_peels_before_the_enemy_carrier_and_a_closer_enemy(self):
         # Maiev's guide: peel for your own flag carrier before chasing theirs.
-        # An enemy focused on our carrier and near it is the top target -- ahead
-        # of the enemy flag carrier and ahead of a closer ordinary enemy.
         self.rpc.players['98'] = body(98, x=10.)  # our flag carrier
         self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
                           dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
@@ -909,8 +837,8 @@ class BattlegroundMatchTests(unittest.TestCase):
             '203': body(203, x=5.),                            # a closer, ordinary enemy
         }
         runner = self.runner()
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['201'])
 
     def test_a_far_peel_does_not_pull_bodies_off_the_enemy_carrier(self):
         # Peel is local: our carrier is attacked 120 yd away, the enemy carrier is
@@ -945,13 +873,12 @@ class BattlegroundMatchTests(unittest.TestCase):
             '202': body(202, x=8., selectedTargetGuid='98'),    # attacking our carrier, closer
         }
         runner = self.runner(role='hunter')
-        self.tick(runner)
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_flag_carrier')
+        self.assertEqual(self.engaged(), ['201'])
 
-    def test_an_enemy_healer_is_attacked_before_a_closer_non_healer(self):
+    def test_an_enemy_healer_is_chosen_before_a_closer_non_healer(self):
         # With no threat to our carrier, an enemy healer (classId in
-        # healerClasses) ranks above the other enemies: the priest goes down
-        # before a closer, weaker enemy warrior.
+        # healerClasses) ranks above the other enemies.
         self.rpc.players['98'] = body(98, x=10.)  # our carrier, untargeted
         self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
         self.rpc.hostile = {
@@ -959,8 +886,108 @@ class BattlegroundMatchTests(unittest.TestCase):
             '202': body(202, x=5., classId=1, classKnown=True, health=300),  # closer, weaker warrior
         }
         runner = self.runner()
-        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
-        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['201'])
+
+    # --- Grommash's shared-healing brief (15 Dec): carrier weight, PvP offense_hold, projection ---
+    # --- Grommash's standoff brief (14 Dec): break the both-flags-out standoff ---
+    def test_a_carrier_in_a_standoff_holds_near_home_and_does_not_capture(self):
+        # Standoff (both flags out): our capture cannot count, so the carrier holds
+        # near its capture point and stops travelling once it is there.
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]  # we carry the enemy flag
+        self.rpc.world_states = {'2339': 2}  # our flag is carried too: a standoff
+        runner = self.runner(ownFlagState=2339, capturePoint=dict(x=100., y=0., z=0.), captureTrigger=3647)
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertIn('holding_in_standoff', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {100})
+        before = len(self.rpc.did('travel_to'))
+        for _ in range(3): self.tick(runner)
+        self.assertEqual(len(self.rpc.did('travel_to')), before)  # holds: no travel once there
+        self.assertEqual(self.rpc.did('press_area_trigger'), [])  # no capture while our flag is out
+
+    def test_an_attacker_in_a_standoff_converges_on_the_enemy_carrier_over_a_closer_one(self):
+        # Standoff: an attacker goes for the enemy carrier even with a closer enemy
+        # in combat range -- the convergence comes before the aggression close.
+        self.rpc.players['98'] = body(98, x=10.)  # an ally carries the enemy flag
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=60.), '202': body(202, x=35.)}  # 202 is the closer enemy
+        self.rpc.players['97']['inCombat'] = True
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(ownFlagState=2339)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('converging_on_enemy_carrier', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {60})
+
+    def test_an_escort_in_a_standoff_converges_on_the_enemy_carrier(self):
+        # Standoff: an escort leaves our carrier to converge on the enemy carrier
+        # (peel would still come first if our carrier were under attack).
+        self.rpc.players['98'] = body(98, x=10.)  # our carrier
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=60.)}  # the enemy carrier of our flag
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(role='escort', ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('converging_on_enemy_carrier', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {60})
+
+    def test_a_defender_in_a_standoff_stays_on_its_guard_point(self):
+        # The defender keeps the flag room in a standoff; it does not converge on
+        # the enemy carrier even though our flag is out.
+        self.rpc.players['98'] = body(98, x=10.)  # our carrier
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=200.)}  # enemy carrier, far from the guard
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertNotIn('converging_on_enemy_carrier', phases)
+        self.assertIn('guarding_flag_room', phases)
+
+    def test_a_quiet_defender_goes_out_and_comes_back(self):
+        # Khadgar, 17 Dec: Gorzul guarded an empty flag room a whole match with
+        # 0 damage. After defenderQuietSeconds with no threat the defender goes
+        # out as an attacker; a threat to the room ends that at once, and the
+        # sortie itself ends after sortieSeconds.
+        guard = {'guarding_flag_room', 'patrolling_flag_room', 'returning_to_guard', 'defending_flag_room', 'chasing_flag_carrier'}
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
+                             rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90)
+        phases = [self.tick(runner, seconds=10)['phase'] for _ in range(5)]
+        self.assertTrue(set(phases) <= guard, phases)                 # 50 s: still guarding
+        phases = [self.tick(runner, seconds=10)['phase'] for _ in range(3)]
+        out = [ph for ph in phases if ph not in guard]
+        self.assertTrue(out, phases)                                  # past 60 s quiet: out on a sortie
+        self.assertTrue(any(round(p.get('x', 0.)) > 40 for p in self.rpc.did('travel_to')), self.rpc.did('travel_to'))
+        # An enemy at the flag room ends the sortie on the next tick.
+        self.rpc.hostile = {'201': body(201, x=35.)}
+        self.assertIn(self.tick(runner)['phase'], guard)
+        # Quiet again: a new sortie after another 60 s, which ends after 90 s.
+        self.rpc.hostile = {}
+        for _ in range(7): self.tick(runner, seconds=10)
+        self.assertNotIn(self.tick(runner, seconds=10)['phase'], guard)
+        phases = [self.tick(runner, seconds=10)['phase'] for _ in range(10)]
+        self.assertIn('in_match', phases)                             # on the sortie
+        self.assertTrue(set(phases[-3:]) <= guard, phases)            # then back on guard
+
+    def test_a_defender_on_sortie_comes_back_when_our_flag_is_taken(self):
+        runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
+                             rallyPoint=dict(x=200., y=0., z=0.), defenderQuietSeconds=60, sortieSeconds=90)
+        for _ in range(7): self.tick(runner, seconds=10)
+        self.assertNotIn(self.tick(runner, seconds=10)['phase'], {'guarding_flag_room', 'returning_to_guard'})
+        self.rpc.world_states = {'2339': 2}
+        self.assertIn(self.tick(runner)['phase'], {'guarding_flag_room', 'patrolling_flag_room', 'returning_to_guard'})
+
+    def test_with_only_one_flag_out_there_is_no_standoff_convergence(self):
+        # Our flag is carried but no ally carries the enemy flag: not a standoff,
+        # so the convergence does not fire (the attacker just chases as before).
+        self.rpc.hostile = {'201': body(201, x=60.)}  # enemy carrier of our flag
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertNotIn('converging_on_enemy_carrier', phases)
+        self.assertNotIn('converging_enemy_base', phases)
 
 
 if __name__ == '__main__':

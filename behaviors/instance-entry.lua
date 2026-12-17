@@ -1,8 +1,33 @@
 -- An explicit owner destination is intent, never an owner-location witness.
 -- This frame belongs to encounter-tasks' existing checkpoint/action ledger.
 local pi=3.141592653589793
-local M={tuning={lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
-    unanswered_read_ms=3000,unanswered_read_steps=60,unanswered_cleanup_reads=2}}
+local M={tuning={canceled_walk_still_ms=3000,lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
+    unanswered_read_ms=3000,unanswered_read_steps=60,unanswered_cleanup_reads=2,
+    unentered_write_ms=3000,unentered_write_steps=60}}
+-- The host has nothing in flight only when its frame says so. pending_active
+-- counts reserved and accepted actions; retained UNKNOWN history stays in
+-- pending_total for good, so a long-running session never reaches total "0".
+-- An older host without pending_active is read conservatively: every row
+-- listed, nothing trimmed (fitPendingFrame can trim to zero rows) and
+-- pending_total "0".
+local function host_ledger_empty(frame)
+    if type(frame)~="table" then return false end
+    if frame.pending_active~=nil then return tostring(frame.pending_active)=="0" end
+    -- A host from before pending_total trimmed nothing: its empty pending is
+    -- complete (the same rule as spell-invocation.lua host_idle).
+    return type(frame.pending)=="table" and next(frame.pending)==nil and frame.pending_truncated~=true and
+        (frame.pending_total==nil or tostring(frame.pending_total)=="0")
+end
+-- Whether a live pending row shows this operation entered at the host. A
+-- retained UNKNOWN row is an earlier operation's history, not this one.
+local function pending_shows(frame,op)
+    for _,row in ipairs(type(frame)=="table" and type(frame.pending)=="table" and frame.pending or {}) do
+        local a=type(row)=="table" and row.outcome~="unknown" and row.action
+        if type(a)=="table" and a.capability==op.capability and (a.selfGuid==nil or a.selfGuid==op.selfGuid) and
+           (a.visitId==nil or a.visitId==op.visitId) and (a.token==nil or op.token==nil or a.token==op.token) then return true end
+    end
+    return false
+end
 local function finite(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function uint(n) return finite(n) and n>=0 and n<=4294967295 and n==math.floor(n) end
 local function ident(s,zero)
@@ -140,6 +165,12 @@ function M.route_leg(task,op,r,waypoints)
     local guidance=r.guidanceStatus
     if guidance~=nil and guidance~="" and guidance~="complete_corridor" and guidance~="partial_corridor" or
        guidance=="partial_corridor" and r.goalReached==true then return nil,"route_guidance_inconsistent" end
+    -- Go stops a leg at a step a walking body cannot take (unwalkedEdge).
+    -- When that step is where the body stands, the leg is the start alone:
+    -- nothing to walk, and walking to it would replan the same leg forever.
+    if type(r.unwalkedEdge)=="table" and ((r.pointCount or 0)<2 or (r.pathLength or 0)<=0) then
+        return nil,"route_leg_starts_at_unwalked_edge"
+    end
     if not waypoints then return r end
     if r.visitId~=task.visitId or r.start.known~=true or r.start.mapKnown~=true or r.start.mapId~=task.mapId or
        r.endpoint.known~=true or r.endpoint.mapKnown~=true or r.endpoint.mapId~=task.mapId or
@@ -155,7 +186,16 @@ function M.route_leg(task,op,r,waypoints)
     for i,row in ipairs(rows) do
         if type(row)~="table" then return nil,"route_waypoints_malformed" end
         local q={x=row.x==nil and 0 or row.x,y=row.y==nil and 0 or row.y,z=row.z==nil and 0 or row.z}
-        if not bounded_point(q) or i>1 and (distance2(q,points[i-1])>4.00001 or q.z-points[i-1].z>1.00001 or points[i-1].z-q.z>1.60001) then
+        -- A rise up to 1.2 yd between waypoints at any slope, or up to 1.6 yd
+        -- on a slope no steeper than 50 degrees (rise <= 1.19 x run), so a
+        -- 1.5 yd vertical lip is still refused (Grommash, 886). The DMW
+        -- hollow's rim is a 1.11 yd step over 0.06 yd that the tank's body
+        -- walked (16 Dec 04:5x, (-1.45,783.46,-33.06) to (-1.39,783.44,-31.95));
+        -- a 1 yd limit ended every plan there route_waypoints_malformed.
+        -- Drops up to 1.6 yd as before.
+        if not bounded_point(q) or i>1 and (distance2(q,points[i-1])>4.00001 or points[i-1].z-q.z>1.60001 or
+           q.z-points[i-1].z>1.20001 and (q.z-points[i-1].z>1.60001 or
+            q.z-points[i-1].z>1.19*math.sqrt((q.x-points[i-1].x)^2+(q.y-points[i-1].y)^2)+.00001)) then
             return nil,"route_waypoints_malformed"
         end
         if i>1 then length=length+math.sqrt(distance2(q,points[i-1])) end
@@ -328,6 +368,18 @@ function on_event(task,event)
         else task.uncertain=op;task.error="operation_reply_unknown" end
         return
     end
+    -- Grommash, review of 904: a travel_to fenced at reservation (new ingress
+    -- between this decision and the writer) was never sent. That is a
+    -- scheduling race, not a refusal: propose the same leg again, at most
+    -- reservation_fence_retries times, then block as before.
+    if outcome=="not_dispatched" and op.capability=="travel_to" and task.kind=="go_to" and
+       p.admissionPhase=="reservation" and p.transport_written==false and task.route and
+       (tonumber(task.fenceRetries) or 0)<M.reservation_fence_retries then
+        task.operation=nil;task.fenceRetries=(tonumber(task.fenceRetries) or 0)+1
+        task.history[#task.history+1]={operation=op,receipt=receipt,fenceRetry=task.fenceRetries}
+        task.stage="travel"
+        return
+    end
     if outcome=="not_dispatched" or outcome=="failed" then
         task.operation=nil;task.error=p.error or p.grpc_message or outcome
         if op.capability=="release_interaction" then
@@ -386,7 +438,13 @@ function on_event(task,event)
         task.lastLease={token=task.token,visitId=task.leaseVisit};task.token=nil;task.leaseVisit=nil
     elseif op.capability=="plan_route_leg" then
         local route,reason=M.route_leg(task,op,r,false)
-        if not route then task.error=reason;task.blocked=true;return end
+        if not route then
+            task.error=reason;task.blocked=true
+            -- The planner stopped at a step where the body stands: the same
+            -- refusal as a planner error, so go_to's floor retry applies.
+            if reason=="route_leg_starts_at_unwalked_edge" then task.blockedBy="plan_route_leg" end
+            return
+        end
         task.route=route;task.stage="travel"
     elseif op.capability=="travel_to" then
         if not result_bound(task,r) or r.motionUnconfirmed==true or task.kind=="go_to" and (r.moving==true or r.traveling==true) then
@@ -427,6 +485,7 @@ function on_event(task,event)
         task.stage="refresh";task.afterRefresh="prepare"
     end
 end
+M.reservation_fence_retries=3
 function M.on_event(task,event)
     local a,b,c=on_event(task,event);slim_task(task);return a,b,c
 end
@@ -616,11 +675,44 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     end
     local self=(obs.players or {})[obs.selfGuid]
     if self and self.aliveKnown==true and self.alive==false then task.finishing=task.finishing or "dead" end
+    -- DMW 15 Dec 21:23 and 21:27: a go_to's travel_to reply came back
+    -- movement_not_dispatched with motionUnconfirmed, and the tank, observed
+    -- stopped exactly at the goal, waited in reconcile_travel_to until the plan
+    -- was cancelled. The uncertain write is never replayed: a body observed
+    -- settled at this go_to's own goal, with nothing pending, closes it. The
+    -- receipt stays in history; the status read then confirms arrival. Like
+    -- ordinary arrival, the client's own position estimate counts (the tank's
+    -- was estimated, 5 min old, while every party member saw him at the goal);
+    -- an inferred pose does not. A cancelled walk closes the same way.
+    -- Grommash's review of 867: a travel receipt whose own result reported the
+    -- body moving or traveling is a walk still under way, not a settled one.
+    local function reported_motion(task,u)
+        for i=#(task.history or {}),1,-1 do
+            local h=task.history[i]
+            if type(h)=="table" and h.operation==u then
+                local r=type(h.receipt)=="table" and type(h.receipt.payload)=="table" and h.receipt.payload.result
+                return type(r)=="table" and (r.moving==true or r.traveling==true)
+            end
+        end
+        return false
+    end
+    local u=task.uncertain
+    if task.kind=="go_to" and u and not task.operation and u.capability=="travel_to" and
+       task.token and u.token==task.token and u.sessionId==task.sessionId and u.selfGuid==task.selfGuid and
+       u.visitId==task.visitId and u.mapId==task.mapId and obs.visitId==task.visitId and
+       self and self.present==true and self.aliveKnown==true and self.alive==true and self.mapKnown==true and
+       self.mapId==task.mapId and self.positionKnown==true and self.positionInferred~=true and
+       self.movementKnown==true and self.moving~=true and (obs.navigation or {}).motionUnconfirmed~=true and
+       at_goal(task,self) and host_ledger_empty(frame) and not reported_motion(task,u) then
+        task.history[#task.history+1]={reconciled="settled_at_goal_after_uncertain_travel",operation=u,
+            position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
+        task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.stage="status"
+    end
     local old=task.uncertain
     if task.kind=="go_to" and old and not task.operation and
        (task.finishing=="canceled" or task.finishing=="superseded") and destination_self(task,obs) and
        self.aliveKnown==true and self.alive==true and
-       (task.travelCleanup or type(frame.pending)=="table" and next(frame.pending)==nil) and
+       (task.travelCleanup or host_ledger_empty(frame)) and
        old.capability=="travel_to" and old.sessionId==task.sessionId and old.selfGuid==task.selfGuid and
        old.visitId==task.visitId and old.mapId==task.mapId and old.token==task.token and task.token then
         local c=task.travelCleanup
@@ -632,6 +724,21 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
             local a=base(task,obs,"stop_movement");a.targetGuid=task.selfGuid;a.rangeYards=0
             return propose("stopping_canceled_uncertain_destination",a)
         end
+        -- Joel 15 Dec, no stop states: the stop is sent and the body is seen
+        -- standing still. The canceled walk closes; its unknown operation
+        -- stays in the history and is never sent again (DMW 23:10: a boss
+        -- script's canceled walk waited here for good and held the plan).
+        local now=frame.clock and tonumber(frame.clock.monotonicMs)
+        local still=c.entered and self.movementKnown==true and self.moving~=true and (obs.navigation or {}).motionUnconfirmed~=true
+        if still and now then
+            c.stillSince=c.stillSince or now
+            if now-c.stillSince>=M.tuning.canceled_walk_still_ms then
+                task.history[#task.history+1]={reconciled="canceled_walk_closed_body_still",operation=old,
+                    position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
+                task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.travelCleanup=nil
+                return view(task,"canceled_walk_closed_body_still")
+            end
+        elseif c then c.stillSince=nil end
         local waiting=view(task,"destination_cleanup_needs_reconciliation")
         waiting.status.goalStatus="blocked"
         return waiting
@@ -642,7 +749,7 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     if task.finishing=="canceled" and not task.notifyId and not task.destinationVisit and not task.canceledApproach and
        later_revision(obs.visitId,task.visitId) and
        obs.mapId==task.destinationMapId and self and self.present==true and self.mapKnown==true and self.mapId==obs.mapId and
-       type(frame.pending)=="table" and next(frame.pending)==nil and not (task.operation and task.uncertain) and
+       host_ledger_empty(frame) and not (task.operation and task.uncertain) and
        (not walk or walk.capability=="travel_to" and walk.sessionId==task.sessionId and walk.selfGuid==task.selfGuid and
         walk.visitId==task.visitId and walk.mapId==task.mapId and walk.token==task.token and task.token) then
         task.canceledApproach={observedVisit=obs.visitId,operation=task.operation,uncertain=task.uncertain}
@@ -654,7 +761,7 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     local read=task.operation
     if read and (read.capability=="area_trigger_observation" or read.capability=="instance_entry_status" or
        read.capability=="area_trigger_reference") and not read.cleanup and ident(read.visitId) and later_revision(obs.visitId,read.visitId) and
-       type(frame.pending)=="table" and next(frame.pending)==nil then
+       host_ledger_empty(frame) then
         task.history[#task.history+1]={operation=read,abandoned="read_visit_ended_without_reply",observedVisit=obs.visitId}
         task.operation=nil
     end
@@ -665,7 +772,7 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     -- read itself was the unanswered operation.
     read=task.operation
     if read and (read.capability=="area_trigger_observation" or read.capability=="instance_entry_status" or
-       read.capability=="area_trigger_reference") and type(frame.pending)=="table" and next(frame.pending)==nil then
+       read.capability=="area_trigger_reference") and host_ledger_empty(frame) then
         local now=type(frame.clock)=="table" and tonumber(frame.clock.monotonicMs)
         read.quietSteps=(read.quietSteps or 0)+1
         if now and not read.quietSinceMs then read.quietSinceMs=now end
@@ -676,12 +783,44 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
             task.operation=nil
         end
     elseif read then read.quietSteps,read.quietSinceMs=nil,nil end
+    -- A committed write the host never entered has no reservation and gets no
+    -- receipt: a swap, fault or epoch fence refuses the rejection record too.
+    -- Any write the host did enter stays in frame.pending until its receipt is
+    -- applied, so a bounded quiet ledger proves it was never sent. End it as
+    -- not_dispatched would, visibly, instead of waiting forever (live DMW
+    -- 2026-12-16 03:23-03:32, go_to in waiting_for_travel_to).
+    -- A write once seen in frame.pending was entered: if the ledger later
+    -- empties with no receipt this task matched, its result went elsewhere and
+    -- is uncertain, never "not sent".
+    local write=task.operation
+    if write and not (write.capability=="area_trigger_observation" or write.capability=="instance_entry_status" or
+       write.capability=="area_trigger_reference") then
+        if not write.seenPending and pending_shows(frame,write) then write.seenPending=true end
+        if host_ledger_empty(frame) then
+            local now=type(frame.clock)=="table" and tonumber(frame.clock.monotonicMs)
+            write.unenteredSteps=(write.unenteredSteps or 0)+1
+            if now and not write.unenteredSinceMs then write.unenteredSinceMs=now end
+            if now and write.unenteredSinceMs and now-write.unenteredSinceMs>=M.tuning.unentered_write_ms or
+               not now and write.unenteredSteps>=M.tuning.unentered_write_steps then
+                task.operation=nil
+                if write.seenPending then
+                    task.history[#task.history+1]={operation=write,abandoned="write_receipt_unmatched",observedVisit=obs.visitId}
+                    task.uncertain=write;task.error="operation_receipt_unmatched"
+                else
+                    task.history[#task.history+1]={operation=write,abandoned="write_never_entered_with_nothing_pending",observedVisit=obs.visitId}
+                    task.error="operation_never_entered"
+                    if write.capability=="release_interaction" then task.releaseRefused=true;task.cleanupStatus=nil
+                    elseif not write.cleanupStop then task.blocked=true;task.blockedBy=write.capability end
+                end
+            end
+        else write.unenteredSteps,write.unenteredSinceMs=nil,nil end
+    end
     if task.operation then return view(task,"waiting_for_"..task.operation.capability) end
     if task.uncertain then return view(task,"reconcile_"..task.uncertain.capability) end
     if task.kind=="go_to" then return coordinate_step(task,obs,self,sequence,in_combat,can_act) end
     if task.notifyId and not task.destinationVisit and not (task.native and task.native.notDispatched==true) then
         if ended_source(task.native,obs.visitId) and self and self.present==true and self.mapKnown==true and self.mapId==obs.mapId and
-           type(frame.pending)=="table" and next(frame.pending)==nil then
+           host_ledger_empty(frame) then
             local a,done=cleanup(task,obs)
             if not done then return propose("reconciling_old_visit_custody",a) end
             -- The native one-shot remains pending. Archive its exact receipt and
@@ -692,7 +831,7 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
         end
         return propose("observing_trigger_delivery",request(task,obs,"area_trigger_observation"))
     end
-    local quiet=type(frame.pending)=="table" and next(frame.pending)==nil
+    local quiet=host_ledger_empty(frame)
     -- The destination visit itself has ended (a wipe and a teleport out, say)
     -- with nothing pending: this entry is over. Reconcile its own lease on the
     -- current visit and report that, instead of waiting for a visit that

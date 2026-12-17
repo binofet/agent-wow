@@ -95,6 +95,13 @@ type PlayerState struct {
 	// Legacy own endpoint settlement after control return and spline duration.
 	// This pose is inferred, not a newly received server arrival observation.
 	PositionInferred bool `protobuf:"varint,61,opt,name=position_inferred,json=positionInferred,proto3" json:"position_inferred,omitempty"`
+	// Where an inferred pose came from, set only while position_inferred:
+	// realm_spline_destination (a finished realm self spline's own end point),
+	// realm_taxi_destination (a completed taxi spline's end node) or
+	// knockback_ack (the pose this client acknowledged a knockback from; not
+	// supplied by the realm). A plain heartbeat at a realm-supplied end point
+	// agrees with the server; at any other inferred pose it would move the body.
+	PositionInference string `protobuf:"bytes,65,opt,name=position_inference,json=positionInference,proto3" json:"position_inference,omitempty"`
 	// Exact received world/local pair, or a received departure after an attachment.
 	PassengerMovement *PassengerMovementFacts `protobuf:"bytes,62,opt,name=passenger_movement,json=passengerMovement,proto3" json:"passenger_movement,omitempty"`
 	// Recipient-visible update fields for the currently observed player model.
@@ -560,6 +567,13 @@ func (x *PlayerState) GetPositionInferred() bool {
 		return x.PositionInferred
 	}
 	return false
+}
+
+func (x *PlayerState) GetPositionInference() string {
+	if x != nil {
+		return x.PositionInference
+	}
+	return ""
 }
 
 func (x *PlayerState) GetPassengerMovement() *PassengerMovementFacts {
@@ -7093,7 +7107,7 @@ var File_modules_buddy_world_world_proto protoreflect.FileDescriptor
 
 const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\n" +
-	"\x1fmodules/buddy-world/world.proto\x12\x16warcraftbuddy.world.v1\x1a\x1bapi/module/v1/session.proto\x1a\x1bgoogle/protobuf/empty.proto\"\xa4\x13\n" +
+	"\x1fmodules/buddy-world/world.proto\x12\x16warcraftbuddy.world.v1\x1a\x1bapi/module/v1/session.proto\x1a\x1bgoogle/protobuf/empty.proto\"\xd3\x13\n" +
 	"\vPlayerState\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x18\n" +
 	"\apresent\x18\x02 \x01(\bR\apresent\x12\x1b\n" +
@@ -7168,7 +7182,8 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\x10aura_state_known\x18; \x01(\bR\x0eauraStateKnown\x12\x1d\n" +
 	"\n" +
 	"aura_state\x18< \x01(\rR\tauraState\x12+\n" +
-	"\x11position_inferred\x18= \x01(\bR\x10positionInferred\x12]\n" +
+	"\x11position_inferred\x18= \x01(\bR\x10positionInferred\x12-\n" +
+	"\x12position_inference\x18A \x01(\tR\x11positionInference\x12]\n" +
 	"\x12passenger_movement\x18> \x01(\v2..warcraftbuddy.world.v1.PassengerMovementFactsR\x11passengerMovement\x12H\n" +
 	"\n" +
 	"appearance\x18? \x01(\v2(.warcraftbuddy.world.v1.PlayerAppearanceR\n" +

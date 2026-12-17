@@ -57,6 +57,9 @@ type Session struct {
 	placementReports           knockbackReports
 	knockbackReady             chan struct{}
 	parsedOwnPose              *modv1.WorldPacket
+	movementHealth             modsession.MovementHealth
+	movementHealthAt           time.Time
+	movementHealthClock        func() time.Time
 	taxiBodyOrigin             *modv1.WorldPacket
 	capture                    *observercapture.Recorder
 	liveCapture                *observercapture.Recorder // staged before startupDone and startLogin close
@@ -166,7 +169,7 @@ func enter(ctx context.Context, conn *worldconn.Conn, realm Realm, character Cha
 	err = s.modules.Start(startup, modsession.Session{Identity: modsession.Identity{CharacterGUID: character.GUID, CharacterName: character.Name, RealmID: realm.ID, RealmName: realm.Name}, SendPacket: s.SendPacket, Clock: s.Clock,
 		SelectedCommandScopeSupported: true, SendScopedPacket: s.SendScopedPacket, TransportScope: s.TransportScope, OwnMovementReport: s.OwnMovementReport, OwnMovementAttempt: s.OwnMovementAttempt, BodyInputReport: s.bodyInputReport, ParsedBodyUpdate: s.recordParsedBodyUpdate,
 		ParsedOwnPose: s.recordOwnPose, ObservedPlacement: s.confirmPlacement, ParsedTaxiBodyOrigin: s.recordTaxiBodyOrigin, ParsedRouteHulls: s.recordRouteHulls,
-		KnockbackReport: s.readKnockback, MeasuredKnockback: s.acceptKnockbackContact})
+		KnockbackReport: s.readKnockback, MeasuredKnockback: s.acceptKnockbackContact, MovementHealth: s.MovementHealth})
 	if err != nil {
 		err = fmt.Errorf("start modules: %w", err)
 	} else if opts.ObserverLiveCapturePath != "" {

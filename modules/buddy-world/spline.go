@@ -254,6 +254,7 @@ func settleSelfSpline(p *observed, now time.Time) {
 		return
 	}
 	p.positionInferred = true
+	p.inference = "realm_spline_destination"
 	p.receivedPosition = false
 	if latestObservation.After(arrival) {
 		p.observedAt = latestObservation

@@ -77,6 +77,13 @@ message PlayerState {
   // Legacy own endpoint settlement after control return and spline duration.
   // This pose is inferred, not a newly received server arrival observation.
   bool position_inferred = 61;
+  // Where an inferred pose came from, set only while position_inferred:
+  // realm_spline_destination (a finished realm self spline's own end point),
+  // realm_taxi_destination (a completed taxi spline's end node) or
+  // knockback_ack (the pose this client acknowledged a knockback from; not
+  // supplied by the realm). A plain heartbeat at a realm-supplied end point
+  // agrees with the server; at any other inferred pose it would move the body.
+  string position_inference = 65;
   // Exact received world/local pair, or a received departure after an attachment.
   PassengerMovementFacts passenger_movement = 62;
   // Recipient-visible update fields for the currently observed player model.

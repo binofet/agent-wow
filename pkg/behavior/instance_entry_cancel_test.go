@@ -40,7 +40,7 @@ func TestCanceledEntryWalkAfterIndependentWorldTransfer(t *testing.T) {
     task[input.field]=op
     local self={guid="1",present=true,mapKnown=true,mapId=70}
     local obs={sessionId="s",selfGuid="1",visitId="10",mapId=70,players={["1"]=self}}
-    local frame={pending={}}
+    local frame={pending={},pending_total="0"}
     if input.case=="pending" then frame.pending={42}
     elseif input.case=="source" then obs.visitId="9";obs.mapId=0;self.mapId=0
     elseif input.case=="stale" then obs.visitId="8"
@@ -100,7 +100,7 @@ func TestCanceledEntryRetiresOnlyItsOwnObsoleteLease(t *testing.T) {
     local self={guid="1",present=true,mapKnown=true,mapId=70}
     local obs={sessionId="s",selfGuid="1",visitId="10",mapId=70,players={["1"]=self}}
     assert(tasks.import_state({version=1,data={current=task,retired={}}}))
-    local function step() return tasks.step(obs,{pending={}},1,{},false,true) end
+    local function step() return tasks.step(obs,{pending={},pending_total="0"},1,{},false,true) end
     local function status(view,owner)
         assert(view.action.capability=="instance_entry_status" and view.action.visitId==obs.visitId)
         tasks.commit(view,view.action)
@@ -181,7 +181,7 @@ func TestEntryReadFromAnEndedVisitIsReissuedOnTheCurrentVisit(t *testing.T) {
         operation=op,history={}}
     local self={guid="1",present=true,mapKnown=true,mapId=70}
     local obs={sessionId="s",selfGuid="1",visitId="10",mapId=70,players={["1"]=self}}
-    local frame={pending={}}
+    local frame={pending={},pending_total="0"}
     if input.case=="pending" then frame.pending={42} end
     if input.case=="same visit" then obs.visitId="9";obs.mapId=0;self.mapId=0 end
     assert(tasks.import_state({version=1,data={current=task,retired={}}}))
@@ -219,7 +219,7 @@ func TestEntryOnAnEndedVisitRetiresInsteadOfHoldingTheSlot(t *testing.T) {
         visitId="9",mapId=1,destinationMapId=429,allowedTriggerIds={3186},stage="prepare",serial=0,history={}}
     local self={guid="1",present=true,mapKnown=true,mapId=1,aliveKnown=true,alive=true}
     local obs={sessionId="s",selfGuid="1",visitId="11",mapId=1,players={["1"]=self}}
-    local frame={pending={}}
+    local frame={pending={},pending_total="0"}
     if input.case=="refused" then task.blocked=true;task.error="area_trigger_not_sent" end
     if input.case=="canceled" then task.finishing="canceled" end
     if input.case=="arrived" then task.destinationVisit="10";task.stage="regroup" end

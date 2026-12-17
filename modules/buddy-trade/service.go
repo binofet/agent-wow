@@ -40,6 +40,8 @@ type Service struct {
 	token                       string // protected by opMu, never returned through status
 	pendingBegin, pendingCancel bool
 	cancelWritten               bool
+	// cancelWrittenAt bounds the wait for the realm to answer an own cancel.
+	cancelWrittenAt             time.Time
 	tradeWindows                uint64
 	windowScope                 *modv1.TransportScope // retained for the original ordinary trade
 	opening                     bool
@@ -59,6 +61,10 @@ type Service struct {
 	carriedJunkProof            *carriedJunkProof
 	junkRequests                map[string]*junkRequestRecord
 	junkUntil, junkNext         time.Time
+	// staleCancel: an open pressed past an uncertain trade wrote a CANCEL
+	// first; the next status 3 before this request's window opens may answer
+	// either trade.
+	staleCancel bool
 }
 
 func NewService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
@@ -123,6 +129,64 @@ func (s *Service) unresolvedAcceptLocked() bool {
 }
 func (s *Service) cancelUnconfirmedLocked() bool {
 	return (s.state.Phase == "CANCEL_SENT" || s.state.Phase == "CLOSED") && s.state.Reason == "transport_unconfirmed_no_retry"
+}
+
+// uncertainTradeLocked is a trade record whose outcome the realm never
+// settled: an unconfirmed window or accept, or a cancel whose write was
+// uncertain. It holds no native retry; only a Lua press or a realm answer ends it.
+func (s *Service) uncertainTradeLocked() bool {
+	return s.gift == nil && !s.pendingCancel && (s.state.Phase == "WINDOW_UNCONFIRMED" || s.unresolvedAcceptLocked() || s.cancelUnconfirmedLocked())
+}
+
+// supersedeUncertainLocked keeps the uncertain record's own phase and reason
+// when a new Lua press replaces it. Nothing about its outcome is inferred.
+func (s *Service) supersedeUncertainLocked() {
+	s.state.UncertainTradesSuperseded++
+	s.state.LastSupersededTrade = s.state.Phase + ":" + s.state.Reason
+}
+
+// pressCancelAfterUncertain writes a new CMSG_CANCEL_TRADE as its own press.
+// The realm cancels whatever trade it holds and answers only if one existed
+// (Player::TradeCancel), so this never replays an earlier write.
+func (s *Service) pressCancelAfterUncertain(ctx context.Context) error {
+	w, err := s.world(ctx)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if !s.uncertainTradeLocked() {
+		s.mu.Unlock()
+		return nil
+	}
+	s.supersedeUncertainLocked()
+	if !sameTradeVisit(s.windowScope, giftScope(w)) {
+		// The trade's visit is over; its window proof can no longer be written.
+		s.resetLocked("CLOSED")
+		s.state.Reason = "uncertain_trade_ended_by_visit_change"
+		s.mu.Unlock()
+		s.release(ctx)
+		return nil
+	}
+	partner, window := s.state.PartnerGuid, s.tradeWindows
+	s.state.Phase, s.state.Reason = "CANCEL_SENT", "cancel_pressed_after_uncertain_trade"
+	s.cancelWritten, s.pendingBegin, s.accepting = false, false, false
+	s.state.PartnerAccepted = false
+	s.state.Revision++
+	s.mu.Unlock()
+	err = s.sendPeer(ctx, w, partner, window, opcode.CMSGCancelTrade, nil)
+	s.mu.Lock()
+	switch {
+	case err == nil:
+		s.cancelWritten = true
+	case modcb.PacketWasNotDispatched(err):
+		s.state.Reason = "cancel_not_dispatched"
+	default:
+		s.state.Reason = "transport_unconfirmed_no_retry"
+	}
+	s.state.Revision++
+	s.mu.Unlock()
+	s.release(ctx)
+	return err
 }
 func (s *Service) world(ctx context.Context) (*worldv1.SnapshotResponse, error) {
 	w := &worldv1.SnapshotResponse{}
@@ -247,6 +311,7 @@ func (s *Service) nearby(ctx context.Context) error {
 
 func (s *Service) resetLocked(phase string) {
 	s.pendingBegin, s.pendingCancel, s.cancelWritten = false, false, false
+	s.staleCancel = false
 	s.state.Phase = phase
 	s.state.PartnerGuid = 0
 	s.windowScope = nil
@@ -270,7 +335,8 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 	}
 	s.mu.Lock()
 	err := s.boundLocked(r.SessionId, r.Revision)
-	busy := s.gift != nil || s.state.Phase == "WINDOW_UNCONFIRMED" || active(s.state.Phase) || s.pendingCancel || s.cancelUnconfirmedLocked() || s.junkPending != nil
+	// An uncertain earlier trade does not hold a new Lua press; see below.
+	busy := s.gift != nil || active(s.state.Phase) && !s.unresolvedAcceptLocked() || s.pendingCancel || s.junkPending != nil
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -301,7 +367,36 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 		s.release(call)
 		return nil, err
 	}
+	staleCancel, preCancel := false, ""
+	if s.uncertainTradeLocked() {
+		preCancel = "skipped_visit_changed"
+		// The realm ignores INITIATE while it still holds a trade, so first
+		// cancel whatever it may hold. The earlier record is kept, not replayed.
+		s.supersedeUncertainLocked()
+		if sameTradeVisit(s.windowScope, giftScope(world)) {
+			oldPartner, oldWindow := s.state.PartnerGuid, s.tradeWindows
+			s.mu.Unlock()
+			err := s.sendPeer(call, world, oldPartner, oldWindow, opcode.CMSGCancelTrade, nil)
+			staleCancel = err == nil || !modcb.PacketWasNotDispatched(err)
+			switch {
+			case err == nil:
+				preCancel = "written"
+			case staleCancel:
+				preCancel = "transport_unknown"
+			default:
+				preCancel = "not_dispatched"
+			}
+			s.mu.Lock()
+			if err := s.boundLocked(r.SessionId, r.Revision); err != nil {
+				s.mu.Unlock()
+				s.release(call)
+				return nil, err
+			}
+		}
+	}
 	s.resetLocked("REQUESTED")
+	s.staleCancel = staleCancel
+	s.state.PreOpenCancel = preCancel
 	s.state.PartnerGuid = partner
 	s.windowScope = giftScope(world)
 	s.opening = true
@@ -431,6 +526,10 @@ func (s *Service) OfferGold(ctx context.Context, r *tradev1.GoldRequest) (*trade
 }
 func (s *Service) cancelTrade(ctx context.Context, queued bool) error {
 	s.mu.Lock()
+	if !queued && s.uncertainTradeLocked() {
+		s.mu.Unlock()
+		return s.pressCancelAfterUncertain(ctx)
+	}
 	if s.unresolvedAcceptLocked() || s.state.Phase == "WINDOW_UNCONFIRMED" || s.windowScope == nil || queued && !s.pendingCancel {
 		s.mu.Unlock()
 		return nil
@@ -471,6 +570,7 @@ func (s *Service) cancelTrade(ctx context.Context, queued bool) error {
 		indicated := s.state.LastServerStatus == 3 && (s.state.Reason == cancelWritePending || s.state.Reason == "server_closed_or_rejected_trade")
 		if !s.pendingCancel && (s.state.Phase == "CANCEL_SENT" || s.state.Phase == "CLOSED" && indicated) {
 			s.cancelWritten = true
+			s.cancelWrittenAt = s.now()
 			if indicated {
 				s.state.Phase, s.state.Reason = "CLOSED", cancelIndicatedAndWritten
 				s.state.Revision++
@@ -531,6 +631,19 @@ func (s *Service) Tick(ctx context.Context) {
 		s.giftTick(call, g)
 		return
 	}
+	s.mu.Lock()
+	if phase == "CANCEL_SENT" && s.cancelWritten && !s.pendingCancel && !s.cancelUnconfirmedLocked() && !s.cancelWrittenAt.IsZero() &&
+		!s.now().Before(s.cancelWrittenAt.Add(giftCancelSettleWait)) {
+		// No realm answer to a written cancel: the trade is over for this
+		// client (the realm already closed it, or the partner left).
+		s.state.Phase, s.state.Reason = "CLOSED", "cancel_unanswered"
+		s.state.PartnerAccepted = false
+		s.state.Revision++
+		s.mu.Unlock()
+		s.release(call)
+		return
+	}
+	s.mu.Unlock()
 	if unresolved {
 		s.release(call)
 		return
@@ -674,6 +787,19 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			s.giftStatusLocked(s.gift, code, guid)
 			break
 		}
+		if s.staleCancel {
+			if code == 3 && s.state.Phase == "REQUESTED" && !s.openObserved {
+				// Either the superseded trade's cancel answer or a decline of
+				// this request: recorded, not applied. The request's own
+				// deadline still ends it if nothing else answers.
+				s.staleCancel = false
+				s.state.AmbiguousTradeStatuses++
+				break
+			}
+			if code == 1 || code == 2 {
+				s.staleCancel = false
+			}
+		}
 		if s.state.Phase == "WINDOW_UNCONFIRMED" {
 			break
 		}
@@ -763,6 +889,12 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			}
 			fallthrough
 		default:
+			if (s.state.Phase == "IDLE" || s.state.Phase == "COMPLETE") && !s.pendingCancel && !s.pendingBegin {
+				// No window is known here: a late close (such as the realm's
+				// answer to a gift cancel already settled) closes nothing and
+				// must not leave a CLOSED that holds the next gift.
+				break
+			}
 			// Several server rejection paths only tell the normal client to
 			// close its window; they leave TradeData allocated until the client
 			// cancels. Send that cleanup once so another trade can start.

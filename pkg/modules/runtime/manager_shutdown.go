@@ -42,7 +42,12 @@ func (m *Manager) Close() error {
 		for _, inst := range m.instances {
 			inst.queue, inst.queueHead, inst.queuedBytes = nil, 0, 0
 		}
+		external := m.policyExternal
+		m.policyExternal = nil
 		m.mu.Unlock()
+		if external != nil {
+			external.close("manager_closed")
+		}
 		m.closeErr = errors.Join(m.closeErr, m.downModules())
 		if m.dir != "" {
 			m.closeErr = errors.Join(m.closeErr, os.RemoveAll(m.dir))
