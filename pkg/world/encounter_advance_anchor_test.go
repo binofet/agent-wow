@@ -1045,3 +1045,47 @@ func TestClearAreaGoesBackToAReachedAnchorWithNoFightRecorded(t *testing.T) {
 func TestClearAreaGoesBackToTheArrivalPointWithNothingElseKnown(t *testing.T) {
 	wantAnchorBack(t, anchorBackRun(t, seedExplored("", "{x=0,y=10,z=10}"), false), "arrival", 0)
 }
+
+// Grommash, review of 935: two stragglers must not ping-pong the anchor. After
+// one regroup the party stands at the new anchor; a second companion then
+// walks off out of reach. No second regroup: the plan keeps waiting (the
+// never-stop ladder acts) instead of moving the anchor again.
+func TestLeaderPlanRegroupsOncePerPlan(t *testing.T) {
+	pl, p, o := regroupRun(t, func(o *actionsv1.EncounterObservationResponse) {
+		o.Party.Group.Members = append(o.Party.Group.Members, &partyv1.Member{Guid: 9, Online: true, Roles: 4})
+		o.Players["9"] = fallbackPlayer(9)
+		n := o.Players["9"]
+		n.PositionKnown, n.MovementKnown, n.MapKnown, n.MapId = true, true, true, o.MapId
+		n.X, n.Y, n.Z = 12, 12, 10 // home at first
+	}, 8)
+	if !planHistoryHas(pl, "straggler_regroup", "") {
+		t.Fatalf("fixture: want the first regroup: %+v", pl)
+	}
+	// Everyone but the second companion reaches the new anchor at (120,10).
+	for _, g := range []string{"4", "3"} {
+		o.Players[g].X, o.Players[g].Y = 120, 10
+		o.Players[g].PositionRevision++
+	}
+	n := o.Players["9"]
+	n.X, n.Y = 120, 140 // 130 yd off, out of reach
+	n.PositionRevision++
+	regroups := map[string]bool{}
+	for i := 0; i < 20; i++ {
+		time.Sleep(2 * time.Millisecond)
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		plan, _ := task["plan"].(map[string]any)
+		hist, _ := plan["history"].([]any)
+		for _, h := range hist {
+			if e, _ := h.(map[string]any); e["event"] == "straggler_regroup" {
+				regroups[fmt.Sprint(e["guid"])] = true
+			}
+		}
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	if regroups["9"] {
+		t.Fatalf("want at most one regroup per plan; it moved again onto the second straggler: %v", regroups)
+	}
+}
