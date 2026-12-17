@@ -205,17 +205,8 @@ func TestClearAreaAdvanceIgnoresTheFarEndOfAPatrolsLoop(t *testing.T) {
 	o.Targets[fallbackGUID(fallbackNPC)].X = 110
 	o.Players["3"].X = 12
 	c := addPatrol(o, 50, 90)
-	var ys []float32
-	for y := float32(90); y >= -90; y -= 3 {
-		ys = append(ys, y)
-	}
-	for y := float32(-90); y <= 90; y += 3 {
-		ys = append(ys, y)
-	}
-	for y := float32(90); y >= -90; y -= 3 {
-		ys = append(ys, y)
-	}
-	walkPatrol(t, p, o, c, 50, ys...)
+	// Sample the same crossing and turns without spending the idle budget on setup.
+	walkPatrol(t, p, o, c, 50, 90, 60, 30, 10, -20, -50, -90, -50, -20, 10, 30, 60, 90, 60, 30, 10, -20, -50, -90)
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
 	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
 	to, _ := plan["advanceTo"].(map[string]any)
@@ -230,14 +221,8 @@ func TestClearAreaAdvanceStopsShortOfAPatrolWalkingTheNearEnd(t *testing.T) {
 	o.Targets[fallbackGUID(fallbackNPC)].X = 110
 	o.Players["3"].X = 12
 	c := addPatrol(o, 50, 90)
-	var ys []float32
-	for y := float32(90); y >= -90; y -= 3 {
-		ys = append(ys, y)
-	}
-	for y := float32(-90); y <= 30; y += 3 {
-		ys = append(ys, y)
-	}
-	walkPatrol(t, p, o, c, 50, ys...)
+	// Sample the same crossing and turns without spending the idle budget on setup.
+	walkPatrol(t, p, o, c, 50, 90, 60, 30, 10, -20, -50, -90, -50, -20, 10, 30)
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
 	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
 	to, _ := plan["advanceTo"].(map[string]any)
