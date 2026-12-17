@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 )
 
 func advancePlan(t *testing.T, npcX float32, extra map[string]any) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse, behavior.Decision) {
@@ -690,6 +692,155 @@ func TestLeaderPlanEndsWhenTheWingsFinalBossIsDead(t *testing.T) {
 	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
 	if plan["result"] != "instance_complete" || planHistoryHas(plan, "explore", "") {
 		t.Fatalf("want the clear complete after the final boss, not an explore: %+v", plan)
+
+// DMW 16 Dec 12:49-12:58: after a relog the new plan's anchor was the tank's
+// spot, a floor below the party, which could not route to it. With no
+// earlier anchor to go back to, the plan waited for them until a relog, and
+// then again. After straggler_ms the anchor moves to the straggler and the
+// tank walks there. Grommash, review of 935: never onto the owner, only onto
+// a spot outside every creature clearance, and once per plan.
+func regroupRun(t *testing.T, setup func(o *actionsv1.EncounterObservationResponse), decisions int) (map[string]any, *fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+	t.Helper()
+	points, err := os.ReadFile("../../behaviors/movement-points.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := rangedRouteSource(t, "local encounter_movement_points=(function()\n"+string(points)+"\nend)()\n")
+	host, err := behavior.NewSession(context.Background(), fallbackSession, strings.Replace(src, "straggler_ms=45000", "straggler_ms=1", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Players["3"].X = 12 // the owner, at the anchor
+	o.Party.Group.Members = append(o.Party.Group.Members, &partyv1.Member{Guid: 8, Online: true, Roles: 2})
+	o.Players["8"] = fallbackPlayer(8)
+	m := o.Players["8"]
+	m.PositionKnown, m.MovementKnown, m.MapKnown, m.MapId = true, true, true, o.MapId
+	m.X, m.Y, m.Z = 120, 10, 10 // 110 yd away, out of the anchor's reach
+	setup(o)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "rg", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	var pl map[string]any
+	for i := 0; i < decisions; i++ {
+		time.Sleep(2 * time.Millisecond)
+		pl = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+		if planHistoryHas(pl, "straggler_regroup", "") || planHistoryHas(pl, "straggler_spot_unsafe", "") {
+			break
+		}
+	}
+	return pl, p, o
+}
+
+func TestLeaderPlanRegroupsOnAStragglerWithNoEarlierAnchor(t *testing.T) {
+	pl, p, o := regroupRun(t, func(*actionsv1.EncounterObservationResponse) {}, 8)
+	a, _ := pl["anchor"].(map[string]any)
+	if !planHistoryHas(pl, "straggler_regroup", "") || a == nil || a["x"].(float64) < 100 {
+		t.Fatalf("want the anchor moved to the straggler: %+v", pl)
+	}
+	// The ordinary walk home then takes the tank there.
+	walked := false
+	for i := 0; i < 4 && !walked; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		walked = fmt.Sprint(task["phase"]) == "returning_to_anchor" || strings.Contains(fmt.Sprint(d.Output["action"]), "120")
+	}
+	if !walked {
+		t.Fatalf("want the tank walking to the regrouped anchor")
+	}
+}
+
+func TestLeaderPlanNeverRegroupsOntoTheOwner(t *testing.T) {
+	pl, _, _ := regroupRun(t, func(o *actionsv1.EncounterObservationResponse) {
+		o.Players["8"].X = 12  // the companion is home
+		o.Players["3"].X = 120 // the owner walked off
+		o.Players["3"].PositionRevision++
+	}, 8)
+	if planHistoryHas(pl, "straggler_regroup", "") {
+		t.Fatalf("want no regroup onto the owner: %+v", pl)
+	}
+}
+
+func TestLeaderPlanRefusesAStragglerSpotInsideAClearance(t *testing.T) {
+	pl, _, _ := regroupRun(t, func(o *actionsv1.EncounterObservationResponse) {
+		const pack = 0xf130002cca000777
+		addFallbackTarget(o, pack, 0, 1000)
+		q := o.Targets[fallbackGUID(pack)]
+		q.FactionTemplateHostileToSelf = proto.Bool(true)
+		q.LevelKnown, q.Level = true, proto.Uint32(60)
+		q.MapKnown, q.MapId, q.PositionKnown, q.Attackable = true, o.MapId, true, true
+		q.X, q.Y, q.Z = 128, 10, 10 // the straggler stands at its edge
+		self := o.Players[fallbackGUID(fallbackSelf)]
+		self.MapKnown, self.MapId = true, o.MapId // clearances are read for a known body
+	}, 8)
+	a, _ := pl["anchor"].(map[string]any)
+	if planHistoryHas(pl, "straggler_regroup", "") || !planHistoryHas(pl, "straggler_spot_unsafe", "") || a["x"].(float64) > 20 {
+		t.Fatalf("want straggler_spot_unsafe and the anchor kept: %+v", pl)
+	}
+}
+
+// Khadgar, DMW 16 Dec 12:42-12:48: one target cycled for six minutes (no
+// shot, body pull ended without a fight). bossTries decays whenever any
+// creature is seen dying, so its two-try limit never held. The second failed
+// body pull step on a target in this plan skips it.
+func TestClearAreaSkipsATargetAfterTwoFailedCycles(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "cyc", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	// A protected (crowd-controlled) pack beside the way: every body pull is
+	// refused at it, and it cannot be pulled first.
+	const pack = 0xf130002cca000777
+	addFallbackTarget(o, pack, 0, 1000)
+	q := o.Targets[fallbackGUID(pack)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(60)
+	q.X, q.Y, q.Z = 40, 22, boss.Z
+	q.Protected = true
+	// A creature far off that dies between cycles (progress elsewhere).
+	const critter = 0xf130002cca000999
+	addFallbackTarget(o, critter, 0, 1000)
+	c := o.Targets[fallbackGUID(critter)]
+	c.X, c.Y = 200, 200
+	starts, all := 0, ""
+	for i := 0; i < 80 && !strings.Contains(all, "event:target_cycle_skipped"); i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark":
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		case a["capability"] == "ground_layers":
+			settleSurvey(t, p, d, anchorFloor)
+		case a["capability"] == "line_of_sight":
+			settleSight(t, p, d, func(int) bool { return true })
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		pl, _ := task["plan"].(map[string]any)
+		if pl == nil {
+			break
+		}
+		hist, _ := pl["history"].([]any)
+		for _, h := range hist {
+			e, _ := h.(map[string]any)
+			s := fmt.Sprint(e)
+			if strings.Contains(all, s) {
+				continue
+			}
+			all += s
+			if e["event"] == "boss_step_started" && e["targetGuid"] == fallbackGUID(fallbackNPC) {
+				starts++
+			}
+			if e["event"] == "boss_step_ended" {
+				c.Alive = proto.Bool(c.Alive != nil && !*c.Alive) // seen alive, then seen dead: bossTries decays
+			}
+		}
+	}
+	if !strings.Contains(all, "event:target_cycle_skipped") || starts > 2 {
+		t.Fatalf("want the target skipped after its second failed cycle, got %d body pull steps: %s", starts, all[max(0, len(all)-2000):])
 	}
 }
 
