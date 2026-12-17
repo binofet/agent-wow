@@ -47,9 +47,11 @@ type observations struct {
 	creatures             map[uint64]*observed
 	creatureCoverageLost  bool
 	unreflectedUnits      map[uint64]bool
-	// Pets whose full CREATE named a player owner. They are not NPC
-	// creatures, so their later updates do not deny creature coverage.
-	playerPets  map[uint64]bool
+	// Pets whose full CREATE named a player owner, by that owner. A pet of
+	// the self, the follow owner or an observed player of our team is not a
+	// pullable NPC and does not deny creature coverage; any other owner's pet
+	// (an enemy's, or one whose owner is not yet observed) still does.
+	petOwners   map[uint64]uint64
 	items       map[uint64]*observed
 	gameObjects map[uint64]*observed
 	// During a passenger worldport the old map is no longer visible. Keep
@@ -93,7 +95,7 @@ func (s observations) clone() observations {
 	}
 	s.creatures = maps.Clone(s.creatures)
 	s.unreflectedUnits = maps.Clone(s.unreflectedUnits)
-	s.playerPets = maps.Clone(s.playerPets)
+	s.petOwners = maps.Clone(s.petOwners)
 	s.nearbyPlayers = maps.Clone(s.nearbyPlayers)
 	s.items = maps.Clone(s.items)
 	s.gameObjects = maps.Clone(s.gameObjects)
@@ -150,7 +152,7 @@ func (s *observations) remove(guid uint64, now time.Time) {
 	delete(s.nearbyPlayers, guid)
 	delete(s.creatures, guid)
 	delete(s.unreflectedUnits, guid)
-	delete(s.playerPets, guid)
+	delete(s.petOwners, guid)
 	delete(s.gameObjects, guid)
 	delete(s.groundEffects, guid)
 	delete(s.corpses, guid)
@@ -193,25 +195,53 @@ func (s *observations) noteUnreflectedUnit(guid uint64) {
 }
 
 // A pet CREATE that names a player as its summoner or creator is that
-// player's pet (a warlock's imp, a hunter's beast), not an NPC creature that
-// could be pulled. Any other unreflected unit still denies coverage.
+// player's pet (a warlock's imp, a hunter's beast), not an NPC creature. It
+// is kept by owner; whether it denies coverage is decided at each snapshot,
+// so a pet whose CREATE arrived before its owner's is admitted once the owner
+// is observed on our team. A pet without a player owner, a vehicle or an
+// unknown unit still denies coverage.
 func (s *observations) notePetCreate(guid uint64, owner uint64) {
 	if publicPlayerGUID(owner) {
 		delete(s.unreflectedUnits, guid)
-		if s.playerPets == nil {
-			s.playerPets = make(map[uint64]bool)
+		if s.petOwners == nil {
+			s.petOwners = make(map[uint64]uint64)
 		}
-		s.playerPets[guid] = true
+		s.petOwners[guid] = owner
 		return
 	}
-	delete(s.playerPets, guid)
+	delete(s.petOwners, guid)
 	s.noteUnreflectedUnit(guid)
+}
+
+func raceTeam(race uint32) uint8 {
+	switch race {
+	case 1, 3, 4, 7, 11: // Human, dwarf, night elf, gnome, draenei.
+		return 1
+	case 2, 5, 6, 8, 10: // Orc, undead, tauren, troll, blood elf.
+		return 2
+	}
+	return 0
+}
+
+// The self, the follow owner, or a present nearby player whose observed race
+// is on the self's team. World has no party list; this is its nearest fact.
+func (s *observations) friendlyPetOwner(owner uint64) bool {
+	self := &s.players[0]
+	if owner == self.guid || owner != 0 && owner == s.players[1].guid {
+		return true
+	}
+	p := s.nearbyPlayers[owner]
+	if p == nil || !p.present || !p.known[unitBytes0] || !self.known[unitBytes0] {
+		return false
+	}
+	team := raceTeam(self.fields[unitBytes0] & 0xff)
+	return team != 0 && raceTeam(p.fields[unitBytes0]&0xff) == team
 }
 
 func (s *observations) noteUnitWithoutCreate(guid uint64) {
 	switch guid >> 48 {
 	case 0xf130, 0xf140, 0xf150:
-		if s.creatures[guid] == nil && !s.playerPets[guid] {
+		if _, pet := s.petOwners[guid]; s.creatures[guid] == nil && !pet {
 			s.noteUnreflectedUnit(guid)
 		}
 	}
@@ -363,6 +393,12 @@ func (s *observations) appendSnapshot(r *worldv1.SnapshotResponse, now time.Time
 		}
 	}
 	r.NearbyCreaturesComplete = r.VisitRevision != 0 && !s.creatureCoverageLost && len(s.unreflectedUnits) == 0
+	for _, owner := range s.petOwners {
+		if !s.friendlyPetOwner(owner) {
+			r.NearbyCreaturesComplete = false
+			break
+		}
+	}
 	for _, p := range s.creatures {
 		if !p.present {
 			continue

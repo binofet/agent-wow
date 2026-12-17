@@ -215,7 +215,7 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		state.creatures = make(map[uint64]*observed)
 		state.creatureCoverageLost = false
 		state.unreflectedUnits = nil
-		state.playerPets = nil
+		state.petOwners = nil
 		state.gameObjects = make(map[uint64]*observed)
 		state.groundEffects = nil
 		state.groundEffectsOverflow = false
@@ -246,7 +246,7 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		state.creatures = make(map[uint64]*observed)
 		state.creatureCoverageLost = false
 		state.unreflectedUnits = nil
-		state.playerPets = nil
+		state.petOwners = nil
 		state.gameObjects = make(map[uint64]*observed)
 		state.groundEffects = nil
 		state.groundEffectsOverflow = false
