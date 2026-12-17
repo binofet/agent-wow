@@ -78,7 +78,7 @@ func (i Intent) expiryLabel() string {
 	if i.ExpiresAt == nil {
 		return "ongoing"
 	}
-	return "until " + i.ExpiresAt.Format(time.RFC3339)
+	return "until " + i.ExpiresAt.Format(time.RFC3339Nano)
 }
 
 // lowPriority puts every current thread at the lowest CPU priority and in

@@ -784,10 +784,10 @@ type sessionView struct {
 // decides whether this run is armed; a refusal latches the run off.
 func (p *Publisher) open(ctx context.Context, intent Intent) (*session, error) {
 	request := sessionRequest{SchemaVersion: 1, RunID: intent.RunID, Kind: intent.Kind, Title: intent.Title,
-		StartedAt: intent.StartedAt.UTC().Format(time.RFC3339),
+		StartedAt: intent.StartedAt.UTC().Format(time.RFC3339Nano),
 		Audience:  intent.Audience, DelaySeconds: intent.DelaySeconds}
 	if intent.ExpiresAt != nil {
-		request.ExpiresAt = intent.ExpiresAt.UTC().Format(time.RFC3339)
+		request.ExpiresAt = intent.ExpiresAt.UTC().Format(time.RFC3339Nano)
 	}
 	opened := &session{intent: intent}
 	for _, view := range intent.Views {

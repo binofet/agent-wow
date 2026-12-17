@@ -81,6 +81,34 @@ func TestIntentExpiry(t *testing.T) {
 	}
 }
 
+func TestRelayIntentTimestampPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, start, end string
+	}{
+		{"whole seconds", "00", "01"},
+		{"same second", "00.123456789", "00.123456791"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.now = time.Date(2026, 12, 16, 17, 0, 0, 123456790, time.UTC)
+			body := withExpiry(`"2026-12-16T10:00:` + tc.end + `-07:00"`)
+			body = strings.Replace(body, "10:00:00", "10:00:"+tc.start, 1)
+			writeRun(t, f.intent, body)
+			f.tick()
+			want := `{"schemaVersion":1,"runId":"run-1","kind":"experiment","title":"Party",` +
+				`"startedAt":"2026-12-16T17:00:` + tc.start + `Z","expiresAt":"2026-12-16T17:00:` + tc.end + `Z",` +
+				`"audience":"public","delaySeconds":30,"views":[{"id":"priest","label":"Priest"}]}`
+			if string(f.bodies["POST /v1/runs/run-1/session"]) != want {
+				t.Error("relay session bytes did not retain the two UTC instants")
+			}
+			intent, err := LoadIntent(f.intent, f.now)
+			if err != nil || intent.expiryLabel() != "until 2026-12-16T10:00:"+tc.end+"-07:00" {
+				t.Error("check lost the approved deadline")
+			}
+		})
+	}
+}
+
 func TestOngoingPublicRunKeepsOneSessionPast24Hours(t *testing.T) {
 	f := newFixture(t)
 	// Cross the 24-hour boundary within two adjacent heartbeat intervals.
