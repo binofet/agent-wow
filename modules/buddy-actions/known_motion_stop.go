@@ -1,6 +1,10 @@
 package buddyactions
 
-import "context"
+import (
+	"context"
+
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+)
 
 // knownMotionStop records that MotionUnconfirmed was raised while every
 // movement frame's outcome was known: earlier frames were written and the
@@ -9,22 +13,43 @@ import "context"
 // fresh pose cannot settle it. Only one fresh STOP at that pose is owed.
 //
 // The record is bound to the exact transport sequence and pose revisions. Any
-// later send attempt, written pose or authoritative correction invalidates it,
-// so it can never authorize a STOP over an UNKNOWN write.
+// later body-input send attempt, written pose or authoritative correction
+// invalidates it, so it can never authorize a STOP over an UNKNOWN movement
+// write. Pose-neutral presses (a spell cast, cancel cast, attack swing or stop)
+// write no movement frame, so a tank that keeps pressing in melee still owes
+// and settles the same STOP (live DMW 17 Dec 02:03:43: a Sunder Armor press
+// after the refused frame left the body waiting forever).
 type knownMotionStop struct {
 	valid                    bool
 	session                  string
-	transport                uint64
+	transport, neutral       uint64
 	posRevision, rawRevision uint64
 }
 
+// poseNeutralOpcode is a closed list: every other opcode counts as body input.
+func poseNeutralOpcode(op uint32) bool {
+	switch op {
+	case opcode.CMSGCastSpell, opcode.CMSGCancelCast, opcode.CMSGAttackswing, opcode.CMSGAttackstop:
+		return true
+	}
+	return false
+}
+
+func (s *Service) notePoseNeutralSendLocked(op uint32) {
+	if poseNeutralOpcode(op) {
+		s.poseNeutralSends++
+	}
+}
+
 func (s *Service) markKnownMotionStopLocked() {
-	s.knownMotionStop = knownMotionStop{valid: true, session: s.sessionID, transport: s.transportSequence, posRevision: s.posRevision, rawRevision: s.positionRevision}
+	s.knownMotionStop = knownMotionStop{valid: true, session: s.sessionID, transport: s.transportSequence, neutral: s.poseNeutralSends, posRevision: s.posRevision, rawRevision: s.positionRevision}
 }
 
 func (s *Service) knownMotionStopCurrentLocked() bool {
 	k := s.knownMotionStop
-	return k.valid && k.session == s.sessionID && k.transport == s.transportSequence && k.posRevision == s.posRevision && k.rawRevision == s.positionRevision &&
+	// Every send since the record was a pose-neutral press.
+	sinceSends, sinceNeutral := s.transportSequence-k.transport, s.poseNeutralSends-k.neutral
+	return k.valid && k.session == s.sessionID && sinceSends == sinceNeutral && k.posRevision == s.posRevision && k.rawRevision == s.positionRevision &&
 		s.posKnown && s.state.Moving && !s.bodyMoving && !s.closed
 }
 
