@@ -3435,7 +3435,8 @@ local function plan_idle_clock(obs,frame,in_combat)
     if not number(now) then return end
     if in_combat or party_fighting(obs) then
         state.idle=nil
-        if plan then plan.idleSince=nil end
+        if state.explored then state.explored.floorMisses=0 end
+        if plan then plan.idleSince=nil;plan.floorDetours=nil end
         return
     end
     -- Keyed by map, not visit: drive2's tank relog starts a new visit in the
@@ -3568,7 +3569,7 @@ end
 -- straight lane toward it whose every sample stays outside each observed
 -- creature's aggro range plus advance_clear_yards. Candidates along that lane,
 -- farthest first, go to a floor survey; nothing here moves the body.
-local function remember_anchor(plan,q)
+local function remember_anchor(plan,q,floorMiss)
     local list=type(plan.anchors)=="table" and plan.anchors or {}
     list[#list+1]={x=q.x,y=q.y,z=q.z}
     local cap=M.plan_tuning.max_known_anchors
@@ -3583,6 +3584,8 @@ local function remember_anchor(plan,q)
     -- already been, for exploring when nothing is observed.
     local seen=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored or
         {mapId=plan.mapId,points={}}
+    seen.floorMisses=floorMiss and math.min(2,(seen.floorMisses or 0)+1) or 0
+    plan.floorDetours=nil
     seen.points=type(seen.points)=="table" and seen.points or {}
     seen.points[#seen.points+1]={x=q.x,y=q.y,z=q.z}
     if #seen.points>64 then local kept={};for i=#seen.points-63,#seen.points do kept[#kept+1]=seen.points[i] end;seen.points=kept end
@@ -3875,6 +3878,65 @@ local function advance_clear(obs,level,q,start,leaving)
     end
     return true
 end
+local function advance_blocked(plan,q)
+    local yards=M.plan_tuning.blocked_anchor_yards
+    for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<yards then return true end end
+    for _,b in ipairs(state.blockedAnchors or {}) do
+        if b.mapId==plan.mapId and flat(b,q)<yards and map_block_live(b) then return true end
+    end
+end
+
+-- A failed climb can send the next attempt back to the original anchor.
+-- Reject only a freshly checked leg that repeats that round trip, not a
+-- different detour or an advance that now gains a floor or closes the gap.
+local function repeats_floor_leg(plan,obs,cur,to)
+    local T=M.plan_tuning;local m=state.explored
+    if not cur.otherFloor or math.abs(to.z-plan.anchor.z)>T.advance_floor_yards or
+       not m or m.mapId~=plan.mapId or (m.floorMisses or 2)<2 then return false end
+    local goal=position((obs.targets or {})[cur.targetGuid],obs.mapId) or cur.goal
+    if flat(to,goal)<=flat(plan.anchor,goal)-T.min_advance_yards then return false end
+    -- Older checkpoints only have reached positions. Require two complete
+    -- round trips there. New observations count consecutive floor misses.
+    local needed=m.floorMisses and 3 or 5
+    local points=#(plan.anchors or {})>=needed and plan.anchors or m.points or {}
+    for i=0,needed-1 do
+        if not near(points[#points-i],i%2==0 and plan.anchor or to,T.home_yards) then return false end
+    end
+    return true
+end
+
+-- A reached position is a lead for a new route read, never a walk order.
+-- Prefer the nearest other level with an observed hostile. Keep checked
+-- landings apart, so a refused point cannot monopolise the next attempt.
+local function floor_detour(plan,obs)
+    local T=M.plan_tuning;local m=state.explored
+    local tried=plan.floorDetours or {}
+    if #tried>=T.max_known_anchors then return end
+    local me=(obs.players or {})[obs.selfGuid] or {}
+    local level=me.levelKnown==true and number(me.level) and me.level or 1
+    local legs=patrol_legs(obs,level)
+    local function useful(q)
+        if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards or entrance_side(m.arrival,q) or
+           dead_anchor_at(plan,q,state.clockMs) or advance_blocked(plan,q) then return false end
+        for _,p in ipairs(tried) do if near(p,q,T.home_yards) then return false end end
+        for g,npc in pairs(obs.targets or {}) do
+            local p=position(npc,obs.mapId)
+            if p and math.abs(p.z-q.z)<=T.advance_floor_yards and frontier_blocker(plan,obs,g) then
+                return advance_clear(obs,level,q) and not patrol_hit(obs,q,level) and not patrol_leg_hit(legs,q)
+            end
+        end
+    end
+    local best,bd
+    for _,q in ipairs(m.points or {}) do
+        local d=dist3(q,plan.anchor)
+        if (not bd or d<bd) and useful(q) then best,bd=q,d end
+    end
+    if not best then return end
+    local goal={x=best.x,y=best.y,z=best.z}
+    tried[#tried+1]=goal;plan.floorDetours=tried
+    return goal
+end
+
 -- The farthest point along a validated route leg toward the frontier whose
 -- walk from the anchor stays outside every observed creature's aggro range plus
 -- advance_clear_yards, within advance_yards of path, at least min_advance_yards
@@ -3928,12 +3990,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
             for _,b in ipairs(mem.points or {}) do if flat(b,q)<=T.home_yards then walkedHere=true end end
             if not walkedHere then stop="entrance";break end
         end
-        local blocked=false
-        for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
-        for _,b in ipairs(state.blockedAnchors or {}) do
-            if b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards and map_block_live(b) then blocked=true end
-        end
-        if i>1 and walked>=T.min_advance_yards and not blocked then to={x=q.x,y=q.y,z=q.z,walked=walked} end
+        if i>1 and walked>=T.min_advance_yards and not advance_blocked(plan,q) then to={x=q.x,y=q.y,z=q.z,walked=walked} end
         prev=q
     end
     return to,stop,blocker
@@ -5172,7 +5229,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan.advanceHalt=nil
                 local fp=(blocked or halt) and plan.frontierPull or nil
                 plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=fp
-                remember_anchor(plan,to)
+                remember_anchor(plan,to,same and not chained and not fp)
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
                 if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
@@ -6243,6 +6300,15 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
                 walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z},pastUnseenPatrol=true})
         end
         if not to then return advance_skipped("no_clear_route") end
+        if repeats_floor_leg(plan,obs,cur,to) and not (stop=="aggro_range" and frontier_blocker(plan,obs,blocker)) then
+            local goal=floor_detour(plan,obs)
+            if not goal then return advance_skipped("repeated_floor_leg") end
+            plan_note(plan,{event="floor_detour",towards=cur.targetGuid,from=plan.anchor,repeated=to,goal=goal})
+            plan.current={advance=true,targetGuid="floor:"..#plan.floorDetours,goal=goal,otherFloor=true,explore=true}
+            plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=true
+            next_signal(plan,"advance_status","instance_entry_status",{})
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
         -- Khadgar, review of 901: the walk is one route leg (at most 180 yd).
         -- Toward another floor, an advance cut short by the leg or by the
         -- yard cap is chained: the next advance goes on toward the same
