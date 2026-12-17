@@ -36,7 +36,21 @@ end
 -- client sees of a player's attack. It is labelled source="player_selection",
 -- but nothing in the encounter session reads that label, so such a selection
 -- counts as an attack. It sets no damage or threat field.
-local function row(key, player, side)
+-- Go reports meleeReady (admission to start an autoattack) for creature rows
+-- only; its melee_start accepts an enemy player all the same. Without it a
+-- player row never got a swing: a warrior at 0 rage, with no instant strike to
+-- open with, pressed only approach_target for a whole Warsong Gulch match (17
+-- Dec 01:24-01:51, Grukmar and Tinkwyn 0 damage) while the rogues opened with
+-- Sinister Strike. The row carries the same fact from this body's own
+-- observation: melee known, no swing already active or unconfirmed motion, and
+-- a living enemy. The realm decides whether the swing is legal.
+local function melee_ready(obs, player)
+    return obs.meleeKnown == true and guid(obs.activeMeleeTargetGuid) == nil and
+        ((obs.navigation or {}).motionUnconfirmed) ~= true and alive(player) and
+        player.healthKnown == true and type(player.health) == "number" and player.health > 0
+end
+
+local function row(key, player, side, obs)
     local out = {}
     for k, v in pairs(player) do out[k] = v end
     out.guid = guid(out.guid) or key
@@ -45,6 +59,7 @@ local function row(key, player, side)
     out.factionTemplateHostileToSelf, out.factionTemplateFriendlyToSelf = true, false
     out.factionTemplateKnown = true
     out.player = true
+    out.meleeReady = melee_ready(obs, player)
     local victim = guid(player.selectedTargetGuid)
     if victim and side[victim] and player.combatKnown == true and player.inCombat == true then
         out.attackObservation = {victimKnown = true, victimGuid = victim, ageMs = "0",
@@ -66,7 +81,7 @@ function M.admit(obs)
     for key, player in pairs(obs.hostilePlayers) do
         local id = guid(key)
         if id and type(player) == "table" and not side[id] and out.targets[id] == nil then
-            out.targets[id] = row(id, player, side)
+            out.targets[id] = row(id, player, side, obs)
         end
     end
     return out
