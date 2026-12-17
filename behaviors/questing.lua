@@ -1305,6 +1305,69 @@ function M.quest_objective(context, frame)
     return wait
 end
 
+local function same_destination(a, b)
+    return equal(a.mapId or 0, b.mapId or 0) and a.x == b.x and a.y == b.y and a.z == b.z
+end
+
+-- The exact request can be served from a walkable ring point. For any
+-- other request measure from the observed stop, never the requested point.
+local function visited_stop(visit, report)
+    if same_destination(visit.point, report) then return true end
+    local p = visit.pose
+    return p and p.known and p.mapKnown and number(p.revision) > 0 and equal(p.mapId or 0, report.mapId)
+        and (number(p.x)-report.x)^2 + (number(p.y)-report.y)^2 + (number(p.z)-report.z)^2 <= 9
+end
+
+local function same_party_visit(binding, earlier)
+    return binding and binding.grouped and equal(binding.groupGuid, earlier.groupGuid) and equal(binding.visitId, earlier.visitId)
+end
+
+local function remember_party_trip(memory, report, binding, at)
+    local key = tostring(report.member) .. ":" .. tostring(report.questId)
+    memory.partyTurninTrips = memory.partyTurninTrips or {}
+    memory.partyTurninTrips[key] = {at=at, point=report, visitId=binding.visitId, groupGuid=binding.groupGuid}
+end
+
+local function update_turnin_trip(state)
+    local memory = state.memory
+    local stack = memory.stack or {}
+    local frame = #stack == 2 and stack[2]
+    local trip = frame and frame.kind == "travel" and frame.data
+    local binding = trip and not trip.toward and trip.turnin
+    local visit = memory.turninVisit
+    if not binding and not visit then return end
+    if visit then
+        local previous = visit.point.turnin
+        local current = expedition.turnin_binding(state)
+        if not same_party_visit(current, previous) or number(state.now)-visit.at >= 300 then
+            memory.turninVisit, visit = nil, nil
+        end
+    end
+    if visit or (binding and binding.member) then
+        local _, reports = M.party_needs(state)
+        local wanted = false
+        for _,report in ipairs(reports) do
+            if visit and visited_stop(visit, report) and expedition.turnin_binding(state, report.member) then
+                remember_party_trip(memory, report, visit.point.turnin, visit.at)
+            end
+            if binding and equal(binding.member, report.member) and equal(trip.questId, report.questId)
+               and same_destination(trip, report) then wanted = true end
+        end
+        -- DONE or a replacement report cancels only the unissued steps.
+        -- The travel handler still settles any reserved call and its lease.
+        if binding and binding.member and not wanted then frame.turninWithdrawn = true end
+    end
+    if not binding or frame.stage ~= "start" or frame.waiting or frame.child or frame.token then return end
+    local log = quest_log(state.observations)
+    if not log then return end
+    local row = M.next_objective(state)
+    if M.role(state) == "leader" then row = party_first(state, row, M.next_party_need(state)) end
+    if expedition.has_auto_work(state, log) or (row and inside(own_pose(state), row, 0)) then
+        -- Between legs there is no movement reservation to abandon.
+        stack[2] = nil
+    end
+end
+
 expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
@@ -1316,6 +1379,7 @@ function policy.decide(state)
     learn_drop_sources(state)
     if (state.goal.params or {}).autoQuests == true then  -- Also while travelling.
         M.remember_givers(state); M.rate_towns(state)
+        if #(state.pending or {}) == 0 then update_turnin_trip(state) end
     end
     local stack = memory.stack
     local root = stack and #stack == 1 and stack[1]
@@ -1372,9 +1436,11 @@ function policy.decide(state)
             for _,t in ipairs(turnins) do
                 local key = tostring(t.member) .. ":" .. tostring(t.questId)
                 local reported = expedition.turnin_binding(state, t.member)
-                memory.partyTurninTrips = memory.partyTurninTrips or {}
-                if reported and not stack[2] and number(state.now) - number(memory.partyTurninTrips[key]) >= 300 then
-                    memory.partyTurninTrips[key] = state.now
+                local prior = (memory.partyTurninTrips or {})[key]
+                local recent = type(prior) == "table" and same_party_visit(reported, prior)
+                    and same_destination(prior.point, t) and number(state.now) - number(prior.at) < 300
+                if reported and not stack[2] and not recent then
+                    remember_party_trip(memory, t, reported, state.now)
                     stack[2] = {kind="travel", stage="start", data={questId=t.questId, turnin=reported,
                         mapId=t.mapId, x=t.x, y=t.y, z=t.z}}
                 end
@@ -1399,8 +1465,8 @@ function policy.decide(state)
         for key in pairs(memory.poi or {}) do if not present[key] then memory.poi[key] = nil end end
         for key in pairs(memory.turninTrips or {}) do if not present[key] then memory.turninTrips[key] = nil end end
         for key in pairs(memory.sharedQuests or {}) do if not present[key] then memory.sharedQuests[key] = nil end end
-        for key,at in pairs(memory.partyTurninTrips or {}) do
-            if number(state.now) - number(at) >= 600 then memory.partyTurninTrips[key] = nil end
+        for key,prior in pairs(memory.partyTurninTrips or {}) do
+            if type(prior) ~= "table" or number(state.now) - number(prior.at) >= 600 then memory.partyTurninTrips[key] = nil end
         end
         for key in pairs(memory.toldParty or {}) do
             if not present[key] and memory.toldParty[key].kind == "DONE" then memory.toldParty[key] = nil end
