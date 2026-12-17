@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
@@ -41,6 +42,54 @@ func TestNeverStopDoesNotJumpForADestinationRefusal(t *testing.T) {
 
 func TestOffmeshLadderChildDeadline(t *testing.T) {
 	offmeshRun(t, "start: no nearby ground polygon", true)
+}
+
+func refuseOffmeshAction(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, errText string) {
+	t.Helper()
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := d.Output["action"].(map[string]any)
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionFailed,
+		Payload: map[string]any{"capability": a["capability"], "policy_request_id": d.Output["actionRequestId"], "transport_written": false,
+			"error": errText}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A ranged child's route error must reach the plan after its movement
+// lease is released. The generic end reason alone cannot identify the mesh.
+func TestOffmeshRangedPullRouteErrorReachesLeaderPlan(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["3"].X = 12
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y = 55, 10
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "party_pull", "id": "om", "targetGuid": fallbackGUID(fallbackNPC),
+		"spellId": 3018, "settleMs": 0, "markIcon": 0})
+	settleSurvey(t, p, pullAction(t, p, o, "ground_layers"), anchorFloor)
+	clearSight(t, p, o)
+	settleSignal(t, p, pullAction(t, p, o, "send_party_message"), behavior.ActionSettledUnverified)
+	p.decide(observeSparseEncounter(t, p, o)) // Start the ranged child.
+	const owner = "task:om-1-1"
+	settleWaitOwnership(t, p, pullAction(t, p, o, "movement_owner"), behavior.ActionConfirmed, "acquire", owner, "route-token")
+	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: owner, RemainingMs: 3000}
+	rangedReadReceipt(t, p, pullAction(t, p, o, "instance_entry_status"), rangedStatusReply(o), behavior.ActionConfirmed)
+	const routeError = "start: sample is outside ground polygon"
+	refuseOffmeshAction(t, p, pullAction(t, p, o, "plan_route_leg"), routeError)
+	settleWaitOwnership(t, p, pullAction(t, p, o, "movement_owner"), behavior.ActionConfirmed, "release", owner, "")
+	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	history, _ := plan["history"].([]any)
+	for _, row := range history {
+		note, _ := row.(map[string]any)
+		if note["event"] == "pull_child_ended" && note["reason"] == "route_read_refused" && note["routeError"] == routeError {
+			return
+		}
+	}
+	t.Fatalf("missing ranged pull route refusal in plan history: %+v", history)
 }
 
 // A witnessed step leaves the body several yards from the teammate. The
@@ -118,20 +167,6 @@ func offmeshRun(t *testing.T, errText string, pending bool) (int, []any, bool) {
 	}
 	p.decide(observeSparseEncounter(t, p, o))
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "om", "spellId": 3018, "settleMs": 0, "markIcon": 0, "maxAdvances": 0})
-	refuse := func(d behavior.Decision) {
-		t.Helper()
-		id, err := p.host.ReserveAction(d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := d.Output["action"].(map[string]any)
-		_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionFailed,
-			Payload: map[string]any{"capability": a["capability"], "policy_request_id": d.Output["actionRequestId"], "transport_written": false,
-				"error": errText}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	jumps, rung := 0, false
 	var caps []any
 	for i := 0; i < 150; i++ {
@@ -180,9 +215,9 @@ func offmeshRun(t *testing.T, errText string, pending bool) (int, []any, bool) {
 					continue
 				}
 			}
-			refuse(d)
+			refuseOffmeshAction(t, p, d, errText)
 		default:
-			refuse(d)
+			refuseOffmeshAction(t, p, d, errText)
 		}
 	}
 	if pending {

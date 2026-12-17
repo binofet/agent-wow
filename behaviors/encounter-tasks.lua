@@ -131,6 +131,7 @@ local function arrival_slot_problem(task,obs)
 end
 local function pop(task,status)
     state.last=status or {id=task.id,kind=task.kind,phase="complete",reason=task.finishing,
+        routeError=task.routeError,
         targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
         anchor=task.returnAnchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,parentId=task.parentId,arrival=task.arrival,
         firingPoint=task.firingPoint,routeRefused=task.routeRefused,shotRefused=task.shotRefused}
