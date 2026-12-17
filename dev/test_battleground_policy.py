@@ -795,6 +795,52 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.rpc.did('cast_spell'), [])
         self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {-60})
 
+    def test_carrier_combat_travel_opts_in_only_for_the_current_run_home(self):
+        # Dec 17: the carrier was stopped here for 62s. The default movement
+        # contract returned an ordinary response, with no movement, 24 times.
+        me = self.rpc.players['97']
+        me.update(x=1260.18, y=1453.691, z=313.07, combatKnown=True, inCombat=True)
+        home = dict(x=916., y=1434.4, z=345.4)
+        route = [dict(x=1232.64, y=1475.51, z=307.89), dict(x=1275.17, y=1471.83, z=313.63)]
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        runner = self.runner(capturePoint=home, captureTrigger=3647, route=route,
+                             enemyBase=dict(x=1540.4, y=1481.3, z=351.8))
+        call = self.rpc.call
+        def interrupt(method, params, timeout=5):
+            if method == 'buddy-actions.travel_to' and me['inCombat'] and not params.get('moveInCombat'):
+                self.rpc.calls.append((method, copy.deepcopy(params)))
+                return dict(reason='exploration_character_unsafe_or_in_combat')
+            return call(method, params, timeout)
+        with patch.object(self.rpc, 'call', interrupt):
+            self.tick(runner)
+            self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
+            self.assertAlmostEqual(me['x'], route[1]['x'], places=2)
+            self.assertTrue(self.rpc.did('travel_to')[-1]['moveInCombat'])
+            me['inCombat'] = False
+            self.tick(runner)
+            self.assertFalse(self.rpc.did('travel_to')[-1].get('moveInCombat'))
+            self.rpc.auras, me['inCombat'] = [], True
+            self.tick(runner)
+            self.assertEqual(len(self.rpc.did('travel_to')), 3)
+            self.assertFalse(self.rpc.did('travel_to')[-1].get('moveInCombat'))
+        self.assertFalse(self.rpc.did('press_area_trigger'))
+
+    def test_carrier_combat_travel_still_yields_to_a_close_attacker(self):
+        me = self.rpc.players['97']
+        me.update(combatKnown=True, inCombat=True)
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.hostile = {'201': body(201, x=15., selectedTargetGuid='97')}
+        self.rpc.short_walk = True
+        runner = self.runner(capturePoint=dict(x=60., y=0., z=0.), captureTrigger=3647)
+        self.tick(runner)
+        self.tick(runner)
+        self.assertTrue(self.rpc.did('travel_to')[0].get('moveInCombat'))
+        self.rpc.hostile['201']['x'] = me['x'] + 4.
+        self.assertEqual(self.tick(runner)['phase'], 'releasing_movement_for_combat')
+        self.assertEqual(self.tick(runner)['phase'], 'carrier_fighting')
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+
     def test_a_defender_holds_the_flag_room_and_leaves_the_enemy_flag_alone(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=200., y=0., z=0.)]
         self.rpc.players['97']['x'] = 100.

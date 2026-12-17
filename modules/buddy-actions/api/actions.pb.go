@@ -2771,7 +2771,11 @@ type TravelToRequest struct {
 	ArrivalDistance float32 `protobuf:"fixed32,6,opt,name=arrival_distance,json=arrivalDistance,proto3" json:"arrival_distance,omitempty"`
 	// Optional short ground approach to this exact observed flightmaster. A new
 	// owner-follow revision or changed NPC position invalidates each checkpoint.
-	Flightmaster  *FlightmasterTarget `protobuf:"bytes,7,opt,name=flightmaster,proto3" json:"flightmaster,omitempty"`
+	Flightmaster *FlightmasterTarget `protobuf:"bytes,7,opt,name=flightmaster,proto3" json:"flightmaster,omitempty"`
+	// For this ordinary exploration leg only, continue while the combat flag
+	// is set. Idle, harvesting and flightmaster leases retain their guards.
+	// Every other movement check and the default combat interruption remain.
+	MoveInCombat  bool `protobuf:"varint,8,opt,name=move_in_combat,json=moveInCombat,proto3" json:"move_in_combat,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2853,6 +2857,13 @@ func (x *TravelToRequest) GetFlightmaster() *FlightmasterTarget {
 		return x.Flightmaster
 	}
 	return nil
+}
+
+func (x *TravelToRequest) GetMoveInCombat() bool {
+	if x != nil {
+		return x.MoveInCombat
+	}
+	return false
 }
 
 // Read-only guidance. TravelTo independently replans the returned endpoint
@@ -18994,7 +19005,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x10game_object_guid\x18\x03 \x01(\x04R\x0egameObjectGuid\"G\n" +
 	"\x14ApproachQuestRequest\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x19\n" +
-	"\bnpc_guid\x18\x02 \x01(\x04R\anpcGuid\"\xe5\x01\n" +
+	"\bnpc_guid\x18\x02 \x01(\x04R\anpcGuid\"\x8b\x02\n" +
 	"\x0fTravelToRequest\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x15\n" +
 	"\x06map_id\x18\x02 \x01(\rR\x05mapId\x12\f\n" +
@@ -19002,7 +19013,8 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x01y\x18\x04 \x01(\x02R\x01y\x12\f\n" +
 	"\x01z\x18\x05 \x01(\x02R\x01z\x12)\n" +
 	"\x10arrival_distance\x18\x06 \x01(\x02R\x0farrivalDistance\x12P\n" +
-	"\fflightmaster\x18\a \x01(\v2,.warcraftbuddy.actions.v1.FlightmasterTargetR\fflightmaster\"\xd0\x01\n" +
+	"\fflightmaster\x18\a \x01(\v2,.warcraftbuddy.actions.v1.FlightmasterTargetR\fflightmaster\x12$\n" +
+	"\x0emove_in_combat\x18\b \x01(\bR\fmoveInCombat\"\xd0\x01\n" +
 	"\x13PlanRouteLegRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +

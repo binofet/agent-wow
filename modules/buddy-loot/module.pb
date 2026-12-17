@@ -1057,7 +1057,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-ù¼
+Ÿ½
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1314,7 +1314,7 @@ corpseGuid(
 game_object_guid (RgameObjectGuid"G
 ApproachQuestRequest
 token (	Rtoken
-npc_guid (RnpcGuid"å
+npc_guid (RnpcGuid"‹
 TravelToRequest
 token (	Rtoken
 map_id (RmapId
@@ -1322,7 +1322,8 @@ corpseGuid(
 y (Ry
 z (Rz)
 arrival_distance (RarrivalDistanceP
-flightmaster (2,.warcraftbuddy.actions.v1.FlightmasterTargetRflightmaster"Ð
+flightmaster (2,.warcraftbuddy.actions.v1.FlightmasterTargetRflightmaster$
+move_in_combat (RmoveInCombat"Ð
 PlanRouteLegRequest
 
 session_id (	R	sessionId

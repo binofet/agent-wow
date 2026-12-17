@@ -298,6 +298,10 @@ message TravelToRequest {
   // Optional short ground approach to this exact observed flightmaster. A new
   // owner-follow revision or changed NPC position invalidates each checkpoint.
   FlightmasterTarget flightmaster = 7;
+  // For this ordinary exploration leg only, continue while the combat flag
+  // is set. Idle, harvesting and flightmaster leases retain their guards.
+  // Every other movement check and the default combat interruption remain.
+  bool move_in_combat = 8;
 }
 // Read-only guidance. TravelTo independently replans the returned endpoint
 // under its normal movement custody and physical checks.
