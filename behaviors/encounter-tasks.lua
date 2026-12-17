@@ -2892,6 +2892,9 @@ M.plan_tuning={
     idle_reserve_ms=15000,
     rest_cap_ms=30000,
     release_order_ms=60000,
+    release_unseen_ms=120000,
+    rez_check_ms=30000,
+    rez_check_area_yards=30,
     ladder_start_ms=30000,
     ladder_rung_ms=15000,
     ladder_repeat_max=3,
@@ -4189,26 +4192,35 @@ local function release_due(plan,obs,now)
     if not number(now) or not number(T.release_order_ms) then return end
     local players=obs.players or {};local group=(obs.party or {}).group or {}
     if group.known~=true or group.inGroup~=true or group.leaderGuid~=obs.selfGuid or not guid(group.groupGuid) then return end
-    if state.releaseGroup~=group.groupGuid or state.releaseMap~=obs.mapId then
+    if state.releaseGroup~=group.groupGuid or state.releaseMap~=obs.mapId or state.releaseVisit~=obs.visitId then
+        state.releaseVisit=obs.visitId
+        state.rezzerSeenAt,state.rezUnseen,state.rezChecked=nil,nil,nil
         state.releaseGroup,state.releaseMap=group.groupGuid,obs.mapId
         state.deadSince,state.releaseOrdered,state.rezzers=nil,nil,nil
     end
     local ds=type(state.deadSince)=="table" and state.deadSince or {};state.deadSince=ds
     local ro=type(state.releaseOrdered)=="table" and state.releaseOrdered or {};state.releaseOrdered=ro
     local rz=type(state.rezzers)=="table" and state.rezzers or {};state.rezzers=rz
+    -- Where each resurrector was last observed, and since when it is unseen.
+    local seenAt=type(state.rezzerSeenAt)=="table" and state.rezzerSeenAt or {};state.rezzerSeenAt=seenAt
+    local unseen=type(state.rezUnseen)=="table" and state.rezUnseen or {};state.rezUnseen=unseen
+    local checked=type(state.rezChecked)=="table" and state.rezChecked or {};state.rezChecked=checked
     -- Grommash, review of 924: the clock is the client process's. After a
     -- relog with restored state it starts again below the stored times; keep
     -- the elapsed time, as death-recovery does.
     if number(state.releaseClock) and now<state.releaseClock then
         for g,t in pairs(ds) do if number(t) then ds[g]=now-math.max(0,state.releaseClock-t) end end
         for g,t in pairs(ro) do if number(t) then ro[g]=now-math.max(0,state.releaseClock-t) end end
+        for g,t in pairs(unseen) do if number(t) then unseen[g]=now-math.max(0,state.releaseClock-t) end end
     end
     state.releaseClock=now
     local online={[obs.selfGuid]=true}
     for _,m in ipairs(group.members or {}) do if guid(m.guid) and m.guid~=obs.selfGuid then online[m.guid]=m.online==true end end
     for g in pairs(ds) do if online[g]==nil then ds[g]=nil;ro[g]=nil end end
-    for g in pairs(rz) do if online[g]==nil then rz[g]=nil end end
-    local rescuer=false;local candidates={}
+    for g in pairs(rz) do
+        if online[g]==nil then rz[g],seenAt[g],unseen[g],checked[g]=nil,nil,nil,nil end
+    end
+    local rescuer=false;local candidates={};local check
     for g,on in pairs(online) do
         local q=players[g]
         -- Match death-recovery's class policy, including druid Revive.
@@ -4217,9 +4229,23 @@ local function release_due(plan,obs,now)
         local seen=type(q)=="table" and q.present==true and q.aliveKnown==true
         local dead=seen and q.alive~=true
         if seen and q.alive==true then ds[g]=nil;ro[g]=nil end
-        -- Grommash, review of 924: an online resurrector the leader does not
-        -- observe dead blocks the order; unobserved is not dead.
-        if rz[g] and on and not dead then rescuer=true end
+        -- A sighting resets the wait even when the ally's position is
+        -- missing. Preserve only a position observed on this map and visit.
+        if rz[g] and seen then
+            unseen[g],checked[g]=nil,nil
+            local qp=position(q,obs.mapId)
+            if qp then seenAt[g]={x=qp.x,y=qp.y,z=qp.z} end
+        end
+        if rz[g] and on and not dead then
+            if not seen then unseen[g]=unseen[g] or now end
+            if seen or now-unseen[g]<(T.release_unseen_ms or 120000) then
+                rescuer=true
+            elseif seenAt[g] and not checked[g] and (not check or g<check) then
+                -- A missing position for one member cannot bypass another
+                -- member's outstanding check. Visit one known spot at a time.
+                check=g
+            end
+        end
         if dead then
             ds[g]=ds[g] or now
             -- Re-sent while still dead and unrescued, at most once per
@@ -4232,6 +4258,10 @@ local function release_due(plan,obs,now)
     if rescuer then return end
     local best
     for _,g in ipairs(candidates) do if not best or g<best then best=g end end
+    if best and check then
+        local at=seenAt[check]
+        return nil,{guid=check,x=at.x,y=at.y,z=at.z}
+    end
     return best
 end
 local function next_signal(plan,stage,capability,fields,extra)
@@ -4847,6 +4877,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
+        elseif plan.childKind=="rez_check" then
+            plan_note(plan,{event="rezzer_check_ended",reason=report.reason})
         elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" or plan.childKind=="boss_return" then
             -- The boss step reads where the body is; the walk's report is history.
             plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
@@ -5463,7 +5495,34 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         if who=="party_unknown" then return wait("party_unknown") end
-        local rel=release_due(plan,obs,now)
+        local rel,look=release_due(plan,obs,now)
+        if look and can_act and not plan.child then
+            state.rezChecked[look.guid]=now
+            -- Grommash, review of 930: the look walks only inside the cleared
+            -- area (near an anchor the party reached) and only on a way clear
+            -- of every unengaged pack; otherwise it counts as checked unwalked.
+            local p=position(self,obs.mapId)
+            local inside=false
+            for _,a in ipairs(plan.anchors or {plan.anchor}) do
+                if flat(a,look)<=(T.rez_check_area_yards or 30) and math.abs(a.z-look.z)<=10 then inside=true;break end
+            end
+            local clear,blocker=false,nil
+            if p and inside then clear,blocker=way_clear(obs,p,look) end
+            if not (p and inside and clear) then
+                plan_note(plan,{event="rezzer_check_skipped",rezzerGuid=look.guid,blockerGuid=blocker,
+                    reason=not p and "own_position_unknown" or not inside and "outside_cleared_area" or "way_blocked"})
+                look=nil
+            end
+        end
+        if look and can_act and not plan.child then
+            plan.serial=plan.serial+1;plan.child=plan.id.."-k"..plan.serial;plan.childKind="rez_check"
+            M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=look.x,y=look.y,z=look.z,arrivalDistance=2}})
+            if state.next and state.next.id==plan.child then
+                plan_note(plan,{event="rezzer_check_walk",rezzerGuid=look.guid,to={x=look.x,y=look.y,z=look.z}})
+                return wait("checking_unseen_resurrector")
+            end
+            plan_note(plan,{event="rezzer_check_not_admitted",rezzerGuid=look.guid,error=state.inputError});plan.child=nil
+        end
         if rel and can_act then
             next_signal(plan,"gather","send_party_message",{body="release|"..plan.id.."|"..rel},{releasePatient=rel})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -6220,6 +6279,22 @@ end
 -- plan then fights what came or tries its next firing point.
 local function plan_child_watchdog(plan,frame,obs)
     local now=frame.clock and frame.clock.monotonicMs
+    -- Grommash, review of 930: the look for an unseen resurrector is bounded
+    -- by rez_check_ms. It is cancelled there and counts as checked (the
+    -- resurrector was marked checked when the walk started).
+    if plan and plan.child and plan.childKind=="rez_check" and number(now) then
+        plan.rezSince=plan.rezSince and plan.rezSince.id==plan.child and plan.rezSince or {id=plan.child,at=now}
+        local timer=plan.rezSince
+        if now<(timer.last or timer.at) then timer.at=now-math.max(0,(timer.last or timer.at)-timer.at) end
+        timer.last=now
+        if now-timer.at>=(M.plan_tuning.rez_check_ms or 30000) then
+            local child=plan.child
+            plan_note(plan,{event="rezzer_check_timed_out",child=child})
+            plan.child=nil;plan.childKind=nil
+            M.on_event({kind="command",value={task="cancel_task",id=child}})
+            return
+        end
+    end
     -- Grommash, review of 928: the intercept's go-get bound holds while a meet
     -- walk runs. At goGetMs the walk is cancelled; the next tick ends the step
     -- intercept_timed_out.
@@ -6335,7 +6410,7 @@ end
 -- policy can put the tank on the attackers. DMW run 4, 15 Dec 15:58: Joel
 -- kept walking home to the entrance anchor while a second pack killed the
 -- four others 40 yd behind him.
-local defend_yields={go_to=true,regain_floor=true,script_walk=true}
+local defend_yields={go_to=true,regain_floor=true,script_walk=true,rez_check=true}
 local function plan_child_defend(plan,obs)
     if not plan or not plan.child or plan.childDefended==plan.child then return end
     -- A body pull's walk out ends as soon as the pull is engaged: it returns home with it.
