@@ -927,6 +927,9 @@ function M.on_event(event)
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
+        -- Off this map, Joel's idle clock ends: a new copy starts its own
+        -- (Grommash, review of 953; the 17:48 fresh instance).
+        if type(state.idle)=="table" and number(o.mapId) and state.idle.mapId~=o.mapId then state.idle=nil end
         local me=(o.players or {})[o.selfGuid]
         local mp=frozen_moving(me) and position(me,o.mapId)
         -- One yard ahead of a body stuck "moving" on stale flags: its unstick step.
@@ -2675,10 +2678,20 @@ local function plan_idle_clock(obs,frame,in_combat)
     end
     -- Keyed by map, not visit: drive2's tank relog starts a new visit in the
     -- same instance, and must not restart Joel's clock (Khadgar, 17:19).
+    -- Leaving the map clears it (the observation handler), so a fresh copy
+    -- starts fresh.
     local k=state.idle
     if type(k)~="table" or k.mapId~=obs.mapId or not number(k.since) then
-        state.idle={visitId=obs.visitId,mapId=obs.mapId,since=now};k=state.idle
+        state.idle={visitId=obs.visitId,mapId=obs.mapId,since=now,at=now,idleMs=0};k=state.idle
     end
+    -- Grommash, review of 953: a restored session's clock starts again near
+    -- zero, so a carried start would be ahead of now (idle about -1 h, the
+    -- ladder off). A clock that went backwards resumes from the idle time
+    -- already counted.
+    if not number(k.at) or now<k.at or k.since>now then
+        k.since=now-(number(k.idleMs) and math.max(k.idleMs,0) or 0)
+    end
+    k.at=now;k.idleMs=now-k.since
     if plan then plan.idleSince=k.since end
 end
 local function idle_left_ms(now)
