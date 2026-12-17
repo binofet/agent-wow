@@ -178,24 +178,39 @@ local function nearest_attacker(enc, me, yards)
     return onMe
 end
 
+-- task-stack supplies callRejected only for a confirmed pre-write refusal.
+local precondition = "rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = "
+
 local function match(context, frame, d, enc, bg, now, p, t)
     local reply, kind = d.reply, d.matchPress
     d.reply, d.matchPress = nil, nil
-    local selfGuid = tostring(enc.selfGuid)
-    local me = type(enc.players) == "table" and enc.players[selfGuid]
-    if type(me) ~= "table" or type(enc.sessionId) ~= "string" then return tasks.await(context, "match_self_unobserved") end
+    local rejection = type(reply) == "table" and reply.callRejected or nil
     if kind == "lease" then
         if type(reply) == "table" and type(reply.token) == "string" and reply.token ~= "" then
             d.lease = {token = reply.token, at = now}
+            d.leaseRefusedAt = nil
+        elseif d.lease and rejection == precondition .. "interaction lease expired; acquire a new lease" then
+            d.lease, d.leaseRefusedAt = nil, nil
         else
+            if rejection == precondition .. "another interaction is active"
+                or rejection == precondition .. "expired interaction awaits movement stop" then d.lease = nil end
+            if d.lease and rejection then d.lease.check = "needed" end
             d.leaseRefusedAt = now
         end
     elseif kind == "travel" then
-        d.travel = {reason = type(reply) == "table" and reply.reason or "no_reply", at = now, to = d.travelTo}
+        d.travel = {reason = rejection or type(reply) == "table" and reply.reason or "no_reply", at = now, to = d.travelTo}
+        -- TravelTo can also refuse while a previous approach is finishing.
+        -- Check ownership by renewing only if this tick still chooses to walk.
+        if d.lease and rejection == precondition .. "exclusive owned exploration lease is required" then
+            d.lease.check = "needed"
+        end
     elseif kind == "unlease" and reply then
         d.lease = nil
     end
     if d.lease and now - d.lease.at > 30 then d.lease = nil end -- the native lease has expired by itself
+    local selfGuid = tostring(enc.selfGuid)
+    local me = type(enc.players) == "table" and enc.players[selfGuid]
+    if type(me) ~= "table" or type(enc.sessionId) ~= "string" then return tasks.await(context, "match_self_unobserved") end
     d.matchPresses = d.matchPresses or 0
     local again = num(p.pressAgainSeconds, t.pressAgainSeconds)
 
@@ -233,15 +248,19 @@ local function match(context, frame, d, enc, bg, now, p, t)
             if is_feared(me) then return tasks.await(context, "feared") end
             return tasks.await(context, "own_position_unobserved")
         end
+        if d.leaseRefusedAt and now - d.leaseRefusedAt < 2 then return tasks.await(context, "movement_lease_refused") end
         if not d.lease then
-            if d.leaseRefusedAt and now - d.leaseRefusedAt < 2 then return tasks.await(context, "movement_lease_refused") end
             return press("lease", {owner = "exploration", leaseMs = 30000}, phase)
         end
-        if now - d.lease.at > 20 then
+        -- An uncertain check cannot justify reusing the token or replaying the
+        -- renewal. The lease expires above; combat can still take over now.
+        if d.lease.check == "pending" then return tasks.await(context, "movement_lease_unconfirmed") end
+        if d.lease.check == "needed" or now - d.lease.at > 20 then
             -- Renew the held lease in place (same owner and token) instead of
             -- releasing it: a release stops the body, and on a loaded machine
             -- each stop cost 10+ s (Grommash 14 Dec: flag runners averaged
             -- 0.8 yd/s against a run speed of 7).
+            d.lease.check = "pending"
             return press("lease", {owner = "exploration", token = d.lease.token, leaseMs = 30000}, "renewing_movement")
         end
         -- Never invent a point: the planner needs real ground. Far targets are

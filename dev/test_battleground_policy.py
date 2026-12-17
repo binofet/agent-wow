@@ -199,6 +199,13 @@ class MatchEndpoint(Endpoint):
         if method == 'buddy-actions.melee' and method != self.fail:
             self.swinging, self.victim = not params.get('stop', False), params.get('targetGuid', '0')
             self.melee_op = dict(phase='confirmed_attack_start', enabled=not params.get('stop', False), targetGuid=params.get('targetGuid'))
+        if self.reject and method == self.reject[0]:
+            _, reason = self.reject
+            self.reject = None
+            module, alias = method.split('.')
+            raise host.RPCRejected(method, self.url, len(self.calls), -32000,
+                                   'rpc error: code = FailedPrecondition desc = ' + reason,
+                                   dict(module=module, method=alias, grpc_status='FailedPrecondition'))
         if method == self.fail: raise host.Error('rpc_error: FailedPrecondition')
         if method == 'buddy-actions.acquire_interaction': return dict(token=params.get('token') or 'lease-%d' % len(self.calls))
         if method == 'buddy-actions.travel_to':
@@ -210,6 +217,7 @@ class MatchEndpoint(Endpoint):
             return dict(reason='exploration_within_distance')
         return dict(transportWritten=True)
 
+    reject = None
     refuse_walk = False
     short_walk = False
     swinging = False
@@ -788,6 +796,103 @@ class BattlegroundMatchTests(unittest.TestCase):
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertIn('ending_engagement', phases)
         self.assertIn('closing_on_enemy', phases)
+
+    def test_a_lost_walk_lease_is_checked_then_replaced_for_the_current_goal(self):
+        # WSG 17 Dec: a token was reused for nine rejected walks, followed by
+        # repeated renewals even after AcquireInteraction reported expiry.
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = ('buddy-actions.travel_to', 'exclusive owned exploration lease is required')
+        self.tick(runner)
+        stale = self.rpc.did('travel_to')[0]['token']
+        rejected = runner.data['last']
+        self.assertEqual(rejected['outcome'], 'rejected_before_write')
+        self.rpc.reject = ('buddy-actions.acquire_interaction', 'interaction lease expired; acquire a new lease')
+        self.assertEqual(self.tick(runner)['phase'], 'renewing_movement')
+        self.assertEqual(self.rpc.did('acquire_interaction')[-1]['token'], stale)
+        self.assertEqual(runner.data['memory']['stack'][-1]['data']['travel']['reason'], rejected['error'])
+        self.tick(runner)
+        self.assertEqual([a.get('token') for a in self.rpc.did('acquire_interaction')], [None, stale, None])
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=60., y=0., z=0.)]
+        self.assertEqual(self.tick(runner)['phase'], 'taking_enemy_flag')
+        walks = self.rpc.did('travel_to')
+        self.assertEqual([w['x'] for w in walks], [100., 60.])
+        self.assertNotEqual(walks[-1]['token'], stale)
+        self.assertEqual(self.rpc.did('release_interaction'), [])
+        self.assertFalse(runner.data['pending'])
+
+    def test_a_busy_approach_does_not_abandon_a_valid_lease(self):
+        # TravelTo reports the same refusal when an approach is still finishing.
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = ('buddy-actions.travel_to', 'exclusive owned exploration lease is required')
+        self.tick(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'renewing_movement')
+        self.tick(runner)
+        token = self.rpc.did('travel_to')[0]['token']
+        self.assertEqual([p.get('token') for p in self.rpc.did('acquire_interaction')], [None, token])
+        self.assertEqual([p['token'] for p in self.rpc.did('travel_to')], [token, token])
+        self.assertEqual(self.rpc.did('release_interaction'), [])
+
+    def test_an_expired_renewal_does_not_delay_or_override_combat(self):
+        self.rpc.short_walk = True
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner); self.tick(runner)
+        self.rpc.reject = ('buddy-actions.acquire_interaction', 'interaction lease expired; acquire a new lease')
+        self.assertEqual(self.tick(runner, seconds=25)['phase'], 'renewing_movement')
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 2)
+        self.assertEqual(self.rpc.did('release_interaction'), [])
+
+    def test_an_unconfirmed_walk_is_not_a_lease_rejection(self):
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.fail = 'buddy-actions.travel_to'  # untyped transport error
+        self.tick(runner)
+        pending, = runner.data['pending']
+        self.assertEqual(pending['method'], self.rpc.fail)
+        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
+        self.assertEqual(runner.data['attempts'][-1]['resolution']['outcome'], 'outcome_unknown_not_replayed')
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.assertEqual(self.tick(runner)['phase'], 'releasing_movement_for_combat')
+        self.assertEqual(self.rpc.did('release_interaction')[0]['token'], pending['params']['token'])
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 1)
+
+    def test_an_unknown_lease_check_is_not_replayed_or_trusted(self):
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = ('buddy-actions.travel_to', 'exclusive owned exploration lease is required')
+        self.tick(runner)
+        self.rpc.fail = 'buddy-actions.acquire_interaction'
+        self.assertEqual(self.tick(runner)['phase'], 'renewing_movement')
+        pending, = runner.data['pending']
+        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
+        self.assertEqual(self.tick(runner, seconds=5)['phase'], 'movement_lease_unconfirmed')
+        self.assertEqual(runner.data['attempts'][-1]['id'], pending['id'])
+        self.assertEqual(runner.data['attempts'][-1]['resolution']['outcome'], 'outcome_unknown_not_replayed')
+        self.rpc.fail = ''
+        self.tick(runner, seconds=30)
+        checks = self.rpc.did('acquire_interaction')
+        self.assertEqual([a.get('token') for a in checks], [None, pending['params']['token'], None])
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+
+    def test_a_competing_movement_owner_is_left_alone(self):
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = ('buddy-actions.travel_to', 'exclusive owned exploration lease is required')
+        self.tick(runner)
+        self.rpc.reject = ('buddy-actions.acquire_interaction', 'another interaction is active')
+        self.tick(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'movement_lease_refused')
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['201'])
+        self.assertEqual(self.rpc.did('release_interaction'), [])
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 2)
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
 
     def test_a_long_walk_renews_its_lease_in_place_instead_of_stopping(self):
         # Releasing the lease every 20 s stopped the body; on a loaded machine
