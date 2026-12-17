@@ -333,7 +333,10 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 	rates := p.feedRates.view(feeds, read, now)
 	finished.FeedRates = rates
 	if primary.method == encounterObservationMethod {
-		ctx = context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: visit, sequence: sequences[phase].(string)})
+		party, _ := observations[len(observations)-1]["party"].(map[string]any)
+		group, _ := party["group"].(map[string]any)
+		groupGUID, _ := instanceEntryUint64(group["groupGuid"], false)
+		ctx = context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: visit, sequence: sequences[phase].(string), group: groupGUID})
 	}
 	if p.recording != nil && primary.method == encounterObservationMethod {
 		ctx = context.WithValue(ctx, policyTickKey{}, &policyTick{cycle: p.observationCycle.Load(), sessionID: sid, visit: visit,

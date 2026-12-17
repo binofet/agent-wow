@@ -210,6 +210,10 @@ func (s *Service) WaterGift(ctx context.Context, r *tradev1.WaterGiftRequest) (*
 	if err != nil {
 		return nil, err
 	}
+	scope, scoped := modcb.IncomingPolicyGiftScope(ctx)
+	if scoped && (scope.Self != s.selfGUID || scope.Visit != facts.world.VisitRevision || scope.Group != facts.group) {
+		return nil, status.Error(codes.FailedPrecondition, "selected party gift body, visit or group changed")
+	}
 	g := &partyGift{request: proto.Clone(r).(*tradev1.WaterGiftRequest), group: facts.group, visit: facts.world.VisitRevision, scope: facts.scope}
 	if r.ExpectedItemGuid != 0 {
 		if err = s.acquire(call); err != nil {
@@ -230,6 +234,9 @@ func (s *Service) WaterGift(ctx context.Context, r *tradev1.WaterGiftRequest) (*
 		return nil, err
 	}
 	s.resetLocked("IDLE")
+	if scoped {
+		s.policyGiftRevision = proto.Uint64(r.Revision)
+	}
 	s.state.PartnerGuid = r.PartnerGuid
 	s.gift = g
 	s.deadline = s.now().Add(20 * time.Second)

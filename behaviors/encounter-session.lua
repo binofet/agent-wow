@@ -27,6 +27,8 @@ local flightpoint = encounter_flightpoint
 local goal_intent=encounter_goal_intent
 local players_policy=encounter_players
 local intent = encounter_intent or {}
+local party_water = type(intent.partyWater)=="table" and encounter_mana_supply and
+    encounter_mana_supply.party_water(intent.partyWater,encounter_trade_consent)
 if encounter_priors and encounter_priors.set_role then encounter_priors.set_role(intent.role) end
 local state = {bindings={}, defeated={}, controls={}, engaged={}}
 -- A recovery channel requires a new sample after reload or action settlement.
@@ -99,6 +101,7 @@ local function on_event(event)
     if movement and not movement.on_event(event) then return false end
     if commands and not commands.on_event(event,observation) then return false end
     if transient_tasks and not transient_tasks.on_event(event) then return false end
+    if party_water then party_water.on_event(event,state.partyWater) end
     if flightpoint then flightpoint.on_event(event) end
     if healing and not healing.on_event(event) then return false end
     if self_mana and not self_mana.on_event(event) then return false end
@@ -215,6 +218,12 @@ local function import_state(checkpoint)
     if checkpoint.data.movement and (not movement or not movement.import_state or
        not movement.import_state(checkpoint.data.movement)) then return false end
     state = saved
+    if party_water then
+        -- Keep the original reservation but reacquire actor-local feeds.
+        party_water=encounter_mana_supply.party_water(intent.partyWater,encounter_trade_consent)
+    elseif state.partyWater and not state.partyWater.ended then
+        state.partyWater.ended,state.partyWater.phase=true,"policy_disabled"
+    end
     state.engaged = state.engaged or {}
     observation = saved.observation
     mana_observation, mana_sequence = nil, nil
@@ -2105,7 +2114,31 @@ local function decide(frame)
     if commands and commands.boss_script_status then out.bossScript=commands.boss_script_status() end
     if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
     if frame.input.kind=="encounter" then
-        local every,reason=decide_interval(frame,policy_observation or observation,out)
+        local o=policy_observation or observation
+        local every,reason=decide_interval(frame,o,out)
+        if party_water and o and o.sessionId==frame.session_id and current_visit(o) and frame.input.observationSequence==state.sequence then
+            state.partyWater=state.partyWater or {}
+            local s=state.partyWater
+            -- Only use an idle, owned frame. Never replace a class action,
+            -- interrupt a task or borrow the operator's recovery lease.
+            local settling=(s.phase=="settling" or s.phase=="reconcile") and (o.interaction or {}).owner=="trade"
+            local quiet=(reason=="stationary" or reason=="following" or (reason=="interaction" and settling))
+                and o.hostOwned==true and out.encounterOwnership
+                and not out.action and not out.actionRequestId and not out.focusGuid and not out.portalCatchup
+                and not (out.consumable or {}).hold and not (out.engageIntent or {}).active and not (out.attachedPolicy or {}).hold
+                and (not out.goalIntent or out.goalIntent.phase=="uncommissioned")
+                and not (task_view and (task_view.hold or task_view.task)) and not (flightpoint and flightpoint.active())
+                and state.settledAt~=state.sequence and (not frame.pending_active or tostring(frame.pending_active)=="0")
+                and not frame.pending_truncated and not M_proximity_danger(o)
+            local action,label=party_water.step(s,o,frame,quiet)
+            if action then
+                out.action,out.actionRequestId=action,label
+                every,reason=nil,"action"
+            end
+            out.partyWater={phase=s.phase,peerGuid=s.peer,entry=s.entry,count=s.count,
+                giftActionId=s.giftActionId,pendingRequest=s.pending and s.pending.id,
+                serverComplete=s.serverComplete,inventoryConfirmed=s.phase=="complete"}
+        end
         out.observe=every and {encounter={everyMs=every}} or {}
         out.decideCadence={everyMs=every or 250,reason=reason}
     end

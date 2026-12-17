@@ -49,6 +49,7 @@ type Service struct {
 	beginWritten                bool
 	accepting, completeObserved bool
 	gift                        *partyGift
+	policyGiftRevision          *uint64 // retained through terminal status until the next trade
 	partnerSpell                uint32
 	serviceItem                 tradeServiceItem
 	pickLock                    tradePickLock
@@ -247,6 +248,9 @@ func (s *Service) GetState(ctx context.Context, _ *emptypb.Empty) (*tradev1.Stat
 	defer cancel()
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	if scope, scoped := modcb.IncomingPolicyGiftScope(read); scoped {
+		return s.policyGiftState(read, scope)
+	}
 	if _, err := s.inventory(read); err != nil {
 		return nil, err
 	}
@@ -310,6 +314,7 @@ func (s *Service) nearby(ctx context.Context) error {
 }
 
 func (s *Service) resetLocked(phase string) {
+	s.policyGiftRevision = nil
 	s.pendingBegin, s.pendingCancel, s.cancelWritten = false, false, false
 	s.staleCancel = false
 	s.state.Phase = phase

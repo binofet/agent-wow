@@ -243,4 +243,9 @@ local function decide(input)
   return {kind="accept", reason="partner_accepted_current_trade"}
 end
 
-return {decide=decide}
+-- Gift terms are supplied locally by each participant. No invitation is
+-- authority to pick a partner or to change the owner's consent.
+local function party_gift(self,peer)
+  return accept_trades==true and decimal(self,true) and allowed_peer(peer,self)
+end
+return {decide=decide,party_gift=party_gift}
