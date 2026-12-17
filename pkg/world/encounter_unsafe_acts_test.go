@@ -68,7 +68,7 @@ func TestRefusedWalkPullsTheBlockingPackNext(t *testing.T) {
 // the idle bound, its target is not stepped again at once, and the ladder acts.
 func TestWaitingBossStepEndsAtTheIdleBound(t *testing.T) {
 	p := unsafeActsPolicy(t, func(s string) string {
-		return strings.Replace(s, "boss_wait_idle_ms=45000,boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,boss_wait_min_ms=0,", 1)
+		return strings.Replace(s, "boss_wait_idle_ms=45000,\n    boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,\n    boss_wait_min_ms=0,", 1)
 	})
 	o := leaderPlanObservation()
 	p.decide(observeSparseEncounter(t, p, o))
@@ -165,7 +165,7 @@ func bossWaitRun(t *testing.T, edit func(string) string, decisions int, move fun
 // is cut once its own wait passes the bound.
 func TestBossWaitCutSparesAClosingPatrol(t *testing.T) {
 	edit := func(s string) string {
-		s = strings.Replace(s, "boss_wait_idle_ms=45000,boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,boss_wait_min_ms=40,", 1)
+		s = strings.Replace(s, "boss_wait_idle_ms=45000,\n    boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,\n    boss_wait_min_ms=40,", 1)
 		return strings.Replace(s, "boss_wait_cap_ms=30000,", "boss_wait_cap_ms=600000,", 1)
 	}
 	closing := bossWaitRun(t, edit, 14, func(b *actionsv1.EncounterCreature) { b.X -= 2.5 }, 0)
@@ -181,7 +181,7 @@ func TestBossWaitCutSparesAClosingPatrol(t *testing.T) {
 // The absolute cap ends a step even while its target keeps closing.
 func TestBossWaitCutHasAnAbsoluteCap(t *testing.T) {
 	edit := func(s string) string {
-		s = strings.Replace(s, "boss_wait_idle_ms=45000,boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,boss_wait_min_ms=40,", 1)
+		s = strings.Replace(s, "boss_wait_idle_ms=45000,\n    boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,\n    boss_wait_min_ms=40,", 1)
 		return strings.Replace(s, "boss_wait_cap_ms=30000,", "boss_wait_cap_ms=60,", 1)
 	}
 	last := bossWaitRun(t, edit, 14, func(b *actionsv1.EncounterCreature) { b.X -= 2.5 }, 0)
@@ -259,7 +259,7 @@ func TestWayBlockerChainIsBounded(t *testing.T) {
 // runs from the step's own wait.
 func TestBossWaitCapRunsFromTheStepsOwnWait(t *testing.T) {
 	edit := func(s string) string {
-		s = strings.Replace(s, "boss_wait_idle_ms=45000,boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,boss_wait_min_ms=60000,", 1)
+		s = strings.Replace(s, "boss_wait_idle_ms=45000,\n    boss_wait_min_ms=10000,", "boss_wait_idle_ms=0,\n    boss_wait_min_ms=60000,", 1)
 		return strings.Replace(s, "boss_wait_cap_ms=30000,", "boss_wait_cap_ms=150,", 1)
 	}
 	last := bossWaitRun(t, edit, 30, func(*actionsv1.EncounterCreature) { time.Sleep(10 * time.Millisecond) }, 300*time.Millisecond)
