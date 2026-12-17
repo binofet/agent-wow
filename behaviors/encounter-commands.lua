@@ -1735,7 +1735,8 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         if request.approachUnknown then return true end
         for _,row in ipairs(frame.retainedUnknownActions or {}) do
             local a=row.action or {}
-            if a.capability=="approach_target" and a.targetGuid==target and a.visitId==visit and a.requestId==requestId then
+            if a.capability=="approach_target" and a.targetGuid==target and a.visitId==visit and a.requestId==requestId and
+               row.custody~="expired_unverified" then
                 request.approachUnknown,request.approachActionId=true,row.action_id
                 return true
             end
