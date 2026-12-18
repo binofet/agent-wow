@@ -208,19 +208,17 @@ end
 -- factionTemplateFriendlyToSelf is unknown and is not counted. The test is the
 -- encounter policy's own (targets[g].attackable and .factionTemplateFriendlyToSelf);
 -- nearbyCreatures carries no such field.
-local function objective_entries_from_world(state, data)
+local function objective_entries_from_world(state, data, visibleOnly)
     local obs = state.observations or {}
     local memory = state.memory or {}
     local out = {}
     local itemId = journal_item(obs, number(data.questId))
-    if itemId > 0 then
-        local learned = (memory.dropSources or {})[tostring(itemId)]
-        if learned then
-            for entry in pairs(learned) do
-                if #out < 8 then out[#out+1] = number(entry) end
-            end
-            if #out > 0 then return out end
+    local learned = itemId > 0 and (memory.dropSources or {})[tostring(itemId)]
+    if learned and not visibleOnly then
+        for entry in pairs(learned) do
+            if #out < 8 then out[#out+1] = number(entry) end
         end
+        if #out > 0 then return out end
     end
     local targets = (obs.encounter or {}).targets or {}
     local counts, order = {}, {}
@@ -234,8 +232,12 @@ local function objective_entries_from_world(state, data)
                 local t = targets[tostring(c.guid)]
                 if t and t.attackable == true and t.factionTemplateFriendlyToSelf == false then
                     local entry, key = number(c.entry), tostring(number(c.entry))
-                    if not counts[key] then counts[key] = 0; order[#order+1] = entry end
-                    counts[key] = counts[key] + 1
+                    if visibleOnly then
+                        if not learned or learned[key] then return {entry} end
+                    else
+                        if not counts[key] then counts[key] = 0; order[#order+1] = entry end
+                        counts[key] = counts[key] + 1
+                    end
                 end
             end
         end
@@ -1935,6 +1937,25 @@ local function mission_current(state, parent, trip)
         and objective_open(state, data, log[tostring(data.questId)], trip)
 end
 
+-- The center can be underground. After a settled walk into the hunt area,
+-- return to normal target selection if a candidate is already in sight.
+local function enter_hunt(context, frame, p)
+    local stack = context.memory.stack
+    local parent = stack[#stack-1]
+    local area = parent and parent.kind=="quest_objective" and parent.data
+    if not area or area.source~="quest_map" or not frame.data.mission or parent.leadId
+       or #(context.state.pending or {})>0
+       or not inside(frame.missionStop,area,5) or not inside(p,area,5)
+       or (frame.releasePose and not inside(frame.releasePose,area,5))
+       or not mission_current(context.state,parent,frame.data) then return end
+    local target = member_target(context.state,area.questId)
+    if not target or target.kind~="ITEM" or number(target.index)+4~=area.objectiveIndex
+       or (target.currentKnown and number(target.currentCount)>=number(target.requiredCount))
+       or #objective_entries_from_world(context.state,area,true)==0 then return end
+    tasks.pop(context,{status="in_area"})
+    return true
+end
+
 local function update_turnin_trip(state)
     local memory = state.memory
     local stack = memory.stack or {}
@@ -1980,7 +2001,7 @@ local function update_turnin_trip(state)
     end
 end
 
-expedition.attach({optionalReturn=optional_return, waitingForMemberTurnin=waiting_for_member_turnin, handlers={survey_objective=M.survey, quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
+expedition.attach({enterHunt=enter_hunt, optionalReturn=optional_return, waitingForMemberTurnin=waiting_for_member_turnin, handlers={survey_objective=M.survey, quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
