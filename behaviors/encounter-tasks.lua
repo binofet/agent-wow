@@ -7919,6 +7919,10 @@ function M.import_state(checkpoint,restored,session)
         plan,depth=plan.sub,depth+1
     end
     state=checkpoint.data
+    -- Visit numbers restart with the world session. Retain the patrol
+    -- book across policy reloads, never across a confirmed session change.
+    if type(restored)=="string" and restored~="" and type(session)=="string" and session~="" and
+       restored~=session then state.patrols=nil end
     restore_pull_cooldowns(state,restored)
     if restored then detach_relogging_clear(restored,session) end
     return true
