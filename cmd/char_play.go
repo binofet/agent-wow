@@ -57,6 +57,17 @@ func startCharacterPlay(ctx context.Context, realm auth.Realm, authSession *auth
 	return client.EnterWorld(ctx, selected.GUID, logger, opts)
 }
 
+// Numeric character GUIDs are realm-local. Reauthentication can re-read
+// a different realm selection, but it cannot transfer the capture opt-in.
+func relogObserverOptions(opts world.Options, original, target auth.Realm, logger *slog.Logger) world.Options {
+	if opts.ObserverLiveCapturePath != "" && (original.ID != target.ID || original.Name != target.Name || original.Address != target.Address) {
+		logger.Warn("skipping live spectator capture after realm change")
+		opts.ObserverLiveCapturePath = ""
+		opts.ObserverLiveCaptureSeries = nil
+	}
+	return opts
+}
+
 func (deps characterCommands) playCommand(timeout *time.Duration) *cobra.Command {
 	var moduleTimeout, policyExecutionLimit time.Duration
 	var policyFile, policyObservation string
@@ -223,6 +234,7 @@ local RPC API for gameplay actions.`,
 			cancelPlay() // Startup cancellation cannot affect the transferred connection.
 			// A self relog re-enters as this exact GUID, in this process, behind
 			// the same RPC listener. Only the live capture follows self relogs.
+			observerRealm := realm
 			guid := session.Snapshot().Character.GUID
 			enter := func(ctx context.Context, reauth bool) (relogBody, error) {
 				target, signed := realm, saved
@@ -238,7 +250,7 @@ local RPC API for gameplay actions.`,
 				entry, cancel := context.WithCancel(ctx)
 				defer cancel()
 				next := modrt.New(registry, nil, logger)
-				opts := entryOptions
+				opts := relogObserverOptions(entryOptions, observerRealm, target, logger)
 				opts.Modules = next
 				entered, err := deps.play(entry, target, signed, strconv.FormatUint(guid, 10), logger, opts)
 				if err != nil {

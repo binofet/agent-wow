@@ -32,7 +32,8 @@ func (s *LiveSeries) Open(base string, guid uint64, name, session string, select
 	}
 	path := base
 	if old := s.last; old != nil {
-		if s.stopped || guid != old.guid || base != s.base || !os.SameFile(parent, s.parent) || s.seen[key] {
+		if s.stopped || guid != old.guid || name != old.metadata.Character.Name ||
+			base != s.base || !os.SameFile(parent, s.parent) || s.seen[key] {
 			return nil, errors.New("live spectator relog requires a fresh session for the original character and directory")
 		}
 		// Logout/Done follows the last packet. Charge every admitted row,

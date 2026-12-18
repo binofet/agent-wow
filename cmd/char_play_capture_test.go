@@ -23,7 +23,7 @@ import (
 // Exercise char play's actual re-entry closure. Only realm discovery and
 // world traffic are simulated. No game account, launcher or viewer is used.
 func TestPlayCaptureSelfRelog(t *testing.T) {
-	for _, mode := range []string{"flag", "environment", "off", "legacy", "exhausted"} {
+	for _, mode := range []string{"flag", "environment", "off", "legacy", "exhausted", "renamed"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("AGENT_WOW_OBSERVER_LIVE_CAPTURE", "")
 			t.Setenv("AGENT_WOW_OBSERVER_LIVE_CAPTURE_MAX_BYTES", "")
@@ -49,7 +49,11 @@ func TestPlayCaptureSelfRelog(t *testing.T) {
 				if opts.ObserverLiveCapturePath != "" {
 					opts.ObserverLiveCaptureSelection = &observercapture.SyntheticSelection{Race: 1, Class: 4, Level: uint8(40 + len(visits))}
 				}
-				session, err := world.Enter(ctx, worldconn.New(left), world.Realm{ID: r.ID, Name: r.Name}, world.Character{GUID: 99, Name: "Mira"}, logger, opts)
+				name := "Mira"
+				if mode == "renamed" && len(visits) == 1 {
+					name = "Nira"
+				}
+				session, err := world.Enter(ctx, worldconn.New(left), world.Realm{ID: r.ID, Name: r.Name}, world.Character{GUID: 99, Name: name}, logger, opts)
 				if err != nil {
 					return nil, err
 				}
@@ -65,7 +69,7 @@ func TestPlayCaptureSelfRelog(t *testing.T) {
 			base := filepath.Join(dir, "observer.ndjson")
 			args := []string{"play", "Mira"}
 			switch mode {
-			case "flag":
+			case "flag", "renamed":
 				args = append(args, "--observer-live-capture", base)
 			case "environment":
 				t.Setenv("AGENT_WOW_OBSERVER_LIVE_CAPTURE", base)
@@ -148,8 +152,11 @@ func TestPlayCaptureSelfRelog(t *testing.T) {
 				}
 				return
 			}
-			if len(others) != 2 {
-				t.Fatalf("expected two fresh relog recordings, found %d", len(others))
+			if mode == "renamed" {
+				delete(want, visits[1].id)
+			}
+			if len(others) != len(want)-1 {
+				t.Fatalf("unexpected number of relog recordings: %d", len(others))
 			}
 			for index, file := range append([]string{base}, others...) {
 				data, err := os.ReadFile(file)
@@ -171,5 +178,33 @@ func TestPlayCaptureSelfRelog(t *testing.T) {
 				t.Fatal("missing fresh session")
 			}
 		})
+	}
+}
+
+func TestRelogObserverOptions(t *testing.T) {
+	original := auth.Realm{ID: 7, Name: "Test", Address: "one.invalid:8085"}
+	opts := world.Options{ObserverLiveCapturePath: "observer.ndjson", ObserverLiveCaptureSeries: &observercapture.LiveSeries{}, EntryTimeout: time.Minute}
+	logger := slog.New(slog.DiscardHandler)
+	for _, field := range []string{"id", "name", "address", "population"} {
+		target := original
+		switch field {
+		case "id":
+			target.ID++
+		case "name":
+			target.Name = "Other"
+		case "address":
+			target.Address = "two.invalid:8085"
+		case "population":
+			target.Population++
+		}
+		got := relogObserverOptions(opts, original, target, logger)
+		expected := opts
+		if field != "population" {
+			expected.ObserverLiveCapturePath = ""
+			expected.ObserverLiveCaptureSeries = nil
+		}
+		if got != expected {
+			t.Errorf("unexpected re-entry options after %s change", field)
+		}
 	}
 }
