@@ -204,7 +204,8 @@ function M.fallen_order(obs,leader,message,now,limit)
        not own or own.can_resurrect~=true or me.present~=true or me.aliveKnown~=true or me.alive~=false or
        me.mapKnown~=true or me.mapId~=obs.mapId or me.healthKnown~=true or (me.health or 0)~=0 then return end
     state.fallen={session=obs.sessionId,self=obs.selfGuid,leader=leader,group=group.groupGuid,
-        visit=obs.visitId,epoch=r.deathEpoch,seq=message.sequence,received=now,expires=now+limit-age,limit=limit}
+        visit=obs.visitId,epoch=r.deathEpoch,seq=message.sequence,id=fields[2],map=fields[4],
+        received=now,expires=now+limit-age,limit=limit}
 end
 local function current_order(obs,r,now)
     local order=state.fallen
@@ -215,7 +216,12 @@ local function current_order(obs,r,now)
         if member.guid==order.leader and member.online==true then online=true end
     end
     for _,m in ipairs((obs.party or {}).messages or {}) do
-        if m.sequence==order.seq and m.senderGuid==order.leader and (tonumber(m.ageMs or 0) or math.huge)<=order.limit then fresh=true end
+        -- A restarted message stream can reuse a sequence number.
+        local f=m.fields or {}
+        local age=tonumber(m.ageMs or 0)
+        if m.sequence==order.seq and m.senderGuid==order.leader and age and age>=0 and age<=order.limit and
+           #f==5 and f[1]=='release' and f[2]==order.id and f[3]==order.self and f[4]==order.map and
+           f[4]==tostring(obs.mapId) and f[5]==order.group then fresh=true end
     end
     if not online or not fresh or not now or now<order.received or now>order.expires or r.resurrectionOffer or
        observed_rescuer(obs,(obs.players or {})[obs.selfGuid]) or order.session~=obs.sessionId or order.self~=obs.selfGuid or order.visit~=obs.visitId or

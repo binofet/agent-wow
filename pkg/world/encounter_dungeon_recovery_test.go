@@ -240,7 +240,7 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 
 func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"unsent", "leader offline", "expired pending", "expired", "removed", "order", "first frame", "leader unknown write", "visit changed", "future death", "foreign sender", "old order", "other group", "leader changed", "resurrection offer", "live rescuer", "invisible peer", "offline", "alive healer", "cancel"} {
+	for _, mode := range []string{"unsent", "leader offline", "expired pending", "expired", "removed", "reused sequence", "different order", "order", "first frame", "leader unknown write", "visit changed", "future death", "foreign sender", "old order", "other group", "leader changed", "resurrection offer", "live rescuer", "invisible peer", "offline", "alive healer", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := dungeonFixture(t, src)
 			victim, lead := o.Players["3"], o.Players["4"]
@@ -350,7 +350,7 @@ func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 				}
 				defer held.Close()
 				h.host = held
-			case "expired", "removed":
+			case "expired", "removed", "reused sequence", "different order":
 				// The message is observed before a decision is free to use it.
 				h.observe(q)
 				if err := h.host.Drain(context.Background()); err != nil {
@@ -361,6 +361,10 @@ func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 				}
 				if mode == "expired" {
 					m.AgeMs = 11000
+				} else if mode == "reused sequence" {
+					m.Body, m.Fields = "done|other", []string{"done", "other"}
+				} else if mode == "different order" {
+					m.Body, m.Fields = "release|other|3|429|7", []string{"release", "other", "3", "429", "7"}
 				} else {
 					q.Party.Messages = nil
 				}
@@ -381,7 +385,7 @@ func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 			d = receive()
 			a, _ = d.Output["action"].(map[string]any)
 			switch mode {
-			case "leader offline", "expired pending", "expired", "removed", "foreign sender", "old order", "other group", "leader changed", "live rescuer":
+			case "leader offline", "expired pending", "expired", "removed", "reused sequence", "different order", "foreign sender", "old order", "other group", "leader changed", "live rescuer":
 				if a["capability"] == "release_spirit" {
 					t.Fatal("unsafe release", a)
 				}
