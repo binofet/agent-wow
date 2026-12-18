@@ -1980,9 +1980,9 @@ local function decide_core(frame)
     -- Do not reserve a release proposal that a loot-window close will replace.
     -- Dead-body window cleanup retains its own exact receipt custody first.
     if not out.action and death_recovery then
-        local recovery=death_recovery.decide(frame,current,state.sequence)
+        local recovery=death_recovery.decide(frame,current,state.sequence,goal_intent and goal_intent.instance and goal_intent.instance())
         out.deathRecovery=recovery
-        if recovery.action then out.action=recovery.action end
+        if recovery.action then out.action=recovery.action;out.actionRequestId=recovery.request end
     end
     interaction_access(frame, current, out)
     -- A caller-selected cancellation must remain reachable while the original
