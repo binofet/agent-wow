@@ -1028,6 +1028,219 @@ class QuestingTests(unittest.TestCase):
             self.assertNotEqual(self.rpc.events[1]['value']['id'], self.rpc.events[0]['value']['id'])
             self.assertEqual(self.rpc.events[1]['value']['task'], 'lead_objective')
 
+    def regroup_on_road(self, store):
+        # Goldshire, Dec 18. The leader turned around for one unseen member.
+        # The party crossed paths between the second acquire and movement.
+        self.rpc = rpc = Endpoint()
+        rpc.extra_members = ['89', '90', '91']
+        rpc.pose.update(x=-8941.23, y=-142.81, z=83.41)
+        rpc.plan_endpoints = [dict(x=-9086.29, y=-136.32, z=105.50),
+                              dict(x=-9207.95, y=-69.61, z=74.56)]
+        rpc.party_messages = [dict(senderGuid='91', sequence='1', ageMs=0,
+            fields=['NEED', '33', '4', '0', '-8859', '-147.4', '80.8', '100'])]
+        rpc.events = [dict(value=dict(task='lead_objective', id='lead'))]
+        rpc.lead_phase = 'waiting_for_party_readiness'
+        rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+        rpc.visible = rpc.extra_members[:]
+        call = rpc.call
+
+        def observe(method, params, timeout=5):
+            if method == getattr(rpc, 'uncertain', None):
+                rpc.calls.append((method, copy.deepcopy(params)))
+                raise host.Error('rpc_result_unconfirmed')
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                value['nearbyPlayers'] = [dict(guid=g, present=True) for g in rpc.visible]
+            return value
+
+        rpc.call = observe
+        runner = self.runner(store)
+        now = time.time()
+        runner.data['memory'] = dict(regroup=dict(mapId=0, x=-9464.903, y=28.31, z=56.34, at=now-600),
+            stack=[dict(kind='journal_sync', stage='start', data={}),
+                   dict(kind='quest_objective', stage='start', leadId='lead', sentAt=now-47, missingSince=now-46,
+                        data=dict(source='party_need', questId=33, objectiveIndex=4,
+                                  mapId=0, x=-8859, y=-147.4, z=80.8, radiusYards=100))])
+        runner.tick()
+        self.assertEqual(rpc.events[-1]['value'], dict(task='cancel_task', id='lead'))
+        return runner
+
+    def test_reunion_after_acquire_releases_without_another_regroup_leg(self):
+        with host.Store(self.folder / 'meeting') as store:
+            runner = self.regroup_on_road(store)
+            self.until(runner, lambda: self.count_calls('buddy-actions.acquire_interaction') == 2)
+            token = self.rpc.lease
+            runner = self.runner(store)  # Reopen the waiting frame after acquisition.
+            self.rpc.visible.append('88')
+            runner.tick()
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            releases = [p for m, p in self.rpc.calls if m == 'buddy-actions.release_interaction']
+            self.assertEqual(len(releases), 2)
+            self.assertEqual(releases[-1], dict(owner='exploration', token=token))
+            runner.tick()
+            self.assertFalse(self.rpc.lease)
+            self.assertEqual(runner.data['phase'], 'party_reunited')
+            self.assertNotIn('completed', runner.data['memory'])
+            self.assertFalse(runner.data['pending'])
+            self.assertEqual(self.rpc.pose['x'], -9086.29)
+            self.assertEqual(len(self.rpc.events), 2)
+            # The party need is still fresh. Plan toward the actual objective.
+            runner.tick()
+            self.assertEqual([p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg'],
+                             [-9464.903, -9464.903, -8859])
+
+    def test_reunion_before_the_first_acquire(self):
+        for stage in ('cancel', 'plan'):
+            with self.subTest(stage=stage), host.Store(self.folder / stage) as store:
+                runner = self.regroup_on_road(store)
+                if stage == 'plan':
+                    runner.tick()
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                self.rpc.visible.append('88')
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'party_reunited')
+                self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+
+    def test_unseen_member_is_not_a_reunion(self):
+        with host.Store(self.folder / 'still-missing') as store:
+            runner = self.regroup_on_road(store)
+            self.until(runner, lambda: self.rpc.lease)
+            # The old location is refreshed even when the missing peer is offline.
+            self.rpc.member_offline = True
+            runner.tick()
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertNotEqual(runner.data['phase'], 'party_reunited')
+
+    def test_regroup_retires_on_handoff_after_acquire(self):
+        for change in ('leader', 'disband', 'regroup', 'roster', 'visit', 'unknown'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                runner = self.regroup_on_road(store)
+                self.until(runner, lambda: self.rpc.lease)
+                token = self.rpc.lease
+                if change == 'leader':
+                    self.rpc.leader = '88'
+                elif change == 'disband':
+                    self.rpc.group_guid = None
+                elif change == 'regroup':
+                    self.rpc.group_guid = '901'
+                elif change == 'roster':
+                    self.rpc.extra_members.append('92')
+                elif change == 'visit':
+                    self.rpc.visit_id = '6'
+                else:
+                    self.rpc.group_override = dict(inGroup=True, leaderGuid='87', members=[])
+                for _ in range(3):
+                    runner.tick()
+                self.assertEqual([p['token'] for m, p in self.rpc.calls if m == 'buddy-actions.release_interaction'], [token])
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(runner.data['phase'], 'regroup_changed')
+                self.assertEqual([f['kind'] for f in runner.data['memory']['stack']], ['journal_sync'])
+
+    def test_reunion_settles_dispatched_leg_and_cleanup_before_retiring(self):
+        with host.Store(self.folder / 'settle') as store:
+            runner = self.regroup_on_road(store)
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1)
+            self.rpc.visible.append('88')
+            actions = self.rpc.actions
+            self.rpc.actions = lambda: dict(actions(), moving=True)
+            runner.tick()
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+            for _ in range(2):
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'travel_cleanup_unconfirmed')
+            self.rpc.actions = actions
+            runner.tick()
+            self.assertEqual(runner.data['phase'], 'party_reunited')
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
+    def test_reunion_preserves_unknown_calls(self):
+        for step in ('acquire_interaction', 'travel_to', 'release_interaction'):
+            with self.subTest(step=step), host.Store(self.folder / step) as store:
+                runner = self.regroup_on_road(store)
+                self.rpc.uncertain = 'buddy-actions.' + step
+                if step == 'release_interaction':
+                    self.until(runner, lambda: self.rpc.lease)
+                    self.rpc.visible.append('88')
+                self.until(runner, lambda: runner.data['pending'])
+                pending = copy.deepcopy(runner.data['pending'])
+                self.rpc.visible = self.rpc.extra_members + ['88']
+                for _ in range(3):
+                    runner.tick()
+                    self.assertEqual(runner.data['pending'], pending)
+                    self.assertEqual(runner.data['phase'], 'blocked_on_ambiguous_call')
+                self.assertEqual(self.count_calls(self.rpc.uncertain), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), int(step == 'travel_to'))
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(step == 'release_interaction'))
+
+    def waiting_lead_without_group_id(self, store):
+        runner = self.runner(store)
+        self.until(runner, lambda: self.rpc.events)
+        self.rpc.lead_phase = 'waiting_for_party_readiness'
+        self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+        self.rpc.group_override = dict(known=True, inGroup=True, leaderGuid='87',
+            members=[dict(guid='87', self=True, online=True), dict(guid='88', online=True)])
+        frame = runner.data['memory']['stack'][-1]
+        frame['sentAt'] = frame['missingSince'] = time.time() - 52
+        runner.tick()
+        self.assertEqual(runner.data['phase'], 'regroup_scope_unknown')
+        self.assertEqual(len(self.rpc.events), 1)
+        self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)  # Only the outbound walk.
+        return runner, self.rpc.events[0]['value']['id']
+
+    def test_regroup_temporary_identity_gap_keeps_the_lead(self):
+        with host.Store(self.folder / 'transient') as store:
+            runner, lead = self.waiting_lead_without_group_id(store)
+            del self.rpc.group_override
+            runner.tick()
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+            self.until(runner, lambda: self.rpc.pose['x'] == 10)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 2)
+
+    def test_regroup_persistent_identity_gap_cancels_before_deferring(self):
+        with host.Store(self.folder / 'persistent') as store:
+            runner, lead = self.waiting_lead_without_group_id(store)
+            runner.data['memory']['stack'][-1]['missingSince'] = time.time() - 70
+            runner.tick()
+            self.assertEqual(runner.data['phase'], 'ending_lead_before_deferral')
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+            runner = self.runner(store)
+            self.until(runner, lambda: 'quest_objective:7' in (runner.data['memory'].get('deferredQuests') or {}))
+            row = runner.data['memory']['deferredQuests']['quest_objective:7']
+            self.assertEqual(row['reason'], 'regroup_scope_unknown')
+            self.assertGreater(row['retryAfter'], time.time())
+            self.assertEqual(len(self.rpc.events), 2)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
+    def test_regroup_unknown_cancel_keeps_the_original_reservation(self):
+        with host.Store(self.folder / 'uncertain') as store:
+            runner, lead = self.waiting_lead_without_group_id(store)
+            runner.data['memory']['stack'][-1]['missingSince'] = time.time() - 600
+            call = self.rpc.call
+
+            def uncertain(method, params, timeout=5):
+                value = call(method, params, timeout)
+                if method == 'session.send_event':
+                    raise host.Error('rpc_result_unconfirmed')
+                return value
+
+            self.rpc.call = uncertain
+            runner.tick()
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertTrue(pending)
+            del self.rpc.group_override
+            runner = self.runner(store)
+            for _ in range(2):
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'blocked_on_ambiguous_call')
+                self.assertEqual(runner.data['pending'], pending)
+                self.assertEqual(runner.data['memory']['stack'][-1]['leadId'], lead)
+                self.assertFalse(runner.data['memory'].get('deferredQuests'))
+            self.assertEqual(len(self.rpc.events), 2)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
     def test_lead_blocked_on_unseen_member_walks_back_to_where_all_were_seen(self):
         self.goal['params']['objectives'][0]['regroupSeconds'] = 1
         with host.Store(self.folder / 'state') as store:

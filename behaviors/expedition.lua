@@ -282,8 +282,14 @@ local function browse_leader_left(context)
     local parent=stack[#stack-1]
     return parent and parent.kind=="browse" and not leader_near(context)
 end
+-- A reunion ends this detour, never the quest or a call already issued.
+local function finish_regroup(context,frame)
+    tasks.pop(context,{status=frame.regroupEnd})
+    return tasks.await(context,frame.regroupEnd)
+end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
+    if frame.regroupEnd and not frame.waiting and not frame.token then return finish_regroup(context,frame) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
     -- policies sometimes quarantined this pre-custody frame like a write.
     if frame.stage=="route_query_unconfirmed" then
@@ -337,6 +343,7 @@ handlers.travel=function(context,frame)
             selfGuid=context.state.body.selfGuid,expectedPositionRevision=start.revision,mapId=frame.data.mapId or 0,
             x=goal.x,y=goal.y,z=goal.z},"planning_verified_native_route_leg")
         if out then return out end
+        if frame.regroupEnd then return finish_regroup(context,frame) end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
@@ -388,7 +395,9 @@ handlers.travel=function(context,frame)
         frame.token=reply.token;frame.stage="move"
     end
     if frame.stage=="move" then
-        if not frame.waiting and browse_leader_left(context) then
+        if not frame.waiting and frame.regroupEnd then
+            frame.stage="release"
+        elseif not frame.waiting and browse_leader_left(context) then
             frame.blocked="leader_moved_on";frame.stage="release"
         elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
            or not turnin_current(context,frame)) then
@@ -432,7 +441,9 @@ handlers.travel=function(context,frame)
                 return tasks.await(context,"travel_cleanup_unconfirmed")
             end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
-        frame.token=nil;frame.legs=number(frame.legs)+1
+        frame.token=nil
+        if frame.regroupEnd then return finish_regroup(context,frame) end
+        frame.legs=number(frame.legs)+1
         frame.stage="settled"
     end
     if frame.stage=="settled" then
