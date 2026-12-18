@@ -187,7 +187,7 @@ func TestDungeonGoalOwnRelog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"same visit number", "new visit number", "changed group", "manual", "uncommitted", "old sighting", "owner stop", "scoped goal stop", "early handoff", "malformed while restoring", "owner canceled unrelated wait", "unknown group first", "other map"} {
+	for _, mode := range []string{"late ghost", "late ghost unsent", "late ghost unknown", "same visit number", "new visit number", "changed group", "manual", "uncommitted", "old sighting", "owner stop", "scoped goal stop", "early handoff", "malformed while restoring", "owner canceled unrelated wait", "unknown group first", "other map"} {
 		t.Run(mode, func(t *testing.T) {
 			const next = "second-session"
 			h, err := behavior.NewSessionWithOptions(ctx, next, src, behavior.SessionOptions{ExecutionLimit: time.Second, Restore: &behavior.SessionRestore{Checkpoint: snap.Checkpoint, FromSessionID: fallbackSession}})
@@ -198,6 +198,9 @@ func TestDungeonGoalOwnRelog(t *testing.T) {
 			q := &fallbackPolicyTest{t: t, host: h}
 			ob := proto.Clone(o).(*actionsv1.EncounterObservationResponse)
 			ob.SessionId = next
+			if strings.HasPrefix(mode, "late ghost") {
+				ob.VisitId = 1
+			}
 			if mode == "new visit number" {
 				ob.VisitId++
 			}
@@ -275,6 +278,10 @@ func TestDungeonGoalOwnRelog(t *testing.T) {
 			}
 			if g["sessionId"] != next || g["phase"] != "playing" || g["observedCreatureEntries"].(map[string]any)["11486"] == nil {
 				t.Fatalf("lost goal, prior kill or reused an old sighting %v", g)
+			}
+			if strings.HasPrefix(mode, "late ghost") {
+				testDungeonRelogRelease(t, q, ob, src, mode)
+				return
 			}
 			if mode == "old sighting" {
 				return
