@@ -1765,7 +1765,13 @@ local function discovery_readback(state)
         -- The reservation is now absent from a subsequent host checkpoint.
         frame.waiting=nil
         return tasks.await(context,"waiting_for_next_discovery")
-    elseif (state.last or {}).id==waiting.id then return end
+    elseif (state.last or {}).id==waiting.id then
+        -- A deadline during the post-reservation bind leaves a matching
+        -- terminal record. Only the host can prove the query never left.
+        local last=state.last
+        if last.method~=waiting.method or last.effect~="query" or last.response~=nil
+           or last.outcome~="not_dispatched" or last.error~="task_stopped_or_deadline" then return end
+    end
     local scope=frame.giverScope or waiting.retiringScope
     local q=journal(context)
     if not scope or scope~=discovery_scope(state) or not q then return end

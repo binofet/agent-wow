@@ -372,6 +372,38 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(runner.data['phase'], 'nearby_givers_discovered')
             self.assertEqual(self.count_calls('buddy-quests.discover'), 1)
 
+    def test_discovery_deadline_after_reservation_requires_confirmed_non_dispatch(self):
+        self.auto_goal()
+        directory = self.folder / 'state'
+        with host.Store(directory) as store:
+            runner = self.runner(store)
+            runner.stopped = lambda: any(r['method'] == 'buddy-quests.discover' for r in runner.data['pending'])
+            runner.tick()
+        with host.Store(directory) as store:
+            runner = self.runner(store)
+            saved = copy.deepcopy(runner.data)
+            last = saved['last']
+            self.assertFalse(saved['pending'])
+            self.assertEqual(last['outcome'], 'not_dispatched')
+            self.assertEqual(last['id'], saved['memory']['stack'][0]['waiting']['id'])
+            for altered in (dict(outcome='unconfirmed'), dict(effect='mutation'),
+                            dict(error='rpc_result_unconfirmed'), dict(response={})):
+                with self.subTest(altered=altered):
+                    runner.data = copy.deepcopy(saved)
+                    runner.data['last'].update(altered)
+                    runner.tick()
+                    self.assertEqual(runner.data['phase'], 'blocked_on_ambiguous_call')
+            runner.data = saved
+            now = time.time() + 70
+            with mock.patch.object(time, 'time', return_value=now):
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'waiting_for_next_discovery')
+            self.assertEqual(self.count_calls('buddy-quests.discover'), 0)
+            with mock.patch.object(time, 'time', return_value=now + 10):
+                self.until(runner, lambda: self.count_calls('buddy-quests.discover') == 1, limit=8)
+            self.assertNotEqual(runner.data['last']['id'], last['id'])
+            self.assertEqual([r['outcome'] for r in runner.data['attempts'] if r['id'] == last['id']], ['not_dispatched'])
+
     def test_lost_discovery_requires_its_bound_query_and_a_current_journal(self):
         with host.Store(self.folder / 'state') as store:
             runner = self.lost_journal_discovery(store)
