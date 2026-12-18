@@ -1861,6 +1861,8 @@ class QuestingTests(unittest.TestCase):
                     rpc.pose.update(z=42, revision='7')
                 if case == 'leader':
                     rpc.leader = '88'
+                if case == 'replaced':
+                    rpc.journal_targets[0]['targetId'] += 1
                 if case == 'slot':
                     rpc.journal_targets[0]['index'] = 1
                 if case == 'complete':
@@ -1868,10 +1870,22 @@ class QuestingTests(unittest.TestCase):
             reply = call(method, params, timeout)
             if method == 'buddy-actions.travel_to' and case == 'unknown':
                 raise host.Error('rpc_result_unconfirmed')
-            if method == 'buddy-actions.encounter_observation' and case == 'empty':
-                reply['targets'] = {}
-            if method == 'buddy-actions.encounter_observation' and case == 'friendly' and '101' in reply.get('targets', {}):
-                reply['targets']['101']['factionTemplateFriendlyToSelf'] = True
+            if method == 'buddy-actions.encounter_observation':
+                group = dict(known=True, inGroup=True, groupGuid=rpc.group_guid, leaderGuid=rpc.guid,
+                             members=[dict(guid=g, online=True) for g in [rpc.guid, '88']+rpc.extra_members])
+                reply['party']['group'] = group
+                if case == 'other_leader': group['leaderGuid'] = '88'
+                if case == 'group': group['groupGuid'] = '911'
+                if case == 'roster': group['members'][-1]['guid'] = '99'
+                target = reply.get('targets', {}).get('101')
+                if target:
+                    target.update(guid='101', entry=201, present=True, aliveKnown=True, alive=True,
+                                  positionKnown=True, x=480, y=0, z=5, mapKnown=True, mapId=0)
+                    if case == 'empty': reply['targets'] = {}
+                    if case == 'friendly': target['factionTemplateFriendlyToSelf'] = True
+                    if case == 'outside': target['x'] = 655
+                    if case == 'unknown_position': target['positionKnown'] = False
+                    if case == 'other_entry': target['entry'] = 203
             return reply
 
         rpc.call = move
@@ -1894,7 +1908,8 @@ class QuestingTests(unittest.TestCase):
                 self.assertNotIn('7', runner.data['memory'].get('completed', {}))
 
     def test_item_area_preserves_corrections_and_scope_changes(self):
-        for case in ('correction', 'leader', 'complete', 'empty', 'friendly', 'other_source', 'slot'):
+        for case in ('correction', 'leader', 'complete', 'empty', 'friendly', 'other_source', 'slot', 'replaced',
+                     'outside', 'unknown_position', 'other_entry', 'other_leader', 'group', 'roster'):
             with self.subTest(case=case), host.Store(self.folder / case) as store:
                 runner = self.item_area_walk(store, case)
                 self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)

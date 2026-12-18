@@ -201,6 +201,11 @@ local function learn_drop_sources(state)
     end
 end
 
+local function within_radius(p, area, r)
+    local dx, dy, dz = number(p.x) - number(area.x), number(p.y) - number(area.y), number(p.z) - number(area.z)
+    return dx*dx + dy*dy + dz*dz <= r*r
+end
+
 -- Candidate creature entries for an objective whose journal row names only an
 -- item. Learns from observed drops first; otherwise takes attackable creatures
 -- inside the objective area whose faction template is not friendly to us, most
@@ -227,13 +232,17 @@ local function objective_entries_from_world(state, data, visibleOnly)
         if c.present == true and c.aliveKnown == true and c.alive == true
            and c.mapKnown == true and equal(c.mapId or 0, data.mapId)
            and c.positionKnown == true and (c.npcFlags or 0) == 0 and number(c.entry) > 0 then
-            local dx, dy, dz = number(c.x) - number(data.x), number(c.y) - number(data.y), number(c.z) - number(data.z)
-            if dx*dx + dy*dy + dz*dz <= r*r then
+            if within_radius(c,data,r) then
                 local t = targets[tostring(c.guid)]
                 if t and t.attackable == true and t.factionTemplateFriendlyToSelf == false then
                     local entry, key = number(c.entry), tostring(number(c.entry))
                     if visibleOnly then
-                        if not learned or learned[key] then return {entry} end
+                        -- The world and encounter observations are separate reads.
+                        if (not learned or learned[key]) and equal(t.guid,c.guid) and t.entry==entry
+                           and t.present and t.aliveKnown and t.alive and t.mapKnown and t.mapId==data.mapId
+                           and t.positionKnown and not t.positionInferred and within_radius(t,data,r) then
+                            return {entry}
+                        end
                     else
                         if not counts[key] then counts[key] = 0; order[#order+1] = entry end
                         counts[key] = counts[key] + 1
@@ -334,9 +343,7 @@ end
 
 local function inside(p, row, margin)
     if type(p) ~= "table" or not p.known or not p.mapKnown or not equal(p.mapId or 0, row.mapId) then return false end
-    local dx, dy, dz = number(p.x) - row.x, number(p.y) - row.y, number(p.z) - row.z
-    local r = row.radiusYards - margin
-    return dx*dx + dy*dy + dz*dz <= r*r
+    return within_radius(p, row, row.radiusYards - margin)
 end
 
 -- The leader's own encounter decision, as its attached policy last reported it.
@@ -1157,8 +1164,8 @@ end
 -- party member for a quest not in its own log. A member that never says HAVE
 -- (a human) is never assumed to lack anything.
 local HAVE_RESEND_SECONDS, SHARE_RETRY_SECONDS = 60, 300
-local function roster_key(state)
-    local group = party_group(state.observations or {})
+local function roster_key(state, group)
+    group = group or party_group(state.observations or {})
     local key = tostring(group.leaderGuid) .. "|" .. tostring((((state.observations or {}).encounter) or {}).visitId)
     for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
     return key
@@ -1644,8 +1651,10 @@ function M.quest_objective(context, frame)
         local binding = expedition.turnin_binding(state)
         local scope = regroup_scope(state)
         if not binding or (binding.grouped and not scope) then return defer_objective(context, frame, "objective_changed") end
+        local target = data.source=="quest_map" and member_target(state,data.questId)
         tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId,
-            mission=scope and {scope=scope, visitId=binding.visitId, sessionId=state.body.sessionId} or nil})
+            mission=scope and {scope=scope, visitId=binding.visitId, sessionId=state.body.sessionId,
+                item=target and target.kind=="ITEM" and target.targetId or nil} or nil})
         return
     end
     local enc = context.observations.encounter or {}
@@ -1948,8 +1957,12 @@ local function enter_hunt(context, frame, p)
        or not inside(frame.missionStop,area,5) or not inside(p,area,5)
        or (frame.releasePose and not inside(frame.releasePose,area,5))
        or not mission_current(context.state,parent,frame.data) then return end
+    local group = party_group(context.observations.encounter)
+    if not group.known or not group.inGroup or not equal(group.groupGuid,party_group(context.observations).groupGuid)
+       or roster_key(context.state,group)~=roster_key(context.state) then return end
     local target = member_target(context.state,area.questId)
-    if not target or target.kind~="ITEM" or number(target.index)+4~=area.objectiveIndex
+    if not target or target.kind~="ITEM" or target.targetId~=frame.data.mission.item
+       or number(target.index)+4~=area.objectiveIndex
        or (target.currentKnown and number(target.currentCount)>=number(target.requiredCount))
        or #objective_entries_from_world(context.state,area,true)==0 then return end
     tasks.pop(context,{status="in_area"})
