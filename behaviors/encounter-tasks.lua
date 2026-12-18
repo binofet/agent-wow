@@ -6816,6 +6816,11 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
             plan_note(plan,{event="pull_not_admitted",targetGuid=cur.targetGuid,index=cur.index,error=state.inputError})
             plan.child=nil;cur.index=cur.index+1;return wait("pull_not_admitted")
         end
+        -- Pin the whole survey to its first admitted child. A point
+        -- already waiting at the cutoff cannot buy time on the next one.
+        if cur.index==1 and cur.ambush and cur.ambush.qualifiedBy=="firing_points" then
+            cur.closingSince=now
+        end
         return wait("pulling")
     end
     return wait(plan.stage)
@@ -6985,10 +6990,11 @@ local function plan_child_watchdog(plan,frame,obs)
     -- aren't attacking the next thing, you fucked up." DMW 21:41-21:55: two
     -- ambushes waited until the plan froze. After ambush_child_ms the ambush
     -- counts as failed and the next attempt shoots the patrol where it stands.
-    local limit=(plan.current or {}).ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
-    local ambush=(plan.current or {}).ambush
+    local cur=plan.current or {}
+    local ambush=cur.ambush
+    local limit=ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
     -- A never-stop intercept runs after the budget by design: its own bound.
-    local intercept=(plan.current or {}).intercept
+    local intercept=cur.intercept
     if intercept then limit=M.plan_tuning.ladder_intercept_ms or 20000 end
     local at=plan.childSince.at
     local expired=ambush and not intercept and idle_left_ms(now)<=0
@@ -6997,13 +7003,11 @@ local function plan_child_watchdog(plan,frame,obs)
     -- Share one sight interval across the whole survey to check a closing
     -- shot. Only a verified hit-point sight and a fired ambush can use the
     -- rest of the reserve. Preserve any earlier deadline and the idle clock.
-    if expired and ambush.qualifiedBy=="firing_points" and idle_left_ms(at)<=0 then
-        local cur=plan.current
+    if expired and ambush.qualifiedBy=="firing_points" and number(cur.closingSince) and idle_left_ms(cur.closingSince)<=0 then
         local child=state.current or state.next
         local a=child and child.id==plan.child and child.ambush
         if cur.sighted and cur.sighted[cur.index] and a and a.closing and M.tuning.ambush_sight~=false and
            (a.sight and a.sight.verified or not a.sight and not a.fired) then
-            cur.closingSince=cur.closingSince or at
             local reserve=M.plan_tuning.idle_reserve_ms or 15000
             local left=idle_left_ms(cur.closingSince)+reserve
             local window=left>0 and left or reserve

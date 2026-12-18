@@ -115,11 +115,20 @@ func TestSightedPatrolAfterIdleBudget(t *testing.T) {
 					DestinationX: end, DestinationY: 10, DestinationZ: 10, LinearPathKnown: true,
 					LinearPath: []*worldv1.CreatureTrajectoryPoint{{X: 50, Y: 10, Z: 10}, {X: end, Y: 10, Z: 10}}}
 			}
+			stopped := 0
 			deadline := func(ms int) {
 				t.Helper()
 				pl := planOf(t, tick(ms, "").Output)
-				if !planHistoryHas(pl, "pull_child_watchdog", "") || pl["idleSince"] != float64(0) {
-					t.Fatalf("lost watchdog or idle clock: %v", pl)
+				children := map[string]bool{}
+				for _, raw := range pl["history"].([]any) {
+					e := raw.(map[string]any)
+					if e["event"] == "pull_child_watchdog" {
+						children[e["child"].(string)] = true
+					}
+				}
+				stopped++
+				if len(children) != stopped || pl["idleSince"] != float64(0) {
+					t.Fatalf("at %d want %d distinct timeouts on original idle clock: %v", ms, stopped, pl)
 				}
 			}
 			if tc.name == "departing" {
@@ -132,9 +141,7 @@ func TestSightedPatrolAfterIdleBudget(t *testing.T) {
 				// Walking through the other four points cannot renew the
 				// expired survey, even if the patrol has turned around.
 				path(20, 100)
-				if d := tick(tc.start+1750, ""); d.Output["task"].(map[string]any)["kind"] == "ranged_pull" {
-					t.Fatal("second firing point restarted sight interval")
-				}
+				deadline(tc.start + 1750)
 				return
 			}
 			path(20, 100)
@@ -170,8 +177,17 @@ func TestSightedPatrolAfterIdleBudget(t *testing.T) {
 				path(79, 100)
 				tick(tc.start+250, "")
 				deadline(tc.start + 1500)
-			case "budget edge", "already waiting":
-				deadline(tc.start + 100)
+			case "budget edge":
+				deadline(60000)
+				deadline(60250)
+			case "already waiting":
+				deadline(45000)
+				// An early survey stays early on its next point, including
+				// across a policy reload just after the original cutoff.
+				if _, err := host.Reload(ctx, src+"\n-- next point", host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+				deadline(45250)
 			case "closing":
 				d := tick(tc.start+250, "movement_owner")
 				owner := d.Output["action"].(map[string]any)["owner"].(string)
