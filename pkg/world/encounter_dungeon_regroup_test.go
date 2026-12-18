@@ -458,7 +458,7 @@ func TestDungeonReportStandsAloneWhenFollowingLastSeen(t *testing.T) {
 // The normal go_to adapter must still own cleanup and never relog.
 func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"walk", "delayed", "arrived", "cancel owned", "cancel foreign", "cancel trade", "cancel movement owner", "stopped short", "retained", "foreign interaction", "replaced lease", "missing lease", "dead health", "self class", "patient class", "peer health", "ghost", "stale", "foreign", "wrong visit", "unknown report", "interrupted", "leader lost", "new authority", "late threat", "unwalked", "unverified points", "nonprogress", "combat", "canceled", "no answer", "another visit", "unknown travel", "owner present"} {
+	for _, mode := range []string{"walk", "short unknown", "delayed", "arrived", "cancel owned", "cancel foreign", "cancel trade", "cancel movement owner", "stopped short", "retained", "foreign interaction", "replaced lease", "missing lease", "dead health", "self class", "patient class", "peer health", "ghost", "stale", "foreign", "wrong visit", "unknown report", "interrupted", "leader lost", "new authority", "late threat", "unwalked", "unverified points", "nonprogress", "combat", "canceled", "no answer", "another visit", "unknown travel", "owner present"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := dungeonFixture(t, src)
 			self, owner := o.Players["4"], o.Players["3"]
@@ -567,6 +567,9 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 				}
 				pts = append(pts, [3]float32{10 + x, 10, 10})
 			}
+			if mode == "short unknown" {
+				pts = pts[:3]
+			}
 			route := rangedLegReply(o, pts)
 			route["goalReached"], route["guidanceStatus"] = false, "complete_corridor"
 			if mode == "unwalked" {
@@ -627,17 +630,21 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 				o.Targets = map[string]*actionsv1.EncounterCreature{fallbackGUID(fallbackNPC): danger}
 			}
 			switch mode {
-			case "walk", "delayed", "arrived", "cancel owned", "cancel foreign", "cancel trade", "cancel movement owner", "stopped short", "retained", "unknown travel":
+			case "walk", "short unknown", "delayed", "arrived", "cancel owned", "cancel foreign", "cancel trade", "cancel movement owner", "stopped short", "retained", "unknown travel":
 				d = require("travel_to")
 				a := d.Output["action"].(map[string]any)
-				if a["x"] != float64(42) {
+				want := float64(42)
+				if mode == "short unknown" {
+					want = 12
+				}
+				if a["x"] != want || a["arrivalDistance"] != 0.5 {
 					t.Fatal("went past verified leg", a)
 				}
 				if mode == "retained" && len(p.host.Outstanding()) != 80 {
 					t.Fatal("lost approach custody")
 				}
 				outcome := behavior.ActionConfirmed
-				if mode == "unknown travel" || strings.HasPrefix(mode, "cancel ") {
+				if mode == "unknown travel" || mode == "short unknown" || strings.HasPrefix(mode, "cancel ") {
 					outcome = behavior.ActionUnknown
 				}
 				st["reason"] = "exploration_within_distance"
@@ -652,6 +659,19 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 					st["position"].(map[string]any)["estimated"] = true
 				}
 				rangedReadReceipt(t, p, d, st, outcome)
+			}
+			if mode == "short unknown" {
+				if _, err := p.host.Reload(context.Background(), src+"\n-- short", p.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+				for range 4 {
+					n := tick()
+					task, _ := n.Output["task"].(map[string]any)
+					if n.Output["action"] != nil || task["phase"] != "reconcile_travel_to" {
+						t.Fatal("unchanged source credited", task, n.Output["action"])
+					}
+				}
+				return
 			}
 			if strings.HasPrefix(mode, "cancel ") {
 				self.Moving = true

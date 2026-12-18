@@ -7903,6 +7903,7 @@ function M.commit(view,chosen)
                 encounter_movement.retire_regroup_sighting(view.task)
             end
             view.task.regroupLeg.sent=true
+            view.task.arrivalDistance=chosen.arrivalDistance
             view.task.routeGoal={x=chosen.x,y=chosen.y,z=chosen.z}
         end
         if chosen==view.action then return instance_entry.commit(view.task,chosen) end
