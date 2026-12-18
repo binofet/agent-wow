@@ -282,6 +282,75 @@ class QuestingTests(unittest.TestCase):
             if source == 'solo':
                 self.rpc.group_guid = None
 
+    def member_turnin_stop(self, change=None):
+        self.final_turnin('reported')
+        rpc = self.rpc
+        rpc.party_messages[0]['ageMs'] = 500
+        rpc.party_messages.append(dict(senderGuid='88', sequence='2', ageMs=1500,
+                                       fields=['TURNIN', '55', '0', '-190', '0', '5']))
+        rpc.member_pose = dict(guid='88', present=True, positionKnown=True, x=-74, y=0, z=5)
+        if change:
+            rpc.member_pose.update(change)
+        base = rpc.call
+
+        def call(method, params, timeout=5):
+            reply = base(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                reply['nearbyPlayers'] = [rpc.member_pose.copy()]
+            return reply
+        rpc.call = call
+
+    def test_wait_at_members_turnin_ends_on_done_or_changed_report(self):
+        for case in ('done', 'corrected', 'departed', 'offline', 'visit', 'group', 'moved', 'elapsed'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.member_turnin_stop()
+                runner = self.runner(store)
+                self.until(runner, lambda: runner.data['memory'].get('turninVisit'), limit=30)
+                arrival = runner.data['memory']['turninVisit']['at']
+                runner = self.runner(store)
+                with mock.patch.object(time, 'time', return_value=arrival + 55):
+                    # A repeat is not a new arrival. Allow time for the actual
+                    # member to walk from the map marker, browse and claim.
+                    self.rpc.party_messages[0].update(sequence='3', ageMs=0)
+                    for _ in range(4):
+                        runner.tick()
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                    self.assertEqual(runner.data['phase'], 'waiting_for_member_turnin')
+                    self.assertFalse(runner.data['memory'].get('health'))
+                    self.assertFalse(self.rpc.lease)
+                    self.assertFalse(runner.data['pending'])
+                if case == 'done':
+                    self.rpc.party_messages.append(dict(senderGuid='88', sequence='4', ageMs=0,
+                                                         fields=['DONE', '54', '0']))
+                elif case == 'corrected':
+                    self.rpc.party_messages[0].update(sequence='4', fields=['TURNIN', '54', '0', '-210', '0', '5'])
+                elif case == 'departed':
+                    self.rpc.member_pose.update(present=False)
+                elif case == 'offline':
+                    self.rpc.member_offline = True
+                elif case == 'visit':
+                    self.rpc.visit_id = '2'
+                elif case == 'group':
+                    self.rpc.group_guid = '777'
+                elif case == 'moved':
+                    self.rpc.pose['x'] = -85
+                with mock.patch.object(time, 'time', return_value=arrival + (75 if case == 'elapsed' else 56)):
+                    runner.tick()
+                    self.assertNotEqual(runner.data['phase'], 'waiting_for_member_turnin')
+                    if case in ('done', 'corrected', 'elapsed'):
+                        self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 2)
+                        plan = [p for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg'][-1]
+                        self.assertEqual(plan['x'], -210 if case == 'corrected' else -190)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+
+    def test_member_turnin_requires_a_nearby_member_on_the_same_floor(self):
+        for i, change in enumerate((dict(positionKnown=False), dict(present=False), dict(z=65), dict(guid='90'))):
+            with self.subTest(change=change), host.Store(self.folder / str(i)) as store:
+                self.member_turnin_stop(change)
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 2, limit=30)
+                self.assertFalse(self.rpc.lease)
+
     def road_turnins(self, at_giver=False):
         self.final_turnin('reported')
         rpc = self.rpc

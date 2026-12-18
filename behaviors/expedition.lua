@@ -129,6 +129,7 @@ local function reward_choice(context,choices,override)
 end
 
 local handlers,extensions={},{}
+local waiting_for_member_turnin
 local function defer_child(context,frame,reason)
     -- Only a definite, fully idle child can yield to another quest. Pending
     -- calls, an owned/replacement lease and uncertain cleanup stay on stack.
@@ -268,7 +269,7 @@ local function travel_arrived(context,frame)
     -- An intermediate approach point says nothing about the final giver.
     if frame.data.turnin and frame.data.turnin.grouped and not frame.data.toward then
         local p=position(context)
-        local visit={at=context.state.now,point=frame.data}
+        local visit={at=context.state.now,point=frame.data,afterTravel=number(frame.legs)>0}
         if geometry(p,frame.data.mapId) and number(p.revision)>0 then visit.pose=p end
         context.memory.turninVisit=visit
     end
@@ -1404,6 +1405,11 @@ handlers.journal_sync=function(context,frame)
         else sync.unfinishedQuestIds[#sync.unfinishedQuestIds+1]=id end
     end
     context.memory.journalSync=sync
+    -- A travel arrival can reach this handler in the same decision. Check
+    -- before leaving for the rendezvous, after all local work and receipts.
+    if waiting_for_member_turnin and waiting_for_member_turnin(context.state) then
+        return tasks.await(context,"waiting_for_member_turnin")
+    end
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
@@ -1412,6 +1418,7 @@ local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_bindi
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
+    waiting_for_member_turnin=child.waitingForMemberTurnin or waiting_for_member_turnin
     for kind,handler in pairs(child.handlers) do
         assert(type(kind)=="string" and type(handler)=="function" and not handlers[kind],"distinct child handler required")
         handlers[kind]=handler;extensions[kind]=true
@@ -1590,7 +1597,8 @@ local function progress(state,out)
     end
     -- A host-validated resolution is a local transition, not a stalled wait.
     -- It does not renew the progress clock or establish a gameplay outcome.
-    if not out.done and not out.resolve and not freshDispatch and not travelWaiting and now-number(p.since)>=30 then
+    if out.phase~="waiting_for_member_turnin" and not out.done and not out.resolve
+       and not freshDispatch and not travelWaiting and now-number(p.since)>=30 then
         memory.health={code="stalled",phase=p.blockedReason,since=now,noProgressSince=p.since}
     else memory.health=nil end
     return out
