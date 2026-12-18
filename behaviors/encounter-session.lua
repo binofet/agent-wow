@@ -137,6 +137,7 @@ local function on_event(event)
     elseif self_mana and event.kind == "self_mana_observation" then
         mana_observation, mana_sequence = event.value, event.sequence
     end
+    if encounter_kite and state.kite and event.receipt then encounter_kite.receipt(state.kite,event.receipt) end
     if state.pulseShot and event.receipt then
         local receipt=event.receipt
         local p=receipt.payload or {}
@@ -1559,7 +1560,9 @@ end
 -- The unengaged enemy or patrol path whose reach covers q, and which kind.
 local function prox_reach(obs,q,level)
     for g,npc in pairs(obs.targets or {}) do
-        if prox_unengaged(g,npc) then
+        -- A player has no creature aggro radius. In WSG this 24-yard
+        -- retreat would supersede even urgent heals before we can space.
+        if prox_unengaged(g,npc) and not (npc.player and encounter_kite and encounter_kite.enabled(obs,intent)) then
             local p=prox_pose(npc)
             if p then
                 local r=prox_aggro(npc,level);local dz=math.abs(p.z-q.z)
@@ -2031,6 +2034,15 @@ local function decide_core(frame)
     end
     patrol_response(frame,current,out)
     proximity_guard(frame,current,out)
+    if encounter_kite and intent.wsgKite==true and movement and current and current.sessionId==frame.session_id and
+       frame.input.kind=="encounter" and frame.input.observationSequence==state.sequence and current_visit(current) and
+       state.settledAt~=state.sequence then
+        local busy=not encounter_kite.clear(observation) or task_support_action or prior_requested_spell or out.actionRequestId or out.portalCatchup or out.followFormation or
+            task_view and (task_view.active or task_view.hold or task_view.stationary) or
+            prior_intent and prior_intent.objectivePull or (out.consumable or {}).hold or
+            spell_invocation and spell_invocation.pending()
+        encounter_kite.decide(frame,current,state,out,intent,busy,classes,movement,damage_spell,proposal)
+    end
     if shot_proposal and shot_proposal.action==out.action then state.pulseShot={key=shot_proposal.key,target=shot_proposal.target} end
     if commands and commands.ranged_finish then commands.ranged_finish(out.action) end
     if transient_tasks and task_view and task_view.action==out.action then

@@ -17,6 +17,7 @@ def main():
     behaviors = Path(__file__).resolve().parent.parent / "behaviors"
     modules = [
         ("encounter_players", behaviors / "encounter-players.lua"),
+        ("encounter_kite", behaviors / "encounter-kite.lua"),
         ("encounter_goal_intent", behaviors / "goal-intent.lua"),
         ("encounter_conversation_admission", behaviors / "conversation-admission.lua"),
         ("encounter_mission_repair", behaviors / "mission-repair.lua"),
