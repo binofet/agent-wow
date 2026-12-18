@@ -22,6 +22,13 @@ import (
 
 const followPollInterval = 40 * time.Millisecond
 
+// Live captures date their header before the first world packet, then flush
+// every 50 ms. With file polling, even steady 120 ms strides can arrive
+// 150–240 ms past the header clock. Play the entire observed stream on one
+// fixed delay so those strides keep their cadence. Never rebase on a stall:
+// older backlog and discontinuities must still place rather than predict.
+const followPlayoutDelay = 250 * time.Millisecond
+
 var (
 	errObservedEnded              = errors.New("observed source session ended")
 	errObservedIncomplete         = errors.New("observed source session ended with an incomplete packet prefix")
@@ -444,6 +451,7 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 	world.liveNames = map[uint64]ViewCharacter{f.character.GUID: f.character}
 	world.namesMu.Unlock()
 	gait := followGroundGait{character: f.character}
+	playout := f.startedAt.Add(followPlayoutDelay)
 	log.Printf("Viewer attached observed packets to %s", f.character.Name)
 	for i := 0; ; i++ {
 		var packet capturePacket
@@ -457,7 +465,7 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 			}
 		}
 		elapsed := time.Duration(*packet.AtUS) * time.Microsecond
-		due := f.startedAt.Add(elapsed)
+		due := playout.Add(elapsed)
 		if err := waitUntil(ctx, due); err != nil {
 			return err
 		}
@@ -489,7 +497,7 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 		} else if err := world.writeCapturedFrame(ctx, packet.Opcode, packet.Payload); err != nil {
 			return followSocketWriteError(ctx, err)
 		}
-		if gait.observeServer(packet, time.Since(f.startedAt)) {
+		if gait.observeServer(packet, time.Since(playout)) {
 			if err := world.write(opcode.SMSGClientControlUpdate, append(packedGUID(f.character.GUID), 0)); err != nil {
 				return followSocketWriteError(ctx, err)
 			}

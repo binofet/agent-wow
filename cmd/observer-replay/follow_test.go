@@ -81,7 +81,9 @@ func followFixtureCreate(t *testing.T, who ViewCharacter, at ViewPose) []byte {
 }
 
 func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// This fixture waits for each response before writing the next batch.
+	// Budget playout for all 13 batches, keeping each read deadline unchanged.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second+13*followPlayoutDelay)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "observed.ndjson")
 	who := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Class: 1, Level: 60}
