@@ -1844,6 +1844,258 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
                 self.assertEqual(self.count_calls('buddy-quests.accept'), 0)
 
+    def floor_giver(self, store):
+        self.rpc = rpc = Endpoint()
+        self.auto_goal()
+        self.goal['params']['nearbyGiverYards'] = 30
+        rpc.extra_members = ['89', '90', '91']
+        rpc.quest['questLog'][0] = dict(questId=701, complete=True)
+        rpc.poi_blocks = [dict(id=1, objectiveIndex=-1, mapId=0, points=[dict(x=10, y=0)])]
+        rpc.offer_quests = [dict(questId=701, icon=4, available=False)]
+        # Translated bell tower observation. The marker is downstairs, the
+        # actual giver is 2.33 yards away on the map and 31.30 yards higher.
+        self.upstairs = dict(x=10.51, y=2.274, z=36.30)
+        discover = rpc.discover
+
+        def observed():
+            discover()
+            near = rpc.quest['nearby'][0]
+            near['creature'].update(self.upstairs)
+            distance = math.dist([rpc.pose[k] for k in 'xyz'], [self.upstairs[k] for k in 'xyz'])
+            near.update(distance=distance, canInteract=distance <= 4)
+
+        rpc.discover = observed
+        observed()
+        runner = self.runner(store)
+        self.until(runner, lambda: runner.data['memory'].get('turninVisit'), limit=30)
+        self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+        self.assertIn('701', runner.data['memory']['turninTrips'])
+        return runner
+
+    def test_auto_leader_routes_to_a_witnessed_giver_above_the_visited_marker(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.floor_giver(store)
+            self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg'))
+            request = next(p for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg')
+            self.assertEqual({k: request[k] for k in 'xyz'}, self.upstairs)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+            self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction'))
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+            self.until(runner, lambda: self.count_calls('buddy-quests.claim_reward'), limit=35)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 1)
+            self.assertNotIn('701', runner.data['memory'].get('completed', {}))
+            self.rpc.confirm_reward()
+            self.until(runner, lambda: '701' in runner.data['memory'].get('completed', {}))
+            self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 1)
+
+    def test_arrival_reads_an_interactable_giver_before_returning_to_a_due_marker(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.floor_giver(store)
+            rpc = self.rpc
+            # The independently measured staircase corridor starts at this landing.
+            rpc.pose.update(x=7.04, y=25.52, revision='6')
+            rpc.discover()
+            rpc.plan_endpoints = [dict(self.upstairs, z=36.22)]
+            call = rpc.call
+
+            def corridor(method, params, timeout=5):
+                value = call(method, params, timeout)
+                if method == 'buddy-actions.plan_route_leg' and self.count_calls(method) == 1:
+                    value.update(pathLength=144.38, pointCount=159, goalReached=True)
+                return value
+
+            rpc.call = corridor
+            self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction'))
+            self.assertAlmostEqual(rpc.pose['z'], 36.22)
+            # During the arrival discovery the old downstairs marker comes due.
+            runner.data['memory']['discoveredAt'] = time.time()
+            self.until(runner, lambda: rpc.quest['nearby'][0]['canInteract'])
+            runner.data['memory']['turninTrips']['701'] = time.time() - 301
+            self.until(runner, lambda: self.count_calls('buddy-quests.offer')
+                       or self.count_calls('buddy-actions.plan_route_leg') > 1)
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+            self.until(runner, lambda: self.count_calls('buddy-quests.claim_reward'))
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertNotIn('701', runner.data['memory'].get('completed', {}))
+
+    def test_floor_route_requires_a_unique_current_witness_and_leader(self):
+        for reason in ('absent', 'ambiguous', 'map', 'handoff', 'visit', 'moved'):
+            with self.subTest(reason=reason), host.Store(self.folder / reason) as store:
+                runner = self.floor_giver(store)
+                near = self.rpc.quest['nearby']
+                if reason in ('absent', 'ambiguous', 'map'):
+                    if reason == 'absent':
+                        near.clear()
+                    elif reason == 'map':
+                        near[0]['creature']['mapId'] = 1
+                    else:
+                        near.append(copy.deepcopy(near[0]))
+                        near[-1]['creature']['guid'] = '222'
+                    self.rpc.discover = lambda: None
+                    for _ in range(8): runner.tick()
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 0)
+                else:
+                    self.until(runner, lambda: self.rpc.lease)
+                    if reason == 'handoff':
+                        self.rpc.leader = '88'
+                    elif reason == 'visit':
+                        self.rpc.visit_id = '6'
+                    else:
+                        near[0]['creature']['z'] += 1
+                    self.until(runner, lambda: not self.rpc.lease)
+                    self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+
+    def test_floor_route_rejects_invalid_corridors_and_keeps_the_trip_budget(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.floor_giver(store)
+            call = self.rpc.call
+
+            def invalid(method, params, timeout=5):
+                reply = call(method, params, timeout)
+                if method == 'buddy-actions.plan_route_leg':
+                    reply['pathLength'] = 181
+                return reply
+
+            self.rpc.call = invalid
+            plans = lambda: self.count_calls('buddy-actions.plan_route_leg')
+            self.until(runner, lambda: plans() == 1)
+            for n in (1, 2, 3):
+                trip = runner.data['memory']['givers'][self.rpc.npc]
+                self.assertEqual(trip['trips'], n)
+                with mock.patch.object(time, 'time', return_value=trip['tripAt'] + 899):
+                    for _ in range(12): runner.tick()
+                    self.assertEqual(plans(), n)
+                with mock.patch.object(time, 'time', return_value=trip['tripAt'] + 900):
+                    if n < 3:
+                        self.until(runner, lambda: plans() > n)
+                    else:
+                        for _ in range(12): runner.tick()
+                        self.assertEqual(plans(), 3)
+            self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 0)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+
+    def test_floor_arrival_needs_an_offer_and_never_replays_an_uncertain_call(self):
+        for outcome in ('no_match', 'unknown_travel', 'unknown_offer', 'unknown_claim'):
+            with self.subTest(outcome=outcome), host.Store(self.folder / outcome) as store:
+                runner = self.floor_giver(store)
+                rpc = self.rpc
+                if outcome == 'no_match':
+                    rpc.offer_quests = [dict(questId=999, icon=4, available=False)]
+                    self.until(runner, lambda: rpc.npc in runner.data['memory'].get('browsed', {}))
+                    for _ in range(8): runner.tick()
+                    self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+                    self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+                else:
+                    target = dict(unknown_travel='buddy-actions.travel_to', unknown_offer='buddy-quests.offer',
+                                  unknown_claim='buddy-quests.claim_reward')[outcome]
+                    call = rpc.call
+
+                    def uncertain(method, params, timeout=5):
+                        result = call(method, params, timeout)
+                        if method == target:
+                            raise host.Error('rpc_result_unconfirmed')
+                        return result
+
+                    rpc.call = uncertain
+                    self.until(runner, lambda: runner.data['pending'], limit=40)
+                    receipt = runner.data['pending'][0]['id']
+                    for _ in range(4): runner.tick()
+                    self.assertEqual(runner.data['pending'][0]['id'], receipt)
+                    self.assertEqual(self.count_calls(target), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                self.assertNotIn('701', runner.data['memory'].get('completed', {}))
+
+    def test_arrival_skips_a_stale_cooling_or_inaccessible_giver_for_a_due_trip(self):
+        for reason in ('cooling', 'out_of_reach', 'stale', 'unavailable'):
+            with self.subTest(reason=reason), host.Store(self.folder / reason) as store:
+                runner = self.floor_giver(store)
+                rpc = self.rpc
+                self.until(runner, lambda: rpc.quest['nearby'][0]['canInteract'])
+                self.until(runner, lambda: not runner.data['memory']['stack'][0].get('waiting'))
+                memory = runner.data['memory']
+                memory['turninTrips']['701'] = time.time() - 301
+                if reason == 'cooling':
+                    memory['browseRetryAfter'] = {rpc.npc: time.time() + 25}
+                elif reason == 'out_of_reach':
+                    rpc.pose.update(x=16, revision='7')  # The older read still says interactable.
+                elif reason == 'stale':
+                    memory['discoveredAt'] = time.time() - 11
+                else:
+                    rpc.quest['nearby'][0]['canInteract'] = False
+                self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') > 1
+                           or self.count_calls('buddy-quests.offer'))
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+                requests = [p for m, p in rpc.calls if m == 'buddy-actions.plan_route_leg']
+                self.assertEqual(requests[-1]['z'], 5)
+
+    def test_floor_route_never_uses_cached_nearby_from_a_previous_visit(self):
+        for stage in ('marker', 'arrival', 'read'):
+            with self.subTest(stage=stage), host.Store(self.folder / stage) as store:
+                runner = self.floor_giver(store)
+                rpc = self.rpc
+                if stage != 'marker':
+                    self.until(runner, lambda: rpc.quest['nearby'][0]['canInteract'])
+                    if stage == 'arrival':
+                        self.until(runner, lambda: not runner.data['memory']['stack'][0].get('waiting'))
+                    runner.data['memory']['turninTrips']['701'] = time.time() - 301
+                rpc.visit_id = '6'
+                # State retains the old list until the next successful discovery.
+                rpc.discover = lambda: rpc.quest.update(nearby=[])
+                for _ in range(14): runner.tick()
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+                moves = [p for m, p in rpc.calls if m == 'buddy-actions.travel_to']
+                if stage == 'marker':
+                    self.assertEqual(len(moves), 0)
+                else:
+                    self.assertEqual([p['z'] for p in moves], [36.3, 5])
+
+    def test_floor_route_rechecks_offers_when_completion_or_revision_changes(self):
+        for change in ('complete', 'revision', 'unchanged'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                runner = self.floor_giver(store)
+                read = dict(offerRevision='3', revision='1', level=0, complete='1:701:491401')
+                if change == 'complete':
+                    read['complete'] = '0:0:0'
+                elif change == 'revision':
+                    self.rpc.quest['questLogRevision'] = '2'
+                runner.data['memory']['browsed'] = {self.rpc.npc: read}
+                if change == 'unchanged':
+                    for _ in range(12): runner.tick()
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 0)
+                else:
+                    self.until(runner, lambda: self.count_calls('buddy-quests.offer'))
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
+    def test_floor_arrival_replaces_cached_discovery_and_prefers_a_usable_giver(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.floor_giver(store)
+            rpc = self.rpc
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to'))
+            # The previous scan is from another place. Arrive, then rediscover.
+            rpc.quest['nearby'] = []
+            runner.data['memory']['discoveredAt'] = time.time()
+            self.until(runner, lambda: rpc.quest['nearby'] and rpc.quest['nearby'][0]['canInteract'])
+            self.until(runner, lambda: not runner.data['memory']['stack'][0].get('waiting'))
+            runner.data['memory']['turninTrips']['701'] = time.time() - 301
+            rpc.pose['x'] += 1.3
+            rpc.pose['revision'] = '7'
+            near = rpc.quest['nearby'][0]
+            near.update(distance=1.3)
+            blocked = copy.deepcopy(near)
+            blocked['creature'].update(guid=str(int(rpc.npc) + 1), entry=2345, x=rpc.pose['x'],
+                                       movementFlags=1, positionAgeMs='1700')
+            blocked.update(canInteract=False, distance=0, blockedReason='moving_questgiver_position_stale')
+            rpc.quest['nearby'].insert(0, blocked)
+            self.until(runner, lambda: self.count_calls('buddy-quests.offer')
+                       or self.count_calls('buddy-actions.plan_route_leg') > 1)
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+            self.assertEqual([p['npcGuid'] for m, p in rpc.calls if m == 'buddy-quests.offer'], [rpc.npc])
+
     def test_auto_leader_walks_to_a_giver_it_saw_and_reads_it_once(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
         self.goal['params']['townScanMax'] = 0  # Not this test's concern.

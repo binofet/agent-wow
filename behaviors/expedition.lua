@@ -248,16 +248,45 @@ local function turnin_binding(state,member)
     end
     return {visitId=visit,grouped=group.inGroup==true,groupGuid=group.groupGuid,member=member}
 end
--- Recheck turn-in ownership before planning, on the plan response and
+-- Quests.state retains Nearby until a Discover replaces it. A visit
+-- change invalidates this evidence even if the map and NPC still match.
+local function discovery_scope(state)
+    local enc=(state.observations or {}).encounter or {}
+    if equal(enc.sessionId,state.body.sessionId) and equal(enc.selfGuid,state.body.selfGuid)
+       and number(enc.visitId)>0 and type(enc.mapId)=="number" then
+        return tostring(enc.sessionId).."|"..tostring(enc.selfGuid).."|"..tostring(enc.visitId).."|"..tostring(enc.mapId)
+    end
+end
+local function current_discovery(state)
+    return state.memory.giverScope and state.memory.giverScope==discovery_scope(state)
+end
+-- An out-of-reach floor inside the local map radius needs a witnessed
+-- giver. The map pin alone does not identify the NPC or its floor.
+local function giver_at(state,key,point)
+    local obs=state.observations or {}
+    local near=giver(state,point.entry)
+    return current_discovery(state) and near and near.distanceKnown and equal(near.creature.guid,key)
+       and equal((obs.quests or {}).sessionId,state.body.sessionId)
+       and equal((obs.encounter or {}).mapId,point.mapId or 0)
+       and equal(near.creature.mapId or 0,point.mapId or 0) and distance(near.creature,point)==0
+end
+-- Recheck trip ownership before planning, on the plan response and
 -- after acquisition. Never interrupt settlement of an already-sent call.
 local function turnin_current(context,frame,plan)
-    local binding=frame.data.turnin
+    local binding=frame.data.turnin or frame.data.giverTrip
     if not binding then return not frame.data.toward end
     local current=turnin_binding(context.state,binding.member)
     if not current or current.grouped~=binding.grouped or not equal(current.visitId,binding.visitId)
        or (binding.grouped and not equal(current.groupGuid,binding.groupGuid))
        or (plan and not equal(plan.visitId,binding.visitId))
        or (frame.token and not same_point(position(context),frame.planStart)) then return false end
+    if frame.data.giverTrip then
+        -- The final confirmed step may outlive the old Nearby list. Reaching
+        -- the requested floor permits a fresh discovery, never another step.
+        local p=position(context)
+        if not plan and not frame.token and number(frame.legs)>0 and p and distance(p,frame.data)<=3 then return true end
+        return giver_at(context.state,frame.data.giverGuid,frame.data)
+    end
     -- A member reports a place to visit. Only our own trip requires our quest.
     if binding.member then return not frame.turninWithdrawn end
     local _,log=journal(context)
@@ -265,6 +294,7 @@ local function turnin_current(context,frame,plan)
     return own and own.complete and not own.failed
 end
 local function travel_arrived(context,frame)
+    if frame.data.giverTrip then context.memory.discoveredAt=nil;context.memory.giverScope=nil end
     -- A visit can cover several members' requests for the same place.
     -- An intermediate approach point says nothing about the final giver.
     if frame.data.turnin and frame.data.turnin.grouped and not frame.data.toward then
@@ -1151,6 +1181,45 @@ local function browse_status(state,key)
     if read and number(read.offerRevision)<=0 then read=nil end
     return read, number(state.now)<number(retry)
 end
+-- Offers can change when a quest completes without a log revision
+-- change. In reach and across floors use the same reason to read again.
+local function browse_due(state,key,log)
+    local seen,cooling=browse_status(state,key)
+    if cooling then return false end
+    local q=(state.observations or {}).quests or {}
+    local marks=state.goal.params.giverMarks==true and giver_marks(q)
+    local mark=marks and marks[key]
+    if marks and not (mark and GIVER_WANTED[mark.statusName]) then return false end
+    return not seen or not equal(seen.revision,q.questLogRevision) or number(seen.level)~=self_level(state)
+        or seen.complete~=complete_key(log)
+end
+local function next_browse(context,q,log)
+    local p,yards=position(context),near_limit(context)
+    local best,bestDistance,ready
+    for _,near in ipairs(q.nearby or {}) do
+        local npc=near.creature or {}
+        if p and near.distanceKnown and browse_due(context.state,tostring(npc.guid),log)
+           and giver(context,npc.entry)==near then
+            local d=distance(p,npc)
+            local usable=near.canInteract==true and d<=4
+            if d<=yards and (not best or usable and not ready or usable==ready and d<bestDistance) then
+                best,bestDistance,ready=npc,d,usable
+            end
+        end
+    end
+    return best,ready
+end
+-- A fresh, usable giver takes precedence over another marker trip.
+-- Browse still discovers the exact body again and reads its actual offer.
+local function local_inquiry(state,log)
+    local age=number(state.now)-number(state.memory.discoveredAt)
+    if age<0 or age>=10 or not current_discovery(state) or not turnin_binding(state) then return false end
+    local context={state=state,memory=state.memory,observations=state.observations or {}}
+    local q=journal(context)
+    if not q or q.actionInFlight or not auto_mode(context) or not quiet(context,false) then return false end
+    local _,ready=next_browse(context,q,log)
+    return ready
+end
 -- Leave other givers eligible while this one cools. Drop expired failures
 -- even if the party never returns to that giver.
 local BROWSE_RETRY_SECONDS=30
@@ -1379,8 +1448,13 @@ handlers.journal_sync=function(context,frame)
             end
         end
         if wanted then
-            local _,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_nearby_givers")
+            local scope=discovery_scope(context.state)
+            if not frame.waiting then frame.giverScope=scope end
+            local reply,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_nearby_givers")
             if out then return out end
+            context.memory.giverScope=scope==frame.giverScope and equal(reply.sessionId,context.state.body.sessionId)
+                and scope or nil
+            frame.giverScope=nil
             context.memory.discoveredAt=context.state.now
             return tasks.await(context,"nearby_givers_discovered")
         end
@@ -1395,10 +1469,8 @@ handlers.journal_sync=function(context,frame)
             context.memory.autoTodo=rest
             if index then tasks.push(context,queue[index].kind,queue[index].data);return end
         end
-        local best,bestDistance
-        local p=position(context)
-        local yards=near_limit(context)
         if giver_marks_allowed(context) then
+            local p,yards=position(context),near_limit(context)
             -- Ask again when the log or level changed, or when a giver in reach
             -- is missing from the last list (it may have come into view since).
             local asked=context.memory.giverMarks
@@ -1423,22 +1495,7 @@ handlers.journal_sync=function(context,frame)
                 return tasks.await(context,"giver_marks_read")
             end
         end
-        local marks=giver_marks_allowed(context) and giver_marks(q)
-        for _,near in ipairs(q.nearby or {}) do
-            local npc=near.creature or {}
-            local seen,cooling=browse_status(context.state,tostring(npc.guid))
-            -- A giver's offers change with this body's quest log, level or completed
-            -- quests, not with time: re-reading on a timer kept members at givers
-            -- while the leader left.
-            local stale=not seen or not equal(seen.revision,q.questLogRevision) or number(seen.level)~=self_level(context)
-                or seen.complete~=complete_key(log)
-            local mark=marks and marks[tostring(npc.guid)]
-            if marks and not (mark and GIVER_WANTED[mark.statusName]) then stale=false end
-            if p and stale and not cooling and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
-               and (not best or distance(p,npc)<bestDistance) then
-                best,bestDistance=npc,distance(p,npc)
-            end
-        end
+        local best=next_browse(context,q,log)
         if best then
             tasks.push(context,"browse",{guid=best.guid,npcEntry=best.entry,mapId=best.mapId or 0,
                 x=number(best.x),y=number(best.y),z=number(best.z)});return
@@ -1499,7 +1556,7 @@ handlers.journal_sync=function(context,frame)
 end
 
 local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding,has_auto_work=has_auto_work,
-    browse_status=browse_status}
+    browse_status=browse_status,browse_due=browse_due,distance=distance,giver_at=giver_at,local_inquiry=local_inquiry}
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
