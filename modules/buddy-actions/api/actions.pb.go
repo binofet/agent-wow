@@ -11442,8 +11442,13 @@ type EncounterPlayer struct {
 	// spell catalog's GcdMs; absent until the first such evidence this session.
 	// Observation only.
 	GcdRemainingMs *uint32 `protobuf:"varint,48,opt,name=gcd_remaining_ms,json=gcdRemainingMs,proto3,oneof" json:"gcd_remaining_ms,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Hostile player rows only. Time since receiving this player's last
+	// positive ordinary melee hit on this body in the current life and visit.
+	// Zero is a current hit. Absent without retained evidence. This does not
+	// refresh the player's position or indicate their current selection.
+	MeleeHitSelfAgeMs *uint64 `protobuf:"varint,49,opt,name=melee_hit_self_age_ms,json=meleeHitSelfAgeMs,proto3,oneof" json:"melee_hit_self_age_ms,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *EncounterPlayer) Reset() {
@@ -11808,6 +11813,13 @@ func (x *EncounterPlayer) GetCasting() *EncounterSelfCast {
 func (x *EncounterPlayer) GetGcdRemainingMs() uint32 {
 	if x != nil && x.GcdRemainingMs != nil {
 		return *x.GcdRemainingMs
+	}
+	return 0
+}
+
+func (x *EncounterPlayer) GetMeleeHitSelfAgeMs() uint64 {
+	if x != nil && x.MeleeHitSelfAgeMs != nil {
+		return *x.MeleeHitSelfAgeMs
 	}
 	return 0
 }
@@ -20049,7 +20061,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x05group\x18\x01 \x01(\v2\x1d.warcraftbuddy.party.v1.GroupR\x05group\x12J\n" +
 	"\fraid_targets\x18\x02 \x01(\v2'.warcraftbuddy.party.v1.RaidTargetStateR\vraidTargets\x12\x1a\n" +
 	"\brevision\x18\x03 \x01(\x04R\brevision\x12G\n" +
-	"\bmessages\x18\x04 \x03(\v2+.warcraftbuddy.actions.v1.PartyAddonMessageR\bmessages\"\x8e\x0e\n" +
+	"\bmessages\x18\x04 \x03(\v2+.warcraftbuddy.actions.v1.PartyAddonMessageR\bmessages\"\xdf\x0e\n" +
 	"\x0fEncounterPlayer\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x18\n" +
 	"\apresent\x18\x02 \x01(\bR\apresent\x12\x1b\n" +
@@ -20108,14 +20120,16 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\vmelee_ready\x18. \x01(\bR\n" +
 	"meleeReady\x12J\n" +
 	"\acasting\x18/ \x01(\v2+.warcraftbuddy.actions.v1.EncounterSelfCastH\x04R\acasting\x88\x01\x01\x12-\n" +
-	"\x10gcd_remaining_ms\x180 \x01(\rH\x05R\x0egcdRemainingMs\x88\x01\x01B\t\n" +
+	"\x10gcd_remaining_ms\x180 \x01(\rH\x05R\x0egcdRemainingMs\x88\x01\x01\x125\n" +
+	"\x15melee_hit_self_age_ms\x181 \x01(\x04H\x06R\x11meleeHitSelfAgeMs\x88\x01\x01B\t\n" +
 	"\a_map_idB\b\n" +
 	"\x06_aliveB\x13\n" +
 	"\x11_ground_run_speedB\x17\n" +
 	"\x15_selected_target_guidB\n" +
 	"\n" +
 	"\b_castingB\x13\n" +
-	"\x11_gcd_remaining_ms\"\x88\x01\n" +
+	"\x11_gcd_remaining_msB\x18\n" +
+	"\x16_melee_hit_self_age_ms\"\x88\x01\n" +
 	"\x11EncounterSelfCast\x12\x19\n" +
 	"\bspell_id\x18\x01 \x01(\rR\aspellId\x12&\n" +
 	"\fremaining_ms\x18\x02 \x01(\rH\x00R\vremainingMs\x88\x01\x01\x12\x1f\n" +

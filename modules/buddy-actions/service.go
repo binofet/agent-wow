@@ -1997,6 +1997,10 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 			malformed = true
 		} else if target == s.selfGUID && attacker != s.selfGUID {
 			s.observeOverkillLocked(packet.TransportScope, attacker, damage, overkill)
+			if damage > 0 && attacker>>48 == 0 && uint32(attacker) != 0 &&
+				s.recovery.lastObservedAlive && s.personalCombatScopeLocked(packet.TransportScope) {
+				s.recovery.combat.melee.record(attacker, s.now())
+			}
 		} else if attacker == s.selfGUID {
 			s.observeOwnMeleeActivityLocked(target)
 			if damage > 0 {
