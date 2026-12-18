@@ -1373,6 +1373,12 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 		s.state.Reason = "exploration_stop_context_ended_before_packet"
 		return false
 	}
+	// The last World read can spend a recovery tick's entire budget. Keep
+	// the known movement and its owed STOP for fresh, owned cleanup.
+	if op == opcode.MSGMoveStop && s.recoveryOwnsLocked() && ctx.Err() != nil {
+		s.state.Reason = "recovery_stop_context_ended_before_packet"
+		return false
+	}
 	// A fresh approach cannot outlive the standing assist lease while Lua,
 	// route checks, or World callbacks run. STOP remains available for cleanup.
 	if moving && s.thermaplugg.approaching {
