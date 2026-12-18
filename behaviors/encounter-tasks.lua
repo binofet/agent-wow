@@ -7393,12 +7393,19 @@ function M.regroup_step(t,o,now)
     local g=(o.party or {}).group or {}
     local nav=o.navigation or {}
     local r=o.recovery or {}
+    local lease=o.interaction or {}
+    local foreign=lease.active or (lease.owner or "")~="" or (lease.token or "")~=""
+    local own=lease.owner=="exploration" and t.token and t.token==lease.token
+    -- Status can precede the acquisition reply. Never act on an old
+    -- token after another interaction has taken the movement lease.
+    if not own and (foreign or not h.sent and t.route) then return end
     local me=(o.players or {})[o.selfGuid]
     if o.sessionId~=t.sessionId or o.selfGuid~=t.selfGuid or o.visitId~=t.visitId or o.mapId~=t.mapId or
        not g.known or not g.inGroup or g.groupGuid~=h.group or g.leaderGuid~=h.leader or
        o.hostRequested~=true or o.hostOwned~=true or nav.independent~=false or nav.ownerGuid~=h.leader or
        nav.followRevision~=h.followRevision or nav.motionUnconfirmed or (nav.movementOwner or {}).active or
-       r.active or r.deathEpoch~=h.epoch or (o.interaction or {}).owner=="recovery" or
+       not r.enabled or r.active or r.deathEpoch~=h.epoch or r.motionPending or r.resurrectionOffer or
+       r.ghostObserved and not r.aliveObserved or
        not number(now) or now<h.observedAt or not h.sent and now>h.expires or
        not alive(me) or not position(me,o.mapId) or me.positionInferred or not me.movementKnown or
        not me.combatKnown or party_fighting(o) or (o.players[h.leader] or {}).present then return end
@@ -7408,7 +7415,7 @@ function M.regroup_step(t,o,now)
         seen[m.guid]=true
         local p=o.players[m.guid]
         if p and p.present and (not alive(p) or not p.mapKnown or p.mapId~=o.mapId or
-            p.guid~=m.guid or not p.combatKnown or p.inCombat) then return end
+            p.guid~=m.guid or not p.healthKnown or not number(p.health) or p.health<=0 or not p.combatKnown or p.inCombat) then return end
     end
     for id in pairs(h.members) do if not seen[id] then return end end
     return true

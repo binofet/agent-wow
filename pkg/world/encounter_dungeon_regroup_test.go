@@ -458,7 +458,7 @@ func TestDungeonReportStandsAloneWhenFollowingLastSeen(t *testing.T) {
 // The normal go_to adapter must still own cleanup and never relog.
 func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"walk", "retained", "stale", "foreign", "wrong visit", "unknown report", "interrupted", "leader lost", "new authority", "late threat", "unwalked", "unverified points", "nonprogress", "combat", "canceled", "no answer", "another visit", "unknown travel", "owner present"} {
+	for _, mode := range []string{"walk", "retained", "foreign interaction", "replaced lease", "missing lease", "dead health", "peer health", "ghost", "stale", "foreign", "wrong visit", "unknown report", "interrupted", "leader lost", "new authority", "late threat", "unwalked", "unverified points", "nonprogress", "combat", "canceled", "no answer", "another visit", "unknown travel", "owner present"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := dungeonFixture(t, src)
 			self, owner := o.Players["4"], o.Players["3"]
@@ -535,6 +535,7 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 			st["interactionOwner"] = "exploration"
 			st["interactionLeaseRemainingMs"] = "30000"
 			rangedReadReceipt(t, p, d, map[string]any{"token": "my-lease", "state": st}, behavior.ActionConfirmed)
+			o.Interaction = &actionsv1.InteractionObservation{Owner: "exploration", Token: "my-lease"}
 			d = require("plan_route_leg")
 			var pts [][3]float32
 			for i := 0; i <= 150; i++ {
@@ -568,6 +569,21 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 				rangedReadReceipt(t, p, d, route, behavior.ActionConfirmed)
 			}
 			switch mode {
+			case "foreign interaction":
+				o.Interaction.Owner = "trade"
+			case "replaced lease":
+				o.Interaction.Token = "foreign"
+			case "missing lease":
+				o.Interaction = nil
+			case "dead health":
+				self.Health = 0
+			case "peer health":
+				peer := fallbackPlayer(5)
+				peer.MapId, peer.CombatKnown, peer.HealthKnown, peer.Health = o.MapId, true, true, 0
+				peer.ClassKnown, peer.ClassId = true, 5
+				o.Players["5"] = peer
+			case "ghost":
+				o.Recovery.GhostObserved = true
 			case "leader lost":
 				o.Party.Group.LeaderGuid = 5
 			case "new authority":
