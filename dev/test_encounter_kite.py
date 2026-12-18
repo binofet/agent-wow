@@ -296,6 +296,67 @@ class Kite(unittest.TestCase):
         o['healing']['patients'][0]['distance'] = 39
         self.no_step(self.play(o, role='healer')[0])
 
+    def test_active_mage_swing_yields_after_confirmed_stop(self):
+        # WSG 01:11:55 UTC. An acknowledged same-focus swing and a ready
+        # 3.5 yd position previously bypassed all spacing and ranged damage.
+        o = observation()
+        o.update(activeMeleeTargetGuid='9', meleeKnown=True)
+        o['players']['4'].update(power=407, orientation=math.pi, positionAgeMs='807')
+        o['hostilePlayers']['9'].update(positionAgeMs='742', meleeHitSelfAgeMs='485')
+        o['targetMovement']['rangeYards'] = 3.5
+        for rank in o['spells'].values():
+            rank['ready'] = False  # Active swing, but still available.
+        held = [pending(i, 'approach_target') for i in range(1, 13)]
+        n = copy.deepcopy(o)
+        n.pop('activeMeleeTargetGuid')
+        n['worldObservationRevision'] = '11'
+        n['hostilePlayers']['9'].update(positionAgeMs='992', meleeHitSelfAgeMs='735')
+        stop = dict(action_id='50', outcome='confirmed', payload=dict(
+            capability='melee_stop', self_guid='4', visit_id='1', target_guid='9', enabled=False,
+            policy_request_id='kite-stop:2', phase='confirmed_attack_stop', effect_observed=True,
+            transport_written=True))
+        a, b = self.play(o, dict(now=350, obs=n, receipt=stop, reload=True, pending=held), pending=held)
+        self.assertEqual((a['action']['capability'], a['action']['targetGuid']), ('melee_stop', '9'))
+        self.assertEqual(a['actionRequestId'], 'kite-stop:2')
+        self.assertEqual(a['retainedUnknownActions'], held)
+        self.assertAlmostEqual(abs(self.step(b)), math.pi, places=5)
+        self.assertEqual(b['retainedUnknownActions'], held)
+        # Missing active swing alone is ambiguous while the STOP is pending.
+        unknown = dict(stop, outcome='unknown', payload=dict(stop['payload'], effect_observed=False,
+                                                             phase='transport_unconfirmed_no_retry'))
+        unresolved = [pending(50, 'melee_stop')]
+        _, b, c = self.play(o, dict(obs=n, now=350, receipt=unknown, pending=unresolved),
+                            dict(obs=o, now=600, reload=True, pending=unresolved))
+        for result in (b, c):
+            self.assertNotIn(result.get('action', {}).get('capability'), ('move_body', 'melee_stop', 'melee_start'))
+            self.assertEqual(result['retainedUnknownActions'], unresolved)
+        # A late STOP on another visit cannot stand in for the current one.
+        foreign = dict(stop, payload=dict(stop['payload'], visit_id='2'))
+        _, b = self.play(o, dict(obs=n, now=350, receipt=foreign))
+        self.no_step(b)
+        for change in (dict(casting=dict(spellId=133)), dict(positionInferred=True)):
+            blocked = copy.deepcopy(o)
+            blocked['players']['4'].update(change)
+            self.assertNotEqual(self.play(blocked)[0].get('action', {}).get('capability'), 'melee_stop')
+        self.assertNotEqual(self.play(o, enabled=False)[0].get('action', {}).get('capability'), 'melee_stop')
+
+    def test_recovering_caster_does_not_reenter_melee_during_gcd_or_step(self):
+        o = observation()
+        o.update(meleeKnown=True)
+        o['players']['4'].update(gcdRemainingMs=300, orientation=math.pi)
+        o['targetMovement']['rangeYards'] = 3.5
+        o['hostilePlayers']['9']['meleeReady'] = True
+        for rank in o['spells'].values():
+            rank.update(ready=False, available=False)
+        n = copy.deepcopy(o)
+        n['players']['4'].update(gcdRemainingMs=0, positionRevision='43', x=1055.303)
+        n['hostilePlayers']['9'].pop('meleeHitSelfAgeMs')
+        a, b = self.play(o, dict(obs=n, now=1050, receipt=receipt(True)))
+        self.step(a)
+        self.assertNotIn(b.get('action', {}).get('capability'), ('melee_start', 'approach_target'))
+        o['hostilePlayers']['9'].pop('meleeHitSelfAgeMs')
+        self.assertNotEqual(self.play(o)[0].get('action', {}).get('capability'), 'melee_start')
+
     def test_unknowns_keep_identity_and_motion_custody(self):
         o = observation()
         held = [pending(i, 'offense' if i%2 else 'approach_target') for i in range(1, 76)]
