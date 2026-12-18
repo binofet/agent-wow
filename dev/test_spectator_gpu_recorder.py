@@ -356,6 +356,33 @@ class OffscreenRecorderTest(unittest.TestCase):
             source["prepare"]({}, self.video)
         self.assertTrue(all((legacy / name).read_bytes() == original[name] for name in reserved))
 
+    def test_alsa_recovery_prefix_preserves_one_complete_frame_across_polls(self):
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        gpu.log.write_text(
+            "WB_GPU_FRAME sequence=1 monotonic_us=2762192702 submit_to_write_ms=9.605\n"
+            "ALSA lib pcm.c:8787:(snd_pcm_recover) WB_GPU_FRAME sequence=2")
+        self.assertEqual(gpu.poll()["frames"], 1)
+        with gpu.log.open("a") as log:
+            log.write(" monotonic_us=2762354834 submit_to_write_ms=8.688\n"
+                      "WB_GPU_FRAME sequence=3 monotonic_us=2762592350 submit_to_write_ms=57.100\n")
+        health = gpu.poll()
+        self.assertNotIn("error", health)
+        self.assertEqual(list(gpu.recent), [(1, 2762192702), (2, 2762354834), (3, 2762592350)])
+        self.assertEqual(gpu.poll()["frames"], 3)
+
+    def test_alsa_recovery_does_not_hide_a_gap_or_admit_embedded_records(self):
+        prefix = "ALSA lib pcm.c:8787:(snd_pcm_recover) "
+        frame = "WB_GPU_FRAME sequence=2 monotonic_us=20 submit_to_write_ms=1.0"
+        for line in (prefix + frame.replace("sequence=2", "sequence=4"),
+                     prefix + frame.replace("monotonic_us=20", "monotonic_us=10"),
+                     prefix + frame + " extra", "other " + frame, prefix + prefix + frame,
+                     prefix.replace("snd_pcm_recover", "snd_pcm_open") + frame):
+            with self.subTest(line=line):
+                gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+                gpu.log.write_text("WB_GPU_FRAME sequence=1 monotonic_us=10 submit_to_write_ms=1.0\n"
+                                   + line + "\nWB_GPU_FRAME sequence=3 monotonic_us=30 submit_to_write_ms=1.0\n")
+                self.assertEqual(gpu.poll().get("error"), "nonconsecutive GPU frame or timestamp")
+
     def test_frame_ledger_is_incremental_and_close_count_is_verified(self):
         gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
         origin = "WB GPU capture initialized native_bits=64 size=960x600 container=matroska origin_monotonic_us=1000000 origin_wall_before_us=9000000 origin_wall_after_us=9000002\n"
