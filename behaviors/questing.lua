@@ -292,10 +292,13 @@ local function note_regroup(state)
             end
         end
     end
+    local together = true
     for _, m in ipairs(group.members) do
         if not m.self and m.online and not seen[tostring(m.guid)] then return end
+        if not m.self and not m.online then together = false end
     end
     state.memory.regroup = {mapId=p.mapId or 0, x=number(p.x), y=number(p.y), z=number(p.z), at=number(state.now)}
+    return together
 end
 
 local function missing_members(lead)
@@ -1148,6 +1151,18 @@ local function defer_objective(context, frame, reason)
     return tasks.await(context, "quest_child_deferred")
 end
 
+-- Only a walk back for a missing member ends on sight. Bind it before
+-- canceling the old lead, including the roster that must meet again.
+local function regroup_scope(state)
+    local obs = state.observations or {}
+    local enc, group = obs.encounter or {}, party_group(obs)
+    local binding = expedition.turnin_binding(state)
+    if not binding or not binding.grouped or #(group.members or {}) < 2
+       or not equal(enc.sessionId, state.body.sessionId) or not equal(enc.selfGuid, state.body.selfGuid)
+       or type(enc.mapId) ~= "number" then return end
+    return tostring(binding.groupGuid) .. "|" .. tostring(enc.mapId) .. "|" .. roster_key(state)
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
@@ -1174,6 +1189,13 @@ function M.quest_objective(context, frame)
         local reply, wait = tasks.call(context, frame, frame.waiting.method)
         if wait then return wait end
         if reply.readError then frame.leadId = nil end
+    end
+    if frame.regroupScope then
+        if frame.regroupScope ~= regroup_scope(state) or (child and child.status == "regroup_changed") then
+            tasks.pop(context, {status="yielded"})
+            return tasks.await(context, "regroup_changed")
+        end
+        if not frame.regroupTo then frame.regroupScope = nil end
     end
     -- A deferral ends this runner's lead first, so neither the lead nor its
     -- reservations outlive the objective (live 15 Dec: lead 618 lingered).
@@ -1207,7 +1229,9 @@ function M.quest_objective(context, frame)
         local back = frame.regroupTo
         frame.regroupTo, frame.leadId, frame.canceled = nil, nil, nil
         frame.regroupedFrom = back.at or "rendezvous"
-        tasks.push(context, "travel", {mapId=back.mapId, x=back.x, y=back.y, z=back.z, questId=data.questId})
+        if frame.regroupScope and state.partyTogether then return tasks.await(context, "party_reunited") end
+        tasks.push(context, "travel", {mapId=back.mapId, x=back.x, y=back.y, z=back.z, questId=data.questId,
+            regroupScope=frame.regroupScope})
         return
     end
     local phase, lead = nil, nil
@@ -1241,6 +1265,8 @@ function M.quest_objective(context, frame)
     end
     if frame.missingSince and back and number(state.now) - frame.missingSince >= number(data.regroupSeconds or 45)
        and inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=1000}, 0) then
+        local scope = regroup_scope(state)
+        if not scope then return tasks.await(context, "regroup_scope_unknown") end
         -- One trip per sighting: a dead, released or stuck member is not
         -- found by walking back again to the same place.
         if (back.at or "rendezvous") == frame.regroupedFrom
@@ -1263,13 +1289,14 @@ function M.quest_objective(context, frame)
             if not best then return tasks.await(context, "regroup_point_reached_members_missing") end
             frame.sightingsTried[best.key .. ":" .. tostring(best.at)] = true
             frame.canceled, frame.missingSince = true, nil
+            frame.regroupScope = scope
             frame.regroupTo = {mapId=best.mapId, x=best.x, y=best.y, z=best.z, at="member:" .. best.key .. ":" .. tostring(best.at)}
             local _, wait = tasks.call(context, frame, "session.send_event",
                 {kind="command", value={task="cancel_task", id=frame.leadId}}, "walking_to_missing_member")
             return wait
         end
         frame.canceled, frame.missingSince = true, nil
-        frame.regroupTo = back
+        frame.regroupScope, frame.regroupTo = scope, back
         local _, wait = tasks.call(context, frame, "session.send_event",
             {kind="command", value={task="cancel_task", id=frame.leadId}}, "regrouping_unseen_members")
         return wait
@@ -1375,7 +1402,14 @@ local policy = {questing=M}
 function policy.decide(state)
     local memory = state.memory or {}
     state.memory = memory
-    note_regroup(state)
+    state.partyTogether = note_regroup(state)
+    local current = memory.stack and memory.stack[#memory.stack]
+    -- Keep the terminal reason through release, even if walking or following
+    -- resumes before the next sighting. A pending call retains its own frame.
+    if current and current.kind == "travel" and current.data.regroupScope and #(state.pending or {}) == 0 then
+        if current.data.regroupScope ~= regroup_scope(state) then current.regroupEnd = "regroup_changed"
+        elseif state.partyTogether and not current.regroupEnd then current.regroupEnd = "party_reunited" end
+    end
     learn_drop_sources(state)
     if (state.goal.params or {}).autoQuests == true then  -- Also while travelling.
         M.remember_givers(state); M.rate_towns(state)
