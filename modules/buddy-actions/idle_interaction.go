@@ -166,10 +166,14 @@ func (s *Service) idleInteractionGuardLocked(ctx context.Context, r *actionsv1.I
 				op.lifecycleSession == r.SessionId && op.lifecycleSelf == r.SelfGuid {
 				break
 			}
-			// A count-matched GO launched this non-channel offense. Its
-			// remaining receipt window was for damage, which may never be
-			// observed. Exploration still checks the current idle body.
-			if r.Owner == "exploration" && op.view.Capability == offenseCapability && op.view.TransportWritten &&
+			// After a count-matched non-channel GO the remaining window
+			// can be for damage or a direct heal log that never arrives.
+			// Keep the effect UNKNOWN and still require the current idle body.
+			directHeal := op.view.Capability == "heal" && op.effectTargetHit &&
+				op.view.VisitId == r.VisitId && s.castPressBodyCurrentLocked(op) &&
+				op.view.CastCountKnown && op.view.CastCount == uint32(op.count) && !op.view.CorrelationAmbiguous &&
+				!op.view.TransportOutcomeUnknown && !op.view.ServerFailureKnown && !op.genericChannelUnknown
+			if r.Owner == "exploration" && (op.view.Capability == offenseCapability || directHeal) && op.view.TransportWritten &&
 				op.view.ServerCastGo && op.effectLogEligible && op.count == s.castCount && !op.selfChannel && !op.view.ChannelStarted &&
 				!now.Before(op.until) && !now.Before(s.castUntil) {
 				if spell, known := s.spellData.Lookup(op.view.SpellId); known && !spell.Channeled() {
