@@ -283,14 +283,78 @@ local function browse_leader_left(context)
     local parent=stack[#stack-1]
     return parent and parent.kind=="browse" and not leader_near(context)
 end
--- A reunion ends this detour, never the quest or a call already issued.
-local function finish_regroup(context,frame)
-    tasks.pop(context,{status=frame.regroupEnd})
-    return tasks.await(context,frame.regroupEnd)
+-- A displaced endpoint must be newer than the planned start. A later
+-- observation may correct that endpoint, but only at a newer revision.
+local function same_or_newer(p,prior)
+    return number(p.revision)>number(prior.revision)
+        or (equal(p.revision,prior.revision) and same_point(p,prior))
+end
+local function mission_settled(frame,p)
+    local stop=frame.missionStop
+    local release=frame.releasePose or stop
+    return stop and number(stop.revision)>number(frame.planStart.revision)
+        and geometry(release,frame.destination.mapId)
+        and same_or_newer(release,stop) and same_or_newer(p,release)
+end
+-- The operation and its later settled pose must each show real progress.
+-- Movement by a new owner after release cannot rescue a stationary attempt.
+local function mission_progress(frame,p)
+    local start=frame.planStart
+    return distance(start,frame.destination)-distance(p,frame.destination)>=3
+        and distance(start,frame.data)-distance(p,frame.data)>=3
+end
+-- An observed member beside a giver may still be browsing. Other bodies'
+-- interactions are private: allow one short departure window on a long
+-- grouped hunt. Never infer quest state or delay an already issued walk.
+local function member_at_giver(context,frame)
+    local now,p=context.state.now,position(context)
+    if not frame.data.mission or not p or distance(p,frame.data)<=45
+       or (frame.departBy and now>=frame.departBy) then return false end
+    local world=context.observations.world or {}
+    local group=(context.observations.party or {}).group or {}
+    local online={}
+    for _,m in ipairs(group.members or {}) do
+        if m.online and not equal(m.guid,context.state.body.selfGuid) then online[tostring(m.guid)]=true end
+    end
+    local function nearby(row)
+        return row.present and row.aliveKnown and row.alive and row.positionKnown and row.mapKnown
+            and equal(row.mapId or 0,p.mapId or 0)
+    end
+    for _,m in ipairs(world.nearbyPlayers or {}) do
+        if online[tostring(m.guid)] and nearby(m) and number(m.positionRevision)>0 and number(m.positionAgeMs)<=15000
+           and m.movementFlagsKnown and number(m.movementFlags)==0 and number(m.extraMovementFlags)==0
+           and distance(p,m)>10 and distance(p,m)<=45 then
+            for _,npc in ipairs(world.nearbyCreatures or {}) do
+                if nearby(npc) and npc.npcFlagsKnown and flag(npc.npcFlags,2) and distance(m,npc)<=4 then
+                    frame.departBy=frame.departBy or now+15
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+local function wait_for_member(context,frame)
+    frame.planStart=nil;frame.destination=nil;frame.planGoal=nil;frame.planAnchor=nil
+    frame.stage="start"
+    if frame.waitDeparture then
+        -- The release consumed a tick. Recheck the peer and deadline from
+        -- start, with no token, old route, or remaining call to settle.
+        frame.waitDeparture=nil
+        return handlers.travel(context,frame)
+    end
+    return tasks.await(context,"waiting_for_member_at_giver")
+end
+-- Retire only the travel child, never a call already issued.
+local function finish_interrupted_trip(context,reason)
+    tasks.pop(context,{status=reason})
+    return tasks.await(context,reason)
 end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
-    if frame.regroupEnd and not frame.waiting and not frame.token then return finish_regroup(context,frame) end
+    local ended=frame.regroupEnd or frame.objectiveEnd
+    local mission=frame.data.mission
+    if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
     -- policies sometimes quarantined this pre-custody frame like a write.
     if frame.stage=="route_query_unconfirmed" then
@@ -332,6 +396,7 @@ handlers.travel=function(context,frame)
                 travel_arrived(context,frame);return
             end
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
+            if member_at_giver(context,frame) then return wait_for_member(context,frame) end
             frame.planGoal=frame.nearPoint or frame.data;frame.planAnchor=nil
             if not frame.nearPoint and distance(p,frame.data)>=1200 then
                 frame.planGoal,frame.planAnchor=travel_anchor(context,frame,p)
@@ -344,7 +409,7 @@ handlers.travel=function(context,frame)
             selfGuid=context.state.body.selfGuid,expectedPositionRevision=start.revision,mapId=frame.data.mapId or 0,
             x=goal.x,y=goal.y,z=goal.z},"planning_verified_native_route_leg")
         if out then return out end
-        if frame.regroupEnd then return finish_regroup(context,frame) end
+        if ended then return finish_interrupted_trip(context,ended) end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
@@ -362,6 +427,7 @@ handlers.travel=function(context,frame)
         end
         local p=position(context);local endpoint=reply.endpoint
         if not equal(reply.sessionId,context.state.body.sessionId) or not equal(reply.selfGuid,context.state.body.selfGuid)
+           or (mission and not equal(reply.visitId,mission.visitId))
            or not equal(reply.mapId or 0,frame.data.mapId or 0) or not same_point(reply.start,start)
            or not equal((reply.start or {}).revision,start.revision) or not same_point(p,start)
            or not equal(p.revision,start.revision) or number(reply.serverPositionRevision)<=0
@@ -389,6 +455,7 @@ handlers.travel=function(context,frame)
         if not frame.waiting and (not quiet(context,false) or not same_point(position(context),frame.planStart)) then
             travel_blocked(context,"travel_pose_changed_before_custody");return
         end
+        if not frame.waiting and member_at_giver(context,frame) then return wait_for_member(context,frame) end
         local reply,out=tasks.call(context,frame,"buddy-actions.acquire_interaction",
             {owner="exploration",leaseMs=30000},"acquiring_travel_custody")
         if out then return out end
@@ -396,13 +463,17 @@ handlers.travel=function(context,frame)
         frame.token=reply.token;frame.stage="move"
     end
     if frame.stage=="move" then
-        if not frame.waiting and frame.regroupEnd then
+        if not frame.waiting and ended then
             frame.stage="release"
         elseif not frame.waiting and browse_leader_left(context) then
             frame.blocked="leader_moved_on";frame.stage="release"
         elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
+           or (mission and (not same_point(position(context),frame.planStart)
+               or not equal(position(context).revision,frame.planStart.revision)))
            or not turnin_current(context,frame)) then
             frame.blocked="travel_guard_changed";frame.stage="release"
+        elseif not frame.waiting and member_at_giver(context,frame) then
+            frame.waitDeparture=true;frame.stage="release"
         else
             local to=frame.destination
             local reply,out=tasks.call(context,frame,"buddy-actions.travel_to",
@@ -411,7 +482,12 @@ handlers.travel=function(context,frame)
             local p=reply.position or {}
             frame.partialReplyKnown=equal(reply.sessionId,context.state.body.sessionId)
                 and equal(reply.selfGuid,context.state.body.selfGuid) and not reply.motionUnconfirmed
+                and not (mission and (reply.moving or reply.traveling))
                 and geometry(p,to.mapId) and number(p.revision)>0
+            if mission then
+                frame.missionStop=frame.partialReplyKnown and p or nil
+                frame.releasePose=nil
+            end
             -- A definite native safety stop is not a failed destination. Keep
             -- its correlated reason, release custody, then await the ordinary
             -- safety gate before planning a fresh leg. This proves no arrival.
@@ -419,7 +495,7 @@ handlers.travel=function(context,frame)
                 and reply.reason=="exploration_character_unsafe_or_in_combat"
             if not equal(reply.sessionId,context.state.body.sessionId) or not equal(reply.selfGuid,context.state.body.selfGuid)
                or reply.reason~="exploration_within_distance" or reply.motionUnconfirmed or reply.moving or reply.traveling
-               or not geometry(p,to.mapId) or distance(p,to)>0.75 then
+               or (mission and not frame.partialReplyKnown) or not geometry(p,to.mapId) or distance(p,to)>0.75 then
                 frame.blocked="travel_arrival_not_confirmed"
                 if frame.partialReplyKnown then
                     context.memory.lastTravelStop={requestId=context.state.last.id,reason=reply.reason,
@@ -441,9 +517,11 @@ handlers.travel=function(context,frame)
                or (reply.interactionOwner or "")~="" or reply.motionUnconfirmed or reply.moving or reply.traveling then
                 return tasks.await(context,"travel_cleanup_unconfirmed")
             end
+            if mission and (reply.position or {}).known then frame.releasePose=reply.position end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
-        if frame.regroupEnd then return finish_regroup(context,frame) end
+        if ended then return finish_interrupted_trip(context,ended) end
+        if frame.waitDeparture then return wait_for_member(context,frame) end
         frame.legs=number(frame.legs)+1
         frame.stage="settled"
     end
@@ -459,15 +537,21 @@ handlers.travel=function(context,frame)
             return tasks.await(context,"travel_waiting_for_safe_idle")
         end
         -- Other movement can start as soon as the lease is released. Keep
-        -- the selected turn-in through that movement, never the old lease.
+        -- the selected trip through that movement, never the old lease.
         -- A previously reached leg may now be only partial progress.
-        if frame.data.turnin and not frame.data.toward and frame.partialReplyKnown
+        if (mission or (frame.data.turnin and not frame.data.toward)) and frame.partialReplyKnown
            and (not frame.blocked or frame.blocked=="travel_arrival_not_confirmed") then
             if not turnin_current(context,frame) then travel_blocked(context,"turnin_changed");return end
+            if mission and frame.idleSince and context.state.now-frame.idleSince>=15 then
+                travel_blocked(context,"travel_settle_timeout");return
+            end
             if not quiet(context,false) or number(a.interactionLeaseRemainingMs)~=0 then
+                if mission then frame.idleSince=frame.idleSince or context.state.now end
                 return tasks.await(context,"travel_waiting_for_safe_idle")
             end
-            if not geometry(p,frame.destination.mapId) or number(p.revision)<=0 then
+            frame.idleSince=nil
+            if not geometry(p,frame.destination.mapId) or number(p.revision)<=0
+               or (mission and not mission_settled(frame,p)) then
                 travel_blocked(context,"travel_arrival_not_observed");return
             end
             if not frame.blocked and distance(p,frame.destination)>0.75 then
@@ -483,7 +567,8 @@ handlers.travel=function(context,frame)
            and geometry(p,frame.destination.mapId) and number(p.revision)>0
            and geometry(frame.planStart,frame.destination.mapId)
            and distance(p,frame.planStart)>=3
-           and distance(frame.planStart,frame.destination)-distance(p,frame.destination)>=3 then
+           and distance(frame.planStart,frame.destination)-distance(p,frame.destination)>=3
+           and (not mission or (mission_progress(frame,frame.missionStop) and mission_progress(frame,p))) then
             context.memory.verifiedPartialLegs=number(context.memory.verifiedPartialLegs)+1
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
             frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil;frame.stage="start"
@@ -1702,7 +1787,11 @@ local function progress(state,out)
     -- A bounded party pause or a confirmed ongoing fight can outlast the
     -- watchdog. Do not report either as a fault or advance either clock.
     local me=(context.observations.world or {}).self or {}
-    local paused=out.phase=="waiting_for_party_at_giver" and now<number(memory.partyPauseUntil)
+    local top=(memory.stack or {})[#(memory.stack or {})] or {}
+    local grace=number(top.departBy)-now
+    local paused=out.phase=="waiting_for_member_at_giver" and top.kind=="travel"
+           and (top.data or {}).mission and grace>0 and grace<=15
+        or out.phase=="waiting_for_party_at_giver" and now<number(memory.partyPauseUntil)
            and number(memory.partyPauseUntil)-now<=120
         or out.phase=="waiting_for_member_turnin"
         or out.phase=="travel_waiting_for_safe_idle" and equal(me.guid,state.body.selfGuid)

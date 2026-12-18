@@ -836,11 +836,23 @@ local function party_first(state, own, need, count)
     return need
 end
 
-local function need_fresh(state, data)
-    for _,n in ipairs((M.party_needs(state))) do
-        if n.questId == number(data.questId) and n.objectiveIndex == number(data.objectiveIndex) then return true end
+local function same_destination(a, b)
+    return equal(a.mapId or 0, b.mapId or 0) and a.x == b.x and a.y == b.y and a.z == b.z
+end
+
+-- A reported need belongs to the party even when the leader is done.
+-- While traveling, require a current report at the actual selected area.
+local function objective_open(state, data, own, trip)
+    if data.source == "party_need" then
+        for _,n in ipairs((M.party_needs(state))) do
+            if n.questId == number(data.questId) and n.objectiveIndex == number(data.objectiveIndex)
+               and (not trip or same_destination(n, trip)) then return true end
+        end
+        return false
     end
-    return false
+    return own and not own.complete and not own.failed
+        and not (data.source == "quest_map" and data.objectiveIndex ~= nil and
+            M.finished_objectives(state.observations, number(data.questId))[tostring(number(data.objectiveIndex))])
 end
 
 local function fmt(v) return tostring(math.floor(number(v) * 10 + 0.5) / 10) end
@@ -1280,15 +1292,7 @@ function M.quest_objective(context, frame)
     local log = quest_log(context.observations)
     if not log then return tasks.await(context, "own_quest_log_unknown") end
     local own = log[tostring(data.questId)]
-    local done = not own or own.complete or own.failed
-    if data.source == "party_need" then
-        own = true; done = not need_fresh(state, data)
-    end
-    -- A quest-map area is done once its own objective is observed finished.
-    if not done and data.source == "quest_map" and data.objectiveIndex ~= nil
-       and M.finished_objectives(context.observations, number(data.questId))[tostring(number(data.objectiveIndex))] then
-        done = true
-    end
+    local done = not objective_open(state, data, own)
     -- A party that must sell first (full bags cannot loot the objective's
     -- items) ends the lead without cooling the quest; the trip comes next.
     if not done and not frame.canceled and M.role(state) == "leader" and (state.goal.params or {}).autoQuests == true then
@@ -1315,6 +1319,9 @@ function M.quest_objective(context, frame)
         tasks.pop(context, frame.deferWith)
         return tasks.await(context, "quest_child_deferred")
     end
+    if child and child.status == "objective_changed" and not done then
+        return defer_objective(context, frame, "objective_changed")
+    end
     if child and child.status == "blocked" then
         return defer_objective(context, frame, child.reason)
     end
@@ -1330,7 +1337,7 @@ function M.quest_objective(context, frame)
             return tasks.await(context, "objective_yielded_for_vendor_trip")
         end
         tasks.pop(context, {status="complete", data=data})
-        return tasks.await(context, own and "objective_complete" or "objective_quest_left_log")
+        return tasks.await(context, (own or data.source == "party_need") and "objective_complete" or "objective_quest_left_log")
     end
     -- A lead this runner canceled because the work looked done (a party need
     -- that lapsed) is over; if the work is back, start a new lead rather than
@@ -1376,7 +1383,11 @@ function M.quest_objective(context, frame)
     local idleOutside = live and phase == "waiting_for_objective_area"
     if (not live or idleOutside) and not inside(p, data, 5) then
         if not live then frame.leadId, frame.canceled = nil, nil end
-        tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId})
+        local binding = expedition.turnin_binding(state)
+        local scope = regroup_scope(state)
+        if not binding or (binding.grouped and not scope) then return defer_objective(context, frame, "objective_changed") end
+        tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId,
+            mission=scope and {scope=scope, visitId=binding.visitId, sessionId=state.body.sessionId} or nil})
         return
     end
     local enc = context.observations.encounter or {}
@@ -1470,10 +1481,6 @@ function M.quest_objective(context, frame)
     return wait
 end
 
-local function same_destination(a, b)
-    return equal(a.mapId or 0, b.mapId or 0) and a.x == b.x and a.y == b.y and a.z == b.z
-end
-
 -- The exact request can be served from a walkable ring point. For any
 -- other request measure from the observed stop, never the requested point.
 local function visited_stop(visit, report)
@@ -1529,6 +1536,20 @@ local function remember_party_trip(memory, report, binding, at)
     memory.partyTurninTrips[key] = {at=at, point=report, visitId=binding.visitId, groupGuid=binding.groupGuid}
 end
 
+-- A grouped hunt travels for its original objective only.
+local function mission_current(state, parent, trip)
+    local data = parent and parent.kind == "quest_objective" and parent.data
+    local obs, mission = state.observations, trip.mission
+    local w = (obs.world or {}).self or {}
+    if not data or not equal(data.questId, trip.questId) or not same_destination(data, trip)
+       or mission.scope ~= regroup_scope(state) or not equal(mission.sessionId, state.body.sessionId)
+       or not equal((obs.encounter or {}).mapId, trip.mapId or 0)
+       or (w.mapKnown and not equal(w.mapId or 0, trip.mapId or 0)) then return false end
+    local log = quest_log(obs)
+    return equal((obs.quests or {}).sessionId, state.body.sessionId) and log
+        and objective_open(state, data, log[tostring(data.questId)], trip)
+end
+
 local function update_turnin_trip(state)
     local memory = state.memory
     local stack = memory.stack or {}
@@ -1580,6 +1601,10 @@ function policy.decide(state)
     local current = memory.stack and memory.stack[#memory.stack]
     -- Keep the terminal reason through release, even if walking or following
     -- resumes before the next sighting. A pending call retains its own frame.
+    if current and current.kind == "travel" and current.data.mission and #(state.pending or {}) == 0
+       and not mission_current(state, memory.stack[#memory.stack-1], current.data) then
+        current.objectiveEnd = "objective_changed"
+    end
     if current and current.kind == "travel" and current.data.regroupScope and #(state.pending or {}) == 0 then
         if current.data.regroupScope ~= regroup_scope(state) then current.regroupEnd = "regroup_changed"
         elseif state.partyTogether and not current.regroupEnd then current.regroupEnd = "party_reunited" end
