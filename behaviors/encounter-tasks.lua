@@ -1397,7 +1397,12 @@ local function clear_resume_event(event)
     local v=event.value
     if event.kind=="command" then
         if v.task=="cancel_plan" or v.task=="cancel_task" then
+            if v.expectedRunId and v.expectedRunId~=r.runId then return end
             if v.id==nil or v.id==r.goalId or v.id==r.previous or v.id==r.command.id or v.id==r.child or v.id==r.pose then state.clearResume=nil end
+        elseif r.runId then
+            -- The goal owner sends scoped cancellation on actual replacement.
+            -- A rejected command must not drop its restore candidate.
+            return
         elseif M.supports(v.task) or v.task=="resume_follow" or v.supersedes==r.previous or v.supersedes==r.goalId then
             state.clearResume=nil
         end
@@ -1414,6 +1419,23 @@ local function clear_resume_event(event)
             state.clearResume=nil
         end
     end
+end
+function M.task_request(v)
+    local task=state.current
+    local next_task
+    if v.task=="party_summon" then next_task=summoning and summoning.request(v)
+    elseif destination_task(v.task) then
+        next_task=instance_entry and instance_entry.request(v,state.observed)
+        if next_task and v.task=="go_to" and v.onArrival~=nil then
+            local h=v.onArrival
+            if type(h)=="table" and h.task=="wait_here" and id(h.id) and h.id~=v.id and not state.retired[h.id] and
+               (not task or h.id~=task.id) and (not state.next or h.id~=state.next.id) and
+               (v.deadlineMonotonicMs==nil or number(v.deadlineMonotonicMs) and v.deadlineMonotonicMs>=0) then
+                next_task.holdId=h.id;next_task.deadline=v.deadlineMonotonicMs
+            else next_task=nil end
+        end
+    else next_task=request(v) end
+    return next_task
 end
 function M.on_event(event,poseOwner)
     -- Only the two internal pose requests pass this exact Lua table.
@@ -1680,7 +1702,7 @@ function M.on_event(event,poseOwner)
             state.retired[state.next.id]="canceled";state.next=nil
         end
     elseif v.task=="party_pull" or v.task=="clear_area" or v.task=="boss_pull" then
-        if state.plan then state.inputError="plan_already_active"
+        if state.plan or state.clearResume and state.clearResume.runId then state.inputError="plan_already_active"
         else
             local plan,err=plan_request(v)
             if plan then state.plan,state.inputError=plan,nil else state.inputError=err or "invalid_"..v.task.."_intent" end
@@ -1691,23 +1713,12 @@ function M.on_event(event,poseOwner)
             if err=="anchor_not_witnessed" then pose_escalate(v) end
         end
     elseif v.task=="cancel_plan" then
+        if v.expectedRunId and (not state.plan or v.expectedRunId~=state.plan.runId) then return true end
         local named=state.plan
         while named and v.id~=nil and named.id~=v.id and named.goalId~=v.id and named.resumedFrom~=v.id do named=named.sub end
         if named then owner_end_chain("canceled",true) end
     elseif M.supports(v.task) then
-        local next_task
-        if v.task=="party_summon" then next_task=summoning and summoning.request(v)
-        elseif destination_task(v.task) then
-            next_task=instance_entry and instance_entry.request(v,state.observed)
-            if next_task and v.task=="go_to" and v.onArrival~=nil then
-                local h=v.onArrival
-                if type(h)=="table" and h.task=="wait_here" and id(h.id) and h.id~=v.id and not state.retired[h.id] and
-                   (not task or h.id~=task.id) and (not state.next or h.id~=state.next.id) and
-                   (v.deadlineMonotonicMs==nil or number(v.deadlineMonotonicMs) and v.deadlineMonotonicMs>=0) then
-                    next_task.holdId=h.id;next_task.deadline=v.deadlineMonotonicMs
-                else next_task=nil end
-            end
-        else next_task=request(v) end
+        local next_task=M.task_request(v)
         if not next_task then state.inputError="invalid_"..v.task.."_intent"
         elseif not state.retired[next_task.id] and (not task or task.id~=next_task.id) then
             if task then finish(task,"superseded") end
@@ -3493,8 +3504,12 @@ end
 -- its own abort, cancels its own child and withdraws its own orders.
 function owner_end_chain(reason,cancel_children)
     local p=state.plan
+    local group=p and p.runGroup
     while p do
         p.abortReason=reason;p.stage="end";p.ownerEnded=reason
+        -- An unsubmitted proposal is not a reservation. Only an abort
+        -- for a previously announced pull may leave the ending run.
+        if group then p.pendingSignal=nil;p.abortGroup=group end
         if p.current and p.current.announced and p.current.pullId then
             p.pendingSignal={capability="send_party_message",fields={body="abort|"..p.current.pullId}}
         end
@@ -5576,6 +5591,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     end
     -- Pending signal presses.
     local ps=plan.pendingSignal
+    if ps and plan.abortGroup then
+        local group=(obs.party or {}).group or {}
+        if obs.visitId~=plan.visitId or obs.sessionId~=plan.sessionId or obs.mapId~=plan.mapId or
+           group.known~=true or group.groupGuid~=plan.abortGroup or group.leaderGuid~=obs.selfGuid then
+            ps=nil;plan.pendingSignal=nil
+        end
+    end
     -- A higher-priority action can replace an uncommitted proposal. Never
     -- deliver a deferred release order after a rescuer returns.
     if ps and ps.releasePatient and (in_combat or party_fighting(obs) or release_due(plan,obs,now)~=ps.releasePatient) then
@@ -6390,10 +6412,33 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if continuation then
                 toward,tp,other=continuation.targetGuid,continuation.goal,true
                 plan_note(plan,{event="floor_continuation",child=continuation.child,from=plan.anchor,goal=tp})
-            else toward,tp,other,group=plan_frontier(plan,obs) end
+            else
+                -- Try a different observed pack after a spent search.
+                -- Keep the old target available if it is the only option.
+                local previous=plan.previousFrontier
+                if previous then
+                    plan.previousFrontier=nil
+                    local skip=plan.frontierSkipped
+                    local prior=position((obs.targets or {})[previous],obs.mapId)
+                    local mask={}
+                    for k,v in pairs(skip) do mask[k]=v end
+                    mask[previous]=true
+                    if prior then
+                        for k,npc in pairs(obs.targets or {}) do
+                            if near(position(npc,obs.mapId),prior,T.pack_yards) then mask[k]=true end
+                        end
+                    end
+                    plan.frontierSkipped=mask
+                    toward,tp,other,group=plan_frontier(plan,obs)
+                    plan.frontierSkipped=skip
+                    if toward then plan_note(plan,{event="alternative_frontier",previous=previous,towards=toward}) end
+                end
+                if not toward then toward,tp,other,group=plan_frontier(plan,obs) end
+            end
+            if plan.runId and guid(toward) then plan.lastFrontier=toward end
             if not toward then
                 local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
-                if mem and mem.finalBossDead then
+                if not plan.runId and mem and mem.finalBossDead then
                     plan_note(plan,{event="final_boss_dead",entry=mem.finalBossDead})
                     plan_end(plan,"instance_complete");return
                 end
@@ -7497,17 +7542,111 @@ local function resume_clear(obs,frame,sequence,in_combat,can_act)
     local plan=plan_request(r.command)
     if not plan then return end
     plan.pulls,plan.advances,plan.explores=r.pulls,r.advances,r.explores
-    plan.goalId,plan.resumedFrom=r.goalId,r.previous
+    plan.goalId,plan.resumedFrom,plan.runId=r.goalId,r.previous,r.runId
+    plan.lastFrontier,plan.previousFrontier=r.lastFrontier,r.previousFrontier
+    if r.runId then plan.runGroup=r.group end
     plan_note(plan,{event="clear_resumed",previous=r.previous,advances=r.advances})
     state.plan=plan
 end
 
-function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+-- A whole-wing purpose owns a series of bounded searches. Only an
+-- explicitly commissioned purpose can mint a new child. A stand-alone
+-- clear_area retains exactly the limits the owner supplied.
+function M.instance_order(v,o)
+    local c=v.clearArea
+    local group=(o.party or {}).group or {}
+    if type(c)~="table" or not key_task_id(v.id) or #v.id>18 or not uint32(c.mapId) or c.mapId~=o.mapId or
+       not uint32(c.maxAdvances) or c.maxAdvances>20 or not uint32(c.maxPulls) or not uint32(c.spellId) or
+       not number(c.areaYards) or c.areaYards<=0 or c.areaYards>150 or state.plan or state.clearResume or state.current or state.next or
+       group.known~=true or group.inGroup~=true or not guid(group.groupGuid) or group.leaderGuid~=o.selfGuid then return end
+    for k in pairs(c) do
+        if k~="mapId" and k~="spellId" and k~="maxAdvances" and k~="maxPulls" and k~="areaYards" then return end
+    end
+    return {mapId=c.mapId,groupGuid=group.groupGuid,spellId=c.spellId,areaYards=c.areaYards,
+        maxAdvances=c.maxAdvances,maxPulls=c.maxPulls,children=0,pulls=0,advances=0,relogs=0,phase="commissioned"}
+end
+function M.instance_override(g,v)
+    if v.task=="cancel_plan" or v.task=="cancel_task" then
+        local p=state.plan
+        local r=state.clearResume
+        return v.id==nil or v.id==g.id or g.child and (v.id==g.child.id or p and (v.id==p.id or v.id==p.child or
+            p.sub and (v.id==p.sub.id or v.id==p.sub.child)) or r and (v.id==r.command.id or v.id==r.pose))
+    end
+    if v.task=="resume_follow" then return true end
+    if not M.supports(v.task) or v.task=="wait_for_pull" and v.cancel or not id(v.id) or state.retired[v.id] or
+       state.current and state.current.id==v.id then return false end
+    if v.task=="party_pull" or v.task=="boss_pull" or v.task=="clear_area" then
+        -- A rejected plan_already_active is not a replacement.
+        return not state.plan and not state.clearResume and plan_request(v)~=nil
+    end
+    return M.task_request(v)~=nil
+end
+function M.rebind_instance(g,o)
+    local r=state.clearResume
+    return r and r.runId==g.id and g.child and r.goalId==g.child.id and r.group==g.instance.groupGuid and
+        r.body==g.selfGuid and r.map==g.instance.mapId and r.session==o.sessionId
+end
+function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
+    local run=g.instance
+    local now=(frame.clock or {}).monotonicMs
+    if not number(now) or not can_act or frame.session_id~=g.sessionId or obs.sessionId~=g.sessionId or
+       obs.visitId~=g.visitId or obs.mapId~=run.mapId or obs.selfGuid~=g.selfGuid or obs.hostOwned~=true or
+       not state.observed or state.observed.sequence~=sequence then return end
+    local function wait(reason) run.phase=reason end
+    if state.clearResume then return wait("restoring_clear") end
+    local p=state.plan
+    if p then
+        if p.runId~=g.id or not g.child or (p.goalId or p.id)~=g.child.id then
+            g.phase="cancelled";return wait("owner_replaced")
+        end
+        run.currentId=p.id
+        return wait("clearing")
+    end
+    if g.child then
+        local last=state.lastPlan
+        if not last or last.runId~=g.id or (last.goalId or last.id)~=g.child.id then
+            g.phase="cancelled";return wait("child_replaced")
+        end
+        run.last={id=last.id,result=last.result,pulls=last.pulls,advances=last.advances,frontier=last.lastFrontier}
+        run.pulls=run.pulls+last.pulls;run.advances=run.advances+last.advances
+        g.child=nil;run.currentId=nil
+        if last.ownerEnded or last.result=="canceled" or last.result=="body_changed" or last.result=="visit_changed" or
+           last.result=="not_party_leader" or last.result=="superseded_by_owner_task" then
+            g.phase="cancelled";return wait(last.result)
+        end
+        -- Back off on empty plans, without restarting the shared idle clock
+        -- or the recovery ladder. No elapsed time can prove a kill.
+        if last.pulls==0 and last.advances==0 then
+            run.empty=math.min(5,(run.empty or 0)+1)
+            run.retryAt=now+run.empty*1000
+        else run.empty=nil end
+    end
+    if run.retryAt and now<run.retryAt then return wait("waiting_for_fresh_search") end
+    if state.current or state.next or in_combat or party_fighting(obs) then return wait("waiting_for_idle_party") end
+    local group=(obs.party or {}).group or {}
+    if group.known~=true or group.inGroup~=true or group.groupGuid~=run.groupGuid or group.leaderGuid~=g.selfGuid then return wait("waiting_for_leader") end
+    if not (host_ledger_idle(frame) or frame.onlyExpiredAbilities) then return wait("waiting_for_receipt") end
+    if (obs.recovery or {}).active or (obs.interaction or {}).active or (obs.interaction or {}).owner=="recovery" or
+       (obs.navigation or {}).motionUnconfirmed or ((obs.navigation or {}).movementOwner or {}).active then return wait("waiting_for_body") end
+    if not state.observed.anchor then return wait("waiting_for_anchor") end
+    local id=g.id.."-"..(run.children+1)
+    local c=plan_request({id=id,task="clear_area",spellId=run.spellId,areaYards=run.areaYards,
+        maxPulls=run.maxPulls,maxAdvances=run.maxAdvances})
+    if not c or state.retired[id] then g.phase="cancelled";return wait("child_not_admitted") end
+    c.runId=g.id;c.runGroup=run.groupGuid;c.idleSince=state.idle and state.idle.since
+    c.previousFrontier=run.last and run.last.frontier
+    run.children=run.children+1;run.currentId=id;run.retryAt=nil
+    g.child={id=id,kind="task",dungeon=g.id,commandSequence=sequence}
+    state.plan=c
+    wait("clearing")
+end
+function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,goal)
     local uncertainPoseAction,resumedPose=resume_clear(obs,frame,sequence,in_combat,can_act)
     -- Evasion can record a retry before a movement stop returns early.
     local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
     if clock then state.clockMs=clock end
     plan_idle_clock(obs,frame,in_combat)
+    if goal then M.instance_step(goal,obs,frame,sequence,in_combat,can_act) end
     member_unrouted(obs,frame,in_combat)
     -- Seen-alive and seen-dead creatures for the boss step decay, every step.
     if guid(obs.visitId) and number(obs.mapId) and state.bossTries then boss_tries(obs) end
@@ -7845,6 +7984,7 @@ local function detach_relogging_clear(from,session)
            receipt.outcome~="settled_unverified" or payload.phase~="relog_requested" or payload.reason~=c.relogReason or
            not guid(receipt.action_id) or not id(payload.relogId) then return end
     restored_clear={from=from,session=session,body=p.selfGuid,map=p.mapId,group=c.relogGroup,child=c.id,
+        runId=p.runId,lastFrontier=p.lastFrontier,previousFrontier=p.previousFrontier,
         actionId=receipt and receipt.action_id,relogId=payload and payload.relogId,previous=p.id,goalId=p.goalId or p.id,
         pulls=p.pulls,advances=p.advances,explores=p.explores,
         command={task="clear_area",spellId=p.spellId,areaYards=p.areaYards,maxPulls=p.maxPulls,maxAdvances=p.maxAdvances,

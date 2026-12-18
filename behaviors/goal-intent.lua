@@ -2,7 +2,7 @@
 -- requests planning; it never chooses a target, route or gameplay action.
 local M={}
 local state={version=1}
-local observation
+local observation,local_session
 local function text(v,n) return type(v)=="string" and #v>0 and #v<=n end
 local function guid(v)
     if not text(v,20) or byte_at(v,1)==48 then return false end
@@ -52,12 +52,15 @@ local function child_view(g,out)
     return g.child and (g.child.kind=="objective" and out.leadObjective or g.child.kind=="spell" and out.spellInvocation or
         g.child.kind=="engage" and out.engageIntent or out.task)
 end
+local internal_cleanup={}
 local function cleanup(event,g)
     if not g.child then return end
     local engage=g.child.kind=="engage"
-    return forwarded(event,{task=engage and "engage" or g.child.kind=="spell" and "cancel_spell_request" or "cancel_task",id=g.child.id,
-        cancel=engage or nil,expectedCommandSequence=g.child.commandSequence,
+    local child=forwarded(event,{task=g.child.dungeon and "cancel_plan" or engage and "engage" or g.child.kind=="spell" and "cancel_spell_request" or "cancel_task",id=g.child.id,
+        cancel=engage or nil,expectedCommandSequence=g.child.commandSequence,expectedRunId=g.child.dungeon,
         sessionId=g.sessionId,selfGuid=g.selfGuid,visitId=g.visitId})
+    if g.child.dungeon then child.origin=internal_cleanup end
+    return child
 end
 -- A wipe sends the party back to the instance entrance. Remember where the
 -- leader last stood alive and out of combat on this map. After the death is
@@ -172,13 +175,57 @@ local function wipe_return(event,g,o)
     end
     if placed then g.progress={mapId=o.mapId,x=self.x,y=self.y,z=self.z} end
 end
+-- A whole instance is an explicit owner commission. A standalone
+-- clear_area, even one using the same ID, never commissions another plan.
+function M.instance()
+    local g=state.goal
+    if g and g.instance and g.phase=="playing" then return g end
+end
+local function instance_scope(g,o,tasks)
+    local run=g.instance
+    if not o or not run then return end
+    local group=(o.party or {}).group or {}
+    if not o.selfGuid or not o.sessionId then return end
+    if o.selfGuid~=g.selfGuid or o.mapId and o.mapId~=run.mapId or
+       group.known==true and (group.inGroup~=true or guid(group.groupGuid) and group.groupGuid~=run.groupGuid or
+       guid(group.leaderGuid) and group.leaderGuid~=g.selfGuid) then return false end
+    if o.sessionId~=g.sessionId then
+        -- Only a matching restored self-relog can rebind this purpose.
+        -- Keep proven kills and their original visit, never a mere sighting.
+        if not tasks or not tasks.rebind_instance(g,o) then return false end
+        for entry,w in pairs(g.observedCreatureEntries or {}) do
+            if w.sessionId==g.sessionId and w.visitId==g.visitId and w.targetGuid==(g.seenBodies or {})[entry] then
+                run.carried=run.carried or {}
+                run.carried[entry]={sessionId=g.sessionId,visitId=g.visitId,targetGuid=w.targetGuid,runId=g.id}
+            end
+        end
+        g.sessionId=o.sessionId;g.visitId=nil;g.completionVisit=nil;g.seenBodies={}
+        run.relogs=run.relogs+1
+    end
+    local visit=guid(o.visitId) and o.visitId or nil
+    g.visitId=g.visitId or visit
+    if visit and visit~=g.visitId then return false end
+    return visit and o.mapId==run.mapId and group.known==true and group.leaderGuid==g.selfGuid and group.groupGuid==run.groupGuid or nil
+end
 local function observed_completion(g,o)
     if not g.completion or terminal(g) or g.completionObserved or not bound(g,o) then return false end
     if g.completionVisit~=o.visitId then
-        g.completionVisit=o.visitId;g.observedDeaths={};g.observedCreatureEntries={};g.seenBodies={};g.completionWitnessLimited=nil
+        g.completionVisit=o.visitId;g.observedDeaths={};g.seenBodies={};g.completionWitnessLimited=nil
+        if not g.instance or not g.observedCreatureEntries then g.observedCreatureEntries={} end
     end
     local required={}
     for _,entry in ipairs(g.completion.creatureEntries or {}) do required[entry]=true end
+    if g.instance then
+        -- A live contradiction overrides an earlier death of that boss.
+        for id,npc in pairs(o.targets or {}) do
+            if required[npc.entry] and guid(id) and npc.present==true and npc.mapKnown==true and
+               npc.mapId==o.mapId and npc.aliveKnown==true and npc.alive==true then
+                local key=tostring(npc.entry)
+                g.observedCreatureEntries[key]=nil;g.seenBodies[key]=id
+                if g.instance.carried then g.instance.carried[key]=nil end
+            end
+        end
+    end
     for id,npc in pairs(o.targets or {}) do
         local key=tostring(npc.entry)
         if guid(id) and npc.present==true and npc.mapKnown==true and npc.mapId==o.mapId and required[npc.entry] and not g.observedCreatureEntries[key] then
@@ -189,7 +236,7 @@ local function observed_completion(g,o)
                 elseif g.seenBodies[key]~=id then g.completionWitnessLimited=true end
             end
             if npc.aliveKnown==true and npc.alive==false and g.seenBodies[key]==id then
-                g.observedCreatureEntries[key]={targetGuid=id,visitId=o.visitId}
+                g.observedCreatureEntries[key]={targetGuid=id,visitId=o.visitId,sessionId=g.instance and g.sessionId or nil}
             end
         end
     end
@@ -202,10 +249,54 @@ local function observed_completion(g,o)
     g.completionObserved=true;g.plannerRequest=nil;g.phase=g.child and "completing" or "complete"
     return true
 end
-function M.on_event(event,child_kind)
+function M.on_event(event,child_kind,tasks)
+    if event.origin==internal_cleanup then return false end
     if event.kind=="encounter_observation" then
         observation=event.value;state.sequence=event.sequence
         local g=state.goal
+        if g and g.instance then
+            if terminal(g) then return false end
+            local current=instance_scope(g,observation,tasks)
+            g.instance.scopeKnown=current==true
+            if current==false then
+                g.phase="body_changed";g.instance.phase="instance_scope_changed"
+                return false,cleanup(event,g)
+            end
+            if not current and g.phase~="completing" and g.observedCreatureEntries and
+               observation and observation.selfGuid==g.selfGuid and observation.sessionId==g.sessionId and
+               observation.mapId==g.instance.mapId then
+                -- A missing party read cannot grant positive credit. A
+                -- directly observed live boss still disproves a kill.
+                for _,npc in pairs(observation.targets or {}) do
+                    local key=tostring(npc.entry)
+                    if g.observedCreatureEntries[key] and npc.present==true and npc.mapKnown==true and
+                       npc.mapId==g.instance.mapId and npc.aliveKnown==true and npc.alive==true then
+                        g.observedCreatureEntries[key]=nil;g.seenBodies[key]=nil
+                        if g.instance.carried then g.instance.carried[key]=nil end
+                    end
+                end
+            end
+            if g.phase=="completing" then
+                -- A return to life during cleanup contradicts the proof.
+                -- Keep the original release in custody. Never count a
+                -- disputed kill or use it to authorize another command.
+                for _,npc in pairs((observation or {}).targets or {}) do
+                    local key=tostring(npc.entry)
+                    if g.observedCreatureEntries[key] and npc.present==true and npc.mapKnown==true and
+                       npc.mapId==g.instance.mapId and npc.aliveKnown==true and npc.alive==true then
+                        g.observedCreatureEntries[key]=nil;g.completionObserved=nil
+                        g.phase="cancelled";g.instance.phase="completion_contradicted"
+                        break
+                    end
+                end
+                return false
+            end
+            if current and observed_completion(g,observation) then
+                g.instance.phase="objectives_observed"
+                return false,cleanup(event,g)
+            end
+            return false
+        end
         if g and observation and (text(observation.sessionId,128) and observation.sessionId~=g.sessionId or
            guid(observation.selfGuid) and observation.selfGuid~=g.selfGuid) then g.phase="body_changed";g.plannerRequest=nil end
         if g and observed_completion(g,observation) then return false,cleanup(event,g) end
@@ -216,6 +307,29 @@ function M.on_event(event,child_kind)
         return false
     end
     local v=event.kind=="command" and event.value
+    local active=M.instance()
+    if not active and state.goal and state.goal.instance and state.goal.phase=="completing" then active=state.goal end
+    -- The checkpoint can load before the first World observation. A
+    -- matching stop must still fence both that session and the attested
+    -- restoration candidate before it can start.
+    if active and type(v)=="table" and v.goalId==active.id and
+       (v.task=="goal_stop" or v.task=="goal_handoff" and text(v.reason,256) or
+        v.task=="goal_feedback" and text(v.feedbackId,80) and guid(v.feedbackSequence) and guid(event.sequence)) and
+       v.originalRequestRef==active.originalRequestRef and v.selfGuid==active.selfGuid and
+       v.sessionId==(local_session or active.sessionId) and
+       (v.visitId==nil or active.sessionId==v.sessionId and v.visitId==active.visitId) and
+       (active.sessionId==v.sessionId or tasks and tasks.rebind_instance(active,v)) then
+        active.phase="cancelled";active.instance.phase=v.task=="goal_stop" and "owner_stop" or "owner_handoff"
+        return true,cleanup(event,active)
+    end
+    if active and type(v)=="table" and tasks and
+       (v.task=="cancel_task" or v.task=="resume_follow" or tasks.supports(v.task)) and
+       (v.expectedRunId~=nil and v.expectedRunId~=active.id or v.sessionId~=nil and v.sessionId~=(local_session or active.sessionId) or v.selfGuid~=nil and v.selfGuid~=active.selfGuid or
+        v.visitId~=nil and v.visitId~=active.visitId) then return true end
+    if active and type(v)=="table" and tasks and tasks.instance_override(active,v) then
+        active.phase="cancelled";active.instance.phase="owner_override"
+        return false,cleanup(event,active)
+    end
     if type(v)~="table" or (v.task~="goal_intent" and v.task~="goal_plan" and v.task~="goal_stop" and v.task~="goal_handoff" and v.task~="goal_planner_result" and v.task~="goal_feedback") then return false end
     if v.task=="goal_intent" then
         local old=state.goal
@@ -223,15 +337,27 @@ function M.on_event(event,child_kind)
            not text(v.id,80) or not text(v.originalRequestRef,1024) or not digest(v.originalRequestSHA256) or not text(v.purpose,4096) or
            not text(v.sessionId,128) or not guid(v.selfGuid) or not bound(v,observation) then return true end
         if not completion(v.completion) then return true end
+        local run
+        if v.clearArea~=nil then
+            if v.visitId~=nil and v.visitId~=observation.visitId or not v.completion or #(v.completion.creatureEntries or {})==0 or #(v.completion.targetGuids or {})>0 or
+               not tasks or not tasks.instance_order then return true end
+            run=tasks.instance_order(v,observation)
+            if not run then return true end
+        end
         state.previousGoal=old
         state.goal={id=v.id,originalRequestRef=v.originalRequestRef,originalRequestSHA256=v.originalRequestSHA256,purpose=v.purpose,sessionId=v.sessionId,
             selfGuid=v.selfGuid,completion=v.completion,visitId=observation.visitId}
-        request(state.goal,"initial_purpose")
+        if run then
+            state.goal.instance=run;state.goal.serial=1;state.goal.phase="playing"
+        else request(state.goal,"initial_purpose") end
         return true
     end
     local g=state.goal
     if not g or v.goalId~=g.id or v.originalRequestRef~=g.originalRequestRef or v.sessionId~=g.sessionId or
        v.selfGuid~=g.selfGuid or not bound(g,observation) then return true end
+    -- The instance owner controls and their scope were handled above.
+    -- No delayed planner reply can make a second child of this run.
+    if g.instance then return true end
     if v.task=="goal_stop" then
         if g.phase=="cancelled" then return true end
         g.phase="cancelled";g.plannerRequest=nil
@@ -321,7 +447,10 @@ function M.decorate(frame,o,out,child_retained)
     end
     if bound(g,o) and frame.input.kind=="encounter" and frame.session_id==g.sessionId and frame.input.observationSequence==state.sequence then
         local dead=out.deathRecovery
-        if (g.phase=="playing" or g.phase=="awaiting_child_observation") and type(dead)=="table" and
+        if g.instance then
+            -- Its bounded child is the leader plan, whose own task, boss
+            -- step and movement receipt can each have a different ID.
+        elseif (g.phase=="playing" or g.phase=="awaiting_child_observation") and type(dead)=="table" and
            dead.phase=="corpse_route_unavailable" and guid(dead.deathEpoch) and g.corpseRouteNotice~=dead.deathEpoch then
             -- Wake the planner once per death: the ghost cannot route to its
             -- corpse/entrance. The planner chooses GM recovery or another plan.
@@ -406,7 +535,7 @@ function M.decorate(frame,o,out,child_retained)
                 end
             end
         end
-        if g.phase=="completing" then
+        if g.phase=="completing" and (not g.instance or g.instance.scopeKnown and g.visitId==o.visitId and g.instance.mapId==o.mapId) then
             local child=child_view(g,out)
             local owner=(o.navigation or {}).movementOwner or {}
             local ownLease=owner.active==true and g.child and (owner.owner=="task:"..g.child.id or owner.owner=="spell:"..g.child.id)
@@ -420,16 +549,25 @@ function M.decorate(frame,o,out,child_retained)
         end
     end
     out.goalIntent={id=g.id,sessionId=g.sessionId,selfGuid=g.selfGuid,originalRequestRef=g.originalRequestRef,
-        originalRequestSHA256=g.originalRequestSHA256,purpose=g.purpose,phase=g.phase,feedback=g.feedback,child=g.child,plannerRequest=g.plannerRequest,
+        originalRequestSHA256=g.originalRequestSHA256,purpose=g.purpose,phase=g.phase,feedback=g.feedback,child=g.child,plannerRequest=g.plannerRequest,instance=g.instance,
         lastRejectedChild=g.lastRejectedChild,completion=g.completion,completionObserved=g.completionObserved,completionWitnessLimited=g.completionWitnessLimited,observedDeaths=g.observedDeaths,observedCreatureEntries=g.observedCreatureEntries,completionVisit=g.completionVisit,missionCompletionVerified=g.phase=="complete"}
 end
 function M.export_state() return state end
-function M.import_state(saved)
+function M.import_state(saved,session)
     if type(saved)~="table" or saved.version~=1 then return false end
     local g=saved.goal
+    if type(g)=="table" and g.instance~=nil then
+        local r=g.instance
+        if type(r)~="table" or not guid(r.groupGuid) or not finite(r.mapId) or not finite(r.relogs) or
+           g.completionVisit~=nil and g.completionVisit~=g.visitId or
+           not finite(r.children) or not finite(r.advances) or not finite(r.pulls) or not finite(r.spellId) or
+           not finite(r.maxPulls) or not finite(r.maxAdvances) or not finite(r.areaYards) or
+           r.carried~=nil and type(r.carried)~="table" or type(g.completion)~="table" or
+           type(g.completion.creatureEntries)~="table" or #g.completion.creatureEntries<1 then return false end
+    end
     if g~=nil and (type(g)~="table" or not text(g.id,80) or not text(g.originalRequestRef,1024) or
        not digest(g.originalRequestSHA256) or not text(g.purpose,4096) or not text(g.sessionId,128) or not guid(g.selfGuid) or
-       not guid(g.visitId) or type(g.serial)~="number" or g.serial<1 or g.serial>9007199254740991 or g.serial%1~=0 or not completion(g.completion) or
+       not guid(g.visitId) and not (g.instance and g.visitId==nil and g.instance.relogs>0) or type(g.serial)~="number" or g.serial<1 or g.serial>9007199254740991 or g.serial%1~=0 or not completion(g.completion) or
        g.observedDeaths~=nil and type(g.observedDeaths)~="table" or g.observedCreatureEntries~=nil and type(g.observedCreatureEntries)~="table" or
        g.seenBodies~=nil and type(g.seenBodies)~="table" or g.corpseRouteNotice~=nil and not guid(g.corpseRouteNotice) or
        g.progress~=nil and not point(g.progress) or g.wipeReturn~=nil and not point(g.wipeReturn) or
@@ -440,7 +578,7 @@ function M.import_state(saved)
        g.pullCommand~=nil and (type(g.pullCommand)~="table" or not text(g.pullCommand.task,80) or not text(g.pullCommand.id,80)) or
        g.wipeResume~=nil and (type(g.wipeResume)~="table" or not text(g.wipeResume.task,80) or not text(g.wipeResume.id,80)) or
        g.resumeDue~=nil and g.resumeDue~=true or g.resumeKind~=nil and g.resumeKind~="engage" and g.resumeKind~="objective" or g.wipeSerial~=nil and (not finite(g.wipeSerial) or g.wipeSerial<1 or g.wipeSerial%1~=0) or
-       (g.phase=="playing" or g.phase=="awaiting_child_observation") and g.child==nil or g.phase=="planning" and g.plannerRequest==nil or
+       (g.phase=="playing" or g.phase=="awaiting_child_observation") and g.child==nil and not g.instance or g.phase=="planning" and g.plannerRequest==nil or
        (g.phase~="planning" and g.phase~="playing" and g.phase~="awaiting_child_observation" and g.phase~="completing" and g.phase~="cancelled" and g.phase~="complete" and g.phase~="body_changed") or
        g.plannerRequest~=nil and (type(g.plannerRequest)~="table" or g.plannerRequest.id~="goal:"..g.id..":"..g.serial or not text(g.plannerRequest.reason,256)) or
        g.feedback~=nil and (type(g.feedback)~="table" or not text(g.feedback.id,80) or not guid(g.feedback.sequence) or
@@ -464,16 +602,24 @@ function M.import_state(saved)
         for entry,target in pairs(g.seenBodies or {}) do if not entries[entry] or not guid(target) then return false end end
         for target,value in pairs(g.observedDeaths or {}) do if not targets[target] or value~=true then return false end end
         for entry,witness in pairs(g.observedCreatureEntries or {}) do
-            if not entries[entry] or type(witness)~="table" or not guid(witness.targetGuid) or
-               witness.targetGuid~=(g.seenBodies or {})[entry] or witness.visitId~=g.completionVisit then return false end
+            if not entries[entry] or type(witness)~="table" or not guid(witness.targetGuid) then return false end
+            if g.instance and witness.sessionId~=g.sessionId then
+                local carried=(g.instance.carried or {})[entry]
+                if type(carried)~="table" or carried.runId~=g.id or carried.sessionId~=witness.sessionId or
+                   carried.visitId~=witness.visitId or carried.targetGuid~=witness.targetGuid then return false end
+            end
+            if
+               (not g.instance or witness.sessionId==g.sessionId) and
+               (witness.targetGuid~=(g.seenBodies or {})[entry] or witness.visitId~=g.completionVisit) or
+               g.instance and (not text(witness.sessionId,128) or not guid(witness.visitId)) then return false end
         end
         if g.phase=="completing" and (g.completionObserved~=true or not g.child) then return false end
     end
-    if g and g.phase=="complete" then
+    if g and (g.phase=="complete" or g.instance and g.phase=="completing") then
         if not g.completion or type(g.observedDeaths)~="table" then return false end
         for _,id in ipairs(g.completion.targetGuids or {}) do if g.observedDeaths[id]~=true then return false end end
         for _,entry in ipairs(g.completion.creatureEntries or {}) do if not (g.observedCreatureEntries or {})[tostring(entry)] then return false end end
     end
-    state=saved;observation=nil;return true
+    state=saved;observation=nil;local_session=session;return true
 end
 return M
