@@ -239,7 +239,8 @@ local function objective_entries_from_world(state, data, visibleOnly)
                     if visibleOnly then
                         -- The world and encounter observations are separate reads.
                         if (not learned or learned[key]) and equal(t.guid,c.guid) and t.entry==entry
-                           and t.present and t.aliveKnown and t.alive and t.mapKnown and t.mapId==data.mapId
+                           and t.present and t.aliveKnown and t.alive and not t.protected
+                           and t.mapKnown and t.mapId==data.mapId
                            and t.positionKnown and not t.positionInferred and within_radius(t,data,r) then
                             return {entry}
                         end
@@ -938,6 +939,16 @@ local function member_target(state, id)
         end
     end
     if target and number(target.targetId) > 0 and number(target.requiredCount) > 0 then return target end
+end
+
+-- A location for one item slot cannot authorize a different item or slot.
+local function area_item(state,area)
+    if area.source~="quest_map" then return end
+    local item=member_target(state,area.questId)
+    if item and item.kind=="ITEM" and type(item.index or 0)=="number" and (item.index or 0)+4==area.objectiveIndex
+       and not (item.currentKnown and number(item.currentCount)>=number(item.requiredCount)) then
+        return item.targetId
+    end
 end
 
 -- The second result means there is insufficient evidence to announce OR
@@ -1651,10 +1662,9 @@ function M.quest_objective(context, frame)
         local binding = expedition.turnin_binding(state)
         local scope = regroup_scope(state)
         if not binding or (binding.grouped and not scope) then return defer_objective(context, frame, "objective_changed") end
-        local target = data.source=="quest_map" and member_target(state,data.questId)
         tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId,
             mission=scope and {scope=scope, visitId=binding.visitId, sessionId=state.body.sessionId,
-                item=target and target.kind=="ITEM" and target.targetId or nil} or nil})
+                item=area_item(state,data)} or nil})
         return
     end
     local enc = context.observations.encounter or {}
@@ -1952,7 +1962,7 @@ local function enter_hunt(context, frame, p)
     local stack = context.memory.stack
     local parent = stack[#stack-1]
     local area = parent and parent.kind=="quest_objective" and parent.data
-    if not area or area.source~="quest_map" or not frame.data.mission or parent.leadId
+    if not area or not frame.data.mission or not frame.data.mission.item or parent.leadId
        or #(context.state.pending or {})>0
        or not inside(frame.missionStop,area,5) or not inside(p,area,5)
        or (frame.releasePose and not inside(frame.releasePose,area,5))
@@ -1960,10 +1970,7 @@ local function enter_hunt(context, frame, p)
     local group = party_group(context.observations.encounter)
     if not group.known or not group.inGroup or not equal(group.groupGuid,party_group(context.observations).groupGuid)
        or roster_key(context.state,group)~=roster_key(context.state) then return end
-    local target = member_target(context.state,area.questId)
-    if not target or target.kind~="ITEM" or target.targetId~=frame.data.mission.item
-       or number(target.index)+4~=area.objectiveIndex
-       or (target.currentKnown and number(target.currentCount)>=number(target.requiredCount))
+    if area_item(context.state,area)~=frame.data.mission.item
        or #objective_entries_from_world(context.state,area,true)==0 then return end
     tasks.pop(context,{status="in_area"})
     return true

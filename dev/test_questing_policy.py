@@ -1845,6 +1845,7 @@ class QuestingTests(unittest.TestCase):
         rpc.pose.update(x=354.9, z=37.588)
         runner.data['memory']['poi']['7']['objective'] = dict(
             mapId=0, x=540, y=0, z=5, radiusYards=100, objectiveIndex=4)
+        if case == 'switched_slot': rpc.journal_targets[0]['index'] = 1
         stop = dict(x=451.74, y=0, z=37.588)
         rpc.plan_endpoints = [stop if case == 'full' else dict(x=510, y=0, z=18)]
         call = rpc.call
@@ -1863,6 +1864,7 @@ class QuestingTests(unittest.TestCase):
                     rpc.leader = '88'
                 if case == 'replaced':
                     rpc.journal_targets[0]['targetId'] += 1
+                if case == 'switched_slot': rpc.journal_targets[0]['index'] = 0
                 if case == 'slot':
                     rpc.journal_targets[0]['index'] = 1
                 if case == 'complete':
@@ -1882,6 +1884,7 @@ class QuestingTests(unittest.TestCase):
                     target.update(guid='101', entry=201, present=True, aliveKnown=True, alive=True,
                                   positionKnown=True, x=480, y=0, z=5, mapKnown=True, mapId=0)
                     if case == 'empty': reply['targets'] = {}
+                    if case == 'protected': target['protected'] = True
                     if case == 'friendly': target['factionTemplateFriendlyToSelf'] = True
                     if case == 'outside': target['x'] = 655
                     if case == 'unknown_position': target['positionKnown'] = False
@@ -1909,7 +1912,7 @@ class QuestingTests(unittest.TestCase):
 
     def test_item_area_preserves_corrections_and_scope_changes(self):
         for case in ('correction', 'leader', 'complete', 'empty', 'friendly', 'other_source', 'slot', 'replaced',
-                     'outside', 'unknown_position', 'other_entry', 'other_leader', 'group', 'roster'):
+                     'outside', 'unknown_position', 'other_entry', 'other_leader', 'group', 'roster', 'switched_slot', 'protected'):
             with self.subTest(case=case), host.Store(self.folder / case) as store:
                 runner = self.item_area_walk(store, case)
                 self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
