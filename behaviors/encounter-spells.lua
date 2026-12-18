@@ -57,7 +57,10 @@ local function eligible(spell, capability, options)
         (options.ranged_only~=true or spell.metadataKnown==true and spell.weaponStrike~=true and number(spell.maxRange) and number(spell.maxRange)>(options.minimum_max_range or 0)) and
         (options.require_metadata ~= true or spell.metadataKnown == true) and
         (options.power_type == nil or spell.powerType == options.power_type) and
-        (spell.ready == true or options.require_ready == false and spell.available == true) and
+        -- A moving caster may have an available instant even though ready
+        -- includes standing still. Keep the ordinary range and facing checks.
+        (spell.ready == true or spell.available == true and (options.require_ready == false or
+            options.instant_only == true and options.mobile == true)) and
         (options.instant_only ~= true or spell.metadataKnown == true and
          number(spell.castTimeMs == nil and 0 or spell.castTimeMs) == 0) and
         (options.max_cost == nil or spell.metadataKnown ~= true or
@@ -174,6 +177,13 @@ function M.damage_spell(obs, target, override, options)
         rank_options.max_cost = math.max(0, (number(self.power) or 0)-reserve)
     end
     local ranks, health = M.best_ranks(obs, "offense", rank_options), target_health(target)
+    -- Explicitly selected object-target damage family on clients whose
+    -- compound spell effects are exposed through the generic cast contract.
+    if options.genericDamageFamily then
+        local family=tostring(options.genericDamageFamily)
+        local extra=M.best_ranks(obs,"generic",rank_options)[family]
+        if extra and extra.row.available and (extra.row.directDamage or 0)>0 then ranks[family]=extra end
+    end
     local best, best_candidate, best_score, best_kills, best_time, best_finisher, fallback, filler_dps
     local finish = health and health > 0
     if tuning.finish_health_fraction ~= nil then
