@@ -639,8 +639,8 @@ handlers.travel=function(context,frame)
            or distance(start,endpoint)>180 or distance(start,endpoint)<=1 then
             travel_blocked(context,"travel_route_plan_binding_invalid");return
         end
-        if frame.data.toward then
-            local goal=frame.data.toward
+        local goal=frame.data.toward or (mission and mission.bearing)
+        if goal then
             local function remaining(point)
                 return math.sqrt((number(point.x)-goal.x)^2+(number(point.y)-goal.y)^2)
             end
@@ -740,6 +740,7 @@ handlers.travel=function(context,frame)
            and equal(a.sessionId,context.state.body.sessionId) and equal(a.selfGuid,context.state.body.selfGuid)
            and number(a.interactionLeaseRemainingMs)==0 and geometry(p,frame.destination.mapId)
            and number(p.revision)>0 then
+            if mission and mission.bearing then travel_blocked(context,"survey_interrupted");return end
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.safetyInterrupted=nil
             frame.destination=nil;frame.planStart=nil;frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil
             frame.stage="start"
@@ -779,6 +780,10 @@ handlers.travel=function(context,frame)
            and distance(frame.planStart,frame.destination)-distance(p,frame.destination)>=3
            and (not mission or (mission_progress(frame,frame.missionStop) and mission_progress(frame,p))) then
             context.memory.verifiedPartialLegs=number(context.memory.verifiedPartialLegs)+1
+            if mission and mission.bearing then
+                tasks.pop(context,{status="survey_step",pose=p})
+                return tasks.await(context,"partial_progress_replan")
+            end
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
             frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil;frame.stage="start"
             return tasks.await(context,"partial_progress_replan")
@@ -787,6 +792,12 @@ handlers.travel=function(context,frame)
         if not p then return tasks.await(context,"travel_position_unknown") end
         if not geometry(p,frame.destination.mapId) or distance(p,frame.destination)>0.75 then
             travel_blocked(context,"travel_arrival_not_observed");return
+        end
+        if mission and mission.bearing then
+            -- This is a verified leg, never proof of reaching the item area.
+            -- Let the survey refresh the bearing before a second plan.
+            tasks.pop(context,{status="survey_step",pose=p})
+            return tasks.await(context,"travel_leg_arrived")
         end
         if frame.climb then frame.climb.direct=true end
         frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
