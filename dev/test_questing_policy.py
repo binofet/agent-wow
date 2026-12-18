@@ -1766,6 +1766,129 @@ class QuestingTests(unittest.TestCase):
         self.rpc.journal_targets = [dict(kind='ITEM', targetId=50432, requiredCount=8)]
         self.rpc.loot_state = dict(sessionId=self.rpc.sid, phase='idle', recentItems=[])
 
+    def distant_item(self, store, case=''):
+        self.rpc = rpc = Endpoint()
+        self.item_member()
+        rpc.extra_members, rpc.leader = ['89', '90', '91'], None
+        rpc.pose.update(x=10, y=0, z=5, estimated=False)
+        rpc.discover = lambda: rpc.quest.update(nearby=[])
+        rpc.discover()
+
+        # Two areas for the first item slot and a separate turn-in, as on
+        # the client's quest map. Only the turn-in has a local floor.
+        def area(x, n):
+            return dict(id=n, objectiveIndex=4, mapId=0, points=[
+                dict(x=x+round(20*math.cos(2*i*math.pi/n)), y=round(20*math.sin(2*i*math.pi/n))) for i in range(n)])
+        rpc.poi_blocks = [area(900, 8), area(480, 9), dict(id=3, objectiveIndex=-1, mapId=0, points=[dict(x=10, y=0)])]
+        if case == 'wrong_slot':
+            for b in rpc.poi_blocks[:2]: b['objectiveIndex'] = 5
+        if case == 'missing_area': rpc.poi_blocks = rpc.poi_blocks[2:]
+        if case == 'truncated':
+            for b in rpc.poi_blocks[:2]: b['pointsTruncated'] = True
+        if case == 'far': rpc.poi_blocks = [area(1800, 8)]
+        if case == 'short': rpc.plan_endpoints = [dict(x=90, y=0, z=5)]
+        if case == 'away': rpc.plan_endpoints = [dict(x=-30, y=0, z=5)]*3
+        call = rpc.call
+
+        def observe(method, params, timeout=5):
+            if method == 'buddy-actions.travel_to' and case == 'unknown':
+                rpc.calls.append((method, copy.deepcopy(params)))
+                raise host.Error('rpc_result_unconfirmed')
+            reply = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                reply['self'].update(rpc.pose)
+                reply['nearbyPlayers'] = [dict(guid=g, present=True, aliveKnown=True, alive=True, mapKnown=True,
+                    positionKnown=True, positionRevision='3', x=rpc.pose['x']-6, y=0, z=5)
+                    for g in ['88']+rpc.extra_members if case != 'missing' or g != '90']
+                if rpc.pose['x'] >= 420:
+                    reply['nearbyCreatures'] = [dict(guid='101', entry=201, present=True, aliveKnown=True,
+                        alive=True, mapKnown=True, mapId=0, positionKnown=True, x=480, y=0, z=5, npcFlags=0)]
+            if method == 'buddy-actions.encounter_observation' and rpc.pose['x'] >= 420:
+                reply['targets'] = {'101': dict(attackable=True, factionTemplateHostileToSelf=True,
+                                              factionTemplateFriendlyToSelf=False)}
+            if method == 'buddy-quests.quest_poi':
+                self.assertEqual(params['questIds'], [7])
+                if case == 'foreign': reply['sessionId'] = 'other'
+                if case == 'changed' and rpc.pose['x'] > 10: reply['quests'][0]['blocks'] = [area(600, 9)]
+            if method == 'buddy-actions.ground_layers':
+                reply['visitId'] = '6' if case == 'stale' else rpc.visit_id
+                for col in reply['columns']:
+                    point = col['point']
+                    self.assertLessEqual(math.hypot(point.get('x', 0)-rpc.pose['x'], point.get('y', 0)-rpc.pose['y']), 240)
+                    if case == 'no_floor': col.update(heights=[])
+            if method == 'buddy-actions.acquire_interaction':
+                if case == 'handoff': rpc.leader = '88'
+                if case == 'complete': rpc.quest['questLog'][0]['complete'] = True
+                if case == 'replaced': rpc.journal_targets[0]['targetId'] += 1
+            return reply
+
+        rpc.call = observe
+        runner = self.runner(store)
+        at = time.time()
+        runner.data['memory'] = dict(stack=[dict(kind='journal_sync', stage='start', data={})],
+            poi={'7': dict(state='located', sessionId=rpc.sid, at=at-44000, turnin=dict(mapId=0, x=10, y=0, z=5))},
+            haveSent=dict(body='HAVE|7', key='87|5|87|88|89|90|91', at=at), discoveredAt=at)
+        return runner
+
+    def test_distant_item_uses_current_map_without_sending_a_new_quest_query(self):
+        for case, first in (('full', 150), ('short', 90)):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.distant_item(store, case)
+                self.until(runner, lambda: self.rpc.events, limit=45)
+                moves = [p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.travel_to']
+                self.assertEqual(moves[:2], [first, first+140])
+                self.assertTrue(all(x < y for x, y in zip(moves, moves[1:])))
+                self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 0)
+                self.assertGreaterEqual(self.count_calls('buddy-quests.quest_poi'), 3)
+                pin = runner.data['memory']['poi']['7']
+                self.assertEqual(pin['turnin']['x'], 10)
+                self.assertAlmostEqual(pin['objective']['x'], 480, delta=1)
+                lead = self.rpc.events[0]['value']
+                self.assertEqual((lead['task'], lead['entries']), ('lead_objective', [201]))
+                self.assertNotIn('7', runner.data['memory'].get('completed', {}))
+
+    def test_distant_item_defers_unbound_or_unreachable_areas_and_rechecks_after_acquire(self):
+        for case in ('foreign', 'missing_area', 'truncated', 'wrong_slot', 'stale', 'no_floor', 'away',
+                     'missing', 'handoff', 'complete', 'replaced'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.distant_item(store, case)
+                for _ in range(15):
+                    runner.tick()
+                    if runner.data['phase'] in ('survey_no_area', 'survey_no_floor', 'survey_stopped', 'survey_changed'): break
+                self.assertFalse(self.rpc.lease or self.rpc.events)
+                self.assertFalse(runner.data['memory']['poi']['7'].get('objective'))
+                self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(case in ('handoff', 'complete', 'replaced')))
+                if case == 'away':
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 3)
+                    for _ in range(5): runner.tick()
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 3)
+
+    def test_distant_item_changed_area_or_leg_cap_stops_without_a_hunt(self):
+        for case, walks in (('changed', 1), ('far', 6)):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.distant_item(store, case)
+                self.until(runner, lambda: runner.data['phase'] in ('survey_leg_limit', 'survey_changed'), limit=56)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), walks)
+                self.assertFalse(self.rpc.lease or self.rpc.events)
+                self.assertFalse(runner.data['memory']['poi']['7'].get('objective'))
+
+    def test_distant_item_unknown_approach_retains_the_same_pending_call(self):
+        with host.Store(self.folder / 'unknown') as store:
+            runner = self.distant_item(store, 'unknown')
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1)
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertEqual(len(pending), 1)
+            runner = self.runner(store)
+            self.rpc.leader = '88'
+            for _ in range(4): runner.tick()
+            self.assertTrue(self.rpc.lease)
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
+            self.assertFalse(self.rpc.events)
+
     def member_drop(self, runner, entry, item=50432):
         loot = self.rpc.loot_state
         window = int(loot.get('lootWindowsObserved', 0)) + 1

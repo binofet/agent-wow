@@ -620,8 +620,8 @@ handlers.travel=function(context,frame)
            or distance(start,endpoint)>180 or distance(start,endpoint)<=1 then
             travel_blocked(context,"travel_route_plan_binding_invalid");return
         end
-        if frame.data.toward then
-            local goal=frame.data.toward
+        local goal=frame.data.toward or (mission and mission.bearing)
+        if goal then
             local function remaining(point)
                 return math.sqrt((number(point.x)-goal.x)^2+(number(point.y)-goal.y)^2)
             end
@@ -768,6 +768,12 @@ handlers.travel=function(context,frame)
         if not p then return tasks.await(context,"travel_position_unknown") end
         if not geometry(p,frame.destination.mapId) or distance(p,frame.destination)>0.75 then
             travel_blocked(context,"travel_arrival_not_observed");return
+        end
+        if frame.data.mission and frame.data.mission.bearing then
+            -- This is a verified leg, never proof of reaching the item area.
+            -- Let the survey refresh the bearing before a second plan.
+            tasks.pop(context,{status="survey_step",pose=p})
+            return tasks.await(context,"travel_leg_arrived")
         end
         if frame.climb then frame.climb.direct=true end
         frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil

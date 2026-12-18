@@ -1792,10 +1792,139 @@ local function remember_party_trip(memory, report, binding, at)
     memory.partyTurninTrips[key] = {at=at, point=report, visitId=binding.visitId, groupGuid=binding.groupGuid}
 end
 
+-- A distant hunt can leave only the giver in a located map record.
+-- When ordinary work runs out, read the client's cache for one open item.
+local function survey_target(state, id)
+    local key = tostring(id)
+    local row = (state.memory.poi or {})[key]
+    if not row or row.state~="located" or not row.turnin or row.objective
+       or not equal(row.sessionId,state.body.sessionId) or (state.memory.gatheredQuests or {})[key] then return end
+    for _,configured in ipairs(state.goal.params.objectives or {}) do
+        if equal(configured.questId,id) then return end
+    end
+    local pose = self_position(state.observations)
+    local scope, missing = road_party(state, pose, regroup_scope(state))
+    local binding = expedition.turnin_binding(state)
+    local log = quest_log(state.observations)
+    local target = member_target(state, id)
+    if not scope or missing or not binding or state.goal.params.autoQuests~=true
+       or not equal(row.turnin.mapId, pose.mapId or 0)
+       or not target or target.kind ~= "ITEM" or not log or not log[key] or log[key].complete or log[key].failed
+       or (target.currentKnown and number(target.currentCount)>=number(target.requiredCount))
+       or objective_cooling(state,(state.memory.deferredQuests or {})["quest_objective:" .. key]) then return end
+    local index = target.index or 0
+    if type(index)~="number" or index<0 or index>5 or index%1~=0 then return end
+    return {questId=id, item=target.targetId, objectiveIndex=index+4, source="quest_map",
+        sessionId=state.body.sessionId, scope=scope, visitId=binding.visitId, mapId=pose.mapId or 0}, row, pose
+end
+
+local function survey_current(state, data)
+    local now, row, pose = survey_target(state, data.questId)
+    if now and row.surveyAt==data.started and state.now>=data.started and state.now-data.started<240
+       and now.scope == data.scope and equal(now.sessionId,data.sessionId)
+       and equal(now.visitId,data.visitId) and equal(now.mapId,data.mapId)
+       and now.objectiveIndex == data.objectiveIndex and now.item == data.item then return row, pose end
+end
+
+-- Bearings are useful before a walkable floor is within the local mesh.
+-- A bearing is never offered to a member or used as a combat objective.
+function M.survey(context, frame)
+    local state, data = context.state, frame.data
+    local row, p = survey_current(state, data)
+    local function finish(reason)
+        tasks.pop(context,{status="survey",reason=reason})
+        return tasks.await(context,reason)
+    end
+    if frame.child then
+        local child=frame.child
+        if not row then return finish("survey_changed") end
+        if child.status=="survey_step" and child.pose and number(child.pose.revision)>number(frame.revision)
+           and number(p.revision)>=number(child.pose.revision)
+           and yards_xy(child.pose,frame.goal)<=frame.distance-3 and yards_xy(p,frame.goal)<=frame.distance-3 then
+            frame.probe=nil
+        -- A verified read-only refusal permits a shorter projection from the same pose.
+        elseif child.status~="blocked" or not equal(p.revision,frame.revision) or frame.probe>=#PROBE_YARDS
+           or (child.reason~="travel_leg_not_closer" and child.reason~="travel_route_plan_unavailable") then
+            return finish("survey_stopped")
+        end
+        frame.child,frame.stage=nil,"start"
+    end
+    if not frame.waiting and not row then return finish("survey_changed") end
+    if frame.stage=="start" then
+        local res, out = tasks.call(context,frame,POI_READ,{questIds={data.questId}},"checking_cached_objective")
+        if out then return out end
+        local q = (res.quests or {})[1]
+        if not row or not equal(res.sessionId,data.sessionId) or not q or #res.quests~=1 or q.blocksTruncated
+           or #(q.blocks or {})>32 or (q.blockCount and q.blockCount~=#(q.blocks or {}))
+           or not q.known or not equal(q.questId,data.questId) then return finish("survey_no_area") end
+        local points, distance, radius
+        for _,b in ipairs(q.blocks or {}) do
+            if not b.pointsTruncated and #(b.points or {})>0 and #b.points<=64
+               and (not b.pointCount or b.pointCount==#b.points) and equal(b.mapId or 0,data.mapId)
+               and equal(b.objectiveIndex,data.objectiveIndex) then
+                local options,r = candidates(b,number(p.z))
+                local d = yards_xy(p,options[1])
+                if not distance or d < distance then points,distance,radius=options,d,r end
+            end
+        end
+        if not points then return finish("survey_no_area") end
+        if frame.goal and yards_xy(frame.goal,points[1])>0.05 then return finish("survey_changed") end
+        frame.goal,frame.radius,frame.distance=points[1],radius,distance
+        frame.localArea=distance<=GROUND_RANGE
+        frame.points={}
+        if frame.localArea then
+            for _,point in ipairs(points) do
+                if yards_xy(p,point)<=GROUND_RANGE then frame.points[#frame.points+1]=point end
+            end
+        else
+            if number(frame.legs)>=6 then return finish("survey_leg_limit") end
+            local x,y=number(p.x),number(p.y)
+            for i=number(frame.probe)+1,#PROBE_YARDS do
+                local scale=PROBE_YARDS[i]/distance
+                frame.points[#frame.points+1]={x=x+(frame.goal.x-x)*scale,y=y+(frame.goal.y-y)*scale,z=number(p.z)}
+            end
+        end
+        frame.revision,frame.from,frame.stage=p.revision,p,"ground"
+    end
+    local res,out=tasks.call(context,frame,GROUND,{sessionId=data.sessionId,selfGuid=state.body.selfGuid,
+        mapId=data.mapId,points=frame.points},"checking_objective_ground")
+    if out then return out end
+    if not row or not equal(p.revision,frame.revision) or yards_xy(p,frame.from)>0
+       or number(p.z)~=number(frame.from.z) or not equal(res.sessionId,data.sessionId)
+       or not equal(res.selfGuid,state.body.selfGuid) or not equal(res.visitId,data.visitId)
+       or not equal(res.mapId or 0,data.mapId) or #(res.columns or {})~=#frame.points then return finish("survey_changed") end
+    for i,c in ipairs(res.columns or {}) do
+        local point = frame.points[i]
+        if point and c.point and yards_xy(c.point,point)<=0.05 and math.abs(number(c.point.z)-point.z)<=0.05
+           and (c.error or "")=="" and #(c.heights or {})>0 then
+            local z=c.heights[1]
+            for _,h in ipairs(c.heights) do
+                if type(h)~="number" or h~=h or math.abs(h)>40000 then return finish("survey_no_floor") end
+                if math.abs(h-number(p.z))<math.abs(z-number(p.z)) then z=h end
+            end
+            if frame.localArea then
+                row.objective={mapId=data.mapId,x=point.x,y=point.y,z=z,radiusYards=frame.radius,objectiveIndex=data.objectiveIndex}
+                row.objectiveUnresolved=nil
+                return finish("survey_resolved")
+            end
+            data.x,data.y,data.z=point.x,point.y,z
+            frame.probe=number(frame.probe)+i
+            frame.legs=number(frame.legs)+1
+            tasks.push(context,"travel",{questId=data.questId,mapId=data.mapId,x=data.x,y=data.y,z=z,
+                mission={scope=data.scope,sessionId=data.sessionId,visitId=data.visitId,bearing=frame.goal}})
+            return
+        end
+    end
+    return finish("survey_no_floor")
+end
+
 -- A grouped hunt travels for its original objective only.
 local function mission_current(state, parent, trip)
-    local data = parent and parent.kind == "quest_objective" and parent.data
+    local survey = parent and parent.kind=="survey_objective"
+    local data = parent and (parent.kind == "quest_objective" or survey) and parent.data
     local obs, mission = state.observations, trip.mission
+    if survey and (not survey_current(state,data) or not mission.bearing
+       or yards_xy(mission.bearing,parent.goal)>0 or not equal(mission.visitId,data.visitId)) then return false end
     local w = (obs.world or {}).self or {}
     if not data or not equal(data.questId, trip.questId) or not same_destination(data, trip)
        or mission.scope ~= regroup_scope(state) or not equal(mission.sessionId, state.body.sessionId)
@@ -1851,7 +1980,7 @@ local function update_turnin_trip(state)
     end
 end
 
-expedition.attach({optionalReturn=optional_return, waitingForMemberTurnin=waiting_for_member_turnin, handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
+expedition.attach({optionalReturn=optional_return, waitingForMemberTurnin=waiting_for_member_turnin, handlers={survey_objective=M.survey, quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
@@ -1937,6 +2066,16 @@ function policy.decide(state)
                     remember_party_trip(memory, t, reported, state.now)
                     stack[2] = {kind="travel", stage="start", data={questId=t.questId, turnin=reported,
                         mapId=t.mapId, x=t.x, y=t.y, z=t.z}}
+                end
+            end
+            if not stack[2] and role=="leader" then
+                for _,id in ipairs(M.log_ids(state.observations)) do
+                    local data,pin=survey_target(state,id)
+                    if data and number(state.now)-number(pin.surveyAt or pin.at)>=POI_RETRY_SECONDS then
+                        pin.surveyAt,data.started=state.now,state.now
+                        stack[2]={kind="survey_objective",stage="start",data=data}
+                        break
+                    end
                 end
             end
             -- Then a giver seen earlier that may have something new.
