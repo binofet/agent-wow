@@ -2,11 +2,12 @@ package world
 
 import (
 	"context"
-	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"strings"
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -16,7 +17,7 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 	src := strings.Replace(dungeonSource(t), "    local plan=state.plan\n    local top=plan_top(plan)", `    local plan=state.plan
     if plan and not state.seeded then state.seeded=true;plan.pulls=1 end
     local top=plan_top(plan)`, 1)
-	for _, mode := range []string{"direct life", "ghost then life", "same visit rez", "early return", "reload", "late party", "dead peer", "offline peer", "unknown motion", "wrong body", "wrong map", "no death", "no ghost", "wrong query", "no query", "no write", "unknown entry", "changed death", "skipped visit", "changed group", "changed leader", "changed roster", "cancel", "owner stop", "replacement", "old sight", "contradiction"} {
+	for _, mode := range []string{"unknown party at death", "returned healer", "returned unknown order", "direct life", "ghost then life", "same visit rez", "early return", "reload", "late party", "dead peer", "offline peer", "unknown motion", "wrong body", "wrong map", "no death", "no ghost", "wrong query", "no query", "no write", "unknown entry", "changed death", "skipped visit", "changed group", "changed leader", "changed roster", "cancel", "owner stop", "replacement", "old sight", "contradiction"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := dungeonFixture(t, src)
 			waitTaskCommand(t, p, dungeonOrder())
@@ -24,10 +25,20 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 			peer := o.Players["3"]
 			self.HealthKnown, self.Health, self.MaxHealth = true, 100, 100
 			run := func() (map[string]any, map[string]any) {
-				d := p.decide(observeSparseEncounter(t, p, o))
+				var seq string
+				if mode == "returned unknown order" {
+					seq = p.observe(o)
+				} else {
+					seq = observeSparseEncounter(t, p, o)
+				}
+				d := p.decide(seq)
 				out := d.Output
 				a, _ := out["action"].(map[string]any)
 				switch a["capability"] {
+				case "send_party_message":
+					if mode == "returned unknown order" {
+						settleSignal(t, p, d, behavior.ActionUnknown)
+					}
 				case "ground_layers", "line_of_sight", "instance_entry_status", "plan_route_leg":
 					settleSignal(t, p, d, behavior.ActionFailed)
 				}
@@ -59,10 +70,18 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 			rr := &actionsv1.RecoveryState{Enabled: true, DeathEpoch: 1}
 			o.Recovery = rr
 			self.Alive, self.Health = proto.Bool(false), 0
+			if mode == "unknown party at death" {
+				o.Party.Group.Known = false
+			}
+			if mode == "returned unknown order" {
+				peer.ClassKnown, peer.ClassId, peer.Alive, peer.HealthKnown = true, 5, proto.Bool(false), true
+				self.ClassKnown, self.ClassId = true, 1
+			}
 			if mode != "no death" {
 				run()
 			}
 			reload("dead")
+			o.Party.Group.Known = true
 			rr.ReleaseAttempted, rr.ReleaseWritten, rr.GhostObserved = true, true, mode != "no ghost"
 			self.Health = 1
 			setVisit := func(m uint32, v uint64) {
@@ -143,6 +162,19 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 			}
 			rr.AliveObserved = true
 			self.Alive, self.Health = proto.Bool(true), 100
+			if mode == "returned healer" || mode == "returned unknown order" {
+				peer.ClassKnown, peer.ClassId, peer.Alive, peer.HealthKnown = true, 5, proto.Bool(false), true
+				self.ClassKnown, self.ClassId = true, 1
+				d := p.decide(p.observe(o))
+				a, _ := d.Output["action"].(map[string]any)
+				if (a["capability"] == "send_party_message") != (mode == "returned healer") {
+					t.Fatal("regroup order", a, d.Output["goalIntent"])
+				}
+				if mode == "returned unknown order" && len(p.host.Outstanding()) != 1 {
+					t.Fatal("missing original command")
+				}
+				return
+			}
 			if mode == "dead peer" {
 				peer.Alive = proto.Bool(false)
 			}
@@ -208,7 +240,7 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 
 func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"order", "first frame", "leader unknown write", "visit changed", "future death", "foreign sender", "old order", "other group", "leader changed", "resurrection offer", "live rescuer", "invisible peer", "offline", "alive healer", "cancel"} {
+	for _, mode := range []string{"unsent", "leader offline", "expired pending", "expired", "removed", "order", "first frame", "leader unknown write", "visit changed", "future death", "foreign sender", "old order", "other group", "leader changed", "resurrection offer", "live rescuer", "invisible peer", "offline", "alive healer", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := dungeonFixture(t, src)
 			victim, lead := o.Players["3"], o.Players["4"]
@@ -247,6 +279,19 @@ func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 				t.Fatal("no scoped order", a, d.Output["deathRecovery"])
 			}
 			body := a["body"].(string)
+			if mode == "unsent" {
+				settleSignal(t, p, d, behavior.ActionNotDispatched)
+				fresh := tick()
+				a, _ := fresh.Output["action"].(map[string]any)
+				if a["capability"] != "send_party_message" || fresh.Output["actionRequestId"] == d.Output["actionRequestId"] {
+					t.Fatal("no new order after known no write", a)
+				}
+				settleSignal(t, p, fresh, behavior.ActionNotDispatched)
+				if a, _ := tick().Output["action"].(map[string]any); a["capability"] != "release_spirit" {
+					t.Fatal("unbounded retries", a)
+				}
+				return
+			}
 			if mode == "leader unknown write" {
 				settleSignal(t, p, d, behavior.ActionUnknown)
 			} else {
@@ -284,6 +329,41 @@ func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 			q.Party.Messages = []*actionsv1.PartyAddonMessage{m}
 			withFields(q)
 			switch mode {
+			case "leader offline":
+				q.Party.Group.Members[0].Online = false
+			case "expired pending":
+				h.observe(q)
+				if err := h.host.Drain(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				snap, err := h.host.State(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				data := snap.Checkpoint["data"].(map[string]any)
+				order := data["deathRecovery"].(map[string]any)["data"].(map[string]any)["fallen"].(map[string]any)
+				order["received"], order["expires"] = float64(-61000), float64(-51000)
+				held, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, src, behavior.SessionOptions{
+					ExecutionLimit: time.Second, Restore: &behavior.SessionRestore{Checkpoint: snap.Checkpoint, FromSessionID: fallbackSession}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer held.Close()
+				h.host = held
+			case "expired", "removed":
+				// The message is observed before a decision is free to use it.
+				h.observe(q)
+				if err := h.host.Drain(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.host.Reload(context.Background(), src+"\n-- delayed order", h.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "expired" {
+					m.AgeMs = 11000
+				} else {
+					q.Party.Messages = nil
+				}
 			case "foreign sender":
 				m.SenderGuid = 7
 			case "old order":
@@ -301,7 +381,7 @@ func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 			d = receive()
 			a, _ = d.Output["action"].(map[string]any)
 			switch mode {
-			case "foreign sender", "old order", "other group", "leader changed", "live rescuer":
+			case "leader offline", "expired pending", "expired", "removed", "foreign sender", "old order", "other group", "leader changed", "live rescuer":
 				if a["capability"] == "release_spirit" {
 					t.Fatal("unsafe release", a)
 				}

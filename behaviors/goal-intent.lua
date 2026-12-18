@@ -247,7 +247,7 @@ local function corpse_return(g,o,group,known,visit)
         run.returnFrom=g.visitId
         g.visitId=visit
         run.returns=(run.returns or 0)+1
-        run.regroup=true
+        run.regroup=true;run.regroupSince=nil
     end
     run.recovery=nil
     return true
@@ -273,18 +273,19 @@ local function instance_scope(g,o,tasks)
     if o.mapId and o.mapId~=run.mapId then return false end
     g.visitId=g.visitId or visit
     if visit and visit~=g.visitId then return false end
-    if not visit or o.mapId~=run.mapId or not known then return end
-    if run.regroup and not same_party_context(run.roster,roster(group)) then return false end
+    if not visit or o.mapId~=run.mapId then return end
+    if known and run.regroup and not same_party_context(run.roster,roster(group)) then return false end
     local me=(o.players or {})[g.selfGuid]
     local facts=o.recovery or {}
     if g.phase=="playing" and me and me.present==true and me.mapKnown==true and me.mapId==run.mapId and
        me.aliveKnown==true and me.alive==false and me.healthKnown==true and (me.health or 0)==0 and
-       guid(facts.deathEpoch) and facts.aliveObserved~=true and run.roster and same_party_context(run.roster,roster(group)) then
+       guid(facts.deathEpoch) and facts.aliveObserved~=true and run.roster and (not known or same_party_context(run.roster,roster(group))) then
         run.recovery={epoch=facts.deathEpoch}
+        run.order=nil
         run.phase="recovering"
         return
     end
-    return true
+    return known or nil
 end
 
 local function observed_completion(g,o)
@@ -388,6 +389,13 @@ function M.on_event(event,child_kind,tasks)
     end
     local v=event.kind=="command" and event.value
     local active=M.instance()
+    local order=active and active.instance.order
+    local receipt=event.receipt
+    local p=receipt and receipt.payload
+    if order and p and p.policy_request_id==order.id and p.capability=="send_party_message" and not order.outcome then
+        -- Only a positively unentered write can be considered again.
+        order.outcome=receipt.outcome=="not_dispatched" and p.transport_written==false and "unsent" or "held"
+    end
     if not active and state.goal and state.goal.instance and state.goal.phase=="completing" then active=state.goal end
     -- The checkpoint can load before the first World observation. A
     -- matching stop must still fence both that session and the attested

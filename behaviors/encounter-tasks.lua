@@ -718,7 +718,7 @@ local function drop_signal_control(o,why)
     state.signalControl=nil;state.signalControlAt=nil
     state.signalControlDropped={id=sid,reason=why}
 end
-local function party_signal(o)
+local function party_signal(o,clock)
     local party=o.party or {};local group=party.group or {};local leader=group.leaderGuid
     local now=tonumber(state.clockMs)
     if state.signalControl and now and tonumber(state.signalControlAt) and
@@ -771,7 +771,7 @@ local function party_signal(o)
         end
     elseif f[1]=="release" and #f==5 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
         if encounter_death_recovery and encounter_death_recovery.fallen_order then
-            encounter_death_recovery.fallen_order(o,leader,f)
+            encounter_death_recovery.fallen_order(o,leader,pick,(clock or {}).monotonicMs,M.signal_tuning.max_age_ms)
         end
     elseif f[1]=="release" and #f==3 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
         -- The leader orders this dead body's release (see release_due). The
@@ -1573,7 +1573,7 @@ function M.on_event(event,poseOwner)
         patrol_observe(o)
         explore_observe(o)
         rez_signal(o)
-        local signal=party_signal(o)
+        local signal=party_signal(o,event.clock)
         if signal then M.on_event({kind="command",value=signal}) end
         local sg=state.signalGoto
         if type(sg)=="table" and not sg.done then
@@ -7636,9 +7636,13 @@ function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
        (obs.navigation or {}).motionUnconfirmed or ((obs.navigation or {}).movementOwner or {}).active then return wait("waiting_for_body") end
     if not state.observed.anchor then return wait("waiting_for_anchor") end
     if run.regroup then
+        run.regroupSince=run.regroupSince or now
         for _,m in ipairs(group.members or {}) do
             local q=(obs.players or {})[m.guid]
-            if m.online~=true or not alive(q) or not position(q,run.mapId) then return wait("regrouping") end
+            if m.online~=true or not alive(q) or not position(q,run.mapId) then
+                run.waitingFor=m.guid
+                return wait(now-run.regroupSince>=60000 and "regroup_stalled" or "regrouping")
+            end
         end
     end
     local id=g.id.."-"..(run.children+1)
@@ -7648,7 +7652,7 @@ function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
     c.runId=g.id;c.runGroup=run.groupGuid;c.idleSince=state.idle and state.idle.since
     c.previousFrontier=run.last and run.last.frontier
     run.children=run.children+1;run.currentId=id;run.retryAt=nil
-    run.regroup,run.returnFrom=nil,nil
+    run.regroup,run.returnFrom,run.waitingFor,run.regroupSince=nil,nil,nil,nil
     g.child={id=id,kind="task",dungeon=g.id,commandSequence=sequence}
     state.plan=c
     wait("clearing")

@@ -154,11 +154,19 @@ end
 -- The leader is about to leave the only visit where the dead healer
 -- is visible. Issue one named instruction before releasing the leader.
 -- A living rescuer or an unaccounted member precludes this shortcut.
-local function fallen_healer(goal,obs,sequence)
+local function fallen_healer(goal,obs,sequence,regroup)
     local run=goal and goal.instance
     local trip=run and run.recovery
     local group=(obs.party or {}).group or {}
-    if not trip or trip.outside or trip.ordered or trip.epoch~=state.epoch or
+    local r=obs.recovery or {}
+    if not run or not valid_id(r.deathEpoch) then return end
+    if regroup then
+        if trip or not run.regroup or not run.scopeKnown or (run.phase~="regrouping" and run.phase~="regroup_stalled") or
+           r.aliveObserved~=true or r.active or (obs.navigation or {}).motionUnconfirmed then return end
+    elseif not trip or trip.outside or trip.epoch~=state.epoch then return end
+    local last=run.order
+    if last and (last.outcome~="unsent" or last.attempts>=2) then return end
+    if
        goal.selfGuid~=obs.selfGuid or goal.sessionId~=obs.sessionId or goal.visitId~=obs.visitId or
        run.mapId~=obs.mapId or obs.hostOwned~=true or group.known~=true or group.inGroup~=true or
        group.groupGuid~=run.groupGuid or group.leaderGuid~=obs.selfGuid then return end
@@ -174,15 +182,19 @@ local function fallen_healer(goal,obs,sequence)
         end
     end
     if not patient then return end
-    trip.ordered=patient
-    return {phase='ordering_fallen_healer_release',action={capability='send_party_message',
+    local id="order-"..goal.id.."-"..sequence
+    run.order={patient=patient,id=id,attempts=last and last.attempts+1 or 1}
+    return {request=id,phase='ordering_fallen_healer_release',action={capability='send_party_message',
         sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,expectedGroupGuid=group.groupGuid,
-        observationSequence=sequence,body='release|'..goal.id..'-'..state.epoch..'|'..patient..'|'..obs.mapId..'|'..group.groupGuid}}
+        observationSequence=sequence,body='release|'..goal.id..'-'..r.deathEpoch..'|'..patient..'|'..obs.mapId..'|'..group.groupGuid}}
 end
 
 -- Called by the existing current-leader, sequence and age checked signal
 -- receiver. Bind to the patient's own observed death even on its first tick.
-function M.fallen_order(obs,leader,fields)
+function M.fallen_order(obs,leader,message,now,limit)
+    local fields=message.fields
+    local age=tonumber(message.ageMs or 0)
+    if not now or not age or age<0 or age>limit or not valid_id(message.sequence) then return end
     local group=(obs.party or {}).group or {}
     local r=obs.recovery or {}
     local me=(obs.players or {})[obs.selfGuid]
@@ -192,13 +204,21 @@ function M.fallen_order(obs,leader,fields)
        not own or own.can_resurrect~=true or me.present~=true or me.aliveKnown~=true or me.alive~=false or
        me.mapKnown~=true or me.mapId~=obs.mapId or me.healthKnown~=true or (me.health or 0)~=0 then return end
     state.fallen={session=obs.sessionId,self=obs.selfGuid,leader=leader,group=group.groupGuid,
-        visit=obs.visitId,epoch=r.deathEpoch}
+        visit=obs.visitId,epoch=r.deathEpoch,seq=message.sequence,received=now,expires=now+limit-age,limit=limit}
 end
-local function current_order(obs,r)
+local function current_order(obs,r,now)
     local order=state.fallen
     if not order then return false end
     local group=(obs.party or {}).group or {}
-    if order.session~=obs.sessionId or order.self~=obs.selfGuid or order.visit~=obs.visitId or
+    local online,fresh
+    for _,member in ipairs(group.members or {}) do
+        if member.guid==order.leader and member.online==true then online=true end
+    end
+    for _,m in ipairs((obs.party or {}).messages or {}) do
+        if m.sequence==order.seq and m.senderGuid==order.leader and (tonumber(m.ageMs or 0) or math.huge)<=order.limit then fresh=true end
+    end
+    if not online or not fresh or not now or now<order.received or now>order.expires or r.resurrectionOffer or
+       observed_rescuer(obs,(obs.players or {})[obs.selfGuid]) or order.session~=obs.sessionId or order.self~=obs.selfGuid or order.visit~=obs.visitId or
        order.epoch~=r.deathEpoch or group.known~=true or group.inGroup~=true or
        order.group~=group.groupGuid or order.leader~=group.leaderGuid then
         state.fallen=nil
@@ -212,14 +232,21 @@ function M.decide(frame,obs,sequence,goal)
     local self=(obs.players or {})[obs.selfGuid]
     local r=obs.recovery
     if not self or self.present~=true or self.aliveKnown~=true or type(r)~='table' then return {phase='waiting_for_actual_self'} end
-    if alive(self) and r.active~=true then state={};return {phase='alive'} end
+    if alive(self) and r.active~=true then
+        state={}
+        if goal and #frame.pending==0 then
+            local order=fallen_healer(goal,obs,sequence,true)
+            if order then return order end
+        end
+        return {phase='alive'}
+    end
     if (M.tuning.battleground_maps or {})[obs.mapId] then return {phase='battleground_graveyard'} end
     if not valid_id(r.deathEpoch) then return {phase='waiting_for_observed_death_epoch'} end
     local now=frame.clock and frame.clock.monotonicMs
     if state.session~=obs.sessionId or state.self~=obs.selfGuid or state.epoch~=r.deathEpoch then
         state={session=obs.sessionId,self=obs.selfGuid,epoch=r.deathEpoch,observedAt=now,fallen=state.fallen}
     end
-    local ordered=current_order(obs,r)
+    local ordered=current_order(obs,r,now)
     -- Keep time since this death across reloads and repeated recovery requests.
     state.deathAt=state.deathAt or state.observedAt or now
     if now and state.now and now<state.now then
