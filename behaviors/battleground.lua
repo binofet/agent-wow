@@ -15,6 +15,7 @@ local M = {tuning = {
     directYards = 25,           -- walk straight to a target this near; farther ones go along goal.route
     onRouteYards = 8,           -- this near a route point counts as standing on it
     walkAgainSeconds = 4,       -- pause before asking the planner again for a destination it just refused
+    supportSeconds = 12,        -- give a moving healer time to reach a patient, then replan the current leg
     defenderQuietSeconds = 60,  -- a defender with no threat to its flag room this long goes out to intercept
     sortieSeconds = 90,         -- how long that sortie lasts before it walks back to guard
     useYards = 4,               -- close enough to press a flag
@@ -270,17 +271,32 @@ local function same_point(a, b)
     return math.abs(a.x - num(b.x, 0)) < 1 and math.abs(a.y - num(b.y, 0)) < 1 and math.abs(a.z - num(b.z, 0)) < 1
 end
 
+-- The existing match projection includes healing but not the interaction
+-- token. Actions cannot report a ready caster while ANY interaction owns
+-- this body. Busy is ambiguous (including our own perfectly valid lease).
+local function shared_healing(body, enc)
+    local h = enc.healing
+    if enc.mapId == 489 and num(enc.visitId, 0) > 0 and body and body.sessionId == enc.sessionId
+        and tostring(body.selfGuid) == tostring(enc.selfGuid) and type(h) == "table" and h.hostOwned == true
+        and h.sessionId == enc.sessionId and type(h.caster) == "table" and tostring(h.caster.guid) == tostring(enc.selfGuid) then
+        return h
+    end
+end
+
 local function match(context, frame, d, enc, bg, now, p, t)
     local route = type(p.route) == "table" and p.route or {}
     local reply, kind = d.reply, d.matchPress
     d.reply, d.matchPress = nil, nil
     local rejection = type(reply) == "table" and reply.callRejected or nil
+    local healing = shared_healing(context.state.body, enc)
+    local lost, freshLease = false, false
     if kind == "lease" then
         if type(reply) == "table" and type(reply.token) == "string" and reply.token ~= "" then
+            freshLease = not d.lease
             d.lease = {token = reply.token, at = now}
             d.leaseRefusedAt = nil
         elseif d.lease and rejection == precondition .. "interaction lease expired; acquire a new lease" then
-            d.lease, d.leaseRefusedAt = nil, nil
+            lost = true
         else
             if rejection == precondition .. "another interaction is active"
                 or rejection == precondition .. "expired interaction awaits movement stop" then d.lease = nil end
@@ -293,7 +309,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         -- TravelTo can also refuse while a previous approach is finishing.
         -- Check ownership by renewing only if this tick still chooses to walk.
         if d.lease and rejection == precondition .. "exclusive owned exploration lease is required" then
-            d.lease.check = "needed"
+            d.lease.check = healing and "inspect" or "needed"
         elseif d.travelTo and d.travelFrom and (rejection == tooFar or d.detour and navigationUnavailable) then
             -- TravelTo checks its own position before planning. Ask for that
             -- position on the held lease if we still want to walk this tick.
@@ -308,13 +324,38 @@ local function match(context, frame, d, enc, bg, now, p, t)
             d.detour.refused[key] = {x = r.x, y = r.y, z = r.z, transient = navigationUnavailable}
             if d.lease and rejection == tooFar then d.lease.check = "needed" end
         end
+    elseif kind == "position" and d.lease and d.lease.check == "inspect" then
+        -- An exploration owner alone cannot authenticate our token. Renew
+        -- it in that case. A missing or foreign read proves nothing.
+        d.lease.check = "needed"
+        if reply and reply.sessionId == enc.sessionId and tostring(reply.selfGuid) == tostring(enc.selfGuid) then
+            if (reply.interactionOwner or "") == "" then lost = true
+            elseif reply.interactionOwner ~= "exploration" then d.lease, d.leaseRefusedAt = nil, now end
+        end
     elseif kind == "unlease" and reply then
-        d.lease = nil
+        d.lease, d.walk = nil, nil
     end
     if d.lease and now - d.lease.at > 30 then d.lease = nil end -- the native lease has expired by itself
     local selfGuid = tostring(enc.selfGuid)
+    if d.walk and type(enc.sessionId) == "string" and enc.selfGuid and num(enc.visitId, 0) > 0
+        and (d.walk.session ~= enc.sessionId or d.walk.self ~= selfGuid or d.walk.visit ~= enc.visitId) then
+        -- A visit change ends a support handoff, but doesn't by itself prove
+        -- that the ordinary (non-idle) exploration lease was released.
+        d.walk = nil
+    end
+    if lost or d.lease and healing and healing.caster.ready == true then
+        -- Never travel, renew or release with an observed lost token.
+        -- An UNKNOWN renewal still fences new movement until expiry.
+        if not lost and d.lease.check == "pending" then d.uncertainLeaseAt = d.lease.at end
+        d.lease, d.leaseRefusedAt = nil, nil
+        if d.walk and healing then
+            d.walk.lostAt, d.walk.progressAt = now, now
+        end
+    end
     local me = type(enc.players) == "table" and enc.players[selfGuid]
     if type(me) ~= "table" or type(enc.sessionId) ~= "string" then return tasks.await(context, "match_self_unobserved") end
+    local supporting = healing and (me.casting or #(healing.patients or {}) > 0 and #(healing.spells or {}) > 0)
+    if me.alive == false and d.walk then d.walk.lostAt = nil end
     -- Refusals belong to this position and visit. Handing back a lease or
     -- receiving a planner refusal does not mean the body has moved.
     local origin = d.detour and d.detour.origin
@@ -360,9 +401,20 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return tasks.await(context, "own_position_unobserved")
         end
         if d.leaseRefusedAt and now - d.leaseRefusedAt < 2 then return tasks.await(context, "movement_lease_refused") end
+        -- A fresh acquisition stopped the body. Motion or casting already
+        -- resumed under support? Inspect once, including on a busy caster.
+        if d.lease and freshLease and supporting and (me.casting or me.movementKnown and me.moving) then
+            d.lease.check = "inspect"
+        end
+        if d.lease and d.lease.check == "inspect" then
+            return press("position", {}, "checking_movement_owner")
+        end
         -- An uncertain check cannot justify reusing the token or replaying the
         -- renewal. The lease expires above; combat can still take over now.
-        if d.lease and d.lease.check == "pending" then return tasks.await(context, "movement_lease_unconfirmed") end
+        if d.lease and d.lease.check == "pending" or d.uncertainLeaseAt and now - d.uncertainLeaseAt <= 30 then
+            return tasks.await(context, "movement_lease_unconfirmed")
+        end
+        d.uncertainLeaseAt = nil
         if d.lease and (d.lease.check == "needed" or now - d.lease.at > 20) then
             -- Renew the held lease in place (same owner and token) instead of
             -- releasing it: a release stops the body, and on a loaded machine
@@ -469,8 +521,25 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return tasks.await(context, "walk_refused_waiting")
         end
         if not d.lease then
+            local leg = d.walk
+            -- A fresh AcquireInteraction writes STOP. Don't repeatedly stop
+            -- the encounter session's approach or cast to seize the same leg.
+            -- Flag use, defense and combat are chosen outside walk. A changed
+            -- objective, no patient, or stalled support returns the leg sooner.
+            if leg and leg.lostAt and leg.phase == phase and supporting and now >= leg.lostAt
+                and now - leg.lostAt < t.supportSeconds then
+                if me.movementKnown and me.moving and not me.positionInferred then
+                    if leg.pos and not same_point(leg.pos, me) then leg.progressAt = now end
+                    leg.pos = {x = num(me.x, 0), y = num(me.y, 0), z = num(me.z, 0)}
+                end
+                if me.casting or now - leg.progressAt < walkAgain then
+                    return tasks.await(context, "supporting_party")
+                end
+            end
+            d.walk = {session = enc.sessionId, self = selfGuid, visit = enc.visitId, phase = phase}
             return press("lease", {owner = "exploration", leaseMs = 30000}, phase)
         end
+        if d.walk then d.walk.phase = phase end
         d.travelFrom = {session = enc.sessionId, visit = enc.visitId, combat = me.inCombat == true,
             x = num(me.x, 0), y = num(me.y, 0), z = num(me.z, 0)}
         d.travelTo = {x = num(to.x, 0), y = num(to.y, 0), z = num(to.z, 0)}

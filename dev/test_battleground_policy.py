@@ -1352,6 +1352,156 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('ending_engagement', phases)
         self.assertIn('closing_on_enemy', phases)
 
+    def shared_support(self):
+        """The encounter can release the runner's lease *between* runner ticks."""
+        rpc, called = self.rpc, self.rpc.call
+        rpc.players['98'] = body(98, x=55., health=300)
+        rpc.owner, rpc.busy, rpc.healing_sid = None, False, rpc.sid
+
+        def call(method, params, timeout=5):
+            if method == 'buddy-actions.encounter_observation':
+                view = called(method, params, timeout)
+                healing = view['healing']
+                healing.update(sessionId=rpc.healing_sid, hostOwned=True)
+                healing['caster']['ready'] = not (rpc.owner or rpc.busy)
+                if not healing['caster']['ready']: healing['reason'] = 'healing_caster_busy'
+                return view
+            if method == 'buddy-actions.status':
+                status = called(method, params, timeout)
+                if rpc.owner: status.update(interactionOwner='exploration', interactionLeaseRemainingMs='25000')
+                return status
+            if method == 'buddy-actions.travel_to' and params['token'] != rpc.owner:
+                rpc.reject = (method, 'exclusive owned exploration lease is required')
+            if method == 'buddy-actions.acquire_interaction' and not rpc.reject and params.get('token') != rpc.owner:
+                rpc.reject = (method, 'interaction lease expired; acquire a new lease')
+            response = called(method, params, timeout)
+            if method == 'buddy-actions.acquire_interaction': rpc.owner = response['token']
+            if method == 'buddy-actions.release_interaction': rpc.owner = None
+            return response
+        rpc.call = call
+
+    def test_healing_handoffs_keep_the_shared_approach_moving_then_take_the_current_flag(self):
+        # Dec 18: 34 walks lost the lease between ticks. 31 pre-walk
+        # samples already showed the caster ready, 23 during approach.
+        self.shared_support()
+        runner = self.runner(role='escort', rallyPoint=dict(x=100., y=0., z=0.))
+        me = self.rpc.players['97']
+        self.tick(runner)
+        for i in range(34):
+            self.rpc.owner = None
+            me.update(movementKnown=True, moving=True, x=i+1.)
+            self.tick(runner, seconds=2)
+        self.assertEqual(self.rpc.did('travel_to'), [])
+        self.assertEqual(self.rpc.did('release_interaction'), [])
+        leases = self.rpc.did('acquire_interaction')
+        self.assertTrue(all('token' not in p for p in leases))
+        self.assertLessEqual(len(leases), 6)  # no STOP every other tick
+        self.assertGreater(len(leases), 1)   # a bounded handoff
+        me['moving'] = False
+        self.rpc.owner = None
+        self.rpc.players['98']['health'] = 1000
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=51., y=0., z=0.)]
+        self.assertEqual(self.tick(runner, seconds=2)['phase'], 'taking_enemy_flag')
+        token = self.rpc.owner
+        self.assertTrue(token)
+        self.tick(runner, seconds=2)
+        self.assertEqual([(p['token'], p['x']) for p in self.rpc.did('travel_to')], [(token, 51.)])
+        self.assertEqual(me['x'], 51.)
+        self.tick(runner); self.tick(runner)
+        self.assertEqual([p['objectGuid'] for p in self.rpc.did('use_game_object')], [FLAG])
+        self.assertFalse(runner.data['pending'])
+
+    def test_a_busy_healer_moving_after_acquisition_checks_ownership_before_walking(self):
+        self.shared_support()
+        runner = self.runner(rallyPoint=dict(x=80., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.busy, self.rpc.owner = True, None
+        self.rpc.players['97'].update(movementKnown=True, moving=True)
+        self.assertEqual(self.tick(runner)['phase'], 'checking_movement_owner')
+        self.assertEqual(self.tick(runner)['phase'], 'supporting_party')
+        self.assertEqual(self.rpc.did('travel_to'), [])
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 1)
+
+    def test_busy_healer_walk_refusal_checks_ownership_once_and_restores_the_route(self):
+        self.shared_support()
+        runner = self.runner(rallyPoint=dict(x=80., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.busy, self.rpc.owner = True, None
+        self.tick(runner)
+        self.assertEqual(runner.data['last']['outcome'], 'rejected_before_write')
+        self.assertEqual(self.tick(runner)['phase'], 'checking_movement_owner')
+        self.assertEqual(self.tick(runner)['phase'], 'supporting_party')
+        # A patient who stays injured cannot hold this body still indefinitely.
+        self.tick(runner, seconds=4)
+        self.tick(runner)
+        self.assertEqual([p.get('token') for p in self.rpc.did('acquire_interaction')], [None, None])
+        self.assertEqual(self.rpc.players['97']['x'], 80.)
+        self.assertFalse(runner.data['pending'])
+
+    def test_supporting_does_not_mask_fresh_combat_or_flag_use(self):
+        self.shared_support()
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.owner = None
+        self.assertEqual(self.tick(runner)['phase'], 'supporting_party')
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.engaged(), ['201'])
+        self.rpc.hostile = {}
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=2., y=0., z=0.)]
+        self.assertEqual(self.tick(runner)['phase'], 'ending_engagement')
+        self.assertEqual(self.tick(runner)['phase'], 'taking_enemy_flag')
+        self.assertEqual(len(self.rpc.did('use_game_object')), 1)
+        self.assertEqual(self.rpc.did('release_interaction'), [])
+        self.assertEqual(self.rpc.did('travel_to'), [])
+
+    def test_busy_support_does_not_invalidate_a_held_lease_or_an_unknown_check(self):
+        self.shared_support()
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.reject = ('buddy-actions.travel_to', 'exclusive owned exploration lease is required')
+        self.tick(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'checking_movement_owner')
+        self.rpc.fail = 'buddy-actions.acquire_interaction'
+        self.assertEqual(self.tick(runner)['phase'], 'renewing_movement')
+        pending, = runner.data['pending']
+        self.rpc.owner = None
+        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
+        self.assertEqual(self.tick(runner, seconds=6)['phase'], 'movement_lease_unconfirmed')
+        self.assertEqual(runner.data['attempts'][-1]['id'], pending['id'])
+        self.assertEqual(runner.data['attempts'][-1]['resolution']['outcome'], 'outcome_unknown_not_replayed')
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.rpc.did('release_interaction'), [])
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 2)
+
+    def test_support_handoff_replans_on_new_objective_and_new_visit(self):
+        self.shared_support()
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.), capturePoint=dict(x=-50., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.owner = None
+        self.assertEqual(self.tick(runner)['phase'], 'supporting_party')
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(spellId=23333)])]
+        self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
+        self.rpc.owner = None
+        self.assertEqual(self.tick(runner)['phase'], 'supporting_party')
+        self.rpc.visit = '6'
+        self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
+        self.tick(runner)
+        self.assertEqual(self.rpc.players['97']['x'], -50.)
+        self.assertEqual(len(self.rpc.did('travel_to')), 1)
+
+    def test_foreign_healing_readiness_does_not_prove_loss(self):
+        self.shared_support()
+        runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.healing_sid = 'older-session'
+        self.rpc.owner = None
+        self.tick(runner)
+        self.assertEqual(runner.data['last']['outcome'], 'rejected_before_write')
+        self.assertEqual(self.tick(runner)['phase'], 'renewing_movement')
+
     def test_a_lost_walk_lease_is_checked_then_replaced_for_the_current_goal(self):
         # WSG 17 Dec: a token was reused for nine rejected walks, followed by
         # repeated renewals even after AcquireInteraction reported expiry.
