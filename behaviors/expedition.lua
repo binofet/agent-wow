@@ -129,7 +129,7 @@ local function reward_choice(context,choices,override)
 end
 
 local handlers,extensions={},{}
-local waiting_for_member_turnin
+local waiting_for_member_turnin, optional_return
 local function defer_child(context,frame,reason)
     -- Only a definite, fully idle child can yield to another quest. Pending
     -- calls, an owned/replacement lease and uncertain cleanup stay on stack.
@@ -364,9 +364,12 @@ local function member_at_giver(context,frame)
     end
     return false
 end
-local function wait_for_member(context,frame)
+local function clear_plan(frame)
     frame.planStart=nil;frame.destination=nil;frame.planGoal=nil;frame.planAnchor=nil
     frame.stage="start"
+end
+local function wait_for_member(context,frame)
+    clear_plan(frame)
     if frame.waitDeparture then
         -- The release consumed a tick. Recheck the peer and deadline from
         -- start, with no token, old route, or remaining call to settle.
@@ -382,7 +385,12 @@ local function finish_interrupted_trip(context,reason)
 end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
+    local meeting=optional_return and optional_return(context,frame,quiet(context,false))
+    if meeting=="return" then
+        return tasks.await(context,"returning_for_missing_member")
+    end
     local ended=frame.regroupEnd or frame.objectiveEnd
+    local bound=frame.data.mission or frame.data.partyReturn
     local mission=frame.data.mission
     if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
@@ -440,6 +448,10 @@ handlers.travel=function(context,frame)
             x=goal.x,y=goal.y,z=goal.z},"planning_verified_native_route_leg")
         if out then return out end
         if ended then return finish_interrupted_trip(context,ended) end
+        if meeting=="recheck" then
+            clear_plan(frame)
+            return tasks.await(context,"rechecking_missing_member")
+        end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
@@ -457,7 +469,7 @@ handlers.travel=function(context,frame)
         end
         local p=position(context);local endpoint=reply.endpoint
         if not equal(reply.sessionId,context.state.body.sessionId) or not equal(reply.selfGuid,context.state.body.selfGuid)
-           or (mission and not equal(reply.visitId,mission.visitId))
+           or (bound and not equal(reply.visitId,bound.visitId))
            or not equal(reply.mapId or 0,frame.data.mapId or 0) or not same_point(reply.start,start)
            or not equal((reply.start or {}).revision,start.revision) or not same_point(p,start)
            or not equal(p.revision,start.revision) or number(reply.serverPositionRevision)<=0
@@ -498,10 +510,12 @@ handlers.travel=function(context,frame)
         elseif not frame.waiting and browse_leader_left(context) then
             frame.blocked="leader_moved_on";frame.stage="release"
         elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
-           or (mission and (not same_point(position(context),frame.planStart)
+           or (bound and (not same_point(position(context),frame.planStart)
                or not equal(position(context).revision,frame.planStart.revision)))
            or not turnin_current(context,frame)) then
             frame.blocked="travel_guard_changed";frame.stage="release"
+        elseif not frame.waiting and meeting=="recheck" then
+            frame.recheckMeeting=true;frame.stage="release"
         elseif not frame.waiting and member_at_giver(context,frame) then
             frame.waitDeparture=true;frame.stage="release"
         else
@@ -551,6 +565,11 @@ handlers.travel=function(context,frame)
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
         if ended then return finish_interrupted_trip(context,ended) end
+        if frame.recheckMeeting then
+            frame.recheckMeeting=nil
+            clear_plan(frame)
+            return tasks.await(context,"rechecking_missing_member")
+        end
         if frame.waitDeparture then return wait_for_member(context,frame) end
         frame.legs=number(frame.legs)+1
         frame.stage="settled"
@@ -1414,6 +1433,12 @@ local function rendezvous(context,frame,target,cooling)
         return tasks.await(context,memory.journalSync.targetIdsPresent and "journal_ids_present_rendezvous_arrived"
             or "rendezvous_arrived_missing_target_ids")
     end
+    -- A former auto-quest leader retains the fixed destination in its
+    -- goal. It must now follow the new leader like any other member.
+    local group=(context.observations.party or {}).group or {}
+    if optional_return and auto_mode(context) and group.inGroup and not equal(group.leaderGuid,context.state.body.selfGuid) then
+        return tasks.await(context,"following_leader")
+    end
     local previous=memory.rendezvous or {}
     if previous.status=="blocked" and number(context.state.now)<number(previous.retryAfter) then
         return tasks.await(context,"rendezvous_blocked")
@@ -1479,7 +1504,13 @@ handlers.journal_sync=function(context,frame)
     assert(type(cooldown)=="number" and cooldown>=5 and cooldown<=300,"bounded blocked-child cooldown required")
     if frame.child then
         local child=frame.child;frame.child=nil
-        if frame.rendezvousPending then
+        if frame.coolRendezvous then
+            frame.coolRendezvous=nil;frame.rendezvousPending=nil
+            if (params.rendezvous or {}).known then
+                context.memory.rendezvous={status="blocked",reason="party_separated",
+                    retryAfter=number(context.state.now)+math.min(15,cooldown)}
+            end
+        elseif frame.rendezvousPending then
             frame.rendezvousPending=nil
             context.memory.rendezvous={status=child.status=="blocked" and "blocked" or "arrival_unconfirmed",
                 reason=child.reason,retryAfter=number(context.state.now)+cooldown}
@@ -1649,6 +1680,7 @@ local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_bindi
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
+    optional_return=child.optionalReturn or optional_return
     waiting_for_member_turnin=child.waitingForMemberTurnin or waiting_for_member_turnin
     for kind,handler in pairs(child.handlers) do
         assert(type(kind)=="string" and type(handler)=="function" and not handlers[kind],"distinct child handler required")

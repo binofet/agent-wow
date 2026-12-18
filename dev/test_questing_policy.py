@@ -2843,6 +2843,296 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.rpc.pose['x'], 100)
             self.assertEqual(sum(e['value']['task'] == 'cancel_task' for e in self.rpc.events), 1)
 
+    def optional_road(self, store, mode='giver'):
+        self.auto_goal()
+        self.goal['params']['rendezvous'] = dict(known=True, mapId=0, x=610, y=0, z=5)
+        rpc = self.rpc
+        rpc.extra_members = ['89', '90', '91']
+        rpc.pose.update(x=10, estimated=False)
+        rpc.discover = lambda: rpc.quest.update(nearby=[])
+        rpc.discover()
+        rpc.hidden, rpc.steps = set(), []
+        call = rpc.call
+
+        def sight(method, params, timeout=5):
+            if method == 'buddy-actions.travel_to':
+                rpc.steps.append(params['x'])
+                rpc.hidden = {'88'} if len(rpc.steps) == 1 else rpc.hidden
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                value['self'].update(rpc.pose)
+                value['nearbyPlayers'] = [dict(guid=g, present=True, aliveKnown=True, alive=True,
+                    mapKnown=True, positionKnown=True, positionRevision='3', x=rpc.pose['x'] - 6, y=0, z=5)
+                    for g in ['88'] + rpc.extra_members if g not in rpc.hidden]
+            return value
+
+        rpc.call = sight
+        runner = self.runner(store)
+        memory = runner.data['memory'] = dict(poi={'7': dict(state='located', sessionId=rpc.sid,
+            at=time.time(), turnin=dict(mapId=0, x=5, y=0, z=5))})
+        memory['stack'] = [dict(kind='journal_sync', stage='start', data={})]
+        memory['haveSent'] = dict(body='HAVE|7', key='87|5|87|88|89|90|91', at=time.time())
+        if mode == 'giver':
+            memory['givers'] = {rpc.npc: dict(trips=0, entry=1234, mapId=0, x=610, y=0, z=5, seen=time.time())}
+        return runner
+
+    def test_optional_trip_returns_once_on_sustained_member_loss(self):
+        for mode in ('giver', 'rendezvous'):
+            self.rpc = Endpoint()
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store, mock.patch.object(
+                    time, 'time', return_value=time.time()) as clock:
+                runner = self.optional_road(store, mode)
+                self.until(runner, lambda: self.rpc.steps)
+                self.assertEqual(bool(runner.data['memory']['stack'][-1]['data'].get('giverGuid')), mode == 'giver')
+                self.until(runner, lambda: runner.data['phase'] == 'travel_leg_arrived')
+                self.assertFalse(self.rpc.lease)
+                clock.return_value += 8
+                self.until(runner, lambda: len(self.rpc.steps) == 2)
+                self.assertEqual(self.rpc.steps, [190, 10])
+                self.rpc.hidden.clear()
+                self.until(runner, lambda: runner.data['phase'] == 'party_reunited')
+                self.assertFalse(self.rpc.lease)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+                self.assertFalse(self.rpc.events)
+                self.assertNotIn('turninVisit', runner.data['memory'])
+                for _ in range(9): runner.tick()
+                self.assertEqual(self.rpc.steps, [190, 10])
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 2)
+
+    def leave_optional_road(self, store, clock, mode='giver'):
+        runner = self.optional_road(store, mode)
+        self.until(runner, lambda: runner.data['phase'] == 'travel_leg_arrived')
+        self.assertFalse(self.rpc.lease)
+        self.assertEqual(self.rpc.steps, [190])
+        clock.return_value += 8
+        return runner
+
+    def test_optional_return_requires_the_same_sustained_absence_and_fresh_meeting(self):
+        for mode in ('brief', 'different', 'old', 'unseen', 'uncertain', 'no_world'):
+            self.rpc = Endpoint()
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store, mock.patch.object(
+                    time, 'time', return_value=time.time()) as clock:
+                runner = self.optional_road(store)
+                if mode == 'unseen':
+                    self.rpc.hidden = {'88'}
+                    runner.data['memory']['regroup'] = dict(x=-50, y=0, z=5, mapId=0, at=time.time())
+                self.until(runner, lambda: runner.data['phase'] == 'travel_leg_arrived')
+                clock.return_value += 121 if mode == 'old' else 8
+                if mode == 'brief': self.rpc.hidden.clear()
+                if mode == 'different': self.rpc.hidden = {'89'}
+                if mode == 'uncertain':
+                    actions = self.rpc.actions
+                    self.rpc.actions = lambda: dict(actions(), motionUnconfirmed=True)
+                if mode == 'no_world':
+                    call = self.rpc.call
+                    self.rpc.call = lambda m, p, timeout=5: ({} if m == 'buddy-world.snapshot' else call(m, p, timeout))
+                if mode in ('uncertain', 'no_world'):
+                    for _ in range(3): runner.tick()
+                    self.assertEqual(self.rpc.steps, [190])
+                else:
+                    self.until(runner, lambda: len(self.rpc.steps) == 2)
+                    self.assertEqual(self.rpc.steps, [190, 370])
+                self.assertNotIn('roadReturn', runner.data['memory'])
+
+    def test_optional_return_rechecks_group_pose_and_deadline_after_acquire(self):
+        for change in ('leader', 'visit', 'group', 'roster', 'offline', 'clock', 'pose', 'reunion'):
+            self.rpc = Endpoint()
+            with self.subTest(change=change), host.Store(self.folder / change) as store, mock.patch.object(
+                    time, 'time', return_value=time.time()) as clock:
+                runner = self.leave_optional_road(store, clock)
+                self.until(runner, lambda: self.rpc.lease)
+                self.assertEqual(runner.data['memory']['stack'][-1]['data']['x'], 10)
+                if change == 'leader': self.rpc.leader = '88'
+                if change == 'visit': self.rpc.visit_id = '6'
+                if change == 'group': self.rpc.group_guid = '903'
+                if change == 'roster': self.rpc.extra_members[-1] = '95'
+                if change == 'offline': self.rpc.member_offline = True
+                if change == 'clock': clock.return_value += 45
+                if change == 'pose': self.rpc.pose['revision'] = '11'
+                if change == 'reunion': self.rpc.hidden.clear()
+                self.until(runner, lambda: not self.rpc.lease)
+                runner.tick()
+                self.assertEqual(self.rpc.steps, [190])
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+                if change == 'reunion':
+                    self.assertEqual(runner.data['phase'], 'party_reunited')
+
+    def test_optional_return_keeps_uncertain_movement_on_handoff_and_reopen(self):
+        with host.Store(self.folder / 'lost') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner = self.leave_optional_road(store, clock)
+            call = self.rpc.call
+
+            def uncertain(method, params, timeout=5):
+                if method == 'buddy-actions.travel_to':
+                    self.assertEqual(params['x'], 10)
+                    self.rpc.calls.append((method, dict(params)))
+                    raise host.Error('rpc_result_unconfirmed')
+                return call(method, params, timeout)
+
+            self.rpc.call = uncertain
+            self.until(runner, lambda: runner.data['pending'])
+            pending = copy.deepcopy(runner.data['pending'])
+            self.rpc.leader = '88'
+            clock.return_value += 600
+            runner = self.runner(store)
+            for _ in range(3):
+                runner.tick()
+                self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 2)
+            self.assertTrue(self.rpc.lease)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+
+    def test_empty_optional_return_keeps_a_fixed_deadline_and_one_attempt(self):
+        with host.Store(self.folder / 'empty') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner = self.leave_optional_road(store, clock, 'rendezvous')
+            self.until(runner, lambda: self.rpc.steps == [190, 10])
+            self.until(runner, lambda: runner.data['phase'] == 'rendezvous_blocked')
+            memory = runner.data['memory']
+            deadline = memory['rendezvous']['retryAfter']
+            tried = copy.deepcopy(memory['roadReturn'])
+            self.assertLessEqual(deadline, time.time() + 60)
+            clock.return_value = deadline - 1
+            self.rpc.hidden.clear()
+            for _ in range(5): runner.tick()
+            self.assertEqual(self.rpc.steps, [190, 10])
+            self.assertEqual(runner.data['memory']['rendezvous']['retryAfter'], deadline)
+            clock.return_value = deadline
+            self.until(runner, lambda: len(self.rpc.steps) == 3)
+            self.rpc.hidden = {'88'}
+            self.until(runner, lambda: runner.data['phase'] == 'travel_leg_arrived')
+            clock.return_value += 8
+            self.until(runner, lambda: len(self.rpc.steps) == 4)
+            self.assertEqual(self.rpc.steps, [190, 10, 190, 370])
+            self.assertEqual(runner.data['memory']['roadReturn'], tried)
+
+    def test_optional_return_waits_out_combat_and_rechecks_the_plan_visit(self):
+        with host.Store(self.folder / 'fight') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner = self.leave_optional_road(store, clock)
+            call = self.rpc.call
+            combat = True
+
+            def guard(method, params, timeout=5):
+                value = call(method, params, timeout)
+                if method == 'buddy-world.snapshot' and combat: value['self']['unitFlags'] = 0x80000
+                if method == 'buddy-actions.plan_route_leg': value['visitId'] = '77'
+                return value
+
+            self.rpc.call = guard
+            for _ in range(3):
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'travel_waiting_for_safe_idle')
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+            combat = False
+            self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 2)
+            self.assertEqual([p['x'] for m,p in self.rpc.calls if m == 'buddy-actions.plan_route_leg'], [610, 10])
+            for _ in range(4): runner.tick()
+            self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 1)
+            self.assertEqual(self.rpc.steps, [190])
+
+    def test_optional_return_does_not_cool_a_member_turnin(self):
+        with host.Store(self.folder / 'priority') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner = self.leave_optional_road(store, clock, 'rendezvous')
+            self.until(runner, lambda: len(self.rpc.steps) == 2)
+            self.rpc.hidden.clear()
+            self.until(runner, lambda: runner.data['phase'] == 'party_reunited')
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=0,
+                                            fields=['TURNIN','701','0','-24','0','5'])]
+            self.until(runner, lambda: len(self.rpc.steps) == 3)
+            self.assertEqual(self.rpc.steps, [190, 10, -24])
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+            self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+
+    def test_optional_return_aborts_when_a_different_member_goes_missing(self):
+        with host.Store(self.folder / 'changed') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner = self.leave_optional_road(store, clock, 'rendezvous')
+            self.until(runner, lambda: self.rpc.lease)
+            self.rpc.hidden = {'89'}
+            self.until(runner, lambda: not self.rpc.lease)
+            runner.tick()
+            self.assertEqual(self.rpc.steps, [190])
+            self.assertEqual(runner.data['phase'], 'missing_member_found')
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+
+    def test_optional_return_rechecks_loss_after_plan_acquire_and_release(self):
+        for during in ('plan', 'acquire', 'reunion'):
+            self.rpc = Endpoint()
+            with self.subTest(during=during), host.Store(self.folder / during) as store, mock.patch.object(
+                    time, 'time', return_value=time.time()) as clock:
+                runner = self.optional_road(store, 'rendezvous')
+                self.goal['params']['rendezvous']['x'] = 310
+                self.until(runner, lambda: runner.data['phase'] == 'travel_leg_arrived')
+                clock.return_value += 7
+                self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 2)
+                if during != 'plan':
+                    self.until(runner, lambda: self.rpc.lease)
+                clock.return_value += 2
+                if during == 'reunion':
+                    self.until(runner, lambda: not self.rpc.lease)
+                    self.assertEqual(self.rpc.steps, [190])
+                    self.rpc.hidden.clear()
+                self.until(runner, lambda: len(self.rpc.steps) == 2)
+                self.assertEqual(self.rpc.steps, [190, 310 if during == 'reunion' else 10])
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1 if during == 'plan' else 2)
+
+    def test_interrupted_outbound_cannot_restart_as_follower_or_on_a_lost_snapshot(self):
+        for change in ('leader', 'world'):
+            self.rpc = Endpoint()
+            with self.subTest(change=change), host.Store(self.folder / change) as store, mock.patch.object(
+                    time, 'time', return_value=time.time()) as clock:
+                runner = self.leave_optional_road(store, clock, 'rendezvous')
+                original = self.rpc.call
+                if change == 'leader':
+                    self.rpc.leader = '88'
+                else:
+                    self.rpc.call = lambda m, p, timeout=5: ({} if m == 'buddy-world.snapshot' else original(m, p, timeout))
+                runner.tick()
+                self.rpc.call = original
+                for _ in range(8): runner.tick()
+                if change == 'leader':
+                    clock.return_value += 120
+                    for _ in range(9): runner.tick()
+                self.assertEqual(self.rpc.steps, [190])
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+
+    def test_slow_optional_return_cools_at_the_settled_boundary(self):
+        with host.Store(self.folder / 'slow') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner = self.leave_optional_road(store, clock, 'rendezvous')
+            self.until(runner, lambda: len(self.rpc.steps) == 2)
+            clock.return_value += 65
+            self.rpc.hidden.clear()
+            self.until(runner, lambda: not self.rpc.lease)
+            for _ in range(8): runner.tick()
+            self.assertEqual(self.rpc.steps, [190, 10])
+            self.assertGreater(runner.data['memory']['rendezvous']['retryAfter'], time.time())
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 2)
+
+    def test_optional_leadership_change_releases_even_without_a_meeting(self):
+        for mode in ('giver', 'rendezvous'):
+            self.rpc = Endpoint()
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                runner = self.optional_road(store, mode)
+                self.rpc.hidden = {'89'}
+                self.until(runner, lambda: self.rpc.lease)
+                self.assertNotIn('meeting', runner.data['memory']['stack'][-1])
+                self.rpc.leader = '88'
+                self.until(runner, lambda: not self.rpc.lease)
+                for _ in range(6): runner.tick()
+                self.assertEqual(self.rpc.steps, [])
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+
+    def test_optional_leadership_change_preserves_an_already_sent_outbound_call(self):
+        with host.Store(self.folder / 'waiting') as store:
+            runner = self.optional_road(store, 'rendezvous')
+            self.rpc.hidden = {'89'}
+            self.until(runner, lambda: self.rpc.steps)
+            self.rpc.leader = '88'
+            self.until(runner, lambda: not self.rpc.lease)
+            for _ in range(6): runner.tick()
+            self.assertEqual(self.rpc.steps, [190])
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+
     def test_when_the_regroup_point_is_empty_the_leader_walks_to_a_missing_members_last_sighting(self):
         # Live 14 Dec: two members fell out of sight behind the regroup point;
         # the leader waited there for good.
