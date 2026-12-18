@@ -3070,6 +3070,252 @@ class QuestingTests(unittest.TestCase):
             memory['givers'] = {rpc.npc: dict(trips=0, entry=1234, mapId=0, x=610, y=0, z=5, seen=time.time())}
         return runner
 
+    def inn_stairs(self, store, reported=False):
+        # Two live targets viewed from the inn floor, the member's pin and
+        # the nearby giver herself. Only the test supplies map observations.
+        self.rpc = rpc = Endpoint()
+        self.auto_goal()
+        rpc.pose.update(x=-9468.828, y=28.810352, z=56.443657, estimated=False)
+        rpc.extra_members = ['89', '90', '91']
+        rpc.leader = rpc.guid if reported else '88'
+        rpc.quest['questLog'][0] = dict(questId=701, complete=True)
+        rpc.offer_quests = [dict(questId=701, icon=4, available=False)]
+        actual = dict(mapId=0, x=-9460.75, y=33.1338, z=63.9038)
+        original, discover = rpc.call, rpc.discover
+
+        def refresh():
+            discover()
+            near = rpc.quest['nearby'][0]
+            near['creature'].update(actual)
+            distance = math.dist([rpc.pose[k] for k in 'xyz'], [actual[k] for k in 'xyz'])
+            near.update(distance=distance, canInteract=distance <= 4)
+
+        rpc.discover = refresh
+        refresh()
+        rpc.nearby_creatures = [copy.deepcopy(rpc.quest['nearby'][0]['creature'])]
+        rpc.target = dict(mapId=0, x=-9461, y=33, z=64.1) if reported else actual
+        rpc.layers = {3: 57.696, 10: 57.886, 16: 57.767, 27: 60.315}
+
+        def observe(method, params, timeout=5):
+            reply = original(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                reply['self'].update(rpc.pose)
+                reply['nearbyPlayers'] = [dict(guid=g, present=True, positionKnown=True, positionRevision='3',
+                    **rpc.pose) for g in ['88'] + rpc.extra_members]
+            if method == 'buddy-actions.ground_layers':
+                self.assertEqual(len(params['points']), 32)
+                reply['visitId'] = rpc.visit_id
+                for i, column in enumerate(reply['columns']):
+                    column['heights'] = [rpc.layers[i]] if i in rpc.layers else []
+            if method == 'buddy-actions.plan_route_leg':
+                reply['guidanceStatus'] = 'complete_corridor'
+                # The nearest column snaps to a lower floor despite complete
+                # guidance. The other two landings are within tolerance.
+                projected = {57.696: 56.563, 57.886: 57.659, 60.315: 60.189}
+                if params['z'] in projected: reply['endpoint']['z'] = projected[params['z']]
+                if params['z'] == rpc.target['z'] and rpc.pose['z'] < 60:
+                    point = {k: rpc.pose[k] for k in 'xyz'}
+                    # The native response omits zero path length and false goalReached.
+                    reply.pop('pathLength')
+                    reply.pop('goalReached')
+                    reply.update(guidanceStatus='partial_corridor', pointCount=1, plannedPoints=[point],
+                        endpoint=dict(known=True, mapKnown=True, **point),
+                        unwalkedEdge={'from': point, 'to': dict(point, x=point['x']+0.02, z=point['z']+1.343),
+                                      'rise': 1.343, 'run': 0.02})
+            return reply
+
+        rpc.call = observe
+        runner = self.runner(store)
+        stack = [dict(kind='journal_sync', stage='start', data={})]
+        runner.data['memory'] = dict(stack=stack, giverScope=rpc.sid+'|87|5|0', discoveredAt=time.time())
+        trip = dict(rpc.target)
+        if reported:
+            rpc.quest['questLog'][0] = {}
+            rpc.quest['nearby'] = []
+            rpc.party_messages = [dict(senderGuid='89', sequence='1', ageMs=1000,
+                fields=['TURNIN', '701', '0', '-9461', '33', '64.1'])]
+            trip.update(questId=701, turnin=dict(member='89', grouped=True, groupGuid='900', visitId='5'))
+            runner.data['memory']['partyTurninTrips'] = {'89:701': dict(
+                at=time.time(), point=rpc.target, groupGuid='900', visitId='5')}
+        else:
+            stack.append(dict(kind='browse', data=dict(actual, guid=rpc.npc, npcEntry=1234), stage='start'))
+        stack.append(dict(kind='travel', data=trip, stage='start'))
+        return runner
+
+    def test_stairs_one_survey_and_independent_routes_to_giver_and_member_pin(self):
+        for reported in (False, True):
+            with self.subTest(reported=reported), host.Store(self.folder / str(reported)) as store:
+                runner = self.inn_stairs(store, reported)
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel', limit=24)
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 1)
+                moves = [p for m, p in self.rpc.calls if m == 'buddy-actions.travel_to']
+                self.assertEqual([p['z'] for p in moves], [57.659, 60.189, self.rpc.target['z']])
+                starts = [p['expectedPositionRevision'] for m,p in self.rpc.calls if m == 'buddy-actions.plan_route_leg']
+                self.assertEqual(starts, ['5', '5', '5', '6', '6', '7'])
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 3)
+                self.assertFalse(self.rpc.lease)
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+                self.assertEqual(bool(runner.data['memory'].get('turninVisit')), reported)
+
+    def test_stairs_witnessed_giver_arrival_requires_fresh_discovery_when_nearby_expires(self):
+        with host.Store(self.folder / 'giver') as store:
+            runner = self.inn_stairs(store)
+            rpc = self.rpc
+            rpc.leader = rpc.guid
+            stack = runner.data['memory']['stack']
+            del stack[1]
+            stack[-1]['data'].update(entry=1234, giverGuid=rpc.npc,
+                giverTrip=dict(grouped=True, groupGuid='900', visitId='5'))
+            self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 3, limit=24)
+            rpc.quest['nearby'] = []
+            rpc.nearby_creatures = []
+            self.until(runner, lambda: self.count_calls('buddy-quests.discover'), limit=6)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 3)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+            self.assertNotIn('turninVisit', runner.data['memory'])
+
+    def test_stairs_requires_actual_blocked_edge_current_party_and_matching_columns(self):
+        cases = ('no edge', 'small lip', 'moving start', 'foreign visit', 'shifted column', 'no floors',
+                 'missing giver', 'withdrawn', 'original budget')
+        for case in cases:
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.inn_stairs(store, reported=case == 'withdrawn')
+                rpc, call = self.rpc, self.rpc.call
+                if case == 'original budget':
+                    runner.data['memory']['stack'][-1]['legs'] = 31
+
+                def changed(method, params, timeout=5):
+                    reply = call(method, params, timeout)
+                    if method == 'buddy-actions.plan_route_leg':
+                        if case == 'no edge': reply.pop('unwalkedEdge')
+                        if case == 'small lip':
+                            edge = reply['unwalkedEdge']
+                            edge['rise'] = 0.8
+                            edge['to']['z'] = edge['from']['z'] + 0.8
+                        if case == 'moving start': rpc.pose['revision'] = '6'
+                    if method == 'buddy-actions.ground_layers':
+                        if case == 'foreign visit': reply['visitId'] = '6'
+                        if case == 'shifted column': reply['columns'][3]['point']['x'] += 2
+                        if case == 'no floors':
+                            for c in reply['columns']: c['heights'] = [56.4, 64.1]
+                        if case == 'missing giver': rpc.nearby_creatures = []
+                        if case == 'withdrawn':
+                            rpc.party_messages = [dict(senderGuid='89', sequence='2', ageMs=0, fields=['DONE', '701', '4'])]
+                    return reply
+
+                rpc.call = changed
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel', limit=7)
+                expected = int(case not in ('no edge', 'small lip', 'moving start', 'original budget'))
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), expected)
+                self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertNotIn('turninVisit', runner.data['memory'])
+
+    def test_stairs_a_survey_alone_does_not_prove_travel_to_a_reported_stop(self):
+        with host.Store(self.folder / 'arrival') as store:
+            runner = self.inn_stairs(store, reported=True)
+            self.until(runner, lambda: runner.data['phase'] == 'checking_alternate_floor')
+            self.rpc.pose.update(self.rpc.target, revision='8')
+            runner.tick()
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+            self.assertFalse(runner.data['memory']['turninVisit'].get('afterTravel'))
+            self.assertNotEqual(runner.data['phase'], 'waiting_for_member_turnin')
+
+    def test_stairs_incomplete_landings_consume_the_original_budget_without_a_step(self):
+        for legs, attempts in [(0, 6), (29, 2)]:
+            with self.subTest(legs=legs), host.Store(self.folder / str(legs)) as store:
+                runner = self.inn_stairs(store)
+                runner.data['memory']['stack'][-1]['legs'] = legs
+                rpc, call = self.rpc, self.rpc.call
+                rpc.layers = {i: 58 for i in range(32)}
+
+                def partial(method, params, timeout=5):
+                    reply = call(method, params, timeout)
+                    if method == 'buddy-actions.plan_route_leg' and params['z'] == 58:
+                        reply.update(unwalkedEdge=dict(rise=2, run=0.25))
+                    return reply
+
+                rpc.call = partial
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel', limit=18)
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1 + attempts)
+                self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 0)
+
+    def test_stairs_skip_landings_outside_local_range_including_arrival_tolerance(self):
+        for x, alternative in [(-9496, False), (-9496, True), (-9487.5, True)]:
+            with self.subTest(x=x, alternative=alternative), host.Store(self.folder / f'{x}-{alternative}') as store:
+                runner = self.inn_stairs(store, reported=True)
+                rpc = self.rpc
+                rpc.target.update(x=x)
+                runner.data['memory']['stack'][-1]['data'].update(x=x)
+                rpc.party_messages[0]['fields'][3] = str(x)
+                # The lowest landing to the east ends 39.9 or 31.5 yd from
+                # the goal. Only the western landing leaves a full 0.75 yd.
+                rpc.layers = {0: 58, 8: 60.315} if alternative else {0: 58}
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel')
+                moves = [p for m, p in rpc.calls if m == 'buddy-actions.travel_to']
+                self.assertEqual([p['z'] for p in moves], [60.189, 64.1] if alternative else [])
+                self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), len(moves))
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), len(moves))
+                self.assertEqual(bool(runner.data['memory'].get('turninVisit')), alternative)
+
+    def test_stairs_only_a_definite_off_ground_read_retires_a_failed_candidate(self):
+        off_ground = expedition_test.ExpeditionTests.OFF_GROUND
+        for i, error in enumerate((off_ground, off_ground+' extra', 'rpc_result_unconfirmed')):
+            with self.subTest(error=error), host.Store(self.folder / str(i)) as store:
+                runner = self.inn_stairs(store, reported=True)
+                self.until(runner, lambda: runner.data['phase'] == 'checking_alternate_floor')
+                self.rpc.plan_error = error
+                runner.tick()
+                self.rpc.plan_error = ''
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel', limit=23)
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 6 if i == 0 else 2)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 3 if i == 0 else 0)
+                self.assertEqual(bool(runner.data['memory'].get('turninVisit')), i == 0)
+                self.assertFalse(self.rpc.lease)
+
+    def test_stairs_rechecks_scope_pose_and_goal_after_acquiring(self):
+        for case in ('leader', 'visit', 'pose', 'moved giver', 'withdrawal'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.inn_stairs(store, reported=case == 'withdrawal')
+                rpc = self.rpc
+                self.until(runner, lambda: rpc.lease)
+                if case == 'leader': rpc.leader = '89'
+                if case == 'visit': rpc.visit_id = '6'
+                if case == 'pose': rpc.pose['revision'] = '6'
+                if case == 'moved giver': rpc.nearby_creatures[0]['z'] += 2
+                if case == 'withdrawal':
+                    rpc.party_messages = [dict(senderGuid='89', sequence='2', ageMs=0, fields=['DONE', '701', '4'])]
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel')
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+                self.assertFalse(rpc.lease)
+                self.assertNotIn('turninVisit', runner.data['memory'])
+
+    def test_stairs_unknown_movement_survives_reopen_and_handoff(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.inn_stairs(store)
+            rpc, call = self.rpc, self.rpc.call
+
+            def uncertain(method, params, timeout=5):
+                reply = call(method, params, timeout)
+                if method == 'buddy-actions.travel_to': raise host.Error('rpc_result_unconfirmed')
+                return reply
+
+            rpc.call = uncertain
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1)
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertEqual(len(pending), 1)
+            rpc.leader = '89'
+            runner = self.runner(store)
+            for _ in range(4): runner.tick()
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
+            self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 1)
+
     def reported_road(self, store, x=470):
         runner = self.optional_road(store, 'rendezvous')
         # 89 requests a hand-in. A different companion, 88, falls behind.
