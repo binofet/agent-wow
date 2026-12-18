@@ -11,6 +11,10 @@ function M.enabled(obs,intent)
         (not intent.role or intent.role=="damage") and me.classId==8)
 end
 
+function M.mage(obs,intent,focus)
+    return focus and focus.player and intent.role~="healer" and M.enabled(obs,intent)
+end
+
 local function living(p)
     return p and p.present==true and p.mapKnown==true and p.mapId==489 and
         p.aliveKnown==true and p.alive==true and p.healthKnown==true and (p.health or 0)>0
@@ -140,6 +144,16 @@ function M.receipt(k,r)
     local a=k and k.step
     local p=r.payload or {}
     if p.self_guid~=k.self or p.visit_id~=k.visit then return end
+    local stop=k.stop
+    if stop and p.capability=="melee_stop" and p.target_guid==stop.target and
+       (p.policy_request_id==stop.request or stop.action and r.action_id==stop.action) then
+        stop.action=r.action_id
+        if not p.reconciliationRequired and r.outcome=="not_dispatched" and p.transport_written==false then
+            k.stop=nil
+        elseif not p.reconciliationRequired and r.outcome=="confirmed" and p.effect_observed==true and
+               p.phase=="confirmed_attack_stop" then stop.confirmed=true end
+        return
+    end
     local turn=k.turn
     if turn and p.capability=="approach_target" and p.target_guid==turn.target and p.policy_request_id==turn.request then
         if r.outcome=="unknown" or p.reconciliationRequired or p.motion_unconfirmed then
@@ -201,6 +215,34 @@ function M.decide(frame,obs,state,out,intent,busy,classes,movement,damage_spell,
         return
     end
     local id,dist=pressure(obs,me)
+    if not healer then
+        local active=obs.activeMeleeTargetGuid
+        local enemy=(obs.hostilePlayers or {})[out.focusGuid]
+        if k.stop and k.stop.target~=out.focusGuid then k.stop=nil end
+        if k.stop or active==out.focusGuid then
+            for _,r in ipairs(frame.retainedUnknownActions or {}) do
+                local held=r.action or {}
+                if held.visitId==obs.visitId and held.targetGuid==out.focusGuid and
+                   (held.capability=="melee_start" or held.capability=="melee_stop") then return end
+            end
+        end
+        if k.stop then
+            -- Absence of activeMeleeTargetGuid can also mean an uncertain
+            -- STOP. Require the receipt or the raw no-swing readiness fact.
+            if active==out.focusGuid or not (k.stop.confirmed or enemy and enemy.meleeReady==true) then return end
+            k.stop=nil
+        end
+        if active==out.focusGuid then
+            if living(enemy) and fresh(enemy) and
+               (id or damage_spell(obs,focus,{require_ready=false,ranged_only=true})) then
+                out.action=proposal(obs,"melee_stop",active)
+                out.actionRequestId="kite-stop:"..state.sequence
+                k.stop={target=active,request=out.actionRequestId}
+                out.kite={phase="leave_melee",sourceGuid=active}
+            end
+            return
+        end
+    end
     local spaced=false
     if a and a.result=="written" and not me.moving then
         local p=(obs.hostilePlayers or {})[a.id]

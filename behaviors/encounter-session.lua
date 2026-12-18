@@ -1083,6 +1083,11 @@ local function decide_encounter(frame)
            not hold and (not (held.engaged or held.pullRequested) or active_melee ~= out.focusGuid) then
             out.action = proposal(obs, "melee_stop", active_melee)
         elseif not hold then
+            -- A mage can inherit a swing from a turn when no damage rank
+            -- was available. Let the final spacing pass see this branch too.
+            if encounter_kite and encounter_kite.mage(obs,intent,held) then
+                out.rangedOffenseEligible=not (task_view and task_view.hold)
+            end
             local strike = damage_spell(obs, obs.targets[active_melee], {instant_only=true})
             local rank = strike and (obs.spells or {})[tostring(strike)]
             if rank and rank.weaponStrike == true then
@@ -1180,7 +1185,12 @@ local function decide_encounter(frame)
                 {rangeYards=intent.meleeRange or 3.5,requireLos=true,requireFacing=true,recheck=directive.recheckMeleeStart})
             return step.action or (step.ready and proposal(obs,"melee_start",out.focusGuid) or nil)
         end
-        if obs.meleeKnown == true and (not available or rank and rank.weaponStrike == true) then
+        -- A brief cooldown or an escape must not start another melee
+        -- chase. The spacing pass can still choose a step on this turn.
+        local stay_ranged=encounter_kite and encounter_kite.mage(obs,intent,focus) and
+            (self.casting or (self.gcdRemainingMs or 0)>0 or
+             state.kite and (state.kite.stop or state.kite.untilMs and frame.clock.monotonicMs<state.kite.untilMs))
+        if not stay_ranged and obs.meleeKnown == true and (not available or rank and rank.weaponStrike == true) then
             if focus.meleeReady == true then
                 out.action = begin_melee()
                 return out
@@ -1204,12 +1214,12 @@ local function decide_encounter(frame)
             local spell = damage_spell(obs, focus)
             if spell then
                 out.action = proposal(obs, "offense", out.focusGuid, spell)
-            elseif obs.meleeKnown == true and movement and obs.worldObservationRevision then
+            elseif not stay_ranged and obs.meleeKnown == true and movement and obs.worldObservationRevision then
                 local step = movement.decide(obs, state.sequence, out.focusGuid,
                     {rangeYards=intent.meleeRange or 3.5, requireLos=true, requireFacing=true,
                      preferBehind=classes.for_player(self) and classes.for_player(self).prefer_behind==true})
                 out.action = step.action or (step.ready and focus.meleeReady == true and proposal(obs, "melee_start", out.focusGuid) or nil)
-            elseif focus.meleeReady == true then
+            elseif not stay_ranged and focus.meleeReady == true then
                 out.action = begin_melee()
             end
         end
