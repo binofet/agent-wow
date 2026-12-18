@@ -547,6 +547,13 @@ handlers.travel=function(context,frame)
             frame.planStart={known=true,mapKnown=true,mapId=p.mapId or 0,x=number(p.x),y=number(p.y),z=number(p.z),revision=p.revision}
             frame.floorScope=not frame.climb and number(frame.data.z)>number(p.z)+2.4
                 and climb_scope(context,frame) or nil
+            -- A member may have followed the leader upstairs already.
+            -- Bind the last short walk separately from a floor survey.
+            local stack=context.memory.stack
+            if #stack==3 and stack[2].kind=="browse" and number(frame.legs)==0 and frame.localScope==nil
+               and math.abs(number(frame.data.z)-number(p.z))<=2.4 then
+                frame.localScope=climb_scope(context,frame) or false
+            end
         end
         local start=frame.planStart;local goal=frame.planGoal or frame.data
         local reply,out=tasks.call(context,frame,"buddy-actions.plan_route_leg",{sessionId=context.state.body.sessionId,
@@ -599,6 +606,11 @@ handlers.travel=function(context,frame)
         end
         if not turnin_current(context,frame,reply) or not climb_current(context,frame) then
             travel_blocked(context,"turnin_changed");return
+        end
+        if frame.localScope and (frame.localScope~=climb_scope(context,frame)
+           or not equal(reply.visitId,context.observations.encounter.visitId) or reply.unwalkedEdge
+           or not reply.goalReached or reply.guidanceStatus~="complete_corridor" or distance(endpoint,frame.data)>0.75) then
+            frame.localScope=false
         end
         if frame.floorScope and not frame.climb and blocked_rise(reply,start)
            and number(frame.legs)<31 and number(start.revision)>0 and quiet(context,false)
@@ -2337,9 +2349,11 @@ local function hold_movement(state,out)
     -- our token or acquire a fresh one if it expired at this landing.
     local trip=stack[3]
     local landing=(ours or not owner.active) and #stack==3 and stack[2].kind=="browse" and trip.kind=="travel"
-        and out.phase=="travel_leg_arrived" and trip.climb and trip.climb.direct
+        and out.phase=="travel_leg_arrived"
         and not equal(((context.observations.party or {}).group or {}).leaderGuid,state.body.selfGuid)
-        and quiet(context,false) and distance(position(context),trip.data)<=3 and climb_current(context,trip)
+        and quiet(context,false) and distance(position(context),trip.data)<=3
+        and ((trip.climb and trip.climb.direct and climb_current(context,trip))
+          or (not trip.climb and trip.legs==1 and trip.localScope and trip.localScope==climb_scope(context,trip)))
     if busy and (renew or landing) then
         if not ours then
             hold.travelScope=#stack==2 and stack[2].kind=="travel" and inquiry_scope(state) or nil
