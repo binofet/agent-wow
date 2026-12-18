@@ -137,3 +137,43 @@ func TestLiveSeriesRefusesStaleTargets(t *testing.T) {
 		t.Fatal("accepted a substituted root")
 	}
 }
+
+func TestLiveSeriesKeepsOriginalParentAcrossSymlinkDotDot(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	sub := filepath.Join(b, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(a, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(a, "link")
+	if err := os.Symlink(sub, link); err != nil {
+		t.Skip(err)
+	}
+	// Keep the raw path that the operator supplied. filepath.Join would
+	// resolve ".." before the filesystem follows link.
+	base := link + filepath.FromSlash("/../observer.ndjson")
+	var s LiveSeries
+	r, err := s.Open(base, 99, "Mira", "first", nil, LiveLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Server(opcode.SMSGLoginVerifyWorld, make([]byte, 20))
+	if err := r.Finish(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(b, "observer.ndjson")); os.IsNotExist(err) {
+		t.Skip("platform normalizes the path first")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Open(base, 99, "Mira", "next", nil, LiveLimits{}); err == nil {
+		_ = r.Finish(false)
+		t.Fatal("accepted a relog whose directory resolves differently")
+	}
+	if entries, err := os.ReadDir(a); err != nil || len(entries) != 1 {
+		t.Fatal("wrote to a different directory", err)
+	}
+}

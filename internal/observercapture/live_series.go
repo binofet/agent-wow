@@ -25,8 +25,13 @@ func (s *LiveSeries) Started() bool { return s != nil && s.last != nil }
 // each need their own segment zero and fresh session and appearance.
 func (s *LiveSeries) Open(base string, guid uint64, name, session string, selection *SyntheticSelection, limits LiveLimits) (*Recorder, error) {
 	key := sha256.Sum256([]byte(session))
-	dir := filepath.Dir(base)
-	parent, err := os.Stat(dir)
+	// The first os.OpenFile sees the raw argument. Cleaning a path
+	// containing a symlink followed by ".." can select another parent.
+	raw, _ := filepath.Split(base)
+	if raw == "" {
+		raw = "."
+	}
+	parent, err := os.Stat(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -45,6 +50,11 @@ func (s *LiveSeries) Open(base string, guid uint64, name, session string, select
 		}
 		// Session IDs are opaque. Never interpolate one as a path component
 		// or create a filename that looks like a continuation of the old feed.
+		dir := filepath.Dir(base)
+		clean, err := os.Stat(dir)
+		if err != nil || !os.SameFile(parent, clean) {
+			return nil, errors.New("live spectator relog directory differs from original path")
+		}
 		dir = filepath.Join(dir, fmt.Sprintf("relog-%d-%x", guid, key))
 		if err := os.Mkdir(dir, 0700); err != nil {
 			return nil, err
