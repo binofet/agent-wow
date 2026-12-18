@@ -996,14 +996,17 @@ local function patrol_aggro(row,level,T)
     local l=number(row.level) and row.level or level
     return math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin
 end
-local function patrol_hit(obs,q,level,nearby)
+local function patrol_hit(obs,q,level,nearby,passedOnly)
     local b=state.patrols
     if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
     local T=M.plan_tuning
     for g,row in pairs(b.creatures) do
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
-        if (not nearby or nearby[row]) and not dead and not (patrol_skip and patrol_skip[g]) and patrol_moving(row) then
+        -- On the landing check, test only the paths omitted in transit.
+        local passed=patrol_skip and patrol_skip[g]
+        local check=passedOnly and passed or not passedOnly and not passed
+        if check and (not nearby or nearby[row]) and not dead and patrol_moving(row) then
             local aggro=patrol_aggro(row,level,T)
             local floor=T.patrol_floor_yards or 10
             local cp=type(npc)=="table" and alive(npc) and position(npc,obs.mapId)
@@ -4137,7 +4140,13 @@ local function advance_along_route(plan,obs,points,otherFloor)
             for _,b in ipairs(mem.points or {}) do if flat(b,q)<=T.home_yards then walkedHere=true end end
             if not walkedHere then stop="entrance";break end
         end
-        if i>1 and walked>=T.min_advance_yards and not advance_blocked(plan,q) then to={x=q.x,y=q.y,z=q.z,walked=walked,index=i} end
+        -- Expiry permits crossing an unseen patrol's path. Gather still
+        -- retreats from a landing inside it, even if a second patrol or
+        -- the distance cap cuts the walk short. Keep the last safe stop.
+        if i>1 and walked>=T.min_advance_yards and not advance_blocked(plan,q) and
+           not (patrol_skip and patrol_hit(obs,q,level,nearby,true)) then
+            to={x=q.x,y=q.y,z=q.z,walked=walked,index=i}
+        end
         prev=q
     end
     return to,stop,blocker
