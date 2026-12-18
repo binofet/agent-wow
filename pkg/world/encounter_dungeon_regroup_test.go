@@ -16,7 +16,7 @@ import (
 // only one another. The leader's roster says online, never who died.
 func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order", "leader restored", "mismatched guid", "contradicted life", "dead with HP", "bad epoch", "bad visit", "bad responder visit", "lost fight", "unsent order", "held order"} {
+	for _, mode := range []string{"release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order", "leader restored", "mismatched guid", "contradicted life", "dead with HP", "bad epoch", "bad visit", "bad responder visit", "lost fight", "unsent order", "held order", "fight before reports", "revival before reports", "new casualty", "fighting beside patient"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			type actor struct {
@@ -153,10 +153,15 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 				l.o.Party.Messages = append(l.o.Party.Messages, answer)
 			}
 			switch mode {
-			case "leader restored", "lost fight", "contradicted life":
+			case "leader restored", "lost fight", "contradicted life", "fight before reports", "revival before reports":
+				replies := l.o.Party.Messages
+				if strings.HasSuffix(mode, "before reports") {
+					l.o.Party.Messages = nil
+				}
+				l.o.Players["7"].InCombat = mode == "fight before reports"
 				l.o.HostOwned = proto.Bool(mode != "leader restored")
 				l.o.Players["4"].InCombat = mode == "lost fight"
-				if mode == "contradicted life" {
+				if mode == "contradicted life" || mode == "revival before reports" {
 					h := l.o.Players["3"]
 					h.Present, h.Alive, h.Health = true, proto.Bool(true), 100
 				}
@@ -165,6 +170,8 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 				}
 				l.o.HostOwned = proto.Bool(true)
 				l.o.Players["4"].InCombat = false
+				l.o.Players["7"].InCombat = false
+				l.o.Party.Messages = replies
 				l.o.Players["3"].Present = false
 				if _, err := l.p.host.Reload(ctx, src+"\n-- conflict", l.p.host.Status().Revision); err != nil {
 					t.Fatal(err)
@@ -188,7 +195,7 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 			d := tick(l)
 			a, _ := d.Output["action"].(map[string]any)
 			switch mode {
-			case "release", "old visit", "new death", "pending offer", "unknown reply", "unsent order", "held order", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order":
+			case "release", "old visit", "new death", "pending offer", "unknown reply", "unsent order", "held order", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order", "new casualty", "fighting beside patient":
 			default:
 				if a["capability"] == "send_party_message" {
 					t.Fatal("unverified order", a)
@@ -239,6 +246,11 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 			}
 			healer.o.Party.Messages = []*actionsv1.PartyAddonMessage{order}
 			switch mode {
+			case "new casualty":
+				h := healer.o.Players["5"]
+				h.Alive, h.Health = proto.Bool(false), 0
+			case "fighting beside patient":
+				healer.o.Players["5"].InCombat = true
 			case "owner restored":
 				healer.o.Navigation.OwnerGuid = 6
 				healer.o.Party.Messages = nil

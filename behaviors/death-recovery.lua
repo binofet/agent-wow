@@ -102,6 +102,23 @@ local function consistent(p,id,map,dead)
         p.combatKnown and not p.inCombat and p.aliveKnown and p.alive==not dead and
         p.healthKnown and (dead and p.health==0 or not dead and p.health and p.health>0)
 end
+-- Keep positive contradictions even if a member walks out of sight
+-- before an answer arrives. No report can override a different sighting.
+local function witnessed(q,o)
+    for id in pairs(q.members) do
+        local p=(o.players or {})[id]
+        if p and p.present then
+            local class=classes.for_player(p)
+            local dead=p.alive==false
+            if not class or not consistent(p,id,q.map,dead) or
+               dead and (not class.can_resurrect or q.dead and id~=q.self) then return end
+            local sign=dead and -class.id or class.id
+            if q.sight[id] and q.sight[id]~=sign then return end
+            q.sight[id]=sign
+        end
+    end
+    return true
+end
 local function attached(q,o)
     local nav,r=o.navigation or {},o.recovery or {}
     local me=(o.players or {})[q.self]
@@ -110,7 +127,7 @@ local function attached(q,o)
        (o.interaction or {}).active or (o.interaction or {}).owner=="recovery" or
        not consistent(me,q.self,q.map,q.dead) or
        me.classId~=q.class or not classes.for_player(me) then return end
-    if q.source and (nav.ownerGuid~=q.leader or nav.independent~=false) then return end
+    if q.source and (nav.ownerGuid~=q.leader or nav.independent~=false) or not witnessed(q,o) then return end
     if q.dead then
         return o.hostOwned~=nil and positive_id(q.epoch) and not r.ghostObserved and
             not r.releaseAttempted and not r.releaseWritten and not r.aliveObserved and not observed_rescuer(o,me)
@@ -128,7 +145,7 @@ local function question(o,id,now,age,members)
     local g=o.party.group
     local me=(o.players or {})[o.selfGuid] or {}
     return {tag=id,at=now,untilMs=now+report_lifetime-age,session=o.sessionId,self=o.selfGuid,
-        visit=o.visitId,map=o.mapId,group=g.groupGuid,leader=g.leaderGuid,members=members,
+        visit=o.visitId,map=o.mapId,group=g.groupGuid,leader=g.leaderGuid,members=members,sight={},
         dead=me.alive==false,class=me.classId,epoch=(o.recovery or {}).deathEpoch}
 end
 local function message(o,seq,id,phase,body)
@@ -189,8 +206,7 @@ local function reports(q,o,now)
                age<0 or age>now-q.at or #f~=7 or f[3]~=tostring(q.map) or f[4]~=q.group or
                not positive_id(f[5]) or not class or tostring(class.id)~=f[6] then return false end
             seen[id]=true
-            local p=o.players[id]
-            if p and p.present and (not consistent(p,id,q.map,f[7]~="0") or classes.for_player(p)~=class) then return false end
+            if q.sight[id] and q.sight[id]~=(f[7]=="0" and class.id or -class.id) then return false end
             if class.can_resurrect then
                 if patient or not positive_id(f[7]) then return false end
                 patient,visit,epoch=id,f[5],f[7]
@@ -625,7 +641,7 @@ function M.import_state(saved)
     local q=saved.exchange
     if q~=nil and (type(q)~="table" or type(q.at)~="number" or type(q.untilMs)~="number" or
        q.untilMs<q.at or q.untilMs-q.at>report_lifetime or type(q.tag)~="string" or #q.tag>40 or
-       type(q.members)~="table" or not q.members[q.self] or not q.members[q.leader] or
+       type(q.members)~="table" or type(q.sight)~="table" or not q.members[q.self] or not q.members[q.leader] or
        type(q.dead)~="boolean" or not classes.get(q.class) or
        q.reportAt and (type(q.reportAt)~="number" or q.reportAt<q.at or q.reportAt>q.untilMs) or
        q.source and (q.goal or q.self==q.leader or not positive_id(q.source)) or
