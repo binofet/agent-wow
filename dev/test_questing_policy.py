@@ -836,6 +836,10 @@ class QuestingTests(unittest.TestCase):
             runner.tick()  # A single new open window, with an observed three-unit slot.
             self.assertEqual(self.next_need(runner), area + ['102'])
             self.assertEqual(runner.data['memory']['dropSources']['50432'], {'102': 3})
+            loot.update(phase='idle', pendingCorpseGuid='0', lootWindowsObserved='5', itemsStoredConfirmed='20')
+            runner.tick()  # A counter regression cannot reattribute the old push to a later corpse.
+            loot.update(phase='window_ready', pendingCorpseGuid='41', lootWindowsObserved='6', itemsStoredConfirmed='23')
+            self.assertEqual(self.next_need(runner), area + ['102'])
 
     def test_member_need_binds_exact_quest_item_and_limits_source_entries(self):
         self.item_member()
@@ -845,9 +849,11 @@ class QuestingTests(unittest.TestCase):
                   '\nend)()\nreturn {decide=policy.questing.member_message}')
         item = self.rpc.journal_targets[0]
         journal = self.rpc.call('buddy-quests.journal', {})
+        scope = dict(sessionId=sid, selfGuid='87', visitId='5')
         state = dict(body=dict(sessionId=sid, selfGuid='87'), now=100,
-                     observations=dict(quests=self.rpc.quest, journal=journal, party=self.rpc.call('buddy-party.state', {})),
-                     memory=dict(lootSample=dict(sessionId=sid), dropSources={'50432': {'299': 1}, '99': {'721': 1}},
+                     observations=dict(quests=self.rpc.quest, journal=journal, party=self.rpc.call('buddy-party.state', {}),
+                                       encounter=scope.copy(), loot=self.rpc.loot_state),
+                     memory=dict(lootSample=scope, dropSources={'50432': {'299': 1}, '99': {'721': 1}},
                                  poi={'7': dict(sessionId=sid, objective=dict(objectiveIndex=4, radiusYards=100))}))
 
         def entries():
@@ -876,6 +882,13 @@ class QuestingTests(unittest.TestCase):
         journal['sessionId'] = 'other'
         self.assertEqual(entries(), [])
         journal['sessionId'] = sid
+        for key in ('sessionId', 'selfGuid', 'visitId'):
+            state['observations']['encounter'][key] = 'other'
+            self.assertEqual(entries(), [], key)
+            state['observations']['encounter'][key] = scope[key]
+        self.rpc.loot_state['sessionId'] = 'other'
+        self.assertEqual(entries(), [])
+        self.rpc.loot_state['sessionId'] = sid
         state['memory']['dropSources']['50432'] = {'0': 1, '-1': 1, '1.5': 1, '1e300': 1,
                                                    '4294967296': 1, 'bad': 1, '2': 0, '3': -5, '4': 1}
         self.assertEqual(entries(), ['4'])
@@ -885,6 +898,35 @@ class QuestingTests(unittest.TestCase):
         self.assertLessEqual(len(self.bridge.evaluate(source, state)['body'].encode()), 200)
         state['memory'].pop('lootSample')
         self.assertEqual(entries(), [])
+
+    def test_member_need_does_not_rebind_a_window_across_visits_or_gathers(self):
+        self.item_member()
+        loot = self.rpc.loot_state
+        item = dict(itemId=50432, count=1)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            area = self.next_need(runner)
+            self.member_drop(runner, 299)
+            self.assertEqual(self.next_need(runner), area + ['299'])
+            self.rpc.lootable_corpses = [dict(guid='44', entry=721)]
+            loot.update(phase='window_ready', pendingCorpseGuid='44', lootWindowsObserved='2')
+            runner.tick()
+            self.rpc.visit_id = '6'
+            self.rpc.lootable_corpses = []
+            loot.update(phase='idle', pendingCorpseGuid='0', lastCorpseGuid='44',
+                        itemsStoredConfirmed='2', recentItems=[item]*2)
+            self.assertEqual(self.next_need(runner), area)  # Neither old pick nor crossing push.
+            self.rpc.lootable_corpses = [dict(guid='45', entry=69)]
+            loot.update(phase='window_ready', pendingCorpseGuid='45', pendingGameObjectGuid='46',
+                        lootWindowsObserved='3', itemsStoredConfirmed='3', recentItems=[item]*3)
+            runner.tick()  # Contradictory source evidence must not teach the party a drop.
+            loot.update(phase='idle', pendingCorpseGuid='0', pendingGameObjectGuid='0')
+            runner.tick()
+            self.assertEqual(self.next_need(runner), area)
+            self.member_drop(runner, 69)
+            self.assertEqual(self.next_need(runner), area + ['69'])
+            loot.update(lastGather=dict(questId=7, itemId=50432))
+            self.assertEqual(self.next_need(runner), area)
 
     def test_auto_leader_takes_up_an_area_need_that_names_no_creature(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]

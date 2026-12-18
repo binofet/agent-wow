@@ -94,27 +94,45 @@ local function note_corpse_entries(state)
     end
 end
 
+local function drop_scope(state)
+    local body, obs = state.body or {}, state.observations or {}
+    local enc = obs.encounter or {}
+    if body.sessionId and equal(body.sessionId, (obs.loot or {}).sessionId) and equal(body.sessionId, enc.sessionId)
+       and number(body.selfGuid) > 0 and equal(body.selfGuid, enc.selfGuid) and number(enc.visitId) > 0 then return enc end
+end
+
+local function same_drop_scope(sample, enc)
+    return sample and enc and equal(sample.sessionId, enc.sessionId) and equal(sample.selfGuid, enc.selfGuid)
+        and equal(sample.visitId, enc.visitId)
+end
+
 -- recentItems is a rolling tail (including gathers). A new lastCorpseGuid
 -- alone cannot tell which of those receipts came from that corpse. A push
 -- belongs to one observed open window if no other window could have paid it.
-local function witnessed_drops(state, loot)
+local function witnessed_drops(state, loot, enc)
     local memory, prior = state.memory, state.memory.lootSample
-    if not loot.sessionId or not equal(loot.sessionId, state.body.sessionId) then return end
     local phase = loot.phase
-    local sample = {sessionId=loot.sessionId, windows=number(loot.lootWindowsObserved),
-        stored=number(loot.itemsStoredConfirmed), beforeOpen=phase == "idle" or phase == "disabled" or phase == "waiting_open"}
+    local sample = {sessionId=enc.sessionId, selfGuid=enc.selfGuid, visitId=enc.visitId,
+        windows=number(loot.lootWindowsObserved), stored=number(loot.itemsStoredConfirmed)}
+    if prior and (sample.windows < prior.windows or sample.stored < prior.stored) then
+        prior.corpse, prior.beforeOpen = nil, nil
+        return
+    end
+    memory.lootSample = sample
+    if number(loot.pendingGameObjectGuid) > 0 then return end
+    sample.beforeOpen = phase == "idle" or phase == "disabled" or phase == "waiting_open"
     if (phase == "window_ready" or phase == "waiting_item" or phase == "waiting_money")
        and sample.windows > 0 and number(loot.pendingCorpseGuid) > 0 then
         sample.corpse = tostring(loot.pendingCorpseGuid)
     end
-    memory.lootSample = sample
-    if not prior or not equal(prior.sessionId, sample.sessionId) then
-        memory.dropSources = {}  -- Previous goals learned from unbound receipt history.
-        return
-    end
+    if not prior then return end
     local guid
-    if sample.windows == prior.windows then guid = prior.corpse
-    elseif prior.beforeOpen and sample.windows == prior.windows + 1 then guid = sample.corpse end
+    if sample.windows == prior.windows then
+        if sample.corpse and sample.corpse ~= prior.corpse then return end
+        guid = prior.corpse
+    elseif prior.beforeOpen and sample.windows == prior.windows + 1 then
+        guid = sample.corpse
+    end
     if not guid or sample.stored <= prior.stored then return end
     -- ItemsStoredConfirmed counts units, not slots. Require the whole
     -- increment to fit in the retained receipt tail, without splitting one.
@@ -135,6 +153,18 @@ end
 local function learn_drop_sources(state)
     local memory = state.memory or {}
     local loot = (state.observations or {}).loot or {}
+    local enc = drop_scope(state)
+    if loot.sessionId or memory.lootSample then
+        if not enc then
+            -- A gap cannot join the ends of a loot window.
+            if memory.lootSample then memory.lootSample.corpse, memory.lootSample.beforeOpen = nil, nil end
+            return
+        end
+        if not same_drop_scope(memory.lootSample, enc) then
+            -- Discard unbound legacy hints and GUIDs from a previous visit.
+            memory.lootSample, memory.dropSources, memory.corpseEntries = nil, {}, {}
+        end
+    end
     note_corpse_entries(state)
     local gather = loot.lastGather or {}
     if number(gather.questId) > 0 then
@@ -142,8 +172,8 @@ local function learn_drop_sources(state)
         memory.gatheredQuests[tostring(number(gather.questId))] = number(state.now)
     end
     local lastKey, items
-    if loot.sessionId or memory.lootSample then
-        lastKey, items = witnessed_drops(state, loot)
+    if enc then
+        lastKey, items = witnessed_drops(state, loot, enc)
         if not lastKey then return end
     else
         -- Older goals still use their local hints. Never advertise them.
@@ -819,7 +849,7 @@ local function member_drop_entries(state, id, area)
     local memory, obs = state.memory, state.observations
     local q, journal = obs.quests or {}, obs.journal or {}
     local sid = state.body.sessionId
-    if not sid or not equal((memory.lootSample or {}).sessionId, sid) or not equal(journal.sessionId, sid)
+    if not same_drop_scope(memory.lootSample, drop_scope(state)) or not equal(journal.sessionId, sid)
        or not equal(q.sessionId, sid) or number(q.questLogRevision) <= 0 or not equal(journal.questLogRevision, q.questLogRevision)
        or (memory.gatheredQuests or {})[tostring(id)] then return {} end
     local item
