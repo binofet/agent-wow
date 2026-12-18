@@ -724,17 +724,23 @@ local function unavailable_here(f, vendor)
         for i = 5, #f do if equal(f[i], vendor) then return true end end
     end
 end
-function M.party_bag_pressure(state, vendor)
+local function bag_requests(state)
     M.party_needs(state)
-    local rows, deferred = {}, false
+    local requests = {}
     for _,row in pairs((state.memory or {}).partyHeard or {}) do
         local f = row.fields or {}
-        if f[1] == "BAGS" and number(f[3]) > 0 then
-            if unavailable_here(f, vendor) then
-                deferred = true
-            else
-                rows[#rows+1] = {member=row.sender, free=number(f[2]), sales=number(f[3])}
-            end
+        if f[1] == "BAGS" and number(f[3]) > 0 then requests[#requests+1] = row end
+    end
+    return requests
+end
+function M.party_bag_pressure(state, vendor, requests)
+    local rows, deferred = {}, false
+    for _,row in ipairs(requests or bag_requests(state)) do
+        local f = row.fields
+        if unavailable_here(f, vendor) then
+            deferred = true
+        else
+            rows[#rows+1] = {member=row.sender, free=number(f[2]), sales=number(f[3])}
         end
     end
     return rows, deferred
@@ -751,22 +757,13 @@ function M.party_vendor_trip(state)
     local now = number(state.now)
     local p = ((state.observations or {}).actions or {}).position or {}
     if not (p.known and p.mapKnown) then return nil end
-    local best, bestDistance
-    for _,v in pairs(memory.vendors or {}) do
-        if equal(v.mapId, p.mapId or 0) then
-            local d = expedition.distance(v,p)
-            if not best or d < bestDistance then best, bestDistance = v, d end
-        end
-    end
-    local members, deferred = M.party_bag_pressure(state, (best or {}).guid)
-    memory.partyBagPressure = #members > 0 or nil
-    if not best then return nil end
+    local requests = bag_requests(state)
     -- Two fruitless scans used to clear the trip and immediately start
-    -- it again. Back off this seller only, until the bags change.
+    -- it again. Back off each missed vendor until the bags change.
     local revision = (memory.bagFacts or {}).inventoryRevision
-    local empty = memory.vendorMiss
-    if empty and (not equal(revision, empty.revision) or not expedition.vendor_cooling(empty, now)) then
-        memory.vendorMiss, empty = nil, nil
+    local misses = memory.vendorMisses or {}
+    for guid, miss in pairs(misses) do
+        if not equal(revision, miss.revision) or not expedition.vendor_cooling(miss, now) then misses[guid] = nil end
     end
     -- Short of room starts a trip; once there, junk left keeps it going until
     -- the leader's own visit ended (sold or blocked) or two looks found none.
@@ -776,16 +773,35 @@ function M.party_vendor_trip(state)
             if number(visit.at) >= number(trip.started) then ownDone = true end
         end
         if not ownDone and not memory.vendorSale and number(trip.ownScans) >= 2 then
-            if not trip.ownMissed then
-                memory.vendorMiss = {vendor=trip.vendor, revision=revision, at=now}
+            if trip.vendor and not trip.ownMissed then
+                misses[trip.vendor] = {revision=revision, at=now}
+                memory.vendorMisses = misses
                 trip.ownMissed = true
             end
             ownDone = true
         end
     end
-    local own = not ownDone and (bags.pressure == true or trip ~= nil and number(bags.sales) > 0)
-        and not (empty and equal(empty.vendor, best.guid))
-        and not expedition.vendor_cooling((memory.vendorVisits or {})[best.guid], now)
+    -- Choose among vendors with actual work before leaving. Once there,
+    -- keep the arrival clock and grace for this stop while sellers finish.
+    local need = not ownDone and not memory.vendorSale and (bags.pressure == true or trip ~= nil and number(bags.sales) > 0)
+    local best, bestDistance, members, deferred, own
+    for guid,v in pairs(memory.vendors or {}) do
+        if equal(v.mapId, p.mapId or 0) then
+            local d = expedition.distance(v,p)
+            if not best or d < bestDistance then
+                local here, blocked = M.party_bag_pressure(state, guid, requests)
+                local mine = need and not misses[guid] and not expedition.vendor_cooling((memory.vendorVisits or {})[guid], now)
+                if mine or #here > 0 or trip and (trip.arrived or trip.ended) then
+                    best, bestDistance, members, deferred, own = v, d, here, blocked, mine
+                end
+            end
+        end
+    end
+    memory.partyBagPressure = members and #members > 0 or nil
+    if not best then
+        if trip and not trip.arrived and not trip.ended then memory.vendorTrip = nil end
+        return nil
+    end
     if memory.vendorSale then own = trip and trip.arrived and not trip.ended and bestDistance <= VENDOR_AT_YARDS end
     if trip and not trip.ended and (trip.arrived and now - number(trip.arrived) >= VENDOR_WAIT_BOUND_SECONDS
        or not trip.arrived and now - number(trip.started) >= VENDOR_TRAVEL_SECONDS) then
@@ -806,7 +822,8 @@ function M.party_vendor_trip(state)
         memory.vendorTrip = nil
         return nil, deferred and "party_vendor_deferred" or nil
     end
-    if not trip then trip = {started=now, vendor=best.guid}; memory.vendorTrip = trip end
+    if not trip then trip = {started=now}; memory.vendorTrip = trip end
+    if not trip.arrived then trip.vendor = best.guid end
     if bestDistance > VENDOR_AT_YARDS then return {travel={mapId=best.mapId, x=best.x, y=best.y, z=best.z}} end
     trip.arrived = trip.arrived or now
     -- At the vendor: wait here while members sell; sell the leader's own too.

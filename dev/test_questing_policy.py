@@ -3843,6 +3843,23 @@ class QuestingTests(unittest.TestCase):
         member['memory']['vendorVisits'] = {str(2**64-i): dict(at=1000+i, status='blocked') for i in range(1, 12)}
         self.assertLessEqual(len(self.lua_bags(member)['body']), 200)
 
+    def test_new_vendor_trip_chooses_nearest_available_for_remaining_work(self):
+        here, other, far = (str(17379390965227856435 + i) for i in range(3))
+        state = dict(now=1052, observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5)),
+                     party=dict(group=dict(inGroup=True, members=[dict(guid='88'), dict(guid='89')]))),
+                     memory=dict(vendors={key: dict(guid=key, mapId=0, x=x, y=0, z=5)
+                                          for key, x in ((here, 5), (other, 117), (far, 180))},
+                                 partyHeard={'88:bags': dict(sender='88', at=1051, fields=['BAGS', '0', '1', 'OTHER', here])}))
+        memory = state['memory']
+        self.assertEqual(self.lua_call('party_vendor_trip', state).get('travel', {}).get('x'), 117)
+        memory['partyHeard']['89:bags'] = dict(sender='89', at=1051, fields=['BAGS', '0', '1'])
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))
+        memory['partyHeard'].clear()
+        memory.update(bagState=dict(pressure=True, sales=1), vendorVisits={here: dict(status='blocked', at=1010)})
+        self.assertEqual(self.lua_call('party_vendor_trip', state).get('travel', {}).get('x'), 117)
+        memory['vendorVisits'][other] = dict(status='blocked', at=1011)
+        self.assertEqual(self.lua_call('party_vendor_trip', state).get('travel', {}).get('x'), 180)
+
     def test_two_empty_leader_scans_yield_until_fresh_bag_work(self):
         self.vendor_goal(free=0)
         with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()):
