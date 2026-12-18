@@ -282,6 +282,204 @@ class QuestingTests(unittest.TestCase):
             if source == 'solo':
                 self.rpc.group_guid = None
 
+    def mine_leg(self, mode='partial'):
+        # A long lead objective, distinct from both a turn-in and a regroup.
+        self.rpc = rpc = Endpoint()
+        rpc.extra_members = ['89', '90', '91']
+        rpc.pose.update(x=-9600.539, y=136.03954, z=56.484245)
+        rpc.quest['questLog'][0] = dict(questId=60)
+        self.goal['params'].update(targetQuestIds=[60], objectives=[
+            dict(questId=60, mapId=0, x=-9821.469, y=215.5862, z=16.341442, radiusYards=34, entries=[40, 475])])
+        rpc.plan_endpoints = [dict(x=-9736.79, y=191.84952, z=50.33678)]
+        if mode == 'detour':
+            rpc.plan_endpoints = [dict(x=-9510, y=135, z=56)]
+        rpc.moving = False
+        call = rpc.call
+
+        def corrected(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-actions.status':
+                value['moving'] = rpc.moving
+            if method == 'buddy-world.snapshot':
+                value['self']['mapId'] = getattr(rpc, 'world_map', 0)
+            if method == 'buddy-actions.plan_route_leg':
+                rpc.path_length = value['pathLength']
+                rpc.endpoint_distance = math.sqrt(sum((value['start'][k] - value['endpoint'][k])**2 for k in ('x', 'y', 'z')))
+            if method == 'buddy-actions.travel_to' and self.count_calls(method) == 1:
+                if mode == 'unknown':
+                    raise host.Error('rpc_result_unconfirmed')
+                if mode != 'arrived':
+                    rpc.pose.update(x=-9734.58, y=191.18, z=50.34)
+                    if mode == 'stationary':
+                        rpc.pose.update(x=-9600.539, y=136.03954, z=56.484245)
+                    if mode == 'detour':
+                        rpc.pose.update(x=-9520, y=135, z=56)
+                    value = dict(rpc.actions(), reason='exploration_movement_prewrite_refused')
+                    if mode == 'foreign':
+                        value['selfGuid'] = '99'
+                    if mode == 'uncertain':
+                        value['motionUnconfirmed'] = True
+            if method == 'buddy-actions.release_interaction' and self.count_calls(method) == 1 and self.count_calls('buddy-actions.travel_to'):
+                rpc.pose.update(x=-9730.9, y=189.7, z=50.5, revision='7')
+                if mode == 'detour':
+                    rpc.pose.update(x=-9525, y=135, z=56)
+                if mode == 'no progress':
+                    rpc.pose.update(x=-9600.539, y=136.03954, z=56.484245)
+                if mode == 'stale':
+                    rpc.pose.update(revision='5')
+            return value
+
+        rpc.call = corrected
+
+    def test_mission_keeps_partial_progress_through_settlement(self):
+        # Travel 958 stopped 2.31 yd short, then corrected to 6.27 yd short.
+        for mode in ('partial', 'arrived'):
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                self.mine_leg(mode)
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                self.rpc.moving = True
+                for _ in range(2):
+                    runner.tick()
+                    self.assertEqual(runner.data['phase'], 'travel_waiting_for_safe_idle')
+                    self.assertFalse(self.rpc.lease or runner.data['pending'])
+                    self.assertFalse(runner.data['memory'].get('verifiedPartialLegs'))
+                self.rpc.moving = False
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 2)
+                plans = [params for method, params in self.rpc.calls if method == 'buddy-actions.plan_route_leg']
+                self.assertEqual([(p['expectedPositionRevision'], p['x']) for p in plans], [('5', -9821.469), ('7', -9821.469)])
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                self.assertEqual(runner.data['memory']['verifiedPartialLegs'], 1)
+                self.assertFalse(runner.data['memory'].get('completed'))
+                self.until(runner, lambda: self.rpc.events)
+                self.assertEqual(self.rpc.events[0]['value']['entries'], [40, 475])
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+
+    def test_mission_declines_stale_unknown_or_unchanged_motion(self):
+        for mode in ('foreign', 'uncertain', 'stationary', 'no progress', 'detour', 'stale', 'unknown'):
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                self.mine_leg(mode)
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1)
+                if mode == 'unknown':
+                    pending = copy.deepcopy(runner.data['pending'])
+                    self.assertTrue(pending)
+                    runner = self.runner(store)
+                    for _ in range(3):
+                        runner.tick()
+                    self.assertEqual(runner.data['pending'], pending)
+                    self.assertTrue(self.rpc.lease)
+                else:
+                    self.until(runner, lambda: (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:60'))
+                    self.assertFalse(self.rpc.lease)
+                self.assertFalse(runner.data['memory'].get('verifiedPartialLegs'))
+                self.assertFalse(self.rpc.events)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
+    def test_mission_keeps_the_original_party_visit_and_quest(self):
+        for when in ('acquire', 'settle'):
+            for change in ('leader', 'group', 'roster', 'visit', 'world map', 'complete'):
+                with self.subTest(when=when, change=change), host.Store(self.folder / when / change) as store:
+                    self.mine_leg()
+                    runner = self.runner(store)
+                    self.until(runner, lambda: self.rpc.lease)
+                    token = self.rpc.lease
+                    if when == 'settle':
+                        self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                        self.rpc.moving = True
+                        runner.tick()
+                        self.assertEqual(runner.data['phase'], 'travel_waiting_for_safe_idle')
+                        self.rpc.moving = False
+                    if change == 'leader':
+                        self.rpc.leader = '88'
+                    elif change == 'group':
+                        self.rpc.group_guid = '901'
+                    elif change == 'roster':
+                        self.rpc.extra_members.pop()
+                    elif change == 'visit':
+                        self.rpc.visit_id = '6'
+                    elif change == 'world map':
+                        self.rpc.world_map = 1
+                    else:
+                        self.rpc.quest['questLog'][0]['complete'] = True
+                    self.until(runner, lambda: runner.data['phase'] == 'objective_changed', limit=3)
+                    self.assertEqual([p['token'] for m, p in self.rpc.calls if m == 'buddy-actions.release_interaction'], [token])
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), int(when == 'settle'))
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                    self.assertFalse(runner.data['memory'].get('verifiedPartialLegs'))
+                    self.assertFalse(self.rpc.events)
+
+    def test_mission_wait_has_a_deadline_after_release(self):
+        for late_idle in (False, True):
+            with self.subTest(late_idle=late_idle), host.Store(self.folder / str(late_idle)) as store:
+                self.mine_leg()
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                self.rpc.moving = True
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'travel_waiting_for_safe_idle')
+                self.rpc.moving = not late_idle
+                with mock.patch.object(time, 'time', return_value=time.time() + 16):
+                    self.until(runner, lambda: (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:60'), limit=4)
+                self.assertEqual(runner.data['memory']['deferredQuests']['quest_objective:60']['reason'], 'travel_settle_timeout')
+                self.assertFalse(runner.data['memory'].get('verifiedPartialLegs'))
+                self.assertFalse(self.rpc.lease or self.rpc.events)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
+    def test_mission_keeps_only_a_current_report_when_leader_lacks_the_quest(self):
+        for change in ('current', 'withdrawn', 'new point'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                self.mine_leg()
+                self.auto_goal()
+                self.rpc.quest['questLog'] = [{} for _ in range(25)]
+                fields = ['NEED', '60', '4', '0', '-9821.469', '215.5862', '16.341442', '34', '40', '475']
+                self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=fields)]
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1, limit=40)
+                self.rpc.moving = True
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'travel_waiting_for_safe_idle')
+                self.rpc.moving = False
+                if change == 'current':
+                    self.until(runner, lambda: self.rpc.events)
+                    self.assertEqual(self.rpc.events[0]['value']['entries'], [40, 475])
+                    self.assertEqual(runner.data['memory']['verifiedPartialLegs'], 1)
+                else:
+                    updated = ['DONE', '60', '4'] if change == 'withdrawn' else fields[:4] + ['-9876'] + fields[5:]
+                    self.rpc.party_messages.append(dict(senderGuid='88', sequence='2', ageMs=0, fields=updated))
+                    runner.tick()
+                    self.assertEqual(runner.data['phase'], 'objective_changed')
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                    self.assertFalse(runner.data['memory'].get('verifiedPartialLegs'))
+                    self.assertFalse(self.rpc.events)
+
+    def test_mission_preserves_plan_and_acquire_revision_and_strict_leg_bound(self):
+        for change in ('rounding', 'plan revision', 'acquire revision'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                self.mine_leg()
+                if change == 'rounding':
+                    self.rpc.pose.update(x=-9466.31, y=24.9355, z=56.52882)
+                    self.rpc.plan_endpoints = []
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 1)
+                if change == 'rounding':
+                    self.assertEqual(self.rpc.path_length, 180)
+                    self.assertGreater(self.rpc.endpoint_distance, 180)  # Fake planner rounded the computed endpoint up.
+                else:
+                    if change == 'acquire revision':
+                        self.until(runner, lambda: self.rpc.lease)
+                    self.rpc.pose['revision'] = '6'
+                self.until(runner, lambda: (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:60'))
+                reason = 'travel_guard_changed' if change == 'acquire revision' else 'travel_route_plan_binding_invalid'
+                self.assertEqual(runner.data['memory']['deferredQuests']['quest_objective:60']['reason'], reason)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(change == 'acquire revision'))
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertFalse(self.rpc.lease or self.rpc.events)
+
     def road_turnins(self, at_giver=False):
         self.final_turnin('reported')
         rpc = self.rpc

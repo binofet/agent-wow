@@ -282,14 +282,24 @@ local function browse_leader_left(context)
     local parent=stack[#stack-1]
     return parent and parent.kind=="browse" and not leader_near(context)
 end
--- A reunion ends this detour, never the quest or a call already issued.
-local function finish_regroup(context,frame)
-    tasks.pop(context,{status=frame.regroupEnd})
-    return tasks.await(context,frame.regroupEnd)
+-- The operation and its later settled pose must each show real progress.
+-- Movement by a new owner after release cannot rescue a stationary attempt.
+local function mission_progress(frame,p)
+    local start=frame.planStart
+    return number(p.revision)>number(start.revision)
+        and distance(start,frame.destination)-distance(p,frame.destination)>=3
+        and distance(start,frame.data)-distance(p,frame.data)>=3
+end
+-- Retire only the travel child, never a call already issued.
+local function finish_interrupted_trip(context,reason)
+    tasks.pop(context,{status=reason})
+    return tasks.await(context,reason)
 end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
-    if frame.regroupEnd and not frame.waiting and not frame.token then return finish_regroup(context,frame) end
+    local ended=frame.regroupEnd or frame.objectiveEnd
+    local mission=frame.data.mission
+    if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
     -- policies sometimes quarantined this pre-custody frame like a write.
     if frame.stage=="route_query_unconfirmed" then
@@ -343,7 +353,7 @@ handlers.travel=function(context,frame)
             selfGuid=context.state.body.selfGuid,expectedPositionRevision=start.revision,mapId=frame.data.mapId or 0,
             x=goal.x,y=goal.y,z=goal.z},"planning_verified_native_route_leg")
         if out then return out end
-        if frame.regroupEnd then return finish_regroup(context,frame) end
+        if ended then return finish_interrupted_trip(context,ended) end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
@@ -361,6 +371,7 @@ handlers.travel=function(context,frame)
         end
         local p=position(context);local endpoint=reply.endpoint
         if not equal(reply.sessionId,context.state.body.sessionId) or not equal(reply.selfGuid,context.state.body.selfGuid)
+           or (mission and not equal(reply.visitId,mission.visitId))
            or not equal(reply.mapId or 0,frame.data.mapId or 0) or not same_point(reply.start,start)
            or not equal((reply.start or {}).revision,start.revision) or not same_point(p,start)
            or not equal(p.revision,start.revision) or number(reply.serverPositionRevision)<=0
@@ -395,11 +406,13 @@ handlers.travel=function(context,frame)
         frame.token=reply.token;frame.stage="move"
     end
     if frame.stage=="move" then
-        if not frame.waiting and frame.regroupEnd then
+        if not frame.waiting and ended then
             frame.stage="release"
         elseif not frame.waiting and browse_leader_left(context) then
             frame.blocked="leader_moved_on";frame.stage="release"
         elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
+           or (mission and (not same_point(position(context),frame.planStart)
+               or not equal(position(context).revision,frame.planStart.revision)))
            or not turnin_current(context,frame)) then
             frame.blocked="travel_guard_changed";frame.stage="release"
         else
@@ -410,7 +423,9 @@ handlers.travel=function(context,frame)
             local p=reply.position or {}
             frame.partialReplyKnown=equal(reply.sessionId,context.state.body.sessionId)
                 and equal(reply.selfGuid,context.state.body.selfGuid) and not reply.motionUnconfirmed
+                and not (mission and (reply.moving or reply.traveling))
                 and geometry(p,to.mapId) and number(p.revision)>0
+            if mission then frame.missionProgress=frame.partialReplyKnown and mission_progress(frame,p) end
             -- A definite native safety stop is not a failed destination. Keep
             -- its correlated reason, release custody, then await the ordinary
             -- safety gate before planning a fresh leg. This proves no arrival.
@@ -442,7 +457,7 @@ handlers.travel=function(context,frame)
             end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
-        if frame.regroupEnd then return finish_regroup(context,frame) end
+        if ended then return finish_interrupted_trip(context,ended) end
         frame.legs=number(frame.legs)+1
         frame.stage="settled"
     end
@@ -458,14 +473,19 @@ handlers.travel=function(context,frame)
             return tasks.await(context,"travel_waiting_for_safe_idle")
         end
         -- Other movement can start as soon as the lease is released. Keep
-        -- the selected turn-in through that movement, never the old lease.
+        -- the selected trip through that movement, never the old lease.
         -- A previously reached leg may now be only partial progress.
-        if frame.data.turnin and not frame.data.toward and frame.partialReplyKnown
+        if (mission or (frame.data.turnin and not frame.data.toward)) and frame.partialReplyKnown
            and (not frame.blocked or frame.blocked=="travel_arrival_not_confirmed") then
             if not turnin_current(context,frame) then travel_blocked(context,"turnin_changed");return end
+            if mission and frame.idleSince and context.state.now-frame.idleSince>=15 then
+                travel_blocked(context,"travel_settle_timeout");return
+            end
             if not quiet(context,false) or number(a.interactionLeaseRemainingMs)~=0 then
+                if mission then frame.idleSince=frame.idleSince or context.state.now end
                 return tasks.await(context,"travel_waiting_for_safe_idle")
             end
+            frame.idleSince=nil
             if not geometry(p,frame.destination.mapId) or number(p.revision)<=0 then
                 travel_blocked(context,"travel_arrival_not_observed");return
             end
@@ -482,7 +502,8 @@ handlers.travel=function(context,frame)
            and geometry(p,frame.destination.mapId) and number(p.revision)>0
            and geometry(frame.planStart,frame.destination.mapId)
            and distance(p,frame.planStart)>=3
-           and distance(frame.planStart,frame.destination)-distance(p,frame.destination)>=3 then
+           and distance(frame.planStart,frame.destination)-distance(p,frame.destination)>=3
+           and (not mission or (frame.missionProgress and mission_progress(frame,p))) then
             context.memory.verifiedPartialLegs=number(context.memory.verifiedPartialLegs)+1
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
             frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil;frame.stage="start"
