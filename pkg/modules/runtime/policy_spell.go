@@ -768,6 +768,14 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 
 func spellEffectOutcome(effect *actionsv1.SpellOperation) behavior.ActionOutcome {
 	switch effect.Phase {
+	case "confirmed_item":
+		// A creation press has a separate GO, created-item push and subsequent
+		// inventory confirmation. A poll may deliver the same token repeatedly.
+		if effect.Capability == "create_item" && effect.ServerCastGo && effect.EffectObserved && !effect.CorrelationAmbiguous &&
+			effect.ItemPushObserved && effect.CreatedItemEntry != 0 && effect.CreatedItemCount != 0 &&
+			effect.InventoryConfirmed && effect.BaselineInventoryRevision != 0 && effect.ObservedInventoryRevision > effect.BaselineInventoryRevision {
+			return behavior.ActionConfirmed
+		}
 	case "confirmed_aura", "confirmed_effect", "confirmed_heal", "confirmed_resurrection_offer_effect":
 		if effect.ServerCastGo && effect.EffectObserved {
 			return behavior.ActionConfirmed

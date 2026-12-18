@@ -466,3 +466,89 @@ func TestTypedBuffTokenWaitsForActualAuraThroughNormalTrailers(t *testing.T) {
 		t.Fatal("actual aura result lost or cast replayed", p.vm.Status(), cb.writes)
 	}
 }
+
+func TestPolicyCreatedItemConsumesOnlyMatchingProvenCast(t *testing.T) {
+	ctx := context.Background()
+	m := catalogManager(t, 4, "aw-4")
+	p, err := m.StartPolicy(ctx, `local confirmed=0
+	return {on_event=function(e)
+		if e.receipt and e.receipt.outcome=="confirmed" then
+			local a=e.receipt.payload
+			assert(a.phase=="confirmed_item" and a.capability=="create_item" and a.spell_id==10140)
+			assert(a.target_guid=="4" and a.server_cast_go and a.effect_observed and not a.correlation_ambiguous)
+			confirmed=confirmed+1
+		end
+        return true
+	end,decide=function()return {action={capability="create_item",spellId=10140,targetGuid="4"},confirmed=confirmed}end,
+	export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	m.policySpells.active = map[string]*policySpell{}
+	reserve := func(token string, outcome behavior.ActionOutcome) uint64 {
+		t.Helper()
+		d, err := p.vm.Decide(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := p.vm.ReserveButtonPress(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := &policySpell{vm: p.vm, token: token, capability: "create_item", spell: 10140, target: 4, attempted: true,
+			origin: modsession.WriteOrigin{SessionID: "aw-4", Module: actionsModule, ActionID: strconv.FormatUint(id, 10)}}
+		m.policySpells.active[token] = op
+		if err = p.recordSpellTransport(op, &behavior.ActionReceipt{SessionID: "aw-4", ActionID: id, Outcome: outcome}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	old := reserve(strings.Repeat("a", 64), behavior.ActionUnknown)
+	token := strings.Repeat("b", 64)
+	current := reserve(token, behavior.ActionTransportAccepted)
+	native := &actionsv1.SpellOperation{Capability: "create_item", SpellId: 10140, TargetGuid: 4, Phase: "confirmed_item",
+		TransportWritten: true, ServerCastStart: true, ServerCastGo: true, EffectObserved: true, CastCount: 1, CastCountKnown: true,
+		CreatedItemEntry: 8079, CreatedItemCount: 12, ItemPushObserved: true, InventoryConfirmed: true, BaselineInventoryRevision: 1, ObservedInventoryRevision: 2}
+	deliver := func(token string, op *actionsv1.SpellOperation) {
+		t.Helper()
+		body, err := proto.Marshal(op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.recordSpellEffect(actionsModule, metadata.Pairs("agentwow-policy-spell", token, "agentwow-policy-spell-receipt-bin", string(body)))
+		if err = p.vm.Drain(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliver(strings.Repeat("c", 64), native)
+	for _, alter := range []func(*actionsv1.SpellOperation){
+		func(o *actionsv1.SpellOperation) { o.TargetGuid++ },
+		func(o *actionsv1.SpellOperation) { o.SpellId++ },
+		func(o *actionsv1.SpellOperation) { o.Phase = "waiting_created_item" },
+		func(o *actionsv1.SpellOperation) { o.ServerCastGo = false },
+		func(o *actionsv1.SpellOperation) { o.EffectObserved = false },
+		func(o *actionsv1.SpellOperation) { o.CorrelationAmbiguous = true },
+		func(o *actionsv1.SpellOperation) { o.ItemPushObserved = false },
+		func(o *actionsv1.SpellOperation) { o.InventoryConfirmed = false },
+		func(o *actionsv1.SpellOperation) { o.BaselineInventoryRevision = 0 },
+		func(o *actionsv1.SpellOperation) { o.ObservedInventoryRevision = o.BaselineInventoryRevision },
+		func(o *actionsv1.SpellOperation) { o.CreatedItemCount = 0 },
+		func(o *actionsv1.SpellOperation) { o.CreatedItemEntry = 0 },
+	} {
+		bad := proto.Clone(native).(*actionsv1.SpellOperation)
+		alter(bad)
+		deliver(token, bad)
+		if got := p.vm.Outstanding(); len(got) != 2 || got[1].ActionID != current || got[1].Outcome != behavior.ActionTransportAccepted {
+			t.Fatal("settled without matching item evidence", bad, got)
+		}
+	}
+	deliver(token, native)
+	deliver(token, native) // another observation poll repeats the same result
+	if got := p.vm.Outstanding(); len(got) != 1 || got[0].ActionID != old || got[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("created item did not settle exactly its own press", got)
+	}
+	if d, err := p.vm.Decide(ctx, nil); err != nil || d.Output["confirmed"] != float64(1) {
+		t.Fatal("expected one Lua confirmation", d.Output, err)
+	}
+}
