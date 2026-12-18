@@ -345,8 +345,6 @@ local function match(context, frame, d, enc, bg, now, p, t)
     end
     if lost or d.lease and healing and healing.caster.ready == true then
         -- Never travel, renew or release with an observed lost token.
-        -- An UNKNOWN renewal still fences new movement until expiry.
-        if not lost and d.lease.check == "pending" then d.uncertainLeaseAt = d.lease.at end
         d.lease, d.leaseRefusedAt = nil, nil
         if d.walk and healing then
             d.walk.lostAt, d.walk.progressAt = now, now
@@ -529,8 +527,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
             if leg and leg.lostAt and leg.phase == phase and supporting and now >= leg.lostAt
                 and now - leg.lostAt < t.supportSeconds then
                 if me.movementKnown and me.moving and not me.positionInferred then
-                    if leg.pos and not same_point(leg.pos, me) then leg.progressAt = now end
-                    leg.pos = {x = num(me.x, 0), y = num(me.y, 0), z = num(me.z, 0)}
+                    -- Small steps accumulate from the last credited pose.
+                    if not leg.pos or (range(leg.pos, me) or 0) >= 1 then
+                        if leg.pos then leg.progressAt = now end
+                        leg.pos = {positionKnown = true, x = me.x, y = me.y, z = me.z}
+                    end
                 end
                 if me.casting or now - leg.progressAt < walkAgain then
                     return tasks.await(context, "supporting_party")
@@ -1040,6 +1041,15 @@ local function handler(context, frame)
                 -- A match press whose reply was an error or never came is not
                 -- replayed. Its record keeps that outcome; the fight goes on
                 -- with new presses of their own identity.
+                if d.matchPress == "lease" then
+                    -- An unanswered renewal may have extended the lease
+                    -- for 30s from THIS reservation, even if the old token
+                    -- expires or is handed back while we await the result.
+                    d.uncertainLeaseAt = now
+                    for _, row in ipairs(context.state.pending) do
+                        if row.id == frame.waiting.id then d.uncertainLeaseAt = num(row.reservedAt, now) break end
+                    end
+                end
                 d.matchPress = nil
                 return tasks.resolve(context, frame, "enc", "sessionId", enc.sessionId, "outcome_unknown_not_replayed")
             end

@@ -1476,6 +1476,37 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.rpc.did('release_interaction'), [])
         self.assertEqual(len(self.rpc.did('acquire_interaction')), 2)
 
+    def test_late_unknown_renewal_fences_walks_from_the_new_reservation(self):
+        self.shared_support()
+        self.rpc.short_walk = True
+        runner = self.runner(role='escort', rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner); self.tick(runner)
+        self.rpc.fail = 'buddy-actions.acquire_interaction'
+        self.assertEqual(self.tick(runner, seconds=25)['phase'], 'renewing_movement')
+        pending, = runner.data['pending']
+        self.rpc.owner = None
+        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
+        self.rpc.fail = ''
+        for seconds in (6, 22):
+            self.assertEqual(self.tick(runner, seconds=seconds)['phase'], 'movement_lease_unconfirmed')
+            self.assertEqual(runner.data['attempts'][-1]['id'], pending['id'])
+        self.tick(runner, seconds=2)
+        self.assertEqual([p.get('token') for p in self.rpc.did('acquire_interaction')],
+                         [None, pending['params']['token'], None])
+        self.assertEqual(runner.data['attempts'][-2]['resolution']['outcome'], 'outcome_unknown_not_replayed')
+
+    def test_subyard_support_progress_accumulates_without_extending_the_hard_limit(self):
+        self.shared_support()
+        runner = self.runner(role='escort', rallyPoint=dict(x=100., y=0., z=0.))
+        self.tick(runner)
+        self.rpc.owner = None
+        for i in range(12):
+            self.rpc.players['97'].update(movementKnown=True, moving=True, x=(i + 1) * .75)
+            self.assertEqual(self.tick(runner)['phase'], 'supporting_party')
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 1)
+        self.tick(runner)
+        self.assertEqual(len(self.rpc.did('acquire_interaction')), 2)
+
     def test_support_handoff_replans_on_new_objective_and_new_visit(self):
         self.shared_support()
         runner = self.runner(rallyPoint=dict(x=100., y=0., z=0.), capturePoint=dict(x=-50., y=0., z=0.))
