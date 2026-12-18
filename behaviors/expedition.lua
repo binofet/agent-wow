@@ -129,6 +129,7 @@ local function reward_choice(context,choices,override)
 end
 
 local handlers,extensions={},{}
+local waiting_for_member_turnin
 local function defer_child(context,frame,reason)
     -- Only a definite, fully idle child can yield to another quest. Pending
     -- calls, an owned/replacement lease and uncertain cleanup stay on stack.
@@ -268,7 +269,7 @@ local function travel_arrived(context,frame)
     -- An intermediate approach point says nothing about the final giver.
     if frame.data.turnin and frame.data.turnin.grouped and not frame.data.toward then
         local p=position(context)
-        local visit={at=context.state.now,point=frame.data}
+        local visit={at=context.state.now,point=frame.data,afterTravel=number(frame.legs)>0}
         if geometry(p,frame.data.mapId) and number(p.revision)>0 then visit.pose=p end
         context.memory.turninVisit=visit
     end
@@ -1404,6 +1405,11 @@ handlers.journal_sync=function(context,frame)
         else sync.unfinishedQuestIds[#sync.unfinishedQuestIds+1]=id end
     end
     context.memory.journalSync=sync
+    -- A travel arrival can reach this handler in the same decision. Check
+    -- before leaving for the rendezvous, after all local work and receipts.
+    if waiting_for_member_turnin and waiting_for_member_turnin(context.state) then
+        return tasks.await(context,"waiting_for_member_turnin")
+    end
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
@@ -1412,6 +1418,7 @@ local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_bindi
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
+    waiting_for_member_turnin=child.waitingForMemberTurnin or waiting_for_member_turnin
     for kind,handler in pairs(child.handlers) do
         assert(type(kind)=="string" and type(handler)=="function" and not handlers[kind],"distinct child handler required")
         handlers[kind]=handler;extensions[kind]=true
@@ -1523,6 +1530,96 @@ local function decide(state)
     return tasks.run(state,handlers,state.goal.kind)
 end
 
+-- A child can stay busy without advancing the mission. Keep a second clock
+-- across child changes. Only diagnose churn in blocked phases or on a settled
+-- leg. A fight, a sale or a follower waiting for its leader is not a failed trip.
+local check_parent={
+    quest_child_deferred=true,waiting_for_deferred_quests=true,
+    remaining_objectives_rendezvous_unknown=true,rendezvous_blocked=true,
+    rendezvous_arrived_missing_target_ids=true,travel_leg_arrived=true,
+    ["leading_objective:waiting_for_objective_candidates"]=true,
+}
+
+-- A necessary detour can point away from the giver. The travel handler checks
+-- the endpoint after cleanup. Credit a new leg, not every RPC ID or a return
+-- to the same stop. Bound the remembered stops to one route's leg budget.
+local function new_stop(w,pose)
+    for _,point in ipairs(w.legs) do
+        if distance(point,pose)<1 then return false end
+    end
+    w.nextLeg=number(w.nextLeg)%32+1
+    w.legs[w.nextLeg]={x=number(pose.x),y=number(pose.y),z=number(pose.z)}
+    return true
+end
+
+local function parent_progress(context,out,log,activity,partial)
+    local state,memory,obs=context.state,context.memory,context.observations
+    local goal,body,now=state.goal,state.body,number(state.now)
+    if not goal or not goal.id or out.done then memory.parentProgress=nil;return end
+    local a,enc,me=obs.actions or {},obs.encounter,(obs.world or {}).self or {}
+    local pose=position(context)
+    local bound=equal(a.sessionId,body.sessionId) and equal(a.selfGuid,body.selfGuid)
+        and pose and geometry(pose,pose.mapId) and number(pose.revision)>0
+        and (not enc or equal(enc.sessionId,body.sessionId) and equal(enc.selfGuid,body.selfGuid)
+            and equal(enc.mapId or 0,pose.mapId or 0))
+    local visit=bound and enc and enc.visitId
+    local w=memory.parentProgress
+    if not w or w.goal~=goal.id or w.session~=body.sessionId or w.guid~=body.selfGuid or now<w.since
+       or bound and (w.map~=(pose.mapId or 0) or visit and w.visit~=visit) then
+        -- The liveness clock can remember a pose or receipt from the prior
+        -- visit. Start measuring changes after this scope's first sample.
+        activity=false
+        w={goal=goal.id,session=body.sessionId,guid=body.selfGuid,since=now,count=0,legs={}}
+        memory.parentProgress=w
+    end
+    if bound then w.map,w.visit=pose.mapId or 0,visit or w.visit end
+
+    -- Collecting the final quest item can change completion in the same log
+    -- revision. Neither a new stack stage nor an offered quest proves work.
+    local work=false
+    if log then
+        local revision=number(obs.quests.questLogRevision)
+        local complete=complete_key(log)
+        work=w.revision and (revision>w.revision or revision==w.revision and complete~=w.complete)
+        if revision>=number(w.revision) then w.revision,w.complete=revision,complete end
+    end
+    local level=self_level(context)
+    if level>number(w.level) and equal(me.guid,body.selfGuid) then
+        work=work or w.level~=nil;w.level=level
+    end
+    if work then w.since,w.count,w.legs,w.nextLeg=now,0,{},nil end
+    local errors=state.observationErrors or {}
+    if out.resolve or #(state.pending or {})>0 or (obs.quests or {}).actionInFlight or a.motionUnconfirmed
+       or not bound or errors.encounter or errors.party or errors.quests or errors.world
+       or obs.party and obs.party.sessionId and not equal(obs.party.sessionId,body.sessionId) then
+        w.status="unverified";return
+    end
+    -- The rendezvous is fixed in the goal. Only a new best from an observed
+    -- pose counts, so oscillating toward and away from it cannot buy time.
+    local target=(goal.params or {}).rendezvous
+    if out.phase=="rendezvous_blocked" and not pose.estimated and target and target.known
+       and equal(target.mapId or 0,pose.mapId or 0) then
+        local remaining=distance(pose,target)
+        if not w.bestRemaining then w.bestRemaining=remaining
+        elseif w.bestRemaining-remaining>=1 then
+            w.bestRemaining,w.since,w.count,w.status=remaining,now,0,"routing";return
+        end
+    end
+    if partial or out.phase=="travel_leg_arrived" then
+        if new_stop(w,pose) then w.since,w.count,w.status=now,0,"routing";return end
+        activity=true
+    end
+    if work then w.status="working";return end
+    if out.action then w.status="dispatch";return end
+    local group=(obs.party or {}).group or {}
+    if not check_parent[out.phase] or not quiet(context,false)
+       or group.inGroup and not equal(group.leaderGuid,body.selfGuid) then
+        w.status="waiting";return
+    end
+    if activity then w.count=math.min(2,w.count+1) end
+    w.status=w.count>=2 and now-w.since>=30 and "stalled" or "checking"
+end
+
 -- Metadata only: reservations, retries and cooldown clocks are not progress.
 -- A persistent fault keeps one phase/key while its freshness is renewed, so
 -- the existing brain's durable dedup governs repair rather than every tick.
@@ -1530,11 +1627,11 @@ local function progress(state,out)
     local memory,now=out.memory,number(state.now)
     local p=memory.progress or {since=now,seen={},count=0}
     memory.progress=p
-    local advanced=false
+    local advanced,activity,partial=false,false,false
     -- Count only forward movement verified by the travel handler after cleanup.
     -- Replanning and dispatch alone never renew the watchdog.
     if number(memory.verifiedPartialLegs)>number(p.verifiedPartialLegs) then
-        p.verifiedPartialLegs=memory.verifiedPartialLegs;advanced=true
+        p.verifiedPartialLegs=memory.verifiedPartialLegs;advanced=true;partial=true
     end
     for _,frame in ipairs(memory.stack or {}) do
         local key=tostring(frame.kind)..":"..tostring((frame.data or {}).questId or "")..":"..tostring(frame.stage)
@@ -1543,14 +1640,18 @@ local function progress(state,out)
         end
     end
     local context={state=state,memory=memory,observations=state.observations or {}}
-    local q=journal(context)
+    local q,log=journal(context)
     if q and number(q.questLogRevision)>number(p.questRevision) then
         p.questRevision=q.questLogRevision;advanced=true
     end
     local pose=position(context)
     if pose and not pose.estimated then
-        if not p.pose or not equal(p.pose.mapId or 0,pose.mapId or 0) or distance(p.pose,pose)>=1 then
-            p.pose={mapId=pose.mapId or 0,x=number(pose.x),y=number(pose.y),z=number(pose.z)};advanced=true
+        local sameMap=p.pose and equal(p.pose.mapId or 0,pose.mapId or 0)
+        if not sameMap or distance(p.pose,pose)>=1 then
+            -- The first pose establishes the baseline for a displacement.
+            activity=sameMap
+            p.pose={mapId=pose.mapId or 0,x=number(pose.x),y=number(pose.y),z=number(pose.z)}
+            advanced=true
         end
     end
     local last=state.last or {};local reply=last.response or {}
@@ -1558,7 +1659,7 @@ local function progress(state,out)
        and equal(reply.sessionId,state.body.sessionId) and equal(reply.selfGuid,state.body.selfGuid)
        and reply.reason=="exploration_within_distance" and not reply.motionUnconfirmed and not reply.moving
        and not reply.traveling and geometry(reply.position,(reply.position or {}).mapId) then
-        p.arrival=last.id;advanced=true
+        p.arrival=last.id;advanced=true;activity=true
     end
     if advanced or now<number(p.since) then p.since=now end
     local reason,key=out.phase,nil
@@ -1590,9 +1691,30 @@ local function progress(state,out)
     end
     -- A host-validated resolution is a local transition, not a stalled wait.
     -- It does not renew the progress clock or establish a gameplay outcome.
-    if not out.done and not out.resolve and not freshDispatch and not travelWaiting and now-number(p.since)>=30 then
+    parent_progress(context,out,log,activity,partial)
+    local parent=memory.parentProgress or {}
+    if parent.status=="working" or parent.status=="routing" then p.since=now end
+    -- Local discovery interrupts a member wait every ten seconds. Keep the
+    -- real read status and check the same arrival again on its reply.
+    local memberRead=(parent.status=="dispatch" and out.phase=="discovering_nearby_givers"
+        or parent.status=="waiting" and out.phase=="nearby_givers_discovered")
+        and waiting_for_member_turnin and waiting_for_member_turnin(state)
+    -- A bounded party pause or a confirmed ongoing fight can outlast the
+    -- watchdog. Do not report either as a fault or advance either clock.
+    local me=(context.observations.world or {}).self or {}
+    local paused=out.phase=="waiting_for_party_at_giver" and now<number(memory.partyPauseUntil)
+           and number(memory.partyPauseUntil)-now<=120
+        or out.phase=="waiting_for_member_turnin"
+        or out.phase=="travel_waiting_for_safe_idle" and equal(me.guid,state.body.selfGuid)
+           and me.present and me.aliveKnown and me.alive and me.unitFlagsKnown and flag(me.unitFlags,0x80000)
+    memory.health=nil
+    if paused and parent.status=="waiting" then
+        parent.status="paused"
+    elseif not memberRead and not out.done and not out.resolve and not freshDispatch and not travelWaiting and now-number(p.since)>=30 then
         memory.health={code="stalled",phase=p.blockedReason,since=now,noProgressSince=p.since}
-    else memory.health=nil end
+    elseif parent.status=="stalled" then
+        memory.health={code="stalled",scope="parent",phase=p.blockedReason,since=now,noProgressSince=parent.since}
+    end
     return out
 end
 -- Optional params.holdMovementWhileBusy: while this body's runner has a task

@@ -56,7 +56,8 @@ def goal(goal_id, params):
             journal=dict(method='buddy-quests.journal', params={}, select=['sessionId', 'questLogRevision', 'entries']),
             party=dict(method='buddy-party.state', params={}, select=['sessionId', 'group']),
             encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'party', 'targets']),
-            loot=dict(method='buddy-loot.state', params={}, select=['phase', 'lastCorpseGuid', 'recentItems', 'lastGather']),
+            loot=dict(method='buddy-loot.state', params={}, select=['sessionId', 'phase', 'pendingCorpseGuid', 'pendingGameObjectGuid',
+                'lastCorpseGuid', 'lootWindowsObserved', 'itemsStoredConfirmed', 'recentItems', 'lastGather']),
             policy=dict(method='session.policy_state', params={}, select=['generation', 'fault', 'latestDecision'])))
     if not targets: del value['observations']['completed']
     if params.get('vendorTrips') is True:  # K25: sell safe junk when bags run short (expedition vendor tasks).
