@@ -718,7 +718,7 @@ local function drop_signal_control(o,why)
     state.signalControl=nil;state.signalControlAt=nil
     state.signalControlDropped={id=sid,reason=why}
 end
-local function party_signal(o)
+local function party_signal(o,clock)
     local party=o.party or {};local group=party.group or {};local leader=group.leaderGuid
     local now=tonumber(state.clockMs)
     if state.signalControl and now and tonumber(state.signalControlAt) and
@@ -768,6 +768,10 @@ local function party_signal(o)
             encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
+        end
+    elseif f[1]=="release" and #f==5 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
+        if encounter_death_recovery and encounter_death_recovery.fallen_order then
+            encounter_death_recovery.fallen_order(o,leader,pick,(clock or {}).monotonicMs,M.signal_tuning.max_age_ms)
         end
     elseif f[1]=="release" and #f==3 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
         -- The leader orders this dead body's release (see release_due). The
@@ -1569,7 +1573,7 @@ function M.on_event(event,poseOwner)
         patrol_observe(o)
         explore_observe(o)
         rez_signal(o)
-        local signal=party_signal(o)
+        local signal=party_signal(o,event.clock)
         if signal then M.on_event({kind="command",value=signal}) end
         local sg=state.signalGoto
         if type(sg)=="table" and not sg.done then
@@ -7588,6 +7592,7 @@ function M.rebind_instance(g,o)
 end
 function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
     local run=g.instance
+    if run.recovery then return end
     local now=(frame.clock or {}).monotonicMs
     if not number(now) or not can_act or frame.session_id~=g.sessionId or obs.sessionId~=g.sessionId or
        obs.visitId~=g.visitId or obs.mapId~=run.mapId or obs.selfGuid~=g.selfGuid or obs.hostOwned~=true or
@@ -7610,7 +7615,8 @@ function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
         run.last={id=last.id,result=last.result,pulls=last.pulls,advances=last.advances,frontier=last.lastFrontier}
         run.pulls=run.pulls+last.pulls;run.advances=run.advances+last.advances
         g.child=nil;run.currentId=nil
-        if last.ownerEnded or last.result=="canceled" or last.result=="body_changed" or last.result=="visit_changed" or
+        local returned=run.returnFrom and last.visitId==run.returnFrom and last.mapId==run.mapId and last.sessionId==g.sessionId
+        if last.ownerEnded or last.result=="canceled" or last.result=="body_changed" or last.result=="visit_changed" and not returned or
            last.result=="not_party_leader" or last.result=="superseded_by_owner_task" then
             g.phase="cancelled";return wait(last.result)
         end
@@ -7629,6 +7635,16 @@ function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
     if (obs.recovery or {}).active or (obs.interaction or {}).active or (obs.interaction or {}).owner=="recovery" or
        (obs.navigation or {}).motionUnconfirmed or ((obs.navigation or {}).movementOwner or {}).active then return wait("waiting_for_body") end
     if not state.observed.anchor then return wait("waiting_for_anchor") end
+    if run.regroup then
+        run.regroupSince=run.regroupSince or now
+        for _,m in ipairs(group.members or {}) do
+            local q=(obs.players or {})[m.guid]
+            if m.online~=true or not alive(q) or not position(q,run.mapId) then
+                run.waitingFor=m.guid
+                return wait(now-run.regroupSince>=60000 and "regroup_stalled" or "regrouping")
+            end
+        end
+    end
     local id=g.id.."-"..(run.children+1)
     local c=plan_request({id=id,task="clear_area",spellId=run.spellId,areaYards=run.areaYards,
         maxPulls=run.maxPulls,maxAdvances=run.maxAdvances})
@@ -7636,6 +7652,7 @@ function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
     c.runId=g.id;c.runGroup=run.groupGuid;c.idleSince=state.idle and state.idle.since
     c.previousFrontier=run.last and run.last.frontier
     run.children=run.children+1;run.currentId=id;run.retryAt=nil
+    run.regroup,run.returnFrom,run.waitingFor,run.regroupSince=nil,nil,nil,nil
     g.child={id=id,kind="task",dungeon=g.id,commandSequence=sequence}
     state.plan=c
     wait("clearing")
