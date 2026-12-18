@@ -163,6 +163,7 @@ func TestIdleFollowerChecksTheActualSlot(t *testing.T) {
 		"patrol", "direct", "known dead", "visit", "away", "leader moved", "already exposed", "other floor", "still safe",
 		"moving leader", "owner revision mismatch", "no written pose", "combat", "motion unknown", "task", "full observations",
 		"reload", "restored visit one", "restored fresh danger",
+		"moving follow", "second patrol", "unknown destination", "other destination", "other motion", "movement owner", "moving far",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := stationaryBuffPolicy(t), leaderPlanObservation()
@@ -179,6 +180,12 @@ func TestIdleFollowerChecksTheActualSlot(t *testing.T) {
 			o.Navigation.FollowRevision = 1
 			npc := o.Targets[fallbackGUID(fallbackNPC)]
 			npc.X, npc.Y = 10, 73
+			var second *actionsv1.EncounterCreature
+			if mode == "second patrol" {
+				second = proto.Clone(npc).(*actionsv1.EncounterCreature)
+				second.Guid = fallbackNPC + 1
+				o.Targets[fallbackGUID(fallbackNPC+1)] = second
+			}
 			now := 1000
 			staleOwner := false
 			if mode == "full observations" {
@@ -195,6 +202,9 @@ func TestIdleFollowerChecksTheActualSlot(t *testing.T) {
 			}
 			tick()
 			npc.Y = 61
+			if second != nil {
+				second.Y = 61
+			}
 			if mode == "direct" {
 				npc.Y = 73
 			}
@@ -240,6 +250,49 @@ func TestIdleFollowerChecksTheActualSlot(t *testing.T) {
 				}
 			}
 			switch mode {
+			case "moving follow", "second patrol", "unknown destination", "other destination", "other motion", "movement owner", "moving far":
+				// A native formation start can cross the prior hold. The
+				// next two moving samples were still 0.23 yd from the owner.
+				nav := o.Navigation
+				nav.Phase, nav.GoalKnown = "following_formation", true
+				nav.GoalX = float32(slot["x"].(float64))
+				nav.GoalY = float32(slot["y"].(float64))
+				nav.GoalZ = float32(slot["z"].(float64))
+				me.Moving = true
+				blocker := npc
+				switch mode {
+				case "second patrol":
+					npc.Alive = proto.Bool(false)
+					second.Y = 45
+					blocker = second
+				case "unknown destination":
+					nav.GoalKnown = false
+				case "other destination":
+					nav.GoalZ++
+				case "other motion":
+					nav.Phase = "body_input_written"
+				case "movement owner":
+					nav.MovementOwner.Active = true
+				case "moving far":
+					me.X = 1
+				}
+				for range 2 {
+					me.WrittenPositionRevision++
+					out = tick()
+					f, _ := out["followFormation"].(map[string]any)
+					v, _ := out["proximity"].(map[string]any)
+					if mode != "moving follow" && mode != "second patrol" {
+						if v["phase"] == "unsafe_follow_slot" {
+							t.Fatalf("interrupted unrelated movement: %v", v)
+						}
+						return
+					}
+					if f["hold"] != true || f["phase"] != "within_follow_distance" || v["sourceGuid"] != fallbackGUID(blocker.Guid) || v["phase"] != "unsafe_follow_slot" || out["action"] != nil {
+						t.Fatalf("reopened unsafe moving slot: %v, proximity %v", f, v)
+					}
+				}
+				// No sticky hold. Re-enter even while moving after a fresh death.
+				blocker.Alive = proto.Bool(false)
 			case "direct", "patrol", "full observations":
 				return
 			case "reload", "restored visit one", "restored fresh danger":

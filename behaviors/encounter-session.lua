@@ -1654,11 +1654,20 @@ local function prox_idle_slot(frame,obs,view,f,me,q,owner,op,level)
        not guid(f.ownerPositionRevision) or f.ownerPositionRevision~=owner.positionRevision or
        me.mapKnown~=true or me.mapId~=obs.mapId or (me.positionEstimated and not guid(me.writtenPositionRevision)) or
        owner.mapKnown~=true or owner.positionInferred or (nav.followOwner or {}).moving or
-       owner.positionEstimated or me.movementKnown~=true or me.moving or owner.movementKnown~=true or owner.moving or
+       owner.positionEstimated or me.movementKnown~=true or owner.movementKnown~=true or owner.moving or
        me.combatKnown~=true or me.inCombat or owner.combatKnown~=true or owner.inCombat then return end
+    -- A native formation start can cross the prior hold. Interrupt moving
+    -- follow only if it still targets this exact slot (float32 round trip).
+    if me.moving then
+        if nav.phase~="following_formation" or nav.goalKnown~=true or f.ready~=true then return end
+        local x,y,z=nav.goalX or 0,nav.goalY or 0,nav.goalZ or 0
+        if not prox_finite(x) or not prox_finite(y) or not prox_finite(z) or
+           not prox_finite(f.x) or not prox_finite(f.y) or not prox_finite(f.z) or
+           (f.x-x)^2+(f.y-y)^2+(f.z-z)^2>.01^2 then return end
+    end
     local near=encounter_formation.decide({mode="near_owner",nowMs=frame.clock.monotonicMs,
         selfGuid=obs.selfGuid,classId=me.classKnown and me.classId or 0,
-        self={x=q.x,y=q.y,z=q.z,moving=false},owner={x=op.x,y=op.y,z=op.z,o=op.o,moving=false}})
+        self={x=q.x,y=q.y,z=q.z,moving=me.moving==true},owner={x=op.x,y=op.y,z=op.z,o=op.o,moving=false}})
     if near.phase~="within_follow_distance" then return end
     local g,kind=prox_reach(obs,f,level)
     if not g then return end
