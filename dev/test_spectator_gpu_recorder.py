@@ -370,12 +370,26 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.assertEqual(list(gpu.recent), [(1, 2762192702), (2, 2762354834), (3, 2762592350)])
         self.assertEqual(gpu.poll()["frames"], 3)
 
+    def test_alsa_recovery_with_pcm_label_split_across_polls(self):
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        gpu.log.write_text("WB_GPU_FRAME sequence=1 monotonic_us=10 submit_to_write_ms=1.0\n"
+                           "ALSA lib pcm.c:8787:(snd_pcm_recover) [error.")
+        self.assertEqual(gpu.poll()["frames"], 1)
+        with gpu.log.open("a") as log:
+            log.write("pcm] WB_GPU_FRAME sequence=2 monotonic_us=20 submit_to_write_ms=2.0\n"
+                      "WB_GPU_FRAME sequence=3 monotonic_us=30 submit_to_write_ms=3.0\n")
+        self.assertNotIn("error", gpu.poll())
+        self.assertEqual(list(gpu.recent), [(1, 10), (2, 20), (3, 30)])
+        self.assertEqual(gpu.poll()["frames"], 3)
+
     def test_alsa_recovery_does_not_hide_a_gap_or_admit_embedded_records(self):
         prefix = "ALSA lib pcm.c:8787:(snd_pcm_recover) "
         frame = "WB_GPU_FRAME sequence=2 monotonic_us=20 submit_to_write_ms=1.0"
         for line in (prefix + frame.replace("sequence=2", "sequence=4"),
                      prefix + frame.replace("monotonic_us=20", "monotonic_us=10"),
                      prefix + frame + " extra", "other " + frame, prefix + prefix + frame,
+                     "[error.pcm] " + frame, prefix + "[errorXpcm] " + frame,
+                     prefix + "[error.pcm] [error.pcm] " + frame, prefix + "[error.pcm] " + frame + " extra",
                      prefix.replace("snd_pcm_recover", "snd_pcm_open") + frame):
             with self.subTest(line=line):
                 gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
@@ -386,8 +400,10 @@ class OffscreenRecorderTest(unittest.TestCase):
     def test_frame_error_on_last_row_keeps_last_valid_health(self):
         first = "WB_GPU_FRAME sequence=1 monotonic_us=10 submit_to_write_ms=1.0\n"
         frame = "WB_GPU_FRAME sequence=2 monotonic_us=20 submit_to_write_ms=1.0\n"
-        for prefix in ("", "ALSA lib pcm.c:8787:(snd_pcm_recover) "):
+        alsa = "ALSA lib pcm.c:8787:(snd_pcm_recover) "
+        for prefix in ("", alsa, alsa + "[error.pcm] "):
             for lead, row in (("", frame),
+                              (first, frame.replace("sequence=2", "sequence=1")),
                               (first, frame.replace("monotonic_us=20", "monotonic_us=10")),
                               (first, frame.replace("1.0", "1..2"))):
                 with self.subTest(prefix=prefix, lead=lead, row=row):

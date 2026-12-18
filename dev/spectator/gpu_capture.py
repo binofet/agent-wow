@@ -19,9 +19,9 @@ GPU_FILES = ("d3d9.dll", "libwb_gpu_capture.so", "VkLayer_wb_gpu_capture.json", 
 RUNTIME_FILES = ("proton", "files/bin/wine", "files/bin/wineserver",
                  "files/lib/wine/x86_64-unix/winevulkan.so", "files/lib/wine/dxvk/i386-windows/d3d9.dll")
 DEVICE = "NVIDIA GeForce RTX 4090"
-# ALSA can write the diagnostic prefix and its text separately to the same
-# renderer log. Keep fullmatch and all frame checks even on that shared line.
-FRAME = re.compile(r"(?:ALSA lib pcm\.c:[0-9]+:\(snd_pcm_recover\) )?"
+# ALSA can write its recovery prefix, optional PCM label and diagnostic
+# text separately. Only these exact prefixes may share a frame line.
+FRAME = re.compile(r"(?:ALSA lib pcm\.c:[0-9]+:\(snd_pcm_recover\) (?:\[error\.pcm\] )?)?"
                    r"WB_GPU_FRAME sequence=(\d+) monotonic_us=(\d+) submit_to_write_ms=([0-9.]+)")
 ORIGIN = re.compile(r"WB GPU capture initialized native_bits=64 size=(\d+)x(\d+).*"
                     r"container=matroska.*origin_monotonic_us=(\d+) "
