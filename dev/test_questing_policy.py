@@ -1837,6 +1837,106 @@ class QuestingTests(unittest.TestCase):
             haveSent=dict(body='HAVE|7', key='87|5|87|88|89|90|91', at=at), discoveredAt=at)
         return runner
 
+    def item_area_walk(self, store, case):
+        # Translated map. The first receipt is inside the hunt by less than
+        # a yard in 3D. A further attempt at the center cannot advance.
+        runner = self.distant_item(store)
+        rpc = self.rpc
+        rpc.pose.update(x=354.9, z=37.588)
+        runner.data['memory']['poi']['7']['objective'] = dict(
+            mapId=0, x=540, y=0, z=5, radiusYards=100, objectiveIndex=4)
+        if case == 'switched_slot': rpc.journal_targets[0]['index'] = 1
+        stop = dict(x=451.74, y=0, z=37.588)
+        rpc.plan_endpoints = [stop if case == 'full' else dict(x=510, y=0, z=18)]
+        call = rpc.call
+
+        def move(method, params, timeout=5):
+            if method == 'buddy-actions.travel_to':
+                if self.count_calls(method):
+                    rpc.nav_reason = 'exploration_navigation_unavailable'
+                elif case != 'full':
+                    rpc.pose.update(stop, revision='6')
+                    rpc.nav_reason = 'exploration_lease_changed_or_expiring'
+            if method == 'buddy-actions.release_interaction':
+                if case == 'correction':
+                    rpc.pose.update(z=42, revision='7')
+                if case == 'leader':
+                    rpc.leader = '88'
+                if case == 'replaced':
+                    rpc.journal_targets[0]['targetId'] += 1
+                if case == 'switched_slot': rpc.journal_targets[0]['index'] = 0
+                if case == 'slot':
+                    rpc.journal_targets[0]['index'] = 1
+                if case == 'complete':
+                    rpc.quest['questLog'][0]['complete'] = True
+            reply = call(method, params, timeout)
+            if method == 'buddy-actions.travel_to' and case == 'unknown':
+                raise host.Error('rpc_result_unconfirmed')
+            if method == 'buddy-actions.encounter_observation':
+                group = dict(known=True, inGroup=True, groupGuid=rpc.group_guid, leaderGuid=rpc.guid,
+                             members=[dict(guid=g, online=True) for g in [rpc.guid, '88']+rpc.extra_members])
+                reply['party']['group'] = group
+                if case == 'other_leader': group['leaderGuid'] = '88'
+                if case == 'group': group['groupGuid'] = '911'
+                if case == 'roster': group['members'][-1]['guid'] = '99'
+                target = reply.get('targets', {}).get('101')
+                if target:
+                    target.update(guid='101', entry=201, present=True, aliveKnown=True, alive=True,
+                                  positionKnown=True, x=480, y=0, z=5, mapKnown=True, mapId=0)
+                    if case == 'empty': reply['targets'] = {}
+                    if case == 'protected': target['protected'] = True
+                    if case == 'friendly': target['factionTemplateFriendlyToSelf'] = True
+                    if case == 'outside': target['x'] = 655
+                    if case == 'unknown_position': target['positionKnown'] = False
+                    if case == 'other_entry': target['entry'] = 203
+            return reply
+
+        rpc.call = move
+        return runner
+
+    def test_item_area_reconsiders_the_hunt_inside_the_verified_radius(self):
+        for case in ('partial', 'full'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.item_area_walk(store, case)
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                runner = self.runner(store)
+                self.until(runner, lambda: self.rpc.events or self.count_calls('buddy-actions.plan_route_leg') == 2)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+                self.assertFalse(runner.data['pending'] or self.rpc.lease)
+                lead = self.rpc.events[0]['value']
+                self.assertEqual((lead['task'], lead['entries']), ('lead_objective', [201]))
+                self.assertEqual((lead['radiusYards'], lead['anchor']['x']), (100, 540))
+                self.assertNotIn('7', runner.data['memory'].get('completed', {}))
+
+    def test_item_area_preserves_corrections_and_scope_changes(self):
+        for case in ('correction', 'leader', 'complete', 'empty', 'friendly', 'other_source', 'slot', 'replaced',
+                     'outside', 'unknown_position', 'other_entry', 'other_leader', 'group', 'roster', 'switched_slot', 'protected'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.item_area_walk(store, case)
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                if case == 'other_source':
+                    runner.data['memory']['dropSources'] = {'50432': {'202': 1}}
+                self.until(runner, lambda: self.rpc.events or self.count_calls('buddy-actions.plan_route_leg') == 2
+                           or len(runner.data['memory']['stack']) == 1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1 if case in ('leader', 'complete') else 2)
+                self.assertFalse(self.rpc.events or self.rpc.lease or runner.data['pending'])
+
+    def test_item_area_observed_inside_cannot_settle_unknown_walk(self):
+        with host.Store(self.folder / 'unknown') as store:
+            runner = self.item_area_walk(store, 'unknown')
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1)
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertEqual(len(pending), 1)
+            runner = self.runner(store)
+            for _ in range(4): runner.tick()
+            self.assertTrue(self.rpc.lease)
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
+            self.assertFalse(self.rpc.events)
+
     def test_distant_item_uses_current_map_without_sending_a_new_quest_query(self):
         for case, first in (('full', 150), ('short', 90)):
             with self.subTest(case=case), host.Store(self.folder / case) as store:

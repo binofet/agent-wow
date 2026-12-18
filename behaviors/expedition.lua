@@ -129,7 +129,7 @@ local function reward_choice(context,choices,override)
 end
 
 local handlers,extensions={},{}
-local waiting_for_member_turnin, optional_return
+local waiting_for_member_turnin, optional_return, enter_hunt
 local function defer_child(context,frame,reason)
     -- Only a definite, fully idle child can yield to another quest. Pending
     -- calls, an owned/replacement lease and uncertain cleanup stay on stack.
@@ -784,6 +784,7 @@ handlers.travel=function(context,frame)
                 tasks.pop(context,{status="survey_step",pose=p})
                 return tasks.await(context,"partial_progress_replan")
             end
+            if enter_hunt and enter_hunt(context,frame,p) then return end
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
             frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil;frame.stage="start"
             return tasks.await(context,"partial_progress_replan")
@@ -799,6 +800,7 @@ handlers.travel=function(context,frame)
             tasks.pop(context,{status="survey_step",pose=p})
             return tasks.await(context,"travel_leg_arrived")
         end
+        if enter_hunt and enter_hunt(context,frame,p) then return end
         if frame.climb then frame.climb.direct=true end
         frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
         frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil;frame.stage="start"
@@ -1913,6 +1915,7 @@ local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_bindi
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
+    enter_hunt=child.enterHunt or enter_hunt
     optional_return=child.optionalReturn or optional_return
     waiting_for_member_turnin=child.waitingForMemberTurnin or waiting_for_member_turnin
     for kind,handler in pairs(child.handlers) do
