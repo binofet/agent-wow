@@ -222,8 +222,19 @@ local function corpse_return(g,o,group,known,visit)
     if o.mapId~=run.mapId then
         if r.inside or not adjacent(g.visitId,visit) or r.exteriorMap and o.mapId~=r.exteriorMap or
            facts.deathEpoch~=r.epoch or facts.releaseAttempted~=true or facts.releaseWritten~=true or
-           facts.ghostObserved~=true or facts.aliveObserved==true or standing(o,g.selfGuid) then return false end
-        r.outside,r.exteriorMap=visit,o.mapId
+           facts.aliveObserved==true or standing(o,g.selfGuid) then return false end
+        -- The graveyard world can load before the ghost flag arrives.
+        -- Pin that edge for scoped stops, without accepting a query,
+        -- crediting a kill or resuming a child on this observation.
+        if facts.ghostObserved~=true then
+            if r.outside and not r.awaitingGhost or not me or me.present~=true or me.mapKnown~=true or
+               me.mapId~=o.mapId or me.aliveKnown~=true or me.alive~=false or
+               me.healthKnown~=true or (me.health or 0)~=0 then return false end
+            r.outside,r.exteriorMap,r.awaitingGhost=visit,o.mapId,true
+            run.phase="waiting_for_ghost"
+            return
+        end
+        r.outside,r.exteriorMap,r.awaitingGhost=visit,o.mapId,nil
         run.phase="returning_to_instance"
         if facts.corpseQueryKnown==true and facts.corpseFound==true then
             local loc=facts.corpseLocation or {}
@@ -655,6 +666,7 @@ function M.import_state(saved,session)
         end
         if trip and (type(trip)~="table" or not r.roster or not guid(trip.epoch) or
            trip.outside and (not adjacent(g.visitId,trip.outside) or not finite(trip.exteriorMap) or trip.exteriorMap==r.mapId) or
+           trip.awaitingGhost and (trip.awaitingGhost~=true or not trip.outside or trip.query) or
            trip.query and (not trip.outside or not guid(trip.query)) or
            trip.inside and (not trip.query or not adjacent(trip.outside,trip.inside))) then return false end
         if not guid(r.groupGuid) or not finite(r.mapId) or not finite(r.relogs) or

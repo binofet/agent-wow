@@ -17,7 +17,7 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 	src := strings.Replace(dungeonSource(t), "    local plan=state.plan\n    local top=plan_top(plan)", `    local plan=state.plan
     if plan and not state.seeded then state.seeded=true;plan.pulls=1 end
     local top=plan_top(plan)`, 1)
-	for _, mode := range []string{"unknown party at death", "returned healer", "returned unknown order", "direct life", "ghost then life", "same visit rez", "early return", "reload", "late party", "dead peer", "offline peer", "unknown motion", "wrong body", "wrong map", "no death", "no ghost", "wrong query", "no query", "no write", "unknown entry", "changed death", "skipped visit", "changed group", "changed leader", "changed roster", "cancel", "owner stop", "replacement", "old sight", "contradiction"} {
+	for _, mode := range []string{"gap reload", "gap cancel", "gap replace", "gap wrong epoch", "gap alive", "gap map", "gap no write", "gap skipped", "gap premature entry", "gap no group", "gap lost ghost", "unknown party at death", "returned healer", "returned unknown order", "direct life", "ghost then life", "same visit rez", "early return", "reload", "late party", "dead peer", "offline peer", "unknown motion", "wrong body", "wrong map", "no death", "no ghost", "wrong query", "no query", "no write", "unknown entry", "changed death", "skipped visit", "changed group", "changed leader", "changed roster", "cancel", "owner stop", "replacement", "old sight", "contradiction"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := dungeonFixture(t, src)
 			waitTaskCommand(t, p, dungeonOrder())
@@ -46,7 +46,7 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 				return g, g["instance"].(map[string]any)
 			}
 			reload := func(at string) {
-				if mode == "reload" {
+				if mode == "reload" || mode == "gap reload" {
 					if _, err := p.host.Reload(context.Background(), src+"\n-- "+at, p.host.Status().Revision); err != nil {
 						t.Fatal(err)
 					}
@@ -91,6 +91,69 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 			}
 			if mode != "same visit rez" {
 				setVisit(1, from+1)
+				if strings.HasPrefix(mode, "gap ") {
+					rr.GhostObserved = false
+					self.Health = 0
+					switch mode {
+					case "gap no write":
+						rr.ReleaseWritten = false
+					case "gap skipped":
+						o.VisitId++
+					case "gap no group":
+						o.Party.Group.Known = false
+					}
+					g, r = run()
+					if mode == "gap no write" || mode == "gap skipped" {
+						if g["phase"] != "body_changed" {
+							t.Fatal("unproven transfer", g)
+						}
+						return
+					}
+					if g["phase"] != "playing" || r["phase"] != "waiting_for_ghost" || r["children"] != float64(1) || r["scopeKnown"] == true {
+						t.Fatal("wrong transfer state", g)
+					}
+					reload("before ghost")
+					o.Party.Group.Known = true
+					switch mode {
+					case "gap cancel":
+						v := ownerGoalCommand("goal_stop")
+						v["visitId"] = fallbackGUID(o.VisitId)
+						waitTaskCommand(t, p, v)
+					case "gap replace":
+						waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "owner", "visitId": fallbackGUID(o.VisitId)})
+					case "gap wrong epoch":
+						rr.DeathEpoch++
+					case "gap alive":
+						self.Alive, self.Health = proto.Bool(true), 100
+					case "gap map":
+						setVisit(189, o.VisitId)
+					case "gap premature entry":
+						rr.CorpseEntryAttempted, rr.CorpseEntryWritten = true, true
+						setVisit(429, from+2)
+					case "gap lost ghost":
+						rr.GhostObserved = true
+						run()
+						rr.GhostObserved = false
+					}
+					g, r = run()
+					switch mode {
+					case "gap reload", "gap no group":
+						if r["phase"] != "waiting_for_ghost" {
+							t.Fatal("wait expired", g)
+						}
+						self.Health, rr.GhostObserved = 1, true
+					case "gap cancel", "gap replace":
+						if g["phase"] != "cancelled" {
+							t.Fatal("override not honored", g)
+						}
+						return
+					default:
+						if g["phase"] != "body_changed" {
+							t.Fatal("wrong death or transfer", g)
+						}
+						return
+					}
+				}
 				if mode == "wrong body" {
 					o.SelfGuid = 3
 				}
@@ -417,5 +480,116 @@ func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
 				t.Fatal("stale order or uncertain release replay", a)
 			}
 		})
+	}
+}
+
+// The first exterior observation in West R2 preceded ghost form by 231ms.
+// Follow the recorded order after the policy's own relog, through a return
+// with no destination flag. Only the healer is still dead on regroup.
+func testDungeonRelogRelease(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, src, mode string) {
+	t.Helper()
+	self, healer := o.Players["4"], o.Players["3"]
+	self.ClassKnown, self.ClassId, self.HealthKnown, self.MaxHealth = true, 1, true, 5189
+	self.Health, self.Alive = 0, proto.Bool(false)
+	healer.ClassKnown, healer.ClassId, healer.HealthKnown, healer.Health, healer.Alive = true, 5, true, 0, proto.Bool(false)
+	healer.Present = mode != "late ghost"
+	rr := &actionsv1.RecoveryState{Enabled: true, DeathEpoch: 1}
+	o.Recovery = rr
+	var g, run, action map[string]any
+	var decision behavior.Decision
+	tick := func() {
+		decision = p.decide(p.observe(o))
+		g = decision.Output["goalIntent"].(map[string]any)
+		run = g["instance"].(map[string]any)
+		action, _ = decision.Output["action"].(map[string]any)
+		if g["phase"] != "playing" || run["relogs"] != float64(1) || run["children"] != float64(1) || g["missionCompletionVerified"] == true {
+			t.Fatal("lost restored goal or launched before regroup", g)
+		}
+		if rr.ReleaseWritten && action["capability"] == "release_spirit" {
+			t.Fatal("repeated release")
+		}
+	}
+	settle := func(outcome behavior.ActionOutcome) {
+		id, err := p.host.ReserveAction(decision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: o.SessionId, ActionID: id, Outcome: outcome, Payload: map[string]any{"capability": action["capability"], "policy_request_id": decision.Output["actionRequestId"], "transport_written": outcome == behavior.ActionSettledUnverified}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = p.host.Drain(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick()
+	var prior any
+	if mode != "late ghost" {
+		if action["capability"] != "send_party_message" {
+			t.Fatal("expected first instruction", action, run)
+		}
+		prior = decision.Output["actionRequestId"]
+		if mode == "late ghost unknown" {
+			settle(behavior.ActionUnknown)
+		} else {
+			settle(behavior.ActionNotDispatched)
+			healer.Present = false
+			tick()
+		}
+	}
+	if mode != "late ghost unknown" {
+		if action["capability"] != "release_spirit" {
+			t.Fatal("expected first release", action, decision.Output["deathRecovery"])
+		}
+		settle(behavior.ActionSettledUnverified)
+	}
+	rr.ReleaseAttempted, rr.ReleaseWritten = true, true
+	o.MapId, o.VisitId = proto.Uint32(1), 2
+	self.MapId = o.MapId
+	self.PositionRevision++
+	tick()
+	if run["phase"] != "waiting_for_ghost" || action != nil {
+		t.Fatal("premature action", run, action)
+	}
+	// The fixture dies before the first pull. Skip only the empty-child backoff.
+	src = strings.Replace(src, "now+run.empty*1000", "now", 1)
+	if _, err := p.host.Reload(context.Background(), src+"\n-- transfer", p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	self.Health, rr.GhostObserved = 1, true
+	tick()
+	if mode != "late ghost unknown" && action["capability"] != "query_corpse" {
+		t.Fatal("no query on positive ghost", action, decision.Output["deathRecovery"])
+	}
+	rr.CorpseQueryKnown, rr.CorpseFound, rr.CorpseQueryRevision, rr.CorpseMapId = true, true, 1, 429
+	rr.CorpseLocation = &actionsv1.ClientPosition{Known: true, MapKnown: true, MapId: 1}
+	tick()
+	rr.CorpseEntryAttempted, rr.CorpseEntryWritten = true, true
+	o.MapId, o.VisitId = proto.Uint32(429), 3
+	self.MapId = o.MapId
+	self.PositionRevision++
+	healer.Present = true
+	tick()
+	if run["phase"] != "waiting_for_life" {
+		t.Fatal("premature return", run)
+	}
+	self.Health, self.Alive, rr.AliveObserved = 2594, proto.Bool(true), true
+	tick()
+	if g["completionVisit"] != "3" || run["returns"] != float64(1) || g["observedCreatureEntries"].(map[string]any)["11486"] == nil {
+		t.Fatal("wrong return", g)
+	}
+	if mode == "late ghost unknown" {
+		if action["capability"] == "send_party_message" || len(p.host.Outstanding()) != 1 {
+			t.Fatal("replayed or lost unknown", action)
+		}
+		return
+	}
+	if action["capability"] != "send_party_message" || action["expectedGroupGuid"] != "7" || action["visitId"] != "3" || action["body"] != "release|dm-purpose-1|3|429|7" || decision.Output["actionRequestId"] == prior {
+		t.Fatal("expected fresh scoped instruction", action, run)
+	}
+	settle(behavior.ActionSettledUnverified)
+	tick()
+	if action["capability"] == "send_party_message" {
+		t.Fatal("repeated instruction", action)
 	}
 }
