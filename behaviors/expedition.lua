@@ -1993,6 +1993,38 @@ end
 -- runner stops. A refused or unknown hold call is retired by observation.
 local HOLD_OWNER,HOLD_LEASE_MS,HOLD_RENEW_MS="expedition_member_work",30000,15000
 local HOLD_KINDS={travel=true,pickup=true,browse=true,hand_in=true,followup=true}
+-- A completed travel child can leave the member at an interactable giver.
+-- On the root tick between discovery, browse and hand-in, keep an existing
+-- hold for the next decision only. Never acquire or renew one to bridge a gap.
+local function local_handoff(context,hold,phase)
+    local group=(context.observations.party or {}).group or {}
+    if not hold.travelScope or hold.travelScope~=inquiry_scope(context.state)
+       or equal(group.leaderGuid,context.state.body.selfGuid)
+       or not auto_mode(context) or not leader_near(context) or not quiet(context,false) then return end
+    local q,log=journal(context)
+    if not q or q.actionInFlight then return end
+    if phase=="nearby_givers_discovered" and current_discovery(context.state) and not hold.keptDiscovery then
+        local _,ready=next_browse(context,q,log)
+        if ready then hold.keptDiscovery=true;return true end
+    elseif (phase=="giver_quest_list_read" or phase=="giver_turn_in_observed") and not hold.keptOffer then
+        local index=next_auto_task(context,log)
+        local entry=index and context.memory.autoTodo[index]
+        if not entry or entry.kind~="hand_in" then return end
+        local panel,offer=q.turnInOffer or {},q.offer or {}
+        local proof=entry.list
+        if phase=="giver_turn_in_observed" then
+            if not equal(entry.data.questId,panel.questId) then return end
+            proof={key=panel.npcGuid,scope=hold.travelScope}
+        elseif not proof or not equal(proof.key,offer.npcGuid) or not equal(proof.revision,offer.revision) then return end
+        if inquiry_current(context,proof,giver(context,entry.data.npcEntry)) then
+            -- Keep this evidence on the selected hand-in after the queue
+            -- entry is popped. The ordinary scoped discovery, panel and
+            -- claim checks still own every subsequent press.
+            entry.data.localOffer=entry.data.localOffer or {scope=proof.scope,key=proof.key}
+            hold.keptOffer=true;return true
+        end
+    end
+end
 local function hold_movement(state,out)
     local params=(state.goal or {}).params or {}
     if params.holdMovementWhileBusy~=true then return out end
@@ -2022,12 +2054,17 @@ local function hold_movement(state,out)
     for _,frame in ipairs(memory.stack or {}) do if frame.waiting then return out end end
     local context={state=state,memory=memory,observations=state.observations or {}}
     if busy and (not ours or number(owner.remainingMs)<HOLD_RENEW_MS) then
+        if not ours then
+            hold.travelScope=#stack==2 and stack[2].kind=="travel" and inquiry_scope(state) or nil
+            hold.keptDiscovery=nil;hold.keptOffer=nil
+        end
         hold.call="acquire"
         local _,wait=tasks.call(context,hold.frame,"buddy-actions.acquire_movement",{sessionId=state.body.sessionId,
             selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=ours and hold.token or nil,leaseMs=HOLD_LEASE_MS},"holding_movement_for_own_task")
         return wait
     end
     if not busy and ours then
+        if #stack==1 and not out.done and local_handoff(context,hold,out.phase) then return out end
         hold.call="release"
         local _,wait=tasks.call(context,hold.frame,"buddy-actions.release_movement",{sessionId=state.body.sessionId,
             selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=hold.token},"releasing_movement_hold")
