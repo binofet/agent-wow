@@ -547,6 +547,13 @@ handlers.travel=function(context,frame)
             frame.planStart={known=true,mapKnown=true,mapId=p.mapId or 0,x=number(p.x),y=number(p.y),z=number(p.z),revision=p.revision}
             frame.floorScope=not frame.climb and number(frame.data.z)>number(p.z)+2.4
                 and climb_scope(context,frame) or nil
+            -- A member may have followed the leader upstairs already.
+            -- Bind the last short walk separately from a floor survey.
+            local stack=context.memory.stack
+            if #stack==3 and stack[2].kind=="browse" and number(frame.legs)==0 and frame.localScope==nil
+               and math.abs(number(frame.data.z)-number(p.z))<=2.4 then
+                frame.localScope=climb_scope(context,frame) or false
+            end
         end
         local start=frame.planStart;local goal=frame.planGoal or frame.data
         local reply,out=tasks.call(context,frame,"buddy-actions.plan_route_leg",{sessionId=context.state.body.sessionId,
@@ -600,6 +607,11 @@ handlers.travel=function(context,frame)
         if not turnin_current(context,frame,reply) or not climb_current(context,frame) then
             travel_blocked(context,"turnin_changed");return
         end
+        if frame.localScope and (frame.localScope~=climb_scope(context,frame)
+           or not equal(reply.visitId,context.observations.encounter.visitId) or reply.unwalkedEdge
+           or not reply.goalReached or reply.guidanceStatus~="complete_corridor" or distance(endpoint,frame.data)>0.75) then
+            frame.localScope=false
+        end
         if frame.floorScope and not frame.climb and blocked_rise(reply,start)
            and number(frame.legs)<31 and number(start.revision)>0 and quiet(context,false)
            and frame.floorScope==climb_scope(context,frame) and equal(reply.visitId,context.observations.encounter.visitId) then
@@ -627,8 +639,8 @@ handlers.travel=function(context,frame)
            or distance(start,endpoint)>180 or distance(start,endpoint)<=1 then
             travel_blocked(context,"travel_route_plan_binding_invalid");return
         end
-        if frame.data.toward then
-            local goal=frame.data.toward
+        local goal=frame.data.toward or (mission and mission.bearing)
+        if goal then
             local function remaining(point)
                 return math.sqrt((number(point.x)-goal.x)^2+(number(point.y)-goal.y)^2)
             end
@@ -728,6 +740,7 @@ handlers.travel=function(context,frame)
            and equal(a.sessionId,context.state.body.sessionId) and equal(a.selfGuid,context.state.body.selfGuid)
            and number(a.interactionLeaseRemainingMs)==0 and geometry(p,frame.destination.mapId)
            and number(p.revision)>0 then
+            if mission and mission.bearing then travel_blocked(context,"survey_interrupted");return end
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.safetyInterrupted=nil
             frame.destination=nil;frame.planStart=nil;frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil
             frame.stage="start"
@@ -767,6 +780,10 @@ handlers.travel=function(context,frame)
            and distance(frame.planStart,frame.destination)-distance(p,frame.destination)>=3
            and (not mission or (mission_progress(frame,frame.missionStop) and mission_progress(frame,p))) then
             context.memory.verifiedPartialLegs=number(context.memory.verifiedPartialLegs)+1
+            if mission and mission.bearing then
+                tasks.pop(context,{status="survey_step",pose=p})
+                return tasks.await(context,"partial_progress_replan")
+            end
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
             frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil;frame.stage="start"
             return tasks.await(context,"partial_progress_replan")
@@ -775,6 +792,12 @@ handlers.travel=function(context,frame)
         if not p then return tasks.await(context,"travel_position_unknown") end
         if not geometry(p,frame.destination.mapId) or distance(p,frame.destination)>0.75 then
             travel_blocked(context,"travel_arrival_not_observed");return
+        end
+        if mission and mission.bearing then
+            -- This is a verified leg, never proof of reaching the item area.
+            -- Let the survey refresh the bearing before a second plan.
+            tasks.pop(context,{status="survey_step",pose=p})
+            return tasks.await(context,"travel_leg_arrived")
         end
         if frame.climb then frame.climb.direct=true end
         frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
@@ -2326,9 +2349,11 @@ local function hold_movement(state,out)
     -- our token or acquire a fresh one if it expired at this landing.
     local trip=stack[3]
     local landing=(ours or not owner.active) and #stack==3 and stack[2].kind=="browse" and trip.kind=="travel"
-        and out.phase=="travel_leg_arrived" and trip.climb and trip.climb.direct
+        and out.phase=="travel_leg_arrived"
         and not equal(((context.observations.party or {}).group or {}).leaderGuid,state.body.selfGuid)
-        and quiet(context,false) and distance(position(context),trip.data)<=3 and climb_current(context,trip)
+        and quiet(context,false) and distance(position(context),trip.data)<=3
+        and ((trip.climb and trip.climb.direct and climb_current(context,trip))
+          or (not trip.climb and trip.legs==1 and trip.localScope and trip.localScope==climb_scope(context,trip)))
     if busy and (renew or landing) then
         if not ours then
             hold.travelScope=#stack==2 and stack[2].kind=="travel" and inquiry_scope(state) or nil

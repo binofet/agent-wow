@@ -1766,6 +1766,162 @@ class QuestingTests(unittest.TestCase):
         self.rpc.journal_targets = [dict(kind='ITEM', targetId=50432, requiredCount=8)]
         self.rpc.loot_state = dict(sessionId=self.rpc.sid, phase='idle', recentItems=[])
 
+    def distant_item(self, store, case=''):
+        self.rpc = rpc = Endpoint()
+        self.item_member()
+        rpc.extra_members, rpc.leader = ['89', '90', '91'], None
+        rpc.pose.update(x=10, y=0, z=5, estimated=False)
+        rpc.discover = lambda: rpc.quest.update(nearby=[])
+        rpc.discover()
+
+        # Two areas for the first item slot and a separate turn-in, as on
+        # the client's quest map. Only the turn-in has a local floor.
+        def area(x, n):
+            return dict(id=n, objectiveIndex=4, mapId=0, points=[
+                dict(x=x+round(20*math.cos(2*i*math.pi/n)), y=round(20*math.sin(2*i*math.pi/n))) for i in range(n)])
+        rpc.poi_blocks = [area(900, 8), area(480, 9), dict(id=3, objectiveIndex=-1, mapId=0, points=[dict(x=10, y=0)])]
+        if case == 'wrong_slot':
+            for b in rpc.poi_blocks[:2]: b['objectiveIndex'] = 5
+        if case == 'missing_area': rpc.poi_blocks = rpc.poi_blocks[2:]
+        if case == 'truncated':
+            for b in rpc.poi_blocks[:2]: b['pointsTruncated'] = True
+        if case == 'far': rpc.poi_blocks = [area(1800, 8)]
+        if case == 'short': rpc.plan_endpoints = [dict(x=90, y=0, z=5)]
+        if case == 'away': rpc.plan_endpoints = [dict(x=-30, y=0, z=5)]*3
+        call = rpc.call
+
+        def observe(method, params, timeout=5):
+            if method == 'buddy-actions.travel_to' and case == 'unknown':
+                rpc.calls.append((method, copy.deepcopy(params)))
+                raise host.Error('rpc_result_unconfirmed')
+            if method == 'buddy-actions.travel_to' and case in ('partial', 'progress', 'unsafe'):
+                if case == 'unsafe':
+                    rpc.nav_reason = 'exploration_character_unsafe_or_in_combat'
+                else:
+                    rpc.nav_reason = 'exploration_navigation_unavailable'
+                    rpc.pose.update(x=rpc.pose['x']+4, revision=str(int(rpc.pose['revision'])+1))
+                if case != 'progress': rpc.poi_blocks[1]['points'] = [dict(x=680, y=0)]
+            reply = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                reply['self'].update(rpc.pose)
+                reply['nearbyPlayers'] = [dict(guid=g, present=True, aliveKnown=True, alive=True, mapKnown=True,
+                    positionKnown=True, positionRevision='3', x=rpc.pose['x']-6, y=0, z=5)
+                    for g in ['88']+rpc.extra_members if case != 'missing' or g != '90']
+                if rpc.pose['x'] >= 420:
+                    reply['nearbyCreatures'] = [dict(guid='101', entry=201, present=True, aliveKnown=True,
+                        alive=True, mapKnown=True, mapId=0, positionKnown=True, x=480, y=0, z=5, npcFlags=0)]
+            if method == 'buddy-actions.encounter_observation' and rpc.pose['x'] >= 420:
+                reply['targets'] = {'101': dict(attackable=True, factionTemplateHostileToSelf=True,
+                                              factionTemplateFriendlyToSelf=False)}
+            if method == 'buddy-quests.quest_poi':
+                self.assertEqual(params['questIds'], [7])
+                if case == 'foreign': reply['sessionId'] = 'other'
+                if case == 'changed' and rpc.pose['x'] > 10: reply['quests'][0]['blocks'] = [area(600, 9)]
+            if method == 'buddy-actions.ground_layers':
+                reply['visitId'] = '6' if case == 'stale' else rpc.visit_id
+                for col in reply['columns']:
+                    point = col['point']
+                    self.assertLessEqual(math.hypot(point.get('x', 0)-rpc.pose['x'], point.get('y', 0)-rpc.pose['y']), 240)
+                    if case == 'no_floor': col.update(heights=[])
+            if method == 'buddy-actions.acquire_interaction':
+                if case == 'handoff': rpc.leader = '88'
+                if case == 'complete': rpc.quest['questLog'][0]['complete'] = True
+                if case == 'replaced': rpc.journal_targets[0]['targetId'] += 1
+            return reply
+
+        rpc.call = observe
+        runner = self.runner(store)
+        at = time.time()
+        runner.data['memory'] = dict(stack=[dict(kind='journal_sync', stage='start', data={})],
+            poi={'7': dict(state='located', sessionId=rpc.sid, at=at-44000, turnin=dict(mapId=0, x=10, y=0, z=5))},
+            haveSent=dict(body='HAVE|7', key='87|5|87|88|89|90|91', at=at), discoveredAt=at)
+        return runner
+
+    def test_distant_item_uses_current_map_without_sending_a_new_quest_query(self):
+        for case, first in (('full', 150), ('short', 90)):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.distant_item(store, case)
+                self.until(runner, lambda: self.rpc.events, limit=45)
+                moves = [p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.travel_to']
+                self.assertEqual(moves[:2], [first, first+140])
+                self.assertTrue(all(x < y for x, y in zip(moves, moves[1:])))
+                self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 0)
+                self.assertGreaterEqual(self.count_calls('buddy-quests.quest_poi'), 3)
+                pin = runner.data['memory']['poi']['7']
+                self.assertEqual(pin['turnin']['x'], 10)
+                self.assertAlmostEqual(pin['objective']['x'], 480, delta=1)
+                lead = self.rpc.events[0]['value']
+                self.assertEqual((lead['task'], lead['entries']), ('lead_objective', [201]))
+                self.assertNotIn('7', runner.data['memory'].get('completed', {}))
+
+    def test_distant_item_defers_unbound_or_unreachable_areas_and_rechecks_after_acquire(self):
+        for case in ('foreign', 'missing_area', 'truncated', 'wrong_slot', 'stale', 'no_floor', 'away',
+                     'missing', 'handoff', 'complete', 'replaced'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.distant_item(store, case)
+                for _ in range(15):
+                    runner.tick()
+                    if runner.data['phase'] in ('survey_no_area', 'survey_no_floor', 'survey_stopped', 'survey_changed'): break
+                self.assertFalse(self.rpc.lease or self.rpc.events)
+                self.assertFalse(runner.data['memory']['poi']['7'].get('objective'))
+                self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(case in ('handoff', 'complete', 'replaced')))
+                if case == 'away':
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 3)
+                    for _ in range(5): runner.tick()
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 3)
+
+    def test_distant_item_changed_area_or_leg_cap_stops_without_a_hunt(self):
+        for case, walks in (('changed', 1), ('far', 6)):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.distant_item(store, case)
+                self.until(runner, lambda: runner.data['phase'] in ('survey_leg_limit', 'survey_changed'), limit=56)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), walks)
+                self.assertFalse(self.rpc.lease or self.rpc.events)
+                self.assertFalse(runner.data['memory']['poi']['7'].get('objective'))
+
+    def test_distant_item_refreshes_after_partial_progress_and_stops_on_interruption(self):
+        for case, moves, reads in (('partial', 1, 2), ('unsafe', 1, 1), ('progress', 6, 7)):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.distant_item(store, case)
+                self.until(runner, lambda: runner.data['phase'] in (
+                    'survey_changed', 'survey_leg_limit', 'survey_stopped'), limit=56)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), moves)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), moves)
+                self.assertEqual(self.count_calls('buddy-quests.quest_poi'), reads)
+                self.assertFalse(self.rpc.lease or self.rpc.events or runner.data['pending'])
+                self.assertFalse(runner.data['memory']['poi']['7'].get('objective'))
+
+    def test_distant_item_unknown_approach_retains_the_same_pending_call(self):
+        with host.Store(self.folder / 'unknown') as store:
+            runner = self.distant_item(store, 'unknown')
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1)
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertEqual(len(pending), 1)
+            runner = self.runner(store)
+            self.rpc.leader = '88'
+            for _ in range(4): runner.tick()
+            self.assertTrue(self.rpc.lease)
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
+            self.assertFalse(self.rpc.events)
+
+    def test_distant_item_survey_expires_after_five_minutes_even_mid_acquire(self):
+        for seconds in (256, 300):
+            with self.subTest(seconds=seconds), host.Store(self.folder / str(seconds)) as store, mock.patch.object(
+                    time, 'time', return_value=time.time()) as clock:
+                runner = self.distant_item(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                clock.return_value += seconds-1
+                self.until(runner, lambda: bool(self.rpc.lease))
+                clock.return_value += 1
+                self.until(runner, lambda: not self.rpc.lease)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1 + int(seconds < 300))
+                self.assertFalse(self.rpc.events)
+
     def member_drop(self, runner, entry, item=50432):
         loot = self.rpc.loot_state
         window = int(loot.get('lootWindowsObserved', 0)) + 1
@@ -3179,12 +3335,19 @@ class QuestingTests(unittest.TestCase):
 
     def test_stairs_nested_browse_keeps_current_hold_for_one_scoped_handin(self):
         intervals = [3.234, 3.946, 5.473, 3.919, 3.168, 4.106, 3.401, 3.757, 3.482, 3.205, 4.096, 3.947]
-        for i, cadence in enumerate(([2], [2.18], [3.3], intervals, [4.5], [2.18])):
+        # The leader may already have taken the stairs. The member still
+        # has a short walk on the same floor to reach her own giver.
+        last_walk = [4.2, 2.85, 3.3, 3.78, 3.55, 3.55, 3.34, 3.27, 3.75, 3.15]
+        for i, cadence in enumerate(([2], [2.18], [3.3], intervals, [4.5], [2.18], last_walk)):
             expire = i == 5
+            short = cadence is last_walk
             with self.subTest(interval=cadence[0], expire=expire), host.Store(self.folder / str(i)) as store, mock.patch.object(
                     time, 'time', return_value=time.time()) as clock:
                 runner = self.inn_stairs(store, movement=True)
                 rpc, held = self.rpc, self.held
+                if short:
+                    rpc.pose.update(x=rpc.target['x']+1.35, y=rpc.target['y']-6, z=63.82)
+                    rpc.discover()
                 call, start = rpc.call, rpc.pose.copy()
                 end = 0
                 delayed = False
@@ -3210,7 +3373,8 @@ class QuestingTests(unittest.TestCase):
                     if clock.return_value >= end: held['token'] = None
                     # Ordinary follow can pull the member downstairs as soon
                     # as custody ends, even on the tick after a real offer.
-                    if not landed and not held.get('token') and rpc.pose['z'] > 60 and not self.count_calls('buddy-quests.claim_reward'):
+                    if (not landed and not held.get('token') and rpc.pose['z'] > 60
+                            and self.count_calls('buddy-actions.travel_to') and not self.count_calls('buddy-quests.claim_reward')):
                         rpc.pose.update(start, revision=str(int(rpc.pose['revision'])+1))
                         rpc.discover()
                     runner.tick()
@@ -3220,11 +3384,30 @@ class QuestingTests(unittest.TestCase):
                     if '701' in runner.data['memory'].get('completed', {}) and not held.get('token'): break
                     clock.return_value += cadence[step % len(cadence)]
                 self.assertEqual(delayed, expire)
-                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 3)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1 if short else 3)
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 0 if short else 1)
                 for method in ('buddy-quests.offer', 'buddy-quests.turn_in', 'buddy-quests.claim_reward'):
                     self.assertEqual(self.count_calls(method), 1)
                 self.assertEqual(runner.data['memory']['completed']['701']['status'], 'REWARD_CONFIRMED')
                 self.assertFalse(held.get('token'))
+
+    def test_short_browse_requires_the_original_giver_and_visit_at_arrival(self):
+        for case in ('leader', 'visit', 'changed_giver', 'missing'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.inn_stairs(store, movement=True)
+                rpc = self.rpc
+                rpc.pose.update(x=rpc.target['x']+1.35, y=rpc.target['y']-6, z=63.82)
+                rpc.discover()
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                if case == 'leader': rpc.leader = '89'
+                if case == 'visit': rpc.visit_id = '6'
+                if case == 'changed_giver': rpc.nearby_creatures[0]['guid'] = '2001'
+                if case == 'missing': rpc.nearby_creatures = []
+                runner = self.runner(store)
+                runner.tick()
+                self.assertFalse(runner.data['memory']['movementHold'].get('travelGiver'))
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
 
     def test_stairs_expiring_or_foreign_hold_cannot_consume_the_trip_in_a_renewal_loop(self):
         for foreign in (True, False):
