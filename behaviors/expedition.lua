@@ -649,12 +649,30 @@ end
 -- (session.policy_service), the decision the town hosts already consult.
 -- A goal opts in with params.vendorTrips=true.
 local VENDOR_SCAN_SECONDS, VENDOR_NEAR_YARDS, VENDOR_SALES_PER_VISIT, VENDOR_REVISIT_SECONDS = 60, 35, 24, 600
+local function vendor_cooling(visit,now)
+    return visit and number(now)-number(visit.at)<VENDOR_REVISIT_SECONDS
+end
+-- Sell may return a reservation before any packet or server outcome.
+-- Keep its identity across scans and reloads until the same operation
+-- finishes and its native lease is released. Never reissue it to find out.
+local function observe_sale(context,inv)
+    local sale=context.memory.vendorSale
+    local op=inv.operation or {}
+    if sale and equal(inv.sessionId,context.state.body.sessionId) and equal(inv.selfGuid,context.state.body.selfGuid)
+       and not inv.active and op.leaseReleased and op.kind=="sell" and op.requestId==sale.requestId
+       and equal(op.vendorGuid,sale.vendor) and equal((op.source or {}).itemGuid,sale.item)
+       and (op.status=="BLOCKED" or op.status=="SERVER_REJECTED"
+            or op.status=="CONFIRMED" and op.inventoryConfirmed and op.copperConfirmed) then
+        context.memory.vendorSale=nil
+    end
+end
 -- buddy-inventory.discover answers the current inventory with the vendors
 -- around; keep only what the decision needs: free slots, sale candidates and
 -- the revisions a sale must name.
 local function remember_inventory(context,discovery)
     local inv=(discovery or {}).state
     if type(inv)~="table" or not equal(inv.sessionId,context.state.body.sessionId) or inv.inventoryKnown~=true then return nil end
+    observe_sale(context,inv)
     local free=0
     for _,bag in ipairs(inv.inventoryBags or {}) do
         if bag.contentsKnown==true then
@@ -718,6 +736,7 @@ end
 handlers.sell=function(context,frame)
     local vendor=frame.data
     local function finish(status,reason)
+        if context.memory.vendorSale then return defer_child(context,frame,"vendor_sale_unsettled") end
         context.memory.vendorVisits=context.memory.vendorVisits or {}
         context.memory.vendorVisits[tostring(vendor.guid)]={at=context.state.now,status=status,reason=reason,sold=number(frame.sold)}
         if status=="blocked" then return defer_child(context,frame,reason) end
@@ -744,6 +763,7 @@ handlers.sell=function(context,frame)
     elseif frame.waiting and frame.stage=="sell" then
         local reply,out=tasks.call(context,frame,"buddy-inventory.sell",{},"selling_to_vendor")
         if out then return out end
+        if reply.callRejected then context.memory.vendorSale=nil else observe_sale(context,reply) end
         frame.sold=number(frame.sold)+1;frame.stage="start"
         return tasks.await(context,"vendor_sale_answered")
     end
@@ -752,7 +772,7 @@ handlers.sell=function(context,frame)
     if frame.stage=="start" then
         local p=position(context)
         if not p or not equal(p.mapId or 0,vendor.mapId) then return finish("blocked","vendor_map_or_position_unknown") end
-        if distance(p,vendor)>4 and not frame.walked then
+        if not context.memory.vendorSale and distance(p,vendor)>4 and not frame.walked then
             frame.walked=true
             tasks.push(context,"travel",{mapId=vendor.mapId,x=vendor.x,y=vendor.y,z=vendor.z});return
         end
@@ -762,6 +782,7 @@ handlers.sell=function(context,frame)
     end
     local facts=frame.facts
     if frame.stage=="looked" then
+        if context.memory.vendorSale then return defer_child(context,frame,"vendor_sale_unsettled") end
         if not facts then return finish("blocked","own_inventory_unknown") end
         if not frame.interactable then return finish("blocked","vendor_not_interactable") end
         if number(frame.sold)>=VENDOR_SALES_PER_VISIT then return finish("sold","visit_sale_bound") end
@@ -798,10 +819,11 @@ handlers.sell=function(context,frame)
         if not facts.copperKnown then return finish("blocked","wallet_unknown") end
         frame.lastGuid=pick.itemGuid
         context.memory.saleSerial=number(context.memory.saleSerial)+1
+        -- buddy-inventory takes [A-Za-z0-9_-]{1,64}; the clock keeps it unique across runners.
+        local id="sale-"..tostring(math.floor(number(context.state.now)*1000)).."-"..tostring(context.memory.saleSerial)
+        context.memory.vendorSale={requestId=id,vendor=vendor.guid,item=pick.itemGuid}
         frame.stage="sell"
-        local _,out=tasks.call(context,frame,"buddy-inventory.sell",{sessionId=context.state.body.sessionId,
-            -- buddy-inventory takes [A-Za-z0-9_-]{1,64}; the clock keeps it unique across runners.
-            requestId="sale-"..tostring(math.floor(number(context.state.now)*1000)).."-"..tostring(context.memory.saleSerial),
+        local _,out=tasks.call(context,frame,"buddy-inventory.sell",{sessionId=context.state.body.sessionId,requestId=id,
             expectedRevision=facts.revision,expectedInventoryRevision=facts.inventoryRevision,
             source={bag=pick.bag,slot=pick.slot,itemGuid=pick.itemGuid,entry=pick.entry,stackCount=pick.stackCount},
             vendorGuid=vendor.guid,expectedUnitSellPriceCopper=pick.unit,expectedCopperRevision=facts.copperRevision},
@@ -837,11 +859,11 @@ handlers.vendor_scan=function(context,frame)
     local candidates={}
     local facts=context.memory.bagFacts or {}
     local wanted=bag_pressure(context) or frame.data.any==true and #(facts.sales or {})>0
-    if wanted and p and frame.data.sell then
+    if wanted and p and frame.data.sell and not context.memory.vendorSale then
         for guid,row in pairs(context.memory.vendors or {}) do
             local visit=(context.memory.vendorVisits or {})[guid]
             if equal(row.mapId,p.mapId or 0) and distance(p,row)<=VENDOR_NEAR_YARDS
-               and not (visit and number(context.state.now)-number(visit.at)<VENDOR_REVISIT_SECONDS) and #candidates<96 then
+               and not vendor_cooling(visit,context.state.now) and #candidates<96 then
                 candidates[#candidates+1]={guid=guid,distance=distance(p,row)}
             end
         end
@@ -1681,6 +1703,7 @@ handlers.journal_sync=function(context,frame)
 end
 
 local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding,has_auto_work=has_auto_work,
+    vendor_cooling=vendor_cooling,
     browse_status=browse_status,browse_due=browse_due,distance=distance,giver_at=giver_at,local_inquiry=local_inquiry}
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)

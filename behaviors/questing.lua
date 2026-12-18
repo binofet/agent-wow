@@ -715,32 +715,46 @@ function M.party_needs(state)
     return needs, turnins
 end
 
--- Members short of bag room (K25): BAGS|freeSlots|junkToSell, newest per
--- member, fresh for NEED_TTL_MS; "0" junk means the member has room again.
-function M.party_bag_pressure(state)
+-- BAGS|freeSlots|junkToSell, newest per member. A blocked seller can
+-- withdraw (DEFER) or still need room at a different vendor (OTHER).
+-- Keep the real count so older readers retain their bounded wait.
+function M.party_bag_pressure(state, vendor)
     M.party_needs(state)
-    local rows = {}
+    local rows, deferred = {}, false
     for _,row in pairs((state.memory or {}).partyHeard or {}) do
         local f = row.fields or {}
-        if f[1] == "BAGS" and number(f[3]) > 0 then rows[#rows+1] = {member=row.sender, free=number(f[2]), sales=number(f[3])} end
+        if f[1] == "BAGS" and number(f[3]) > 0 then
+            if #f == 5 and number(f[5]) > 0 and (f[4] == "DEFER" or f[4] == "OTHER" and equal(f[5], vendor)) then
+                deferred = true
+            else
+                rows[#rows+1] = {member=row.sender, free=number(f[2]), sales=number(f[3])}
+            end
+        end
     end
-    return rows
+    return rows, deferred
 end
 
--- The leader takes the party to a vendor together, as a group of people
--- would: to the nearest vendor it has seen, then waits there until every
--- member that reported junk says it is done (BAGS|free|0) and its own junk is
--- sold, at most VENDOR_TRIP_SECONDS per trip and one trip per ten minutes.
--- Getting there may take VENDOR_TRAVEL_SECONDS; the wait there is bounded
--- from arrival (live 15 Dec: a slow walk used up the whole trip).
+-- Keep waiting for active sellers, including legacy reports, up to the
+-- arrival bound. Give a definite deferral one final scan interval.
 local VENDOR_TRAVEL_SECONDS, VENDOR_WAIT_BOUND_SECONDS, VENDOR_TRIP_RETRY_SECONDS, VENDOR_AT_YARDS = 300, 240, 600, 12
 local VENDOR_WAIT_SCAN_SECONDS = 15
 function M.party_vendor_trip(state)
     local memory = state.memory or {}
     local bags = memory.bagState or {}
-    local members = M.party_bag_pressure(state)
-    memory.partyBagPressure = #members > 0 or nil
     local trip = memory.vendorTrip
+    local now = number(state.now)
+    local p = ((state.observations or {}).actions or {}).position or {}
+    if not (p.known and p.mapKnown) then return nil end
+    local best, bestDistance
+    for _,v in pairs(memory.vendors or {}) do
+        if equal(v.mapId, p.mapId or 0) then
+            local d = expedition.distance(v,p)
+            if not best or d < bestDistance then best, bestDistance = v, d end
+        end
+    end
+    local members, deferred = M.party_bag_pressure(state, (best or {}).guid)
+    memory.partyBagPressure = #members > 0 or nil
+    if not best then return nil end
     -- Short of room starts a trip; once there, junk left keeps it going until
     -- the leader's own visit ended (sold or blocked) or two looks found none.
     local ownDone = false
@@ -750,27 +764,28 @@ function M.party_vendor_trip(state)
         end
         if number(trip.ownScans) >= 2 then ownDone = true end
     end
-    local own = bags.pressure == true and not ownDone or (trip ~= nil and number(bags.sales) > 0 and not ownDone)
-    if not own and #members == 0 then memory.vendorTrip = nil; return nil end
-    local now = number(state.now)
+    local own = not ownDone and (bags.pressure == true or trip ~= nil and number(bags.sales) > 0)
+        and not expedition.vendor_cooling((memory.vendorVisits or {})[best.guid], now)
+    if memory.vendorSale then own = trip and trip.arrived and not trip.ended and bestDistance <= VENDOR_AT_YARDS end
     if trip and not trip.ended and (trip.arrived and now - number(trip.arrived) >= VENDOR_WAIT_BOUND_SECONDS
        or not trip.arrived and now - number(trip.started) >= VENDOR_TRAVEL_SECONDS) then
         trip.ended = now
     end
     if trip and trip.ended then
-        if now - number(trip.ended) < VENDOR_TRIP_RETRY_SECONDS then return nil end
+        if now - number(trip.ended) < VENDOR_TRIP_RETRY_SECONDS then
+            if not own and #members == 0 then memory.vendorTrip = nil end
+            return nil
+        end
         memory.vendorTrip = nil; trip = nil
     end
-    local p = ((state.observations or {}).actions or {}).position or {}
-    if not (p.known and p.mapKnown) then return nil end
-    local best, bestDistance
-    for _,v in pairs(memory.vendors or {}) do
-        if equal(v.mapId, p.mapId or 0) then
-            local d = math.sqrt((number(v.x)-number(p.x))^2 + (number(v.y)-number(p.y))^2 + (number(v.z)-number(p.z))^2)
-            if not best or d < bestDistance then best, bestDistance = v, d end
+    if not own and #members == 0 then
+        if deferred and trip and trip.arrived and bestDistance <= VENDOR_AT_YARDS then
+            trip.deferredAt = trip.deferredAt or now
+            if now - number(trip.deferredAt) < VENDOR_WAIT_SCAN_SECONDS then return {wait=true, sellOwn=false} end
         end
+        memory.vendorTrip = nil
+        return nil, deferred and "party_vendor_deferred" or nil
     end
-    if not best then return nil end
     if not trip then trip = {started=now, vendor=best.guid}; memory.vendorTrip = trip end
     if bestDistance > VENDOR_AT_YARDS then return {travel={mapId=best.mapId, x=best.x, y=best.y, z=best.z}} end
     trip.arrived = trip.arrived or now
@@ -783,10 +798,11 @@ end
 function M.vendor_wait(context, frame)
     local memory = context.memory
     frame.startedAt = frame.startedAt or context.state.now
-    local trip = M.party_vendor_trip(context.state)
+    local trip, reason = M.party_vendor_trip(context.state)
     if not (trip and trip.wait) then  -- Everyone is done (or the bound passed).
-        tasks.pop(context, {status="party_vendor_sales_done"})
-        return tasks.await(context, "party_vendor_sales_done")
+        local status = reason or "party_vendor_wait_ended"
+        tasks.pop(context, {status=status})
+        return tasks.await(context, status)
     end
     if frame.data.sellOwn and not frame.scanned
        and number(context.state.now) - number(memory.vendorsScannedAt) >= VENDOR_WAIT_SCAN_SECONDS then
@@ -1006,21 +1022,40 @@ function M.member_message(state)
     end
 end
 
--- A member short of room says so once a minute; once it has room again it
--- says BAGS|free|0 once.
+-- Only a finished visit can report a deferral. A sale reply by itself
+-- proves neither that the bag changed nor that the seller is finished.
+local function blocked_vendor(memory, now, urgent)
+    local guid, latest
+    for key, visit in pairs(memory.vendorVisits or {}) do
+        if number(visit.at) <= now and (not latest or number(visit.at) > number(latest.at)) then
+            guid, latest = key, visit
+        end
+    end
+    if not latest or latest.status ~= "blocked" then return end
+    -- A cooldown can expire while a resumed member still reports junk but
+    -- has room again. Retire only that cycle, never a later shortage.
+    if expedition.vendor_cooling(latest, now) or not urgent and number(latest.at) >= number((memory.bagsTold or {}).started)
+       and number(memory.bagState.at) >= number(latest.at) then return guid end
+end
+
 function M.bags_message(state)
     local memory = state.memory or {}
     local bags = memory.bagState
-    if type(bags) ~= "table" then return nil end
+    if type(bags) ~= "table" or memory.vendorSale then return nil end
     local told = memory.bagsTold
     local now = number(state.now)
     -- Once short, keep saying how much junk is left until it is all sold:
     -- the leader waits at the vendor for that, not for room alone.
     local reported = told and told.pressure == true
     local selling = bags.pressure == true or (reported and number(bags.sales) > 0)
-    if selling and (not reported or now - number(told.at) >= NEED_RESEND_SECONDS or told.sales ~= number(bags.sales)) then
-        return {kind="BAGS", pressure=true, sales=number(bags.sales),
-                body="BAGS|" .. tostring(number(bags.free)) .. "|" .. tostring(number(bags.sales))}
+    local urgent = bags.pressure == true
+    local deferred = selling and blocked_vendor(memory, now, urgent) or nil
+    if selling and (not reported or now - number(told.at) >= NEED_RESEND_SECONDS or told.sales ~= number(bags.sales)
+        or told.deferred ~= deferred or deferred and not urgent) then
+        local suffix = deferred and ((urgent and "|OTHER|" or "|DEFER|") .. deferred) or ""
+        return {kind="BAGS", pressure=not deferred or urgent, sales=number(bags.sales), deferred=deferred,
+                started=reported and told.started or now,
+                body="BAGS|" .. tostring(number(bags.free)) .. "|" .. tostring(number(bags.sales)) .. suffix}
     end
     if not selling and reported then
         return {kind="BAGS", pressure=false, body="BAGS|" .. tostring(number(bags.free)) .. "|0"}
@@ -1042,7 +1077,8 @@ function M.tell_party(context, frame)
         "telling_party_quest_need")
     if wait then return wait end
     if frame.data.kind == "BAGS" then
-        context.memory.bagsTold = {pressure=frame.data.pressure, sales=frame.data.sales, at=state.now}
+        context.memory.bagsTold = {pressure=frame.data.pressure, sales=frame.data.sales, deferred=frame.data.deferred,
+                                   started=frame.data.started, at=state.now}
         tasks.pop(context, {status="party_told"})
         return tasks.await(context, "party_told")
     end
