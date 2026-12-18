@@ -201,6 +201,11 @@ local function learn_drop_sources(state)
     end
 end
 
+local function within_radius(p, area, r)
+    local dx, dy, dz = number(p.x) - number(area.x), number(p.y) - number(area.y), number(p.z) - number(area.z)
+    return dx*dx + dy*dy + dz*dz <= r*r
+end
+
 -- Candidate creature entries for an objective whose journal row names only an
 -- item. Learns from observed drops first; otherwise takes attackable creatures
 -- inside the objective area whose faction template is not friendly to us, most
@@ -208,19 +213,17 @@ end
 -- factionTemplateFriendlyToSelf is unknown and is not counted. The test is the
 -- encounter policy's own (targets[g].attackable and .factionTemplateFriendlyToSelf);
 -- nearbyCreatures carries no such field.
-local function objective_entries_from_world(state, data)
+local function objective_entries_from_world(state, data, visibleOnly)
     local obs = state.observations or {}
     local memory = state.memory or {}
     local out = {}
     local itemId = journal_item(obs, number(data.questId))
-    if itemId > 0 then
-        local learned = (memory.dropSources or {})[tostring(itemId)]
-        if learned then
-            for entry in pairs(learned) do
-                if #out < 8 then out[#out+1] = number(entry) end
-            end
-            if #out > 0 then return out end
+    local learned = itemId > 0 and (memory.dropSources or {})[tostring(itemId)]
+    if learned and not visibleOnly then
+        for entry in pairs(learned) do
+            if #out < 8 then out[#out+1] = number(entry) end
         end
+        if #out > 0 then return out end
     end
     local targets = (obs.encounter or {}).targets or {}
     local counts, order = {}, {}
@@ -229,13 +232,22 @@ local function objective_entries_from_world(state, data)
         if c.present == true and c.aliveKnown == true and c.alive == true
            and c.mapKnown == true and equal(c.mapId or 0, data.mapId)
            and c.positionKnown == true and (c.npcFlags or 0) == 0 and number(c.entry) > 0 then
-            local dx, dy, dz = number(c.x) - number(data.x), number(c.y) - number(data.y), number(c.z) - number(data.z)
-            if dx*dx + dy*dy + dz*dz <= r*r then
+            if within_radius(c,data,r) then
                 local t = targets[tostring(c.guid)]
                 if t and t.attackable == true and t.factionTemplateFriendlyToSelf == false then
                     local entry, key = number(c.entry), tostring(number(c.entry))
-                    if not counts[key] then counts[key] = 0; order[#order+1] = entry end
-                    counts[key] = counts[key] + 1
+                    if visibleOnly then
+                        -- The world and encounter observations are separate reads.
+                        if (not learned or learned[key]) and equal(t.guid,c.guid) and t.entry==entry
+                           and t.present and t.aliveKnown and t.alive and not t.protected
+                           and t.mapKnown and t.mapId==data.mapId
+                           and t.positionKnown and not t.positionInferred and within_radius(t,data,r) then
+                            return {entry}
+                        end
+                    else
+                        if not counts[key] then counts[key] = 0; order[#order+1] = entry end
+                        counts[key] = counts[key] + 1
+                    end
                 end
             end
         end
@@ -332,9 +344,7 @@ end
 
 local function inside(p, row, margin)
     if type(p) ~= "table" or not p.known or not p.mapKnown or not equal(p.mapId or 0, row.mapId) then return false end
-    local dx, dy, dz = number(p.x) - row.x, number(p.y) - row.y, number(p.z) - row.z
-    local r = row.radiusYards - margin
-    return dx*dx + dy*dy + dz*dz <= r*r
+    return within_radius(p, row, row.radiusYards - margin)
 end
 
 -- The leader's own encounter decision, as its attached policy last reported it.
@@ -931,6 +941,16 @@ local function member_target(state, id)
     if target and number(target.targetId) > 0 and number(target.requiredCount) > 0 then return target end
 end
 
+-- A location for one item slot cannot authorize a different item or slot.
+local function area_item(state,area)
+    if area.source~="quest_map" then return end
+    local item=member_target(state,area.questId)
+    if item and item.kind=="ITEM" and type(item.index or 0)=="number" and (item.index or 0)+4==area.objectiveIndex
+       and not (item.currentKnown and number(item.currentCount)>=number(item.requiredCount)) then
+        return item.targetId
+    end
+end
+
 -- The second result means there is insufficient evidence to announce OR
 -- retract an unfinished need. A real map area wins over a configured one.
 local function member_area(state, id)
@@ -1155,8 +1175,8 @@ end
 -- party member for a quest not in its own log. A member that never says HAVE
 -- (a human) is never assumed to lack anything.
 local HAVE_RESEND_SECONDS, SHARE_RETRY_SECONDS = 60, 300
-local function roster_key(state)
-    local group = party_group(state.observations or {})
+local function roster_key(state, group)
+    group = group or party_group(state.observations or {})
     local key = tostring(group.leaderGuid) .. "|" .. tostring((((state.observations or {}).encounter) or {}).visitId)
     for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
     return key
@@ -1643,7 +1663,8 @@ function M.quest_objective(context, frame)
         local scope = regroup_scope(state)
         if not binding or (binding.grouped and not scope) then return defer_objective(context, frame, "objective_changed") end
         tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId,
-            mission=scope and {scope=scope, visitId=binding.visitId, sessionId=state.body.sessionId} or nil})
+            mission=scope and {scope=scope, visitId=binding.visitId, sessionId=state.body.sessionId,
+                item=area_item(state,data)} or nil})
         return
     end
     local enc = context.observations.encounter or {}
@@ -1935,6 +1956,26 @@ local function mission_current(state, parent, trip)
         and objective_open(state, data, log[tostring(data.questId)], trip)
 end
 
+-- The center can be underground. After a settled walk into the hunt area,
+-- return to normal target selection if a candidate is already in sight.
+local function enter_hunt(context, frame, p)
+    local stack = context.memory.stack
+    local parent = stack[#stack-1]
+    local area = parent and parent.kind=="quest_objective" and parent.data
+    if not area or not frame.data.mission or not frame.data.mission.item or parent.leadId
+       or #(context.state.pending or {})>0
+       or not inside(frame.missionStop,area,5) or not inside(p,area,5)
+       or (frame.releasePose and not inside(frame.releasePose,area,5))
+       or not mission_current(context.state,parent,frame.data) then return end
+    local group = party_group(context.observations.encounter)
+    if not group.known or not group.inGroup or not equal(group.groupGuid,party_group(context.observations).groupGuid)
+       or roster_key(context.state,group)~=roster_key(context.state) then return end
+    if area_item(context.state,area)~=frame.data.mission.item
+       or #objective_entries_from_world(context.state,area,true)==0 then return end
+    tasks.pop(context,{status="in_area"})
+    return true
+end
+
 local function update_turnin_trip(state)
     local memory = state.memory
     local stack = memory.stack or {}
@@ -1980,7 +2021,7 @@ local function update_turnin_trip(state)
     end
 end
 
-expedition.attach({optionalReturn=optional_return, waitingForMemberTurnin=waiting_for_member_turnin, handlers={survey_objective=M.survey, quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
+expedition.attach({enterHunt=enter_hunt, optionalReturn=optional_return, waitingForMemberTurnin=waiting_for_member_turnin, handlers={survey_objective=M.survey, quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
