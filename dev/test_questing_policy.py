@@ -3179,12 +3179,19 @@ class QuestingTests(unittest.TestCase):
 
     def test_stairs_nested_browse_keeps_current_hold_for_one_scoped_handin(self):
         intervals = [3.234, 3.946, 5.473, 3.919, 3.168, 4.106, 3.401, 3.757, 3.482, 3.205, 4.096, 3.947]
-        for i, cadence in enumerate(([2], [2.18], [3.3], intervals, [4.5], [2.18])):
+        # The leader may already have taken the stairs. The member still
+        # has a short walk on the same floor to reach her own giver.
+        last_walk = [4.2, 2.85, 3.3, 3.78, 3.55, 3.55, 3.34, 3.27, 3.75, 3.15]
+        for i, cadence in enumerate(([2], [2.18], [3.3], intervals, [4.5], [2.18], last_walk)):
             expire = i == 5
+            short = cadence is last_walk
             with self.subTest(interval=cadence[0], expire=expire), host.Store(self.folder / str(i)) as store, mock.patch.object(
                     time, 'time', return_value=time.time()) as clock:
                 runner = self.inn_stairs(store, movement=True)
                 rpc, held = self.rpc, self.held
+                if short:
+                    rpc.pose.update(x=rpc.target['x']+1.35, y=rpc.target['y']-6, z=63.82)
+                    rpc.discover()
                 call, start = rpc.call, rpc.pose.copy()
                 end = 0
                 delayed = False
@@ -3210,7 +3217,8 @@ class QuestingTests(unittest.TestCase):
                     if clock.return_value >= end: held['token'] = None
                     # Ordinary follow can pull the member downstairs as soon
                     # as custody ends, even on the tick after a real offer.
-                    if not landed and not held.get('token') and rpc.pose['z'] > 60 and not self.count_calls('buddy-quests.claim_reward'):
+                    if (not landed and not held.get('token') and rpc.pose['z'] > 60
+                            and self.count_calls('buddy-actions.travel_to') and not self.count_calls('buddy-quests.claim_reward')):
                         rpc.pose.update(start, revision=str(int(rpc.pose['revision'])+1))
                         rpc.discover()
                     runner.tick()
@@ -3220,11 +3228,30 @@ class QuestingTests(unittest.TestCase):
                     if '701' in runner.data['memory'].get('completed', {}) and not held.get('token'): break
                     clock.return_value += cadence[step % len(cadence)]
                 self.assertEqual(delayed, expire)
-                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 3)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1 if short else 3)
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 0 if short else 1)
                 for method in ('buddy-quests.offer', 'buddy-quests.turn_in', 'buddy-quests.claim_reward'):
                     self.assertEqual(self.count_calls(method), 1)
                 self.assertEqual(runner.data['memory']['completed']['701']['status'], 'REWARD_CONFIRMED')
                 self.assertFalse(held.get('token'))
+
+    def test_short_browse_requires_the_original_giver_and_visit_at_arrival(self):
+        for case in ('leader', 'visit', 'changed_giver', 'missing'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.inn_stairs(store, movement=True)
+                rpc = self.rpc
+                rpc.pose.update(x=rpc.target['x']+1.35, y=rpc.target['y']-6, z=63.82)
+                rpc.discover()
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                if case == 'leader': rpc.leader = '89'
+                if case == 'visit': rpc.visit_id = '6'
+                if case == 'changed_giver': rpc.nearby_creatures[0]['guid'] = '2001'
+                if case == 'missing': rpc.nearby_creatures = []
+                runner = self.runner(store)
+                runner.tick()
+                self.assertFalse(runner.data['memory']['movementHold'].get('travelGiver'))
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
 
     def test_stairs_expiring_or_foreign_hold_cannot_consume_the_trip_in_a_renewal_loop(self):
         for foreign in (True, False):
