@@ -3790,10 +3790,41 @@ class QuestingTests(unittest.TestCase):
                      observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5))))
         self.assertEqual(self.lua_bags(state).get('body'), 'BAGS|0|1|OTHER|5000')
         self.assertEqual(self.lua_call('party_vendor_trip', state), {})
-        state['memory']['bagsTold'].update(at=1598, deferred='5000')
+        state['memory']['bagsTold'].update(at=1598, deferred='|OTHER|5000')
         state['now'] = 1600
         self.assertEqual(self.lua_bags(state)['body'], 'BAGS|0|1')
         self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=True))
+
+    def test_multiple_blocked_vendors_cannot_send_the_party_back_and_forth(self):
+        member = dict(now=1050, memory=dict(bagState=dict(free=0, sales=2, pressure=True),
+                      bagsTold=dict(pressure=True, sales=2, at=1025, deferred='|OTHER|5000', started=960),
+                      vendorVisits={'5000': dict(at=1000, status='blocked'), '6000': dict(at=1040, status='blocked')}))
+        report = self.lua_bags(member)['body']
+        leader = dict(now=1052, observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5)),
+                      party=dict(group=dict(inGroup=True, members=[dict(guid='88')]))),
+                      memory=dict(partyHeard={'88:bags': dict(sender='88', at=1051, fields=report.split('|'))}))
+        for guid in ('5000', '6000', '7000'):
+            leader['memory']['vendors'] = {guid: dict(guid=guid, mapId=0, x=105)}
+            self.assertEqual('travel' in self.lua_call('party_vendor_trip', leader), guid == '7000')
+        member['memory']['vendorVisits'] = {str(2**64-i): dict(at=1000+i, status='blocked') for i in range(1, 12)}
+        self.assertLessEqual(len(self.lua_bags(member)['body']), 200)
+
+    def test_two_empty_leader_scans_yield_until_fresh_bag_work(self):
+        self.vendor_goal(free=0)
+        with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()):
+            runner = self.runner(store)
+            runner.data['memory'] = dict(stack=[dict(kind='journal_sync', stage='start', data={})],
+                poi={'7': dict(state='located', sessionId=self.rpc.sid, at=time.time(),
+                               objective=dict(mapId=0, x=100, y=0, z=5, radiusYards=20))},
+                vendors={'5000': dict(guid='5000', mapId=0, x=10, y=0, z=5, at=time.time())},
+                vendorTrip=dict(vendor='5000', arrived=time.time()-20, started=time.time()-40, ownScans=2),
+                bagState=dict(free=0, sales=1, pressure=True), bagFacts=dict(inventoryRevision='7'),
+                vendorsScannedAt=time.time())
+            self.until(runner, lambda: self.rpc.events, limit=24)
+            self.assertEqual(self.rpc.events[0]['value']['task'], 'lead_objective')
+            runner.data['memory']['bagFacts']['inventoryRevision'] = '8'
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertEqual(self.rpc.events[1]['value']['task'], 'cancel_task')
 
     def lua_bags(self, state): return self.lua_call('bags_message', state)
 

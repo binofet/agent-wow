@@ -718,13 +718,19 @@ end
 -- BAGS|freeSlots|junkToSell, newest per member. A blocked seller can
 -- withdraw (DEFER) or still need room at a different vendor (OTHER).
 -- Keep the real count so older readers retain their bounded wait.
+local function unavailable_here(f, vendor)
+    if f[4] == "DEFER" then return #f == 5 and number(f[5]) > 0 end
+    if f[4] == "OTHER" and #f <= 12 then
+        for i = 5, #f do if equal(f[i], vendor) then return true end end
+    end
+end
 function M.party_bag_pressure(state, vendor)
     M.party_needs(state)
     local rows, deferred = {}, false
     for _,row in pairs((state.memory or {}).partyHeard or {}) do
         local f = row.fields or {}
         if f[1] == "BAGS" and number(f[3]) > 0 then
-            if #f == 5 and number(f[5]) > 0 and (f[4] == "DEFER" or f[4] == "OTHER" and equal(f[5], vendor)) then
+            if unavailable_here(f, vendor) then
                 deferred = true
             else
                 rows[#rows+1] = {member=row.sender, free=number(f[2]), sales=number(f[3])}
@@ -755,6 +761,13 @@ function M.party_vendor_trip(state)
     local members, deferred = M.party_bag_pressure(state, (best or {}).guid)
     memory.partyBagPressure = #members > 0 or nil
     if not best then return nil end
+    -- Two fruitless scans used to clear the trip and immediately start
+    -- it again. Back off this seller only, until the bags change.
+    local revision = (memory.bagFacts or {}).inventoryRevision
+    local empty = memory.vendorMiss
+    if empty and (not equal(revision, empty.revision) or not expedition.vendor_cooling(empty, now)) then
+        memory.vendorMiss, empty = nil, nil
+    end
     -- Short of room starts a trip; once there, junk left keeps it going until
     -- the leader's own visit ended (sold or blocked) or two looks found none.
     local ownDone = false
@@ -762,9 +775,16 @@ function M.party_vendor_trip(state)
         for _,visit in pairs(memory.vendorVisits or {}) do
             if number(visit.at) >= number(trip.started) then ownDone = true end
         end
-        if number(trip.ownScans) >= 2 then ownDone = true end
+        if not ownDone and not memory.vendorSale and number(trip.ownScans) >= 2 then
+            if not trip.ownMissed then
+                memory.vendorMiss = {vendor=trip.vendor, revision=revision, at=now}
+                trip.ownMissed = true
+            end
+            ownDone = true
+        end
     end
     local own = not ownDone and (bags.pressure == true or trip ~= nil and number(bags.sales) > 0)
+        and not (empty and equal(empty.vendor, best.guid))
         and not expedition.vendor_cooling((memory.vendorVisits or {})[best.guid], now)
     if memory.vendorSale then own = trip and trip.arrived and not trip.ended and bestDistance <= VENDOR_AT_YARDS end
     if trip and not trip.ended and (trip.arrived and now - number(trip.arrived) >= VENDOR_WAIT_BOUND_SECONDS
@@ -804,7 +824,7 @@ function M.vendor_wait(context, frame)
         tasks.pop(context, {status=status})
         return tasks.await(context, status)
     end
-    if frame.data.sellOwn and not frame.scanned
+    if trip.sellOwn and not frame.scanned
        and number(context.state.now) - number(memory.vendorsScannedAt) >= VENDOR_WAIT_SCAN_SECONDS then
         frame.scanned = true
         memory.vendorsScannedAt = context.state.now
@@ -1025,17 +1045,33 @@ end
 -- Only a finished visit can report a deferral. A sale reply by itself
 -- proves neither that the bag changed nor that the seller is finished.
 local function blocked_vendor(memory, now, urgent)
-    local guid, latest
+    local guid, latest, blocked = nil, nil, {}
     for key, visit in pairs(memory.vendorVisits or {}) do
-        if number(visit.at) <= now and (not latest or number(visit.at) > number(latest.at)) then
+        if number(visit.at) <= now and (not latest or number(visit.at) > number(latest.at)
+           or number(visit.at) == number(latest.at) and key < guid) then
             guid, latest = key, visit
         end
+        -- Retain each still-unavailable seller, in stable order. Eight
+        -- decimal GUIDs fit in 200 bytes. Defer rather than truncate.
+        if urgent and visit.status == "blocked" and number(visit.at) <= now
+           and expedition.vendor_cooling(visit, now) and #blocked <= 8 then
+            local i = #blocked + 1
+            while i > 1 and key < blocked[i-1] do blocked[i] = blocked[i-1]; i = i - 1 end
+            blocked[i] = key
+        end
+    end
+    if urgent then
+        if #blocked == 0 then return end
+        if #blocked > 8 then return "|DEFER|" .. guid end
+        local suffix = "|OTHER"
+        for _,id in ipairs(blocked) do suffix = suffix .. "|" .. id end
+        return suffix
     end
     if not latest or latest.status ~= "blocked" then return end
     -- A cooldown can expire while a resumed member still reports junk but
     -- has room again. Retire only that cycle, never a later shortage.
-    if expedition.vendor_cooling(latest, now) or not urgent and number(latest.at) >= number((memory.bagsTold or {}).started)
-       and number(memory.bagState.at) >= number(latest.at) then return guid end
+    if expedition.vendor_cooling(latest, now) or number(latest.at) >= number((memory.bagsTold or {}).started)
+       and number(memory.bagState.at) >= number(latest.at) then return "|DEFER|" .. guid end
 end
 
 function M.bags_message(state)
@@ -1052,10 +1088,9 @@ function M.bags_message(state)
     local deferred = selling and blocked_vendor(memory, now, urgent) or nil
     if selling and (not reported or now - number(told.at) >= NEED_RESEND_SECONDS or told.sales ~= number(bags.sales)
         or told.deferred ~= deferred or deferred and not urgent) then
-        local suffix = deferred and ((urgent and "|OTHER|" or "|DEFER|") .. deferred) or ""
         return {kind="BAGS", pressure=not deferred or urgent, sales=number(bags.sales), deferred=deferred,
                 started=reported and told.started or now,
-                body="BAGS|" .. tostring(number(bags.free)) .. "|" .. tostring(number(bags.sales)) .. suffix}
+                body="BAGS|" .. tostring(number(bags.free)) .. "|" .. tostring(number(bags.sales)) .. (deferred or "")}
     end
     if not selling and reported then
         return {kind="BAGS", pressure=false, body="BAGS|" .. tostring(number(bags.free)) .. "|0"}
