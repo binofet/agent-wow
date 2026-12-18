@@ -3650,7 +3650,7 @@ class QuestingTests(unittest.TestCase):
         state['now'] = 1241
         self.assertEqual(self.lua_call('party_vendor_trip', state), {})  # 241 s waited: on with questing.
 
-    def interrupted_vendor(self, store, lose_reply=False, native=None):
+    def interrupted_vendor(self, store, lose_reply=False, native=None, unchanged=False):
         # Use the real sell child and service policy. One junk item goes away,
         # another remains, and the vendor is out of reach on the next read.
         sold, vendor, junk = expedition_test.ExpeditionTests.vendor_body(self)
@@ -3672,6 +3672,11 @@ class QuestingTests(unittest.TestCase):
                 inv = reply['state']
                 if native is not None:
                     inv.update(active=native['status'] == 'REQUESTED', operation=copy.deepcopy(native))
+                if unchanged:
+                    reply['nearby'][0]['interactable'] = True
+                    inv['inventoryBags'][0]['slots'] = [dict(itemGuid='1')] * 16
+                    inv['items'] = [dict(item=junk, metadataKnown=True, safeJunkSaleEligible=True, unitSellPriceCopper=1)]
+                    return reply
                 inv['inventoryBags'][0]['slots'] = [dict(itemGuid='1')] * 10 + [{}] * 6
                 inv['items'] = [dict(item=dict(junk, itemGuid='401', slot=4), metadataKnown=True,
                                      safeJunkSaleEligible=True, unitSellPriceCopper=1)]
@@ -3731,6 +3736,20 @@ class QuestingTests(unittest.TestCase):
             clock.return_value += 70
             self.until(runner, lambda: 'vendorSale' not in runner.data['memory'])
             self.assertEqual(len(sold), 1)
+
+    def test_delayed_vendor_rejection_cools_the_same_vendor_before_ranking(self):
+        with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            native = {}
+            runner, vendor, sold = self.interrupted_vendor(store, native=native, unchanged=True)
+            self.until(runner, lambda: runner.data['phase'] == 'quest_child_deferred')
+            self.assertIn('vendorSale', runner.data['memory'])
+            native.update(status='SERVER_REJECTED', leaseReleased=True)
+            clock.return_value += 70
+            for _ in range(20): runner.tick()
+            self.assertEqual(len(sold), 1)
+            self.assertNotIn('vendorSale', runner.data['memory'])
+            self.assertEqual(runner.data['memory']['vendorVisits'][vendor]['status'], 'blocked')
+            self.assertIn('BAGS|0|1|OTHER|' + vendor, self.rpc.sent_messages)
 
     def test_member_can_retire_old_pressure_after_missing_the_vendor_cooldown(self):
         # A retained journal has kept sending its unchanged count every minute.

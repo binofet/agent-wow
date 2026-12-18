@@ -678,6 +678,12 @@ local function observe_sale(context,inv)
        and equal(op.vendorGuid,sale.vendor) and equal((op.source or {}).itemGuid,sale.item)
        and (op.status=="BLOCKED" or op.status=="SERVER_REJECTED"
             or op.status=="CONFIRMED" and op.inventoryConfirmed and op.copperConfirmed) then
+        -- A late rejection may arrive on the next ordinary scan after
+        -- the sell child has yielded. Cool this vendor before ranking.
+        if op.status~="CONFIRMED" then
+            context.memory.vendorVisits=context.memory.vendorVisits or {}
+            context.memory.vendorVisits[sale.vendor]={at=context.state.now,status="blocked",reason=op.status}
+        end
         context.memory.vendorSale=nil
     end
 end
