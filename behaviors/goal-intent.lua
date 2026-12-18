@@ -181,32 +181,112 @@ function M.instance()
     local g=state.goal
     if g and g.instance and g.phase=="playing" then return g end
 end
+-- Keep actual deaths across an attested handoff, never an old living
+-- sighting. The original body and visit remain attached to every proof.
+local function carry_deaths(g)
+    local run=g.instance
+    for entry,w in pairs(g.observedCreatureEntries or {}) do
+        if w.sessionId==g.sessionId and w.visitId==g.visitId and w.targetGuid==(g.seenBodies or {})[entry] then
+            run.carried=run.carried or {}
+            run.carried[entry]={sessionId=g.sessionId,visitId=g.visitId,targetGuid=w.targetGuid,runId=g.id}
+        end
+    end
+    g.completionVisit=nil;g.seenBodies={}
+end
+local function roster(group)
+    local ids={}
+    for _,m in ipairs(group.members or {}) do
+        if not guid(m.guid) or ids[m.guid] then return end
+        ids[m.guid]=true
+    end
+    if ids[group.leaderGuid] then return ids end
+end
+local function adjacent(a,b)
+    return guid(a) and guid(b) and tonumber(a)<9007199254740991 and tonumber(b)==tonumber(a)+1
+end
+local function current_visit(g)
+    local r=g.instance.recovery
+    return r and (r.inside or r.outside) or g.visitId
+end
+-- A released ghost is still on the same assignment. Bind each edge of
+-- the trip to this body's death, its own queried corpse and a normal entry.
+-- No movement proposal, acknowledgement alone or elapsed time proves life.
+local function corpse_return(g,o,group,known,visit)
+    local run=g.instance
+    local r=run.recovery
+    local facts=o.recovery or {}
+    local me=(o.players or {})[g.selfGuid]
+    if not visit or not finite(o.mapId) then return end
+    if guid(facts.deathEpoch) and facts.deathEpoch~=r.epoch then return false end
+    if known and not same_party_context(run.roster,roster(group)) then return false end
+    if o.mapId~=run.mapId then
+        if r.inside or not adjacent(g.visitId,visit) or r.exteriorMap and o.mapId~=r.exteriorMap or
+           facts.deathEpoch~=r.epoch or facts.releaseAttempted~=true or facts.releaseWritten~=true or
+           facts.ghostObserved~=true or facts.aliveObserved==true or standing(o,g.selfGuid) then return false end
+        r.outside,r.exteriorMap=visit,o.mapId
+        run.phase="returning_to_instance"
+        if facts.corpseQueryKnown==true and facts.corpseFound==true then
+            local loc=facts.corpseLocation or {}
+            if facts.corpseMapId~=run.mapId or not guid(facts.corpseQueryRevision) or
+               loc.known~=true or loc.mapKnown~=true or loc.mapId~=o.mapId or
+               r.query and r.query~=facts.corpseQueryRevision then return false end
+            r.query=facts.corpseQueryRevision
+        end
+        return
+    end
+    if r.outside then
+        if not adjacent(r.outside,visit) or not r.query or facts.deathEpoch~=r.epoch or facts.corpseMapId~=run.mapId or
+           facts.corpseEntryAttempted~=true or facts.corpseEntryWritten~=true or facts.corpseEntryUnknown==true or
+           not r.inside and facts.corpseQueryRevision~=r.query and facts.corpseEntryDestinationObserved~=true then return false end
+        r.inside=visit;run.phase="waiting_for_life"
+    elseif visit~=g.visitId then return false end
+    if not known or facts.deathEpoch~=r.epoch or facts.aliveObserved~=true or not standing(o,g.selfGuid) or
+       me.healthKnown~=true or not finite(me.health) or me.health<=0 then return end
+    if r.inside then
+        carry_deaths(g)
+        run.returnFrom=g.visitId
+        g.visitId=visit
+        run.returns=(run.returns or 0)+1
+        run.regroup=true
+    end
+    run.recovery=nil
+    return true
+end
 local function instance_scope(g,o,tasks)
     local run=g.instance
     if not o or not run then return end
     local group=(o.party or {}).group or {}
     if not o.selfGuid or not o.sessionId then return end
-    if o.selfGuid~=g.selfGuid or o.mapId and o.mapId~=run.mapId or
+    if o.selfGuid~=g.selfGuid or
        group.known==true and (group.inGroup~=true or guid(group.groupGuid) and group.groupGuid~=run.groupGuid or
        guid(group.leaderGuid) and group.leaderGuid~=g.selfGuid) then return false end
     if o.sessionId~=g.sessionId then
         -- Only a matching restored self-relog can rebind this purpose.
-        -- Keep proven kills and their original visit, never a mere sighting.
-        if not tasks or not tasks.rebind_instance(g,o) then return false end
-        for entry,w in pairs(g.observedCreatureEntries or {}) do
-            if w.sessionId==g.sessionId and w.visitId==g.visitId and w.targetGuid==(g.seenBodies or {})[entry] then
-                run.carried=run.carried or {}
-                run.carried[entry]={sessionId=g.sessionId,visitId=g.visitId,targetGuid=w.targetGuid,runId=g.id}
-            end
-        end
-        g.sessionId=o.sessionId;g.visitId=nil;g.completionVisit=nil;g.seenBodies={}
+        if run.recovery or not tasks or not tasks.rebind_instance(g,o) then return false end
+        carry_deaths(g)
+        g.sessionId=o.sessionId;g.visitId=nil
         run.relogs=run.relogs+1
     end
     local visit=guid(o.visitId) and o.visitId or nil
+    local known=group.known==true and group.leaderGuid==g.selfGuid and group.groupGuid==run.groupGuid
+    if run.recovery then return corpse_return(g,o,group,known,visit) end
+    if o.mapId and o.mapId~=run.mapId then return false end
     g.visitId=g.visitId or visit
     if visit and visit~=g.visitId then return false end
-    return visit and o.mapId==run.mapId and group.known==true and group.leaderGuid==g.selfGuid and group.groupGuid==run.groupGuid or nil
+    if not visit or o.mapId~=run.mapId or not known then return end
+    if run.regroup and not same_party_context(run.roster,roster(group)) then return false end
+    local me=(o.players or {})[g.selfGuid]
+    local facts=o.recovery or {}
+    if g.phase=="playing" and me and me.present==true and me.mapKnown==true and me.mapId==run.mapId and
+       me.aliveKnown==true and me.alive==false and me.healthKnown==true and (me.health or 0)==0 and
+       guid(facts.deathEpoch) and facts.aliveObserved~=true and run.roster and same_party_context(run.roster,roster(group)) then
+        run.recovery={epoch=facts.deathEpoch}
+        run.phase="recovering"
+        return
+    end
+    return true
 end
+
 local function observed_completion(g,o)
     if not g.completion or terminal(g) or g.completionObserved or not bound(g,o) then return false end
     if g.completionVisit~=o.visitId then
@@ -317,7 +397,7 @@ function M.on_event(event,child_kind,tasks)
         v.task=="goal_feedback" and text(v.feedbackId,80) and guid(v.feedbackSequence) and guid(event.sequence)) and
        v.originalRequestRef==active.originalRequestRef and v.selfGuid==active.selfGuid and
        v.sessionId==(local_session or active.sessionId) and
-       (v.visitId==nil or active.sessionId==v.sessionId and v.visitId==active.visitId) and
+       (v.visitId==nil or active.sessionId==v.sessionId and v.visitId==current_visit(active)) and
        (active.sessionId==v.sessionId or tasks and tasks.rebind_instance(active,v)) then
         active.phase="cancelled";active.instance.phase=v.task=="goal_stop" and "owner_stop" or "owner_handoff"
         return true,cleanup(event,active)
@@ -325,7 +405,7 @@ function M.on_event(event,child_kind,tasks)
     if active and type(v)=="table" and tasks and
        (v.task=="cancel_task" or v.task=="resume_follow" or tasks.supports(v.task)) and
        (v.expectedRunId~=nil and v.expectedRunId~=active.id or v.sessionId~=nil and v.sessionId~=(local_session or active.sessionId) or v.selfGuid~=nil and v.selfGuid~=active.selfGuid or
-        v.visitId~=nil and v.visitId~=active.visitId) then return true end
+        v.visitId~=nil and v.visitId~=current_visit(active)) then return true end
     if active and type(v)=="table" and tasks and tasks.instance_override(active,v) then
         active.phase="cancelled";active.instance.phase="owner_override"
         return false,cleanup(event,active)
@@ -348,6 +428,7 @@ function M.on_event(event,child_kind,tasks)
         state.goal={id=v.id,originalRequestRef=v.originalRequestRef,originalRequestSHA256=v.originalRequestSHA256,purpose=v.purpose,sessionId=v.sessionId,
             selfGuid=v.selfGuid,completion=v.completion,visitId=observation.visitId}
         if run then
+            run.roster=roster(observation.party.group)
             state.goal.instance=run;state.goal.serial=1;state.goal.phase="playing"
         else request(state.goal,"initial_purpose") end
         return true
@@ -558,7 +639,17 @@ function M.import_state(saved,session)
     local g=saved.goal
     if type(g)=="table" and g.instance~=nil then
         local r=g.instance
-        if type(r)~="table" or not guid(r.groupGuid) or not finite(r.mapId) or not finite(r.relogs) or
+        if type(r)~="table" then return false end
+        local trip=r.recovery
+        if r.roster~=nil then
+            if type(r.roster)~="table" or r.roster[g.selfGuid]~=true then return false end
+            for id,v in pairs(r.roster) do if not guid(id) or v~=true then return false end end
+        end
+        if trip and (type(trip)~="table" or not r.roster or not guid(trip.epoch) or
+           trip.outside and (not adjacent(g.visitId,trip.outside) or not finite(trip.exteriorMap) or trip.exteriorMap==r.mapId) or
+           trip.query and (not trip.outside or not guid(trip.query)) or
+           trip.inside and (not trip.query or not adjacent(trip.outside,trip.inside))) then return false end
+        if not guid(r.groupGuid) or not finite(r.mapId) or not finite(r.relogs) or
            g.completionVisit~=nil and g.completionVisit~=g.visitId or
            not finite(r.children) or not finite(r.advances) or not finite(r.pulls) or not finite(r.spellId) or
            not finite(r.maxPulls) or not finite(r.maxAdvances) or not finite(r.areaYards) or
@@ -603,13 +694,14 @@ function M.import_state(saved,session)
         for target,value in pairs(g.observedDeaths or {}) do if not targets[target] or value~=true then return false end end
         for entry,witness in pairs(g.observedCreatureEntries or {}) do
             if not entries[entry] or type(witness)~="table" or not guid(witness.targetGuid) then return false end
-            if g.instance and witness.sessionId~=g.sessionId then
+            local previous=g.instance and (witness.sessionId~=g.sessionId or witness.visitId~=g.visitId)
+            if previous then
                 local carried=(g.instance.carried or {})[entry]
                 if type(carried)~="table" or carried.runId~=g.id or carried.sessionId~=witness.sessionId or
                    carried.visitId~=witness.visitId or carried.targetGuid~=witness.targetGuid then return false end
             end
             if
-               (not g.instance or witness.sessionId==g.sessionId) and
+               not previous and
                (witness.targetGuid~=(g.seenBodies or {})[entry] or witness.visitId~=g.completionVisit) or
                g.instance and (not text(witness.sessionId,128) or not guid(witness.visitId)) then return false end
         end

@@ -7588,6 +7588,7 @@ function M.rebind_instance(g,o)
 end
 function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
     local run=g.instance
+    if run.recovery then return end
     local now=(frame.clock or {}).monotonicMs
     if not number(now) or not can_act or frame.session_id~=g.sessionId or obs.sessionId~=g.sessionId or
        obs.visitId~=g.visitId or obs.mapId~=run.mapId or obs.selfGuid~=g.selfGuid or obs.hostOwned~=true or
@@ -7610,7 +7611,8 @@ function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
         run.last={id=last.id,result=last.result,pulls=last.pulls,advances=last.advances,frontier=last.lastFrontier}
         run.pulls=run.pulls+last.pulls;run.advances=run.advances+last.advances
         g.child=nil;run.currentId=nil
-        if last.ownerEnded or last.result=="canceled" or last.result=="body_changed" or last.result=="visit_changed" or
+        local returned=run.returnFrom and last.visitId==run.returnFrom and last.mapId==run.mapId and last.sessionId==g.sessionId
+        if last.ownerEnded or last.result=="canceled" or last.result=="body_changed" or last.result=="visit_changed" and not returned or
            last.result=="not_party_leader" or last.result=="superseded_by_owner_task" then
             g.phase="cancelled";return wait(last.result)
         end
@@ -7629,6 +7631,12 @@ function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
     if (obs.recovery or {}).active or (obs.interaction or {}).active or (obs.interaction or {}).owner=="recovery" or
        (obs.navigation or {}).motionUnconfirmed or ((obs.navigation or {}).movementOwner or {}).active then return wait("waiting_for_body") end
     if not state.observed.anchor then return wait("waiting_for_anchor") end
+    if run.regroup then
+        for _,m in ipairs(group.members or {}) do
+            local q=(obs.players or {})[m.guid]
+            if m.online~=true or not alive(q) or not position(q,run.mapId) then return wait("regrouping") end
+        end
+    end
     local id=g.id.."-"..(run.children+1)
     local c=plan_request({id=id,task="clear_area",spellId=run.spellId,areaYards=run.areaYards,
         maxPulls=run.maxPulls,maxAdvances=run.maxAdvances})
@@ -7636,6 +7644,7 @@ function M.instance_step(g,obs,frame,sequence,in_combat,can_act)
     c.runId=g.id;c.runGroup=run.groupGuid;c.idleSince=state.idle and state.idle.since
     c.previousFrontier=run.last and run.last.frontier
     run.children=run.children+1;run.currentId=id;run.retryAt=nil
+    run.regroup,run.returnFrom=nil,nil
     g.child={id=id,kind="task",dungeon=g.id,commandSequence=sequence}
     state.plan=c
     wait("clearing")
