@@ -996,14 +996,17 @@ local function patrol_aggro(row,level,T)
     local l=number(row.level) and row.level or level
     return math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin
 end
-local function patrol_hit(obs,q,level,nearby)
+local function patrol_hit(obs,q,level,nearby,passedOnly)
     local b=state.patrols
     if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
     local T=M.plan_tuning
     for g,row in pairs(b.creatures) do
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
-        if (not nearby or nearby[row]) and not dead and not (patrol_skip and patrol_skip[g]) and patrol_moving(row) then
+        -- On the landing check, test only the paths omitted in transit.
+        local passed=patrol_skip and patrol_skip[g]
+        local check=passedOnly and passed or not passedOnly and not passed
+        if check and (not nearby or nearby[row]) and not dead and patrol_moving(row) then
             local aggro=patrol_aggro(row,level,T)
             local floor=T.patrol_floor_yards or 10
             local cp=type(npc)=="table" and alive(npc) and position(npc,obs.mapId)
@@ -1715,7 +1718,8 @@ function M.on_event(event,poseOwner)
             -- plan: it ends where the owner sends the body, never back at its
             -- old anchor, and still releases an announced party hold.
             local plan=state.plan
-            if plan and plan.current and plan.current.floorContinuation and not plan_owns_child(next_task.id) then
+            if plan and plan.current and (plan.current.floorContinuation or plan.current.flank) and
+               not plan_owns_child(next_task.id) then
                 plan.current.interrupted=true
             end
             if plan and destination_task(v.task) and not plan_owns_child(next_task.id) and not plan.ownerEnded then
@@ -3254,7 +3258,7 @@ local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 -- included, except those in skip. A body already standing inside a radius
 -- may walk on, but never closer to that creature than where it starts.
 -- Returns true, or false and the blocker.
-local function way_clear(obs,from,to,skip,radius,jumpLevel)
+local function way_clear(obs,from,to,skip,radius,jumpLevel,route,nearby)
     local T=M.plan_tuning
     local r=(T.aggro_base or 20)+(T.aggro_margin or 3)
     -- One danger policy (AGENTS.md; Gazlowe, 931 follow-up): the routes use
@@ -3276,12 +3280,12 @@ local function way_clear(obs,from,to,skip,radius,jumpLevel)
     end
     local legs=jumpLevel and patrol_legs(obs,jumpLevel)
     local d=flat(from,to);local step=T.way_step_yards or 3
-    local n=math.max(1,math.ceil(d/step))
+    local n=route and #route-1 or math.max(1,math.ceil(d/step))
     for k=0,n do
         local f=k/n
-        local q={x=from.x+(to.x-from.x)*f,y=from.y+(to.y-from.y)*f,z=from.z+(to.z-from.z)*f}
+        local q=route and route[k+1] or {x=from.x+(to.x-from.x)*f,y=from.y+(to.y-from.y)*f,z=from.z+(to.z-from.z)*f}
         if k>0 and jumpLevel then
-            local g=patrol_hit(obs,q,jumpLevel) or patrol_leg_hit(legs,q)
+            local g=patrol_hit(obs,q,jumpLevel,nearby) or patrol_leg_hit(legs,q)
             if g then return false,g end
         end
         for _,a in ipairs(danger) do
@@ -4137,7 +4141,13 @@ local function advance_along_route(plan,obs,points,otherFloor)
             for _,b in ipairs(mem.points or {}) do if flat(b,q)<=T.home_yards then walkedHere=true end end
             if not walkedHere then stop="entrance";break end
         end
-        if i>1 and walked>=T.min_advance_yards and not advance_blocked(plan,q) then to={x=q.x,y=q.y,z=q.z,walked=walked,index=i} end
+        -- Expiry permits crossing an unseen patrol's path. Gather still
+        -- retreats from a landing inside it, even if a second patrol or
+        -- the distance cap cuts the walk short. Keep the last safe stop.
+        if i>1 and walked>=T.min_advance_yards and not advance_blocked(plan,q) and
+           not (patrol_skip and patrol_hit(obs,q,level,nearby,true)) then
+            to={x=q.x,y=q.y,z=q.z,walked=walked,index=i}
+        end
         prev=q
     end
     return to,stop,blocker
@@ -4763,6 +4773,27 @@ end
 -- clock) resets it. Grommash, review of 926: starting at 60 s guaranteed the
 -- breach, and a 120 s intercept put the first attack near 195 s.
 local ladder_rungs={"retry","flank","intercept","step","relog"}
+local function flank_range(plan,obs)
+    local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
+    return (number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)-M.plan_tuning.shot_margin
+end
+-- Height surveys and route reads can outlive the target's position.
+-- Recheck the same standoff and neighboring packs at the observed height.
+local function flank_clear(plan,obs,g,q,level)
+    local T=M.plan_tuning
+    local npc=(obs.targets or {})[g]
+    local tp=alive(npc) and position(npc,obs.mapId)
+    if not tp then return false end
+    local shot,inner=flank_range(plan,obs),plan_aggro(npc,level)+2
+    if shot-2<=inner or flat(q,tp)<=inner or not near(q,tp,shot) then return false end
+    for og,other in pairs(obs.targets or {}) do
+        local p=og~=g and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+        local r=p and floor_radius(p,plan_aggro(other,level)+T.advance_clear_yards,q.z)
+        if r and flat(p,q)<r then return false end
+    end
+    for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
+    return not patrol_hit(obs,q,level)
+end
 -- Flank candidates for the nearest target a retry cleared and the next pass
 -- skipped again (with anySkipped: any skipped target; once per target per
 -- plan): points beside the target, off
@@ -4790,8 +4821,7 @@ flank_anchor=function(plan,obs,anySkipped)
             cands[k]={g=g,npc=npc,p=tp,d=d}
         end
     end
-    local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
-    local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)-T.shot_margin
+    local shot=flank_range(plan,obs)
     local area=number(plan.areaYards) and plan.areaYards or 60
     local angles={90,-90,60,-60,120,-120,30,-30,150,-150}
     local out
@@ -4807,18 +4837,7 @@ flank_anchor=function(plan,obs,anySkipped)
                 local cs,sn=math.cos(t),math.sin(t)
                 local q={x=c.p.x+R*(ux*cs-uy*sn),y=c.p.y+R*(ux*sn+uy*cs),z=a.z}
                 local ok=flat(q,a)<=area and flat(q,a)>=(T.gather_yards or 10)
-                if ok then
-                    for og,other in pairs(obs.targets or {}) do
-                        local p=og~=c.g and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
-                        local r=p and floor_radius(p,plan_aggro(other,level)+T.advance_clear_yards,q.z)
-                        if r and flat(p,q)<r then ok=false;break end
-                    end
-                end
-                if ok then
-                    for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then ok=false end end
-                end
-                if ok and patrol_hit(obs,q,level) then ok=false end
-                if ok and way_clear(obs,a,q) then
+                if ok and flank_clear(plan,obs,c.g,q,level) and way_clear(obs,a,q) then
                     out=out or {};out[#out+1]={x=q.x,y=q.y,z=q.z,angle=deg}
                     if #out>=(T.flank_candidates or 6) then return out,c.g end
                 end
@@ -4834,7 +4853,7 @@ local function start_flank(plan,obs,anySkipped)
     plan.flanked=plan.flanked or {};plan.flanked[g]=true
     local pts={}
     for _,q in ipairs(cands) do pts[#pts+1]={x=q.x,y=q.y,z=q.z} end
-    plan.current={flank=true,targetGuid=g,cands=cands}
+    plan.current={flank=true,targetGuid=g,cands=cands,flankGroup=((obs.party or {}).group or {}).groupGuid}
     next_signal(plan,"flank_survey","ground_layers",{mapId=plan.mapId,points=pts})
     return true
 end
@@ -5491,8 +5510,21 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     -- Combat or an owner change while a read is outstanding invalidates
     -- the continuation, even if conditions recover before the reply.
     if cur and cur.floorContinuation and (in_combat or not floor_ready(plan,obs,cur)) then cur.interrupted=true end
+    if cur and cur.flank and (in_combat or party_fighting(obs) or plan_unready(plan,obs) or
+       ((obs.party or {}).group or {}).groupGuid~=cur.flankGroup) then cur.interrupted=true end
     if waiting_for_plan_signal(plan,frame) then return wait("waiting_for_signal_receipt") end
     if plan.child then return end
+    if cur and cur.flank and plan.stage=="end" then
+        -- Drop only a proposed read that lost to a higher-priority action.
+        -- A submitted read is still in plan.signal and an abort may be due.
+        local cap=(plan.pendingSignal or {}).capability
+        if cap=="ground_layers" or cap=="instance_entry_status" or cap=="plan_route_leg" then plan.pendingSignal=nil end
+    elseif cur and cur.flank and (cur.interrupted or cur.readUnanswered or
+       (plan.signal or {}).uncertain or not can_act or not (host_ledger_idle(frame) or frame.onlyExpiredAbilities)) then
+        plan.pendingSignal=nil;plan.current=nil;plan.stage="gather"
+        plan_note(plan,{event="flank_skipped",reason="flank_interrupted"})
+        return wait("flank_interrupted")
+    end
     if cur and cur.floorContinuation and (cur.interrupted or not can_act or
        not (host_ledger_idle(frame) or frame.onlyExpiredAbilities) or (plan.signal or {}).uncertain) then
         plan.pendingSignal=nil;plan.current=nil
@@ -6422,6 +6454,11 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
     local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
     local function advance_skipped(reason)
+        if cur and cur.flank then
+            plan_note(plan,{event="flank_skipped",reason=reason,targetGuid=cur.targetGuid,to=cur.goal})
+            plan.current=nil;plan.stage="gather"
+            return wait("flank_skipped")
+        end
         plan_note(plan,{event="advance_skipped",towards=plan.advanceToward,reason=reason})
         if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
         for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
@@ -6446,6 +6483,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
             return advance_skipped("route_start_unavailable")
         end
         cur.from={x=q.x or 0,y=q.y or 0,z=q.z or 0,revision=q.revision}
+        if cur.flank and not near(cur.from,plan.anchor,T.home_yards) then return advance_skipped("flank_off_anchor") end
         next_signal(plan,"advance_route","plan_route_leg",
             {expectedPositionRevision=q.revision,mapId=plan.mapId,x=cur.goal.x,y=cur.goal.y,z=cur.goal.z})
         return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -6458,6 +6496,40 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
                 leg,why=instance_entry.route_leg({kind="clear_area",sessionId=plan.sessionId,selfGuid=plan.selfGuid,
                     visitId=plan.visitId,mapId=plan.mapId},{expectedPositionRevision=cur.from.revision},cur.route,true)
             end
+        end
+        if cur.flank then
+            -- West-04 committed a surveyed height as home, then the same
+            -- corridor was refused three times. A floor is not a path.
+            -- Preserve the old anchor through both reads. After a definite
+            -- refusal try one distinct point with a new start and route.
+            local a=state.observed and state.observed.anchor
+            if not a or a.positionRevision~=cur.revision or not near(a,cur.from,.05) or
+               self.positionEstimated and self.writtenPositionRevision~=cur.from.revision then
+                return advance_skipped("flank_origin_changed")
+            end
+            if not leg and (plan.signal or {}).outcome=="failed" and cur.alternate then
+                plan_note(plan,{event="flank_refused",targetGuid=cur.targetGuid,reason=why,to=cur.goal})
+                cur.goal,cur.angle=cur.alternate.q,cur.alternate.angle
+                cur.alternate,cur.routeError,cur.from=nil,nil,nil
+                next_signal(plan,"advance_status","instance_entry_status",{})
+                return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            end
+            if not leg then return advance_skipped(why or "route_unavailable") end
+            if leg.goalReached~=true or leg.unwalkedEdge or leg.serverPositionRevision~=cur.revision or
+               not near(leg.start,cur.from,.05) or not near(leg.endpoint,cur.goal,.5) or
+               leg.pathLength>T.advance_yards then return advance_skipped("flank_incomplete") end
+            local level=self.levelKnown==true and number(self.level) and self.level or 1
+            if not flank_clear(plan,obs,cur.targetGuid,cur.goal,level) or
+               not flank_clear(plan,obs,cur.targetGuid,leg.endpoint,level) or
+               not way_clear(obs,plan.anchor,cur.goal) or
+               not way_clear(obs,a,cur.goal,nil,nil,level,leg.plannedPoints,advance_nearby(obs,level,leg.plannedPoints)) then
+                return advance_skipped("flank_unsafe")
+            end
+            plan_note(plan,{event="anchor_flanked",targetGuid=cur.targetGuid,from=plan.anchor,to=cur.goal,angle=cur.angle})
+            plan.anchor=cur.goal;plan.prevAnchor=nil;plan.advancedToward=nil
+            plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={};plan.retried=nil
+            plan.current=nil;plan.stage="gather"
+            return wait("flanking")
         end
         if not leg then return advance_skipped(why or "route_unavailable") end
         if flat(leg.plannedPoints[1],plan.anchor)>T.home_yards then return advance_skipped("route_start_off_anchor") end
@@ -6561,7 +6633,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         -- height), re-checked against observed patrol paths at that height.
         local self_=self or {}
         local level=self_.levelKnown==true and number(self_.level) and self_.level or 1
-        local pick
+        local pick,alternate
         for i,q in ipairs(cur.cands or {}) do
             local col=type(cur.columns)=="table" and cur.columns[i]
             local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
@@ -6571,7 +6643,10 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
                    (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
             end
             local f=best and {x=q.x,y=q.y,z=best}
-            if f and not patrol_hit(obs,f,level) then pick={q=f,angle=q.angle};break end
+            if f and flank_clear(plan,obs,cur.targetGuid,f,level) and way_clear(obs,plan.anchor,f) then
+                if not pick then pick={q=f,angle=q.angle}
+                elseif not near(f,pick.q,T.home_yards) then alternate={q=f,angle=q.angle};break end
+            end
         end
         local g=cur.targetGuid
         plan.current=nil;plan.stage="gather"
@@ -6579,10 +6654,12 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
             plan_note(plan,{event="flank_no_floor",targetGuid=g,candidates=#(cur.cands or {}),error=cur.surveyError})
             return wait("flank_no_floor")
         end
-        plan_note(plan,{event="anchor_flanked",targetGuid=g,from=plan.anchor,to=pick.q,angle=pick.angle})
-        plan.anchor=pick.q;plan.prevAnchor=nil;plan.advancedToward=nil
-        plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={};plan.retried=nil
-        return wait("flanking")
+        local a=state.observed and state.observed.anchor
+        if not a or not near(a,plan.anchor,T.home_yards) then return wait("flank_off_anchor") end
+        plan.current={flank=true,advance=true,targetGuid=g,goal=pick.q,angle=pick.angle,alternate=alternate,
+            revision=a.positionRevision,flankGroup=cur.flankGroup}
+        next_signal(plan,"advance_status","instance_entry_status",{})
+        return plan_step(plan,obs,frame,sequence,in_combat,can_act)
     end
     if plan.stage=="survey" then
         local target=cur.targetGuid
