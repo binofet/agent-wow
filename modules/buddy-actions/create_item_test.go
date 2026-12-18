@@ -184,3 +184,107 @@ func TestCreateItemWaitingReceiptExpiresWithoutRetry(t *testing.T) {
 		t.Fatal(st, f.packets)
 	}
 }
+
+func TestCreateItemPushCannotIdentifyAnOverlappingCast(t *testing.T) {
+	for _, mode := range []string{"two creates", "expiry during second", "late GO", "late GO after push", "quiet expiry", "push first", "generic first", "missing first baseline", "rejected first", "different output", "completed first"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			s, f, advance, req := itemCreationFixture(t)
+			first := req.SpellId
+			if mode == "different output" {
+				first = 5504
+			}
+			if mode == "missing first baseline" {
+				s.lastWorld = nil
+			}
+			var err error
+			if mode == "generic first" {
+				_, err = s.CastSpell(ctx, &actionsv1.CastSpellRequest{SessionId: req.SessionId, SelfGuid: req.SelfGuid, SpellId: first})
+			} else {
+				_, err = s.CreateItem(ctx, &actionsv1.CreateItemRequest{SessionId: req.SessionId, SelfGuid: req.SelfGuid, SpellId: first})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstGo := creationGo(s, first)
+			failure := append(binary.LittleEndian.AppendUint32([]byte{s.castCount}, first), 9)
+			emit := func(code uint32, payload []byte) { deliverHealReceiptPacket(t, s, code, payload) }
+			push := func(total uint32) { emit(opcode.SMSGItemPushResult, creationPush(s.selfGUID, 1, 2288, 6, total)) }
+			observe := func(total uint32) *actionsv1.State {
+				f.world.InventoryRevision++
+				f.world.InventoryBags[0].Slots[2].StackCount = total
+				st, err := s.Status(ctx, &emptypb.Empty{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return st
+			}
+			total := uint32(9)
+			switch mode {
+			case "late GO", "late GO after push", "quiet expiry":
+				advance(10 * time.Second)
+				if st, err := s.Status(ctx, &emptypb.Empty{}); err != nil || st.LastSpellOperation.Phase != "outcome_unconfirmed_no_retry" {
+					t.Fatal("first cast did not expire", st, err)
+				}
+			case "expiry during second":
+				advance(s.supportOp.until.Sub(s.now()) - time.Second)
+			case "completed first":
+				emit(opcode.SMSGSpellGo, firstGo)
+				push(total)
+				if !observe(total).LastSpellOperation.InventoryConfirmed {
+					t.Fatal("single creation unconfirmed")
+				}
+				total += 6
+			case "rejected first":
+				emit(opcode.SMSGCastFailed, failure)
+			case "missing first baseline":
+				if _, err := s.snapshot(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err = s.CreateItem(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			secondGo := creationGo(s, req.SpellId)
+			if mode == "push first" || mode == "late GO after push" {
+				push(total)
+			}
+			if mode != "completed first" && mode != "rejected first" && mode != "quiet expiry" {
+				emit(opcode.SMSGSpellGo, firstGo)
+			}
+			if mode == "expiry during second" {
+				advance(1500 * time.Millisecond)
+			}
+			if mode != "push first" && mode != "late GO after push" {
+				push(total)
+			}
+			emit(opcode.SMSGSpellGo, secondGo)
+			st := observe(total)
+			if len(f.packets) != 2 || len(st.SpellPresses) != 2 {
+				t.Fatal("expected two distinct presses", len(f.packets), len(st.SpellPresses))
+			}
+			a, b := st.SpellPresses[0], st.SpellPresses[1]
+			if a.CastCount == b.CastCount || !b.ServerCastGo || b.CorrelationAmbiguous || mode != "rejected first" && mode != "quiet expiry" && !a.ServerCastGo {
+				t.Fatal("lost a counted result", a, b)
+			}
+			switch mode {
+			case "different output", "rejected first", "completed first", "quiet expiry":
+				if !b.InventoryConfirmed || b.Phase != "confirmed_item" || st.SpellPressAmbiguousResults != 0 {
+					t.Fatal("unique output not attributed", b)
+				}
+			default:
+				if (mode == "late GO" || mode == "late GO after push") && a.Phase != "server_cast_go_effect_unverified" {
+					t.Errorf("late counted GO reopened expired item evidence: %s", a.Phase)
+				}
+				if a.ItemPushObserved || b.ItemPushObserved || a.EffectObserved || b.EffectObserved || st.SpellPressAmbiguousResults != 1 {
+					t.Fatal("assigned an uncounted push to a competing press", a, b)
+				}
+				advance(7 * time.Second)
+				end, err := s.Status(ctx, &emptypb.Empty{})
+				if err != nil || end.CastPending || end.LastSpellOperation.Phase != "outcome_unconfirmed_no_retry" || !end.LastSpellOperation.ServerCastGo || end.LastSpellOperation.InventoryConfirmed || len(f.packets) != 2 {
+					t.Fatal("ambiguous creation lost its GO, stayed pending or was retried", end, err)
+				}
+			}
+		})
+	}
+}

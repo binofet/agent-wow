@@ -104,7 +104,7 @@ func (s *Service) projectCastPressResultLocked(op *supportAttempt, code uint32, 
 		s.holdCastPressEffectLocked(op)
 		s.confirmCleanseAttemptLocked(op)
 	}
-	if op.creation != nil {
+	if op.creation != nil && !op.effectDeadlineClosed {
 		op.view.Phase = "waiting_created_item"
 		s.holdCastPressEffectLocked(op)
 	}
