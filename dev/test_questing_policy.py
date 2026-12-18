@@ -3242,6 +3242,40 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1 + attempts)
                 self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 0)
 
+    def test_stairs_skip_landings_outside_local_range_including_arrival_tolerance(self):
+        for x, alternative in [(-9496, False), (-9496, True), (-9487.5, True)]:
+            with self.subTest(x=x, alternative=alternative), host.Store(self.folder / f'{x}-{alternative}') as store:
+                runner = self.inn_stairs(store, reported=True)
+                rpc = self.rpc
+                rpc.target.update(x=x)
+                runner.data['memory']['stack'][-1]['data'].update(x=x)
+                rpc.party_messages[0]['fields'][3] = str(x)
+                # The lowest landing to the east ends 39.9 or 31.5 yd from
+                # the goal. Only the western landing leaves a full 0.75 yd.
+                rpc.layers = {0: 58, 8: 60.315} if alternative else {0: 58}
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel')
+                moves = [p for m, p in rpc.calls if m == 'buddy-actions.travel_to']
+                self.assertEqual([p['z'] for p in moves], [60.189, 64.1] if alternative else [])
+                self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), len(moves))
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), len(moves))
+                self.assertEqual(bool(runner.data['memory'].get('turninVisit')), alternative)
+
+    def test_stairs_only_a_definite_off_ground_read_retires_a_failed_candidate(self):
+        off_ground = expedition_test.ExpeditionTests.OFF_GROUND
+        for i, error in enumerate((off_ground, off_ground+' extra', 'rpc_result_unconfirmed')):
+            with self.subTest(error=error), host.Store(self.folder / str(i)) as store:
+                runner = self.inn_stairs(store, reported=True)
+                self.until(runner, lambda: runner.data['phase'] == 'checking_alternate_floor')
+                self.rpc.plan_error = error
+                runner.tick()
+                self.rpc.plan_error = ''
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel', limit=23)
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 6 if i == 0 else 2)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 3 if i == 0 else 0)
+                self.assertEqual(bool(runner.data['memory'].get('turninVisit')), i == 0)
+                self.assertFalse(self.rpc.lease)
+
     def test_stairs_rechecks_scope_pose_and_goal_after_acquiring(self):
         for case in ('leader', 'visit', 'pose', 'moved giver', 'withdrawal'):
             with self.subTest(case=case), host.Store(self.folder / case) as store:

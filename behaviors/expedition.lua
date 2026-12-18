@@ -399,13 +399,14 @@ local function blocked_rise(reply,start)
 end
 -- Only current party hand-ins or a witnessed giver justify the detour.
 -- Nearby in quests.state is cached. Check that exact body in World too.
+local CLIMB_RANGE = 32
 local function climb_scope(context,frame)
     local d,obs=frame.data,context.observations
     local scope=inquiry_scope(context.state)
     local p=position(context)
     if not scope or not context.state.goal.params.autoQuests or not optional_return
        or d.toward or frame.planAnchor or frame.nearPoint or frame.turninWithdrawn
-       or not p or not equal(p.mapId or 0,d.mapId or 0) or distance(p,d)>32
+       or not p or not equal(p.mapId or 0,d.mapId or 0) or distance(p,d)>CLIMB_RANGE
        or not equal(obs.encounter.mapId,d.mapId or 0) or not equal(((obs.world or {}).self or {}).mapId or 0,d.mapId or 0)
        or not turnin_current(context,frame) then return end
     if d.turnin then
@@ -560,7 +561,13 @@ handlers.travel=function(context,frame)
         end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
-            if frame.climb then travel_blocked(context,"travel_route_plan_unavailable");return end
+            if frame.climb then
+                if reply.readError==OFF_GROUND_DESTINATION and climb_current(context,frame) then
+                    clear_plan(frame)
+                    return tasks.await(context,"checking_alternate_floor")
+                end
+                travel_blocked(context,"travel_route_plan_unavailable");return
+            end
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
                 frame.nearTried=number(frame.nearTried)+1
                 frame.nearPoint=near_destination(frame,position(context),frame.nearTried)
@@ -599,10 +606,11 @@ handlers.travel=function(context,frame)
             if not equal(reply.visitId,(context.observations.encounter or {}).visitId) then
                 travel_blocked(context,"travel_route_plan_binding_invalid");return
             end
-            -- Complete guidance can snap to a different floor. Reject the
-            -- projection and test another landing without acquiring a lease.
+            -- A projection can snap to a different floor. The whole arrival
+            -- tolerance must also remain in range for the next observation.
             if reply.unwalkedEdge or not reply.goalReached or reply.guidanceStatus~="complete_corridor"
-               or distance(endpoint,goal)>0.75 or number(endpoint.z)<=number(start.z) then
+               or distance(endpoint,goal)>0.75 or number(endpoint.z)<=number(start.z)
+               or distance(endpoint,frame.data)+0.75>CLIMB_RANGE then
                 clear_plan(frame)
                 return tasks.await(context,"checking_alternate_floor")
             end
