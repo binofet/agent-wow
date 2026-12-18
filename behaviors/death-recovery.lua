@@ -164,14 +164,26 @@ local function fallen_healer(goal,obs,sequence,regroup)
         if trip or not run.regroup or not run.scopeKnown or (run.phase~="regrouping" and run.phase~="regroup_stalled") or
            r.aliveObserved~=true or r.active or (obs.navigation or {}).motionUnconfirmed then return end
     elseif not trip or trip.outside or trip.epoch~=state.epoch then return end
+    -- The combat lease can expire before the death frame and a dead
+    -- player cannot renew it. Only the attached leader's party message
+    -- can use this pre-release window. Living regroup still needs ownership.
+    if obs.hostOwned~=true then
+        local me=(obs.players or {})[obs.selfGuid]
+        if regroup or obs.hostOwned~=false or obs.hostRequested~=true or goal.phase~="playing" or
+           run.phase~="recovering" or r.enabled~=true or r.aliveObserved or r.ghostObserved or
+           r.releaseAttempted or r.releaseWritten or r.resurrectionOffer or not me or
+           me.alive~=false or me.healthKnown~=true or me.health~=0 then return end
+    end
     local last=run.order
     if last and (last.outcome~="unsent" or last.attempts>=2) then return end
     if
        goal.selfGuid~=obs.selfGuid or goal.sessionId~=obs.sessionId or goal.visitId~=obs.visitId or
-       run.mapId~=obs.mapId or obs.hostOwned~=true or group.known~=true or group.inGroup~=true or
+       run.mapId~=obs.mapId or group.known~=true or group.inGroup~=true or
        group.groupGuid~=run.groupGuid or group.leaderGuid~=obs.selfGuid then return end
-    local patient
+    local patient,seen=nil,{}
     for _,member in ipairs(group.members or {}) do
+        if not valid_id(member.guid) or seen[member.guid] then return end
+        seen[member.guid]=true
         local q=(obs.players or {})[member.guid]
         local class=classes.for_player(q)
         if member.online~=true or not run.roster[member.guid] or not class or q.guid~=member.guid or
@@ -182,6 +194,7 @@ local function fallen_healer(goal,obs,sequence,regroup)
         end
     end
     if not patient then return end
+    for guid in pairs(run.roster) do if not seen[guid] then return end end
     local id="order-"..goal.id.."-"..sequence
     run.order={patient=patient,id=id,attempts=last and last.attempts+1 or 1}
     return {request=id,phase='ordering_fallen_healer_release',action={capability='send_party_message',
