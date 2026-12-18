@@ -1202,24 +1202,31 @@ function M.remember_givers(state)
     end
 end
 
-function M.next_giver(state)
+function M.next_giver(state, binding, log)
     local memory, p = state.memory, own_pose(state)
     if not p then return nil end
     local near = number((state.goal.params or {}).nearbyGiverYards)
-    local level, best, bestYards = own_level(state), nil, nil
+    local level, best, bestYards, scope = own_level(state)
     for key,g in pairs(memory.givers or {}) do
-        local read, cooling = expedition.browse_status(state, key)
-        local worth = not cooling and (not read or (level > 0 and number(read.level) < level))
-        local d = yards(p, g)
-        if worth and g.mapId == number(p.mapId) and number(g.trips) < 3 and d > near
+        local d = expedition.distance(p, g)
+        if g.mapId == number(p.mapId) and number(g.trips) < 3 and d > near
            and number(state.now) - number(g.tripAt) >= 900 and (not best or d < bestYards) then
-            best, bestYards = key, d
+            -- Local browsing measures 3D range. A giver inside the map
+            -- radius but on another floor needs its own verified route.
+            local vertical = yards(p, g) <= near
+            local read, cooling = expedition.browse_status(state, key)
+            local worth = not cooling and (not read or (level > 0 and number(read.level) < level))
+            if vertical then
+                worth = binding and expedition.giver_at(state, key, g) and expedition.browse_due(state, key, log)
+            end
+            if worth then best, bestYards, scope = key, d, vertical and binding or nil end
         end
     end
     if best then
         local g = memory.givers[best]
         g.trips, g.tripAt = number(g.trips) + 1, state.now
-        return {mapId=g.mapId, x=g.x, y=g.y, z=g.z, giverGuid=best}
+        return {mapId=g.mapId, x=g.x, y=g.y, z=g.z, giverGuid=best,
+            giverTrip=scope, entry=scope and g.entry}
     end
 end
 
@@ -1703,7 +1710,7 @@ function policy.decide(state)
         elseif trip and trip.travel then stack[2] = {kind="travel", data=trip.travel, stage="start"}
         elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={sellOwn=trip.sellOwn == true}, stage="start"}
         elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
-        elseif idle and auto and role ~= "member" and not trip then
+        elseif idle and auto and role ~= "member" and not trip and not expedition.local_inquiry(state, log) then
             -- Only the final trip starts the five-minute turn-in cooldown.
             -- Expedition reads the actual giver and hands the quest in.
             local binding = expedition.turnin_binding(state)
@@ -1739,7 +1746,7 @@ function policy.decide(state)
             end
             -- Then a giver seen earlier that may have something new.
             if not stack[2] then
-                local g = M.next_giver(state)
+                local g = M.next_giver(state, binding, log)
                 if g then stack[2] = {kind="travel", data=g, stage="start"} end
             end
             -- Nothing left to do here: on to the next town.
