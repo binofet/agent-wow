@@ -1174,6 +1174,73 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual(self.count_calls('buddy-actions.travel_to'), int(step == 'travel_to'))
                 self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(step == 'release_interaction'))
 
+    def waiting_lead_without_group_id(self, store):
+        runner = self.runner(store)
+        self.until(runner, lambda: self.rpc.events)
+        self.rpc.lead_phase = 'waiting_for_party_readiness'
+        self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+        self.rpc.group_override = dict(known=True, inGroup=True, leaderGuid='87',
+            members=[dict(guid='87', self=True, online=True), dict(guid='88', online=True)])
+        frame = runner.data['memory']['stack'][-1]
+        frame['sentAt'] = frame['missingSince'] = time.time() - 52
+        runner.tick()
+        self.assertEqual(runner.data['phase'], 'regroup_scope_unknown')
+        self.assertEqual(len(self.rpc.events), 1)
+        self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)  # Only the outbound walk.
+        return runner, self.rpc.events[0]['value']['id']
+
+    def test_regroup_temporary_identity_gap_keeps_the_lead(self):
+        with host.Store(self.folder / 'transient') as store:
+            runner, lead = self.waiting_lead_without_group_id(store)
+            del self.rpc.group_override
+            runner.tick()
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+            self.until(runner, lambda: self.rpc.pose['x'] == 10)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 2)
+
+    def test_regroup_persistent_identity_gap_cancels_before_deferring(self):
+        with host.Store(self.folder / 'persistent') as store:
+            runner, lead = self.waiting_lead_without_group_id(store)
+            runner.data['memory']['stack'][-1]['missingSince'] = time.time() - 70
+            runner.tick()
+            self.assertEqual(runner.data['phase'], 'ending_lead_before_deferral')
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+            runner = self.runner(store)
+            self.until(runner, lambda: 'quest_objective:7' in (runner.data['memory'].get('deferredQuests') or {}))
+            row = runner.data['memory']['deferredQuests']['quest_objective:7']
+            self.assertEqual(row['reason'], 'regroup_scope_unknown')
+            self.assertGreater(row['retryAfter'], time.time())
+            self.assertEqual(len(self.rpc.events), 2)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
+    def test_regroup_unknown_cancel_keeps_the_original_reservation(self):
+        with host.Store(self.folder / 'uncertain') as store:
+            runner, lead = self.waiting_lead_without_group_id(store)
+            runner.data['memory']['stack'][-1]['missingSince'] = time.time() - 600
+            call = self.rpc.call
+
+            def uncertain(method, params, timeout=5):
+                value = call(method, params, timeout)
+                if method == 'session.send_event':
+                    raise host.Error('rpc_result_unconfirmed')
+                return value
+
+            self.rpc.call = uncertain
+            runner.tick()
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertTrue(pending)
+            del self.rpc.group_override
+            runner = self.runner(store)
+            for _ in range(2):
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'blocked_on_ambiguous_call')
+                self.assertEqual(runner.data['pending'], pending)
+                self.assertEqual(runner.data['memory']['stack'][-1]['leadId'], lead)
+                self.assertFalse(runner.data['memory'].get('deferredQuests'))
+            self.assertEqual(len(self.rpc.events), 2)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
     def test_lead_blocked_on_unseen_member_walks_back_to_where_all_were_seen(self):
         self.goal['params']['objectives'][0]['regroupSeconds'] = 1
         with host.Store(self.folder / 'state') as store:

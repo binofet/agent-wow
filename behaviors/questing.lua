@@ -1263,10 +1263,17 @@ function M.quest_objective(context, frame)
        and type(meet.z) == "number" then
         back = {mapId=meet.mapId or 0, x=meet.x, y=meet.y, z=meet.z}  -- Nobody seen together yet: the party's meeting point.
     end
-    if frame.missingSince and back and number(state.now) - frame.missingSince >= number(data.regroupSeconds or 45)
+    local reissue = number(data.reissueSeconds) > 0 and data.reissueSeconds or 20
+    local due = frame.missingSince and frame.missingSince + number(data.regroupSeconds or 45)
+    if due and back and number(state.now) >= due
        and inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=1000}, 0) then
         local scope = regroup_scope(state)
-        if not scope then return tasks.await(context, "regroup_scope_unknown") end
+        if not scope then
+            -- Give the roster one lead reissue interval to recover. Never
+            -- start a trip unbound or abandon the lead on deferral.
+            if number(state.now) < due + reissue then return tasks.await(context, "regroup_scope_unknown") end
+            return defer_objective(context, frame, "regroup_scope_unknown")
+        end
         -- One trip per sighting: a dead, released or stuck member is not
         -- found by walking back again to the same place.
         if (back.at or "rendezvous") == frame.regroupedFrom
@@ -1301,7 +1308,6 @@ function M.quest_objective(context, frame)
             {kind="command", value={task="cancel_task", id=frame.leadId}}, "regrouping_unseen_members")
         return wait
     end
-    local reissue = number(data.reissueSeconds) > 0 and data.reissueSeconds or 20
     if frame.leadId and not (phase and M.ENDED[phase] and number(state.now) - number(frame.sentAt) >= reissue) then
         return tasks.await(context, "leading_objective:" .. tostring(phase or "awaiting_policy_report"))
     end
