@@ -788,11 +788,13 @@ function M.party_vendor_trip(state)
     for guid,v in pairs(memory.vendors or {}) do
         if equal(v.mapId, p.mapId or 0) then
             local d = expedition.distance(v,p)
-            if not best or d < bestDistance then
+            local arrived = trip and trip.arrived and guid == trip.vendor and d <= VENDOR_AT_YARDS
+            if arrived or not best or d < bestDistance then
                 local here, blocked = M.party_bag_pressure(state, guid, requests)
                 local mine = need and not misses[guid] and not expedition.vendor_cooling((memory.vendorVisits or {})[guid], now)
                 if mine or #here > 0 or trip and (trip.arrived or trip.ended) then
                     best, bestDistance, members, deferred, own = v, d, here, blocked, mine
+                    if arrived then break end
                 end
             end
         end

@@ -3843,6 +3843,18 @@ class QuestingTests(unittest.TestCase):
         member['memory']['vendorVisits'] = {str(2**64-i): dict(at=1000+i, status='blocked') for i in range(1, 12)}
         self.assertLessEqual(len(self.lua_bags(member)['body']), 200)
 
+    def test_arrived_vendor_keeps_active_seller_by_a_closer_blocked_vendor(self):
+        near, here = '17379390965227856435', '17379390965227856436'
+        report = dict(sender='88', at=1519, fields=['BAGS', '0', '1', 'OTHER', near])
+        state = dict(now=1520, observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5)),
+                     party=dict(group=dict(inGroup=True, members=[dict(guid='88')]))),
+                     memory=dict(vendors={near: dict(guid=near, mapId=0, x=5), here: dict(guid=here, mapId=0, x=9)},
+                                 partyHeard={'88:bags': report},
+                                 vendorTrip=dict(vendor=here, started=1460, arrived=1490, deferredAt=1500)))
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))
+        state['now'], report['at'] = 1730, 1729
+        self.assertEqual(self.lua_call('party_vendor_trip', state), {})  # The original arrival deadline still wins.
+
     def test_new_vendor_trip_chooses_nearest_available_for_remaining_work(self):
         here, other, far = (str(17379390965227856435 + i) for i in range(3))
         state = dict(now=1052, observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5)),
