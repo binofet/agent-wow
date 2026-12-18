@@ -129,6 +129,7 @@ local function reward_choice(context,choices,override)
 end
 
 local handlers,extensions={},{}
+local waiting_for_member_turnin
 local function defer_child(context,frame,reason)
     -- Only a definite, fully idle child can yield to another quest. Pending
     -- calls, an owned/replacement lease and uncertain cleanup stay on stack.
@@ -268,7 +269,7 @@ local function travel_arrived(context,frame)
     -- An intermediate approach point says nothing about the final giver.
     if frame.data.turnin and frame.data.turnin.grouped and not frame.data.toward then
         local p=position(context)
-        local visit={at=context.state.now,point=frame.data}
+        local visit={at=context.state.now,point=frame.data,afterTravel=number(frame.legs)>0}
         if geometry(p,frame.data.mapId) and number(p.revision)>0 then visit.pose=p end
         context.memory.turninVisit=visit
     end
@@ -1404,6 +1405,11 @@ handlers.journal_sync=function(context,frame)
         else sync.unfinishedQuestIds[#sync.unfinishedQuestIds+1]=id end
     end
     context.memory.journalSync=sync
+    -- A travel arrival can reach this handler in the same decision. Check
+    -- before leaving for the rendezvous, after all local work and receipts.
+    if waiting_for_member_turnin and waiting_for_member_turnin(context.state) then
+        return tasks.await(context,"waiting_for_member_turnin")
+    end
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
@@ -1412,6 +1418,7 @@ local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_bindi
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
+    waiting_for_member_turnin=child.waitingForMemberTurnin or waiting_for_member_turnin
     for kind,handler in pairs(child.handlers) do
         assert(type(kind)=="string" and type(handler)=="function" and not handlers[kind],"distinct child handler required")
         handlers[kind]=handler;extensions[kind]=true
@@ -1687,17 +1694,23 @@ local function progress(state,out)
     parent_progress(context,out,log,activity,partial)
     local parent=memory.parentProgress or {}
     if parent.status=="working" or parent.status=="routing" then p.since=now end
+    -- Local discovery interrupts a member wait every ten seconds. Keep the
+    -- real read status and check the same arrival again on its reply.
+    local memberRead=(parent.status=="dispatch" and out.phase=="discovering_nearby_givers"
+        or parent.status=="waiting" and out.phase=="nearby_givers_discovered")
+        and waiting_for_member_turnin and waiting_for_member_turnin(state)
     -- A bounded party pause or a confirmed ongoing fight can outlast the
     -- watchdog. Do not report either as a fault or advance either clock.
     local me=(context.observations.world or {}).self or {}
     local paused=out.phase=="waiting_for_party_at_giver" and now<number(memory.partyPauseUntil)
            and number(memory.partyPauseUntil)-now<=120
+        or out.phase=="waiting_for_member_turnin"
         or out.phase=="travel_waiting_for_safe_idle" and equal(me.guid,state.body.selfGuid)
            and me.present and me.aliveKnown and me.alive and me.unitFlagsKnown and flag(me.unitFlags,0x80000)
     memory.health=nil
     if paused and parent.status=="waiting" then
         parent.status="paused"
-    elseif not out.done and not out.resolve and not freshDispatch and not travelWaiting and now-number(p.since)>=30 then
+    elseif not memberRead and not out.done and not out.resolve and not freshDispatch and not travelWaiting and now-number(p.since)>=30 then
         memory.health={code="stalled",phase=p.blockedReason,since=now,noProgressSince=p.since}
     elseif parent.status=="stalled" then
         memory.health={code="stalled",scope="parent",phase=p.blockedReason,since=now,noProgressSince=parent.since}
