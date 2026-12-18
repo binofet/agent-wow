@@ -13,8 +13,8 @@
 --    minManaPercent?, reissueSeconds?, regroupSeconds?}; a known `rendezvous`
 -- is the regroup point until the leader has seen every member together.
 -- `entries` names the creatures to fight. When absent, the quest's own
--- CREATURE targets from the journal observation are used. Item drops need
--- explicit entries because the journal names the item, not its source.
+-- CREATURE targets from the journal observation are used. For an item-only
+-- need, a member can also name sources it witnessed in a corpse window.
 --
 -- With params.autoQuests=true the leader also plays like a person reading the
 -- quest map: for its own log quests it queries the server's quest points of
@@ -94,6 +94,60 @@ local function note_corpse_entries(state)
     end
 end
 
+local function drop_scope(state)
+    local body, obs = state.body or {}, state.observations or {}
+    local enc, me = obs.encounter or {}, (obs.world or {}).self or {}
+    if body.sessionId and equal(body.sessionId, (obs.loot or {}).sessionId) and equal(body.sessionId, enc.sessionId)
+       and number(body.selfGuid) > 0 and equal(body.selfGuid, enc.selfGuid) and number(enc.visitId) > 0
+       and me.present == true and equal(me.guid, body.selfGuid) and me.mapKnown == true
+       and equal(me.mapId or 0, enc.mapId) then return enc end
+end
+
+local function same_drop_scope(sample, enc)
+    return sample and enc and equal(sample.sessionId, enc.sessionId) and equal(sample.selfGuid, enc.selfGuid)
+        and equal(sample.visitId, enc.visitId) and equal(sample.mapId, enc.mapId)
+end
+
+-- recentItems is a rolling tail (including gathers). A new lastCorpseGuid
+-- alone cannot tell which of those receipts came from that corpse. A push
+-- belongs to one observed open window if no other window could have paid it.
+local function witnessed_drops(state, loot, enc)
+    local memory, prior = state.memory, state.memory.lootSample
+    local phase = loot.phase
+    local sample = {sessionId=enc.sessionId, selfGuid=enc.selfGuid, visitId=enc.visitId, mapId=enc.mapId,
+        windows=number(loot.lootWindowsObserved), stored=number(loot.itemsStoredConfirmed)}
+    if prior and (sample.windows < prior.windows or sample.stored < prior.stored) then
+        prior.corpse, prior.beforeOpen = nil, nil
+        return
+    end
+    memory.lootSample = sample
+    if number(loot.pendingGameObjectGuid) > 0 then return end
+    sample.beforeOpen = phase == "idle" or phase == "disabled" or phase == "waiting_open"
+    if (phase == "window_ready" or phase == "waiting_item" or phase == "waiting_money")
+       and sample.windows > 0 and number(loot.pendingCorpseGuid) > 0 then
+        sample.corpse = tostring(loot.pendingCorpseGuid)
+    end
+    if not prior then return end
+    local guid
+    if sample.windows == prior.windows then
+        if sample.corpse and sample.corpse ~= prior.corpse then return end
+        guid = prior.corpse
+    elseif prior.beforeOpen and sample.windows == prior.windows + 1 then
+        guid = sample.corpse
+    end
+    if not guid or sample.stored <= prior.stored then return end
+    -- ItemsStoredConfirmed counts units, not slots. Require the whole
+    -- increment to fit in the retained receipt tail, without splitting one.
+    local delta, items, fresh = sample.stored - prior.stored, loot.recentItems or {}, {}
+    for i = #items, math.max(1, #items - 15), -1 do
+        local count = number(items[i].count)
+        if count <= 0 or count > delta or count % 1 ~= 0 then return end
+        fresh[#fresh+1] = items[i]
+        delta = delta - count
+        if delta == 0 then return guid, fresh end
+    end
+end
+
 -- Trace each new loot receipt to the creature that dropped it and record the
 -- item -> entry drop sources. Bounded to 8 entries per item; items whose quest
 -- left the log are pruned in policy.decide. A GameObject gather is noted so the
@@ -101,21 +155,39 @@ end
 local function learn_drop_sources(state)
     local memory = state.memory or {}
     local loot = (state.observations or {}).loot or {}
+    local enc = drop_scope(state)
+    if loot.sessionId or memory.lootSample then
+        if not enc then
+            -- A gap cannot join the ends of a loot window.
+            if memory.lootSample then memory.lootSample.corpse, memory.lootSample.beforeOpen = nil, nil end
+            return
+        end
+        if not same_drop_scope(memory.lootSample, enc) then
+            -- Discard unbound legacy hints and GUIDs from a previous visit.
+            memory.lootSample, memory.dropSources, memory.corpseEntries = nil, {}, {}
+        end
+    end
     note_corpse_entries(state)
     local gather = loot.lastGather or {}
     if number(gather.questId) > 0 then
         memory.gatheredQuests = memory.gatheredQuests or {}
         memory.gatheredQuests[tostring(number(gather.questId))] = number(state.now)
     end
-    local lastGuid = loot.lastCorpseGuid
-    local lastKey = lastGuid == nil and "" or tostring(lastGuid)
-    if lastKey == "" or lastKey == "0" or lastKey == tostring(memory.lastLootCorpse or "") then return end
-    memory.lastLootCorpse = lastKey
+    local lastKey, items
+    if enc then
+        lastKey, items = witnessed_drops(state, loot, enc)
+        if not lastKey then return end
+    else
+        -- Older goals still use their local hints. Never advertise them.
+        lastKey = tostring(loot.lastCorpseGuid or "")
+        if lastKey == "" or lastKey == "0" or lastKey == memory.lastLootCorpse then return end
+        memory.lastLootCorpse, items = lastKey, loot.recentItems or {}
+    end
     local entry = (memory.corpseEntries or {})[lastKey]
     if not entry or entry <= 0 then return end
     local sources = memory.dropSources or {}
     memory.dropSources = sources
-    for _,item in ipairs(loot.recentItems or {}) do
+    for _,item in ipairs(items) do
         local itemId = number(item.itemId)
         if itemId > 0 then
             local byEntry = sources[tostring(itemId)] or {}
@@ -623,8 +695,7 @@ function M.party_needs(state)
         do
             do
                 if f[1] == "NEED" and #f >= 8 then
-                    -- An item objective names no creature: the need carries
-                    -- only its area, and the leader finds the creatures there.
+                    -- Area only until the member has witnessed a source.
                     local entries = {}
                     for j = 9, math.min(#f, 16) do if number(f[j]) > 0 then entries[#entries+1] = number(f[j]) end end
                     local r = number(f[8])
@@ -774,6 +845,42 @@ end
 
 local function fmt(v) return tostring(math.floor(number(v) * 10 + 0.5) / 10) end
 
+-- A single collection target can identify the item behind this area.
+-- Do not substitute another quest's item, an area guess or a gather.
+local function member_drop_entries(state, id, area)
+    local memory, obs = state.memory, state.observations
+    local q, journal = obs.quests or {}, obs.journal or {}
+    local sid = state.body.sessionId
+    if not same_drop_scope(memory.lootSample, drop_scope(state)) or not equal(journal.sessionId, sid)
+       or not equal(q.sessionId, sid) or number(q.questLogRevision) <= 0 or not equal(journal.questLogRevision, q.questLogRevision)
+       or (memory.gatheredQuests or {})[tostring(id)] then return {} end
+    local item
+    for _,row in ipairs(journal.entries or {}) do
+        if number(row.questId) == id then
+            if item or not row.templateKnown or row.failed or row.complete or #(row.targets or {}) ~= 1 then return {} end
+            item = row.targets[1]
+        end
+    end
+    if not item or item.kind ~= "ITEM" or number(item.targetId) <= 0 or number(item.requiredCount) <= 0
+       or (item.currentKnown and number(item.currentCount) >= number(item.requiredCount)) then return {} end
+    -- Quest templates number item slots from zero. POIs can use the slot
+    -- directly or put it after the four creature/object slots.
+    local slot, index = number(item.index), number(area.objectiveIndex)
+    if slot < 0 or slot > 5 or slot % 1 ~= 0 or (index ~= slot and index ~= slot + 4) then return {} end
+    local out = {}
+    for key,count in pairs((memory.dropSources or {})[tostring(item.targetId)] or {}) do
+        local e = number(key)
+        if e > 0 and e <= 4294967295 and e % 1 == 0 and tostring(e) == key
+           and number(count) > 0 and number(count) % 1 == 0 then
+            local i = #out + 1
+            while i > 1 and out[i-1] > e do out[i] = out[i-1]; i = i - 1 end
+            out[i] = e
+            if #out > 8 then out[9] = nil end
+        end
+    end
+    return out
+end
+
 -- What this member should tell the party now, if anything: one message.
 function M.member_message(state)
     local memory = state.memory or {}
@@ -815,7 +922,12 @@ function M.member_message(state)
                 if journal_known(state.observations or {}, id) then
                     local body = "NEED|" .. key .. "|" .. tostring(number(o.objectiveIndex)) .. "|" .. tostring(number(o.mapId)) .. "|" ..
                         fmt(o.x) .. "|" .. fmt(o.y) .. "|" .. fmt(o.z) .. "|" .. tostring(math.floor(number(o.radiusYards)))
-                    for _,e in ipairs(entries) do body = body .. "|" .. tostring(e) end
+                    if #entries == 0 then entries = member_drop_entries(state, id, o) end
+                    for _,e in ipairs(entries) do
+                        local nextBody = body .. "|" .. tostring(e)
+                        if #nextBody > 200 then break end
+                        body = nextBody
+                    end
                     return {key=key, kind="NEED", objectiveIndex=o.objectiveIndex, body=body}
                 end
             end
