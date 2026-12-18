@@ -1382,6 +1382,11 @@ message EncounterPlayer {
   // spell catalog's GcdMs; absent until the first such evidence this session.
   // Observation only.
   optional uint32 gcd_remaining_ms = 48;
+  // Hostile player rows only. Time since receiving this player's last
+  // positive ordinary melee hit on this body in the current life and visit.
+  // Zero is a current hit. Absent without retained evidence. This does not
+  // refresh the player's position or indicate their current selection.
+  optional uint64 melee_hit_self_age_ms = 49;
 }
 // The body's own cast or channel while the server evidences one running.
 // Read-only facts for Lua; they never gate, delay, refuse or coalesce a

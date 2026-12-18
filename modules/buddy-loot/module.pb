@@ -1057,7 +1057,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-õ¾
+Æ¿
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2322,7 +2322,7 @@ candidates"ö
 group (2.warcraftbuddy.party.v1.GroupRgroupJ
 raid_targets (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargets
 revision (RrevisionG
-messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"Ž
+messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"ß
 EncounterPlayer
 guid (Rguid
 present (Rpresent
@@ -2381,14 +2381,16 @@ comboKnown*
 melee_ready. (R
 meleeReadyJ
 casting/ (2+.warcraftbuddy.actions.v1.EncounterSelfCastHRcastingˆ-
-gcd_remaining_ms0 (HRgcdRemainingMsˆB	
+gcd_remaining_ms0 (HRgcdRemainingMsˆ5
+melee_hit_self_age_ms1 (HRmeleeHitSelfAgeMsˆB	
 _map_idB
 _aliveB
 _ground_run_speedB
 _selected_target_guidB
 
 _castingB
-_gcd_remaining_ms"ˆ
+_gcd_remaining_msB
+_melee_hit_self_age_ms"ˆ
 EncounterSelfCast
 spell_id (RspellId&
 remaining_ms (H RremainingMsˆ

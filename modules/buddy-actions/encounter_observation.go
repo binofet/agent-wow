@@ -362,6 +362,7 @@ func (s *Service) encounterHostilePlayers(w *worldv1.SnapshotResponse, out *acti
 	if own == 0 {
 		return
 	}
+	now := s.now()
 	for _, p := range w.NearbyPlayers {
 		team := observedPlayerTeam(p)
 		if p == nil || p.Guid == s.selfGUID || team == 0 || team == own || !p.MapKnown || p.MapId != w.Self.MapId {
@@ -376,6 +377,9 @@ func (s *Service) encounterHostilePlayers(w *worldv1.SnapshotResponse, out *acti
 		}
 		if p.TargetKnown {
 			view.SelectedTargetGuid = proto.Uint64(p.TargetGuid)
+		}
+		if c := &s.recovery.combat; c.visit == w.VisitRevision && w.Self.AliveKnown && w.Self.Alive {
+			view.MeleeHitSelfAgeMs = c.melee.age(p.Guid, now)
 		}
 		if out.HostilePlayers == nil {
 			out.HostilePlayers = map[string]*actionsv1.EncounterPlayer{}
