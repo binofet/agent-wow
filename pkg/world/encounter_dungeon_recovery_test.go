@@ -7,6 +7,7 @@ import (
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
@@ -591,5 +592,110 @@ func testDungeonRelogRelease(t *testing.T, p *fallbackPolicyTest, o *actionsv1.E
 	tick()
 	if action["capability"] == "send_party_message" {
 		t.Fatal("repeated instruction", action)
+	}
+}
+
+// At the leader's death the combat lease had expired, but the attached
+// controller still saw the complete party and the one dead resurrector.
+func TestDungeonLeaderDeathWithoutCombatLease(t *testing.T) {
+	src := dungeonSource(t)
+	for _, mode := range []string{"written", "unknown", "unsent", "not requested", "no owner observation", "no epoch", "disabled", "already released", "offer", "other leader", "other group", "another visit", "roster shortened", "unknown class", "live rescuer", "missing", "offline", "owner stop"} {
+		t.Run(mode, func(t *testing.T) {
+			p, o := dungeonFixture(t, src)
+			group := o.Party.Group
+			o.Players["4"].ClassKnown, o.Players["4"].ClassId = true, 1
+			o.Players["3"].ClassKnown, o.Players["3"].ClassId = true, 5
+			for i, class := range []uint32{8, 4, 9} {
+				id := uint64(i + 5)
+				m := proto.Clone(group.Members[1]).(*partyv1.Member)
+				m.Guid = id
+				group.Members = append(group.Members, m)
+				q := proto.Clone(o.Players["3"]).(*actionsv1.EncounterPlayer)
+				q.Guid, q.ClassId = id, class
+				o.Players[fallbackGUID(id)] = q
+			}
+			o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "fixture"}
+			tick := func() behavior.Decision { return p.decide(p.observe(o)) }
+			tick()
+			waitTaskCommand(t, p, dungeonOrder())
+			tick()
+			o.Navigation.MovementOwner = nil
+			o.HostRequested, o.HostOwned = proto.Bool(true), proto.Bool(false)
+			for _, id := range []string{"4", "3"} {
+				q := o.Players[id]
+				q.Alive, q.HealthKnown, q.Health = proto.Bool(false), true, 0
+			}
+			o.Recovery = &actionsv1.RecoveryState{Enabled: true, DeathEpoch: 1}
+			switch mode {
+			case "not requested":
+				o.HostRequested = proto.Bool(false)
+			case "no owner observation":
+				o.HostOwned = nil
+			case "no epoch":
+				o.Recovery.DeathEpoch = 0
+			case "disabled":
+				o.Recovery.Enabled = false
+			case "already released":
+				o.Recovery.ReleaseAttempted = true
+			case "offer":
+				o.Recovery.ResurrectionOffer = &actionsv1.ResurrectionOffer{CasterGuid: 5, Revision: 1, DeathEpoch: 1}
+			case "other leader":
+				group.LeaderGuid = 5
+			case "other group":
+				group.GroupGuid++
+			case "another visit":
+				o.VisitId++
+			case "roster shortened":
+				group.Members = group.Members[:4]
+			case "unknown class":
+				o.Players["5"].ClassKnown = false
+			case "live rescuer":
+				o.Players["5"].ClassId = 2
+			case "missing":
+				o.Players["5"].Present = false
+			case "offline":
+				group.Members[2].Online = false
+			case "owner stop":
+				waitTaskCommand(t, p, ownerGoalCommand("goal_stop"))
+			}
+			d := tick()
+			a, _ := d.Output["action"].(map[string]any)
+			if d.Output["encounterOwnership"] != nil || o.GetHostOwned() {
+				t.Fatal("dead leader claimed combat ownership")
+			}
+			if mode != "written" && mode != "unknown" && mode != "unsent" {
+				if a["capability"] == "send_party_message" {
+					t.Fatal("unsafe release instruction", a)
+				}
+				return
+			}
+			if a["capability"] != "send_party_message" || a["body"] != "release|dm-purpose-1|3|429|7" || a["visitId"] != "1" || a["expectedGroupGuid"] != "7" || a["selfGuid"] != "4" {
+				t.Fatal("expected scoped healer instruction before release", a, d.Output["deathRecovery"])
+			}
+			if mode == "unsent" {
+				settleSignal(t, p, d, behavior.ActionNotDispatched)
+				fresh := tick()
+				if next, _ := fresh.Output["action"].(map[string]any); next["capability"] != "send_party_message" || d.Output["actionRequestId"] == fresh.Output["actionRequestId"] {
+					t.Fatal("lost known no-write", next)
+				}
+				d = fresh
+			}
+			if mode == "unknown" {
+				settleSignal(t, p, d, behavior.ActionUnknown)
+			} else {
+				settleSignal(t, p, d, behavior.ActionSettledUnverified)
+			}
+			if err := p.host.Drain(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.host.Reload(context.Background(), src+"\n-- dead leader", p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			after := tick()
+			b, _ := after.Output["action"].(map[string]any)
+			if b["capability"] == "send_party_message" || mode != "unknown" && b["capability"] != "release_spirit" || mode == "unknown" && len(p.host.Outstanding()) != 1 {
+				t.Fatal("order replay, lost custody or blocked leader", b)
+			}
+		})
 	}
 }
