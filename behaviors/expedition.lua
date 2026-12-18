@@ -305,7 +305,7 @@ local function travel_arrived(context,frame)
     end
     tasks.pop(context,{status="arrived"})
 end
-local leader_near
+local leader_near, inquiry_scope
 -- Only an optional giver browse yields its trip when the leader moves on.
 -- A hand-in or pickup that was already started still owns its own outcome.
 local function browse_leader_left(context)
@@ -383,6 +383,102 @@ local function finish_interrupted_trip(context,reason)
     tasks.pop(context,{status=reason})
     return tasks.await(context,reason)
 end
+-- A one-point partial corridor can describe a skipped vertical step at
+-- the body's feet. It supplies evidence for looking around, never a walk.
+local function blocked_rise(reply,start)
+    local e=reply.unwalkedEdge
+    local points=reply.plannedPoints or {}
+    if not e or not e.from or not e.to or reply.guidanceStatus~="partial_corridor"
+       or reply.goalReached or number(reply.pointCount)~=1 or number(reply.pathLength)~=0
+       or #points~=1 or distance(points[1],start)~=0 or not same_point(reply.endpoint,start)
+       or distance(e.from,start)>1 then return false end
+    local rise=number(e.to.z)-number(e.from.z)
+    local run=math.sqrt((number(e.to.x)-number(e.from.x))^2+(number(e.to.y)-number(e.from.y))^2)
+    return rise>1.2 and rise>1.19*run and math.abs(rise-number(e.rise))<0.005
+        and math.abs(run-number(e.run))<0.005
+end
+-- Only current party hand-ins or a witnessed giver justify the detour.
+-- Nearby in quests.state is cached. Check that exact body in World too.
+local function climb_scope(context,frame)
+    local d,obs=frame.data,context.observations
+    local scope=inquiry_scope(context.state)
+    local p=position(context)
+    if not scope or not context.state.goal.params.autoQuests or not optional_return
+       or d.toward or frame.planAnchor or frame.nearPoint or frame.turninWithdrawn
+       or not p or not equal(p.mapId or 0,d.mapId or 0) or distance(p,d)>32
+       or not equal(obs.encounter.mapId,d.mapId or 0) or not equal(((obs.world or {}).self or {}).mapId or 0,d.mapId or 0)
+       or not turnin_current(context,frame) then return end
+    if d.turnin then
+        return scope.."|turnin|"..tostring(d.turnin.member).."|"..tostring(d.questId)
+    end
+    local parent=context.memory.stack[#context.memory.stack-1]
+    local row=parent and parent.kind=="browse" and parent.data
+    local guid,entry=d.giverGuid or (row and row.guid),d.entry or (row and row.npcEntry)
+    if not (row or d.giverTrip) or not guid or not entry or browse_leader_left(context) then return end
+    local key=scope.."|giver|"..tostring(guid)
+    -- After a confirmed landing, allow arrival to invalidate Nearby and
+    -- request a fresh discovery. This exception cannot start another leg.
+    if d.giverTrip and frame.climb and frame.climb.direct and not frame.token
+       and frame.stage=="start" and distance(p,d)<=3 then return key end
+    local near=giver(context,entry)
+    if not near or not near.distanceKnown or not equal(near.creature.guid,guid)
+       or not equal(obs.quests.sessionId,context.state.body.sessionId) or distance(near.creature,d)>0 then return end
+    for _,npc in ipairs((obs.world or {}).nearbyCreatures or {}) do
+        if equal(npc.guid,guid) and equal(npc.entry,entry) and npc.present and npc.aliveKnown and npc.alive
+           and npc.mapKnown and equal(npc.mapId or 0,d.mapId or 0) and npc.positionKnown
+           and distance(npc,d)==0 then return key end
+    end
+end
+local function climb_current(context,frame)
+    local climb=frame.climb
+    return not climb or (climb.scope==climb_scope(context,frame) and distance(climb.goal,frame.data)==0)
+end
+-- Survey once, with the native limit of 32 columns. Heights are candidates
+-- only. Every leg still starts at the observed pose and must independently
+-- reach its requested landing with no unwalked edge.
+local function survey_floors(context,frame,ended)
+    local start=frame.planStart
+    local points={}
+    for _,radius in ipairs({12,16}) do
+        for i=0,15 do
+            local angle=i*3.141592653589793/8
+            points[#points+1]={x=start.x+radius*math.cos(angle),y=start.y+radius*math.sin(angle),z=start.z}
+        end
+    end
+    local body=context.state.body
+    local reply,out=tasks.call(context,frame,"buddy-actions.ground_layers",
+        {sessionId=body.sessionId,selfGuid=body.selfGuid,mapId=start.mapId or 0,points=points},"surveying_alternate_floors")
+    if out then return out end
+    if ended then return finish_interrupted_trip(context,ended) end
+    local p=position(context)
+    if not equal(reply.sessionId,body.sessionId) or not equal(reply.selfGuid,body.selfGuid)
+       or not equal(reply.visitId,(context.observations.encounter or {}).visitId) or not equal(reply.mapId or 0,start.mapId)
+       or not same_point(p,start) or not equal(p.revision,start.revision) or not climb_current(context,frame)
+       or #(reply.columns or {})~=#points then travel_blocked(context,"floor_survey_changed");return end
+    local candidates=frame.climb.candidates
+    for i,col in ipairs(reply.columns) do
+        if not col.point or distance(col.point,points[i])>0.01 then travel_blocked(context,"floor_survey_changed");return end
+        if (col.error or "")=="" then
+            for _,h in ipairs(col.heights or {}) do
+                if type(h)=="number" and h>start.z+1.2 and h<frame.data.z-1.2 and #candidates<32 then
+                    candidates[#candidates+1]={x=number(col.point.x),y=number(col.point.y),z=h}
+                end
+            end
+        end
+    end
+    clear_plan(frame)
+    return tasks.await(context,"checking_alternate_floor")
+end
+local function next_landing(frame,p)
+    local c=frame.climb
+    if c.direct then c.direct=nil;return frame.data end
+    local best
+    for _,point in ipairs(c.candidates) do
+        if not point.tried and point.z>number(p.z)+1.2
+           and (not best or distance(p,point)<distance(p,best)) then best=point end
+    end
+    if best then best.tried=true;return best end
+end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
     local meeting=optional_return and optional_return(context,frame,quiet(context,false))
@@ -391,8 +487,9 @@ handlers.travel=function(context,frame)
     end
     local ended=frame.regroupEnd or frame.objectiveEnd
     local bound=frame.data.mission or frame.data.partyReturn
-    local mission=frame.data.mission
+    local mission=frame.data.mission or frame.climb
     if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
+    if frame.stage=="survey" then return survey_floors(context,frame,ended) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
     -- policies sometimes quarantined this pre-custody frame like a write.
     if frame.stage=="route_query_unconfirmed" then
@@ -422,7 +519,7 @@ handlers.travel=function(context,frame)
         if not frame.waiting and browse_leader_left(context) then travel_blocked(context,"leader_moved_on");return end
         if opportunity(context,frame) then return end
         if not frame.waiting then
-            if not turnin_current(context,frame) then travel_blocked(context,"turnin_changed");return end
+            if not turnin_current(context,frame) or not climb_current(context,frame) then travel_blocked(context,"turnin_changed");return end
             if not quiet(context,false) then return tasks.await(context,"travel_waiting_for_safe_idle") end
             local p=position(context)
             if not equal(p.mapId or 0,frame.data.mapId or 0) then travel_blocked(context,"travel_map_change_required");return end
@@ -436,11 +533,20 @@ handlers.travel=function(context,frame)
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
             if member_at_giver(context,frame) then return wait_for_member(context,frame) end
             frame.planGoal=frame.nearPoint or frame.data;frame.planAnchor=nil
-            if not frame.nearPoint and distance(p,frame.data)>=1200 then
+            if frame.climb then
+                -- The allowance comes from the original remaining budget.
+                -- Probing a refused route is not proof that we walked.
+                if frame.climb.remaining<=0 then travel_blocked(context,"floor_search_exhausted");return end
+                frame.planGoal=next_landing(frame,p)
+                if not frame.planGoal then travel_blocked(context,"floor_search_exhausted");return end
+                frame.climb.remaining=frame.climb.remaining-1
+            elseif not frame.nearPoint and distance(p,frame.data)>=1200 then
                 frame.planGoal,frame.planAnchor=travel_anchor(context,frame,p)
                 if not frame.planGoal then travel_blocked(context,"travel_goal_outside_native_plan_bound");return end
             end
             frame.planStart={known=true,mapKnown=true,mapId=p.mapId or 0,x=number(p.x),y=number(p.y),z=number(p.z),revision=p.revision}
+            frame.floorScope=not frame.climb and number(frame.data.z)>number(p.z)+2.4
+                and climb_scope(context,frame) or nil
         end
         local start=frame.planStart;local goal=frame.planGoal or frame.data
         local reply,out=tasks.call(context,frame,"buddy-actions.plan_route_leg",{sessionId=context.state.body.sessionId,
@@ -454,6 +560,7 @@ handlers.travel=function(context,frame)
         end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
+            if frame.climb then travel_blocked(context,"travel_route_plan_unavailable");return end
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
                 frame.nearTried=number(frame.nearTried)+1
                 frame.nearPoint=near_destination(frame,position(context),frame.nearTried)
@@ -473,13 +580,38 @@ handlers.travel=function(context,frame)
            or not equal(reply.mapId or 0,frame.data.mapId or 0) or not same_point(reply.start,start)
            or not equal((reply.start or {}).revision,start.revision) or not same_point(p,start)
            or not equal(p.revision,start.revision) or number(reply.serverPositionRevision)<=0
-           or not geometry(endpoint,frame.data.mapId) or number(endpoint.revision)~=0
-           or number(reply.pointCount)<2 or number(reply.pointCount)>256
+           or not geometry(endpoint,frame.data.mapId) or number(endpoint.revision)~=0 then
+            travel_blocked(context,"travel_route_plan_binding_invalid");return
+        end
+        if not turnin_current(context,frame,reply) or not climb_current(context,frame) then
+            travel_blocked(context,"turnin_changed");return
+        end
+        if frame.floorScope and not frame.climb and blocked_rise(reply,start)
+           and number(frame.legs)<31 and number(start.revision)>0 and quiet(context,false)
+           and frame.floorScope==climb_scope(context,frame) and equal(reply.visitId,context.observations.encounter.visitId) then
+            -- Reserve one attempt for this zero-length refusal too.
+            frame.climb={scope=frame.floorScope,goal={x=goal.x,y=goal.y,z=goal.z},
+                remaining=math.min(6,31-number(frame.legs)),candidates={}}
+            frame.stage="survey"
+            return survey_floors(context,frame)
+        end
+        if frame.climb then
+            if not equal(reply.visitId,(context.observations.encounter or {}).visitId) then
+                travel_blocked(context,"travel_route_plan_binding_invalid");return
+            end
+            -- Complete guidance can snap to a different floor. Reject the
+            -- projection and test another landing without acquiring a lease.
+            if reply.unwalkedEdge or not reply.goalReached or reply.guidanceStatus~="complete_corridor"
+               or distance(endpoint,goal)>0.75 or number(endpoint.z)<=number(start.z) then
+                clear_plan(frame)
+                return tasks.await(context,"checking_alternate_floor")
+            end
+        end
+        if number(reply.pointCount)<2 or number(reply.pointCount)>256
            or number(reply.pathLength)<=0 or number(reply.pathLength)>180
            or distance(start,endpoint)>180 or distance(start,endpoint)<=1 then
             travel_blocked(context,"travel_route_plan_binding_invalid");return
         end
-        if not turnin_current(context,frame,reply) then travel_blocked(context,"turnin_changed");return end
         if frame.data.toward then
             local goal=frame.data.toward
             local function remaining(point)
@@ -494,6 +626,7 @@ handlers.travel=function(context,frame)
     end
     if frame.stage=="acquire" then
         if not frame.waiting and browse_leader_left(context) then travel_blocked(context,"leader_moved_on");return end
+        if not frame.waiting and not climb_current(context,frame) then travel_blocked(context,"turnin_changed");return end
         if not frame.waiting and (not quiet(context,false) or not same_point(position(context),frame.planStart)) then
             travel_blocked(context,"travel_pose_changed_before_custody");return
         end
@@ -510,9 +643,9 @@ handlers.travel=function(context,frame)
         elseif not frame.waiting and browse_leader_left(context) then
             frame.blocked="leader_moved_on";frame.stage="release"
         elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
-           or (bound and (not same_point(position(context),frame.planStart)
+           or ((bound or frame.climb) and (not same_point(position(context),frame.planStart)
                or not equal(position(context).revision,frame.planStart.revision)))
-           or not turnin_current(context,frame)) then
+           or not turnin_current(context,frame) or not climb_current(context,frame)) then
             frame.blocked="travel_guard_changed";frame.stage="release"
         elseif not frame.waiting and meeting=="recheck" then
             frame.recheckMeeting=true;frame.stage="release"
@@ -628,6 +761,7 @@ handlers.travel=function(context,frame)
         if not geometry(p,frame.destination.mapId) or distance(p,frame.destination)>0.75 then
             travel_blocked(context,"travel_arrival_not_observed");return
         end
+        if frame.climb then frame.climb.direct=true end
         frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
         frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil;frame.stage="start"
         return tasks.await(context,"travel_leg_arrived")
@@ -923,7 +1057,7 @@ local function giver_near(context,entry,expectedGuid)
     return near~=nil and p~=nil and near.distanceKnown==true and distance(p,near.creature)<=yards
        and (not expectedGuid or equal(near.creature.guid,expectedGuid))
 end
-local function inquiry_scope(state)
+inquiry_scope=function(state)
     local visit=discovery_scope(state)
     local party=(state.observations or {}).party or {}
     local group=party.group or {}
