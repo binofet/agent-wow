@@ -383,6 +383,21 @@ class OffscreenRecorderTest(unittest.TestCase):
                                    + line + "\nWB_GPU_FRAME sequence=3 monotonic_us=30 submit_to_write_ms=1.0\n")
                 self.assertEqual(gpu.poll().get("error"), "nonconsecutive GPU frame or timestamp")
 
+    def test_frame_error_on_last_row_keeps_last_valid_health(self):
+        first = "WB_GPU_FRAME sequence=1 monotonic_us=10 submit_to_write_ms=1.0\n"
+        frame = "WB_GPU_FRAME sequence=2 monotonic_us=20 submit_to_write_ms=1.0\n"
+        for prefix in ("", "ALSA lib pcm.c:8787:(snd_pcm_recover) "):
+            for lead, row in (("", frame),
+                              (first, frame.replace("monotonic_us=20", "monotonic_us=10")),
+                              (first, frame.replace("1.0", "1..2"))):
+                with self.subTest(prefix=prefix, lead=lead, row=row):
+                    gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+                    gpu.log.write_text(lead + prefix + row)
+                    health = gpu.poll()
+                    self.assertIn("error", health)
+                    self.assertNotIn("effectiveFps", health)
+                    self.assertEqual(health["frames"], 1 if lead else 0)
+
     def test_frame_ledger_is_incremental_and_close_count_is_verified(self):
         gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
         origin = "WB GPU capture initialized native_bits=64 size=960x600 container=matroska origin_monotonic_us=1000000 origin_wall_before_us=9000000 origin_wall_after_us=9000002\n"

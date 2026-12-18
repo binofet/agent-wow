@@ -381,10 +381,15 @@ class GpuCapture:
                     self.origin = {"width": width, "height": height, "originMonotonicUs": mono,
                                    "originWallBeforeUs": before, "originWallAfterUs": after}
                 if match := FRAME.fullmatch(line):
-                    sequence, pts, latency = int(match[1]), int(match[2]), float(match[3])
+                    try:
+                        sequence, pts, latency = int(match[1]), int(match[2]), float(match[3])
+                    except ValueError:
+                        self.error = "invalid GPU frame number"
+                        continue
                     if (not math.isfinite(latency) or latency < 0 or sequence != self.count + 1
                             or self.last_pts is not None and pts <= self.last_pts):
                         self.error = "nonconsecutive GPU frame or timestamp"
+                        continue
                     self.count = sequence
                     self.first_pts = pts if self.first_pts is None else self.first_pts
                     self.last_pts = pts
