@@ -4418,6 +4418,10 @@ local function body_pull_unsafe(plan,obs,g,npc)
     local T=M.plan_tuning
     local tp=position(npc,obs.mapId)
     if not tp then return "target_position_unknown" end
+    -- West-05: a 26 yd horizontal pull held the healer upstairs while the
+    -- tank walked 33 yd down. Use the ordinary advance and gather between
+    -- floors. A refused shot does not turn a staircase into a pull lane.
+    if math.abs(tp.z-plan.anchor.z)>T.advance_floor_yards then return "body_pull_other_floor" end
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local assist=T.body_pull_assist_yards or T.pack_yards
@@ -4569,6 +4573,7 @@ local function boss_step_for(plan,obs,g,why)
             return
         end
         if why_not then
+            if why_not=="body_pull_other_floor" and body_pull_waiting(plan,g) then plan.bodyPullWait=nil end
             if why_not=="pack_too_big" then pack_fault(plan,obs,g,size,why_not) end
             plan_note(plan,{event="body_pull_refused",targetGuid=g,reason=why_not})
             return
@@ -5697,6 +5702,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
             if plan.near and (npc.x-plan.near.x)^2+(npc.y-plan.near.y)^2>plan.near.yards^2 then return wait("waiting_for_patrol_point") end
             if plan.returnHome and not plan.meet and not in_combat then
+                if math.abs((npc.z or 0)-plan.anchor.z)>T.advance_floor_yards then
+                    return finish_with("body_pull_other_floor","abort")
+                end
                 -- A patrol body pulled is not waited on for its own path.
                 local skip={}
                 if plan.bossGuid then skip[plan.bossGuid]=true end
@@ -5769,6 +5777,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- the target come with the pull; any other pack beside the way
             -- refuses the pull before it is engaged.
             local bp0=number(plan.stopYards) and position(npc,obs.mapId)
+            -- The target can change floors after the party heard the hold.
+            if bp0 and plan.returnHome and math.abs(bp0.z-plan.anchor.z)>T.advance_floor_yards then
+                return finish_with("body_pull_other_floor","abort")
+            end
             if bp0 and flat(p,bp0)>plan.stopYards+T.home_yards then
                 local skip={[boss]=true}
                 for g,o in pairs(obs.targets or {}) do
@@ -5851,6 +5863,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 -- ground mesh at a ledge ("sample is outside ground polygon").
                 -- The target stands on walkable ground: one more walk goes to
                 -- the target itself (arrivalDistance 3) before giving up.
+                if bp and plan.returnHome and math.abs(bp.z-plan.anchor.z)>T.advance_floor_yards then
+                    return finish_with("body_pull_other_floor","abort")
+                end
                 if p and bp and not cur.walkRetargeted and flat(p,bp)>(number(plan.stopYards) and plan.stopYards or 5)+T.home_yards+3 then
                     cur.walkRetargeted=true;cur.walkEnded=nil
                     plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="boss_walk"
@@ -6260,16 +6275,24 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         -- one skipped, the plan goes back to the latest other anchor where
         -- the party fought, once per plan, and judges its targets afresh.
         if not target and reason=="no_observed_target_in_area" and not plan.anchorBack then
-            local skippedAlive=0
+            local skippedAlive,otherFloor=0,false
             for g in pairs(plan.skipped or {}) do
-                if alive((obs.targets or {})[g]) then skippedAlive=skippedAlive+1 end
+                local npc=(obs.targets or {})[g]
+                if alive(npc) then
+                    skippedAlive=skippedAlive+1
+                    -- Try the fresh route before abandoning this anchor.
+                    -- Existing skips and the advance limit still apply.
+                    local q=T.advance_other_floors==true and (plan.advances or 0)<(plan.maxAdvances or 0) and
+                        frontier_candidate(plan,obs,g,npc)
+                    if q and math.abs(q.z-plan.anchor.z)>T.advance_floor_yards then otherFloor=true end
+                end
             end
             -- Khadgar: with no fight recorded yet, the known-safe anchors in
             -- order: the latest fight anchor, then the nearest anchor the
             -- party already reached on this map (explore memory), then the
             -- instance arrival point.
             local back,source
-            if skippedAlive>0 then back,source=fallback_anchor(plan,obs,now) end
+            if skippedAlive>0 and not otherFloor then back,source=fallback_anchor(plan,obs,now) end
             if back then
                 back.backUsedAt=number(now) and now or nil
                 plan_note(plan,{event="anchor_back_to_fight",source=source,from=plan.anchor,to={x=back.x,y=back.y,z=back.z},skipped=skippedAlive})

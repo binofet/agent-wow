@@ -282,6 +282,113 @@ class QuestingTests(unittest.TestCase):
             if source == 'solo':
                 self.rpc.group_guid = None
 
+    def member_turnin_stop(self, change=None):
+        self.final_turnin('reported')
+        rpc = self.rpc
+        rpc.party_messages[0]['ageMs'] = 500
+        rpc.party_messages.append(dict(senderGuid='88', sequence='2', ageMs=1500,
+                                       fields=['TURNIN', '55', '0', '-190', '0', '5']))
+        rpc.member_pose = dict(guid='88', present=True, positionKnown=True, x=-74, y=0, z=5)
+        if change:
+            rpc.member_pose.update(change)
+        base = rpc.call
+
+        def call(method, params, timeout=5):
+            reply = base(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                reply['nearbyPlayers'] = [rpc.member_pose.copy()]
+            return reply
+        rpc.call = call
+
+    def test_wait_at_members_turnin_ends_on_done_or_changed_report(self):
+        for case in ('done', 'corrected', 'departed', 'offline', 'visit', 'group', 'moved', 'elapsed'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.member_turnin_stop()
+                runner = self.runner(store)
+                self.until(runner, lambda: runner.data['memory'].get('turninVisit'), limit=30)
+                arrival = runner.data['memory']['turninVisit']['at']
+                clocks = {key: runner.data['memory'][key]['since'] for key in ('progress', 'parentProgress')}
+                runner = self.runner(store)
+                with mock.patch.object(time, 'time', return_value=arrival + 55):
+                    # A repeat is not a new arrival. Allow time for the actual
+                    # member to walk from the map marker, browse and claim.
+                    self.rpc.party_messages[0].update(sequence='3', ageMs=0)
+                    for _ in range(4):
+                        runner.tick()
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                    self.assertEqual(runner.data['phase'], 'waiting_for_member_turnin')
+                    self.assertEqual(runner.data['memory']['parentProgress']['status'], 'paused')
+                    for key, since in clocks.items():
+                        self.assertEqual(runner.data['memory'][key]['since'], since)
+                    self.assertFalse(runner.data['memory'].get('health'))
+                    self.assertFalse(self.rpc.lease)
+                    self.assertFalse(runner.data['pending'])
+                if case == 'done':
+                    self.rpc.party_messages.append(dict(senderGuid='88', sequence='4', ageMs=0,
+                                                         fields=['DONE', '54', '0']))
+                elif case == 'corrected':
+                    self.rpc.party_messages[0].update(sequence='4', fields=['TURNIN', '54', '0', '-210', '0', '5'])
+                elif case == 'departed':
+                    self.rpc.member_pose.update(present=False)
+                elif case == 'offline':
+                    self.rpc.member_offline = True
+                elif case == 'visit':
+                    self.rpc.visit_id = '2'
+                elif case == 'group':
+                    self.rpc.group_guid = '777'
+                elif case == 'moved':
+                    self.rpc.pose['x'] = -85
+                with mock.patch.object(time, 'time', return_value=arrival + (75 if case == 'elapsed' else 56)):
+                    runner.tick()
+                    self.assertNotEqual(runner.data['phase'], 'waiting_for_member_turnin')
+                    if case in ('done', 'corrected', 'elapsed'):
+                        self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 2)
+                        plan = [p for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg'][-1]
+                        self.assertEqual(plan['x'], -210 if case == 'corrected' else -190)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+
+    def test_giver_discovery_during_member_turnin_preserves_progress_clocks(self):
+        for case in ('elapsed', 'departed', 'unverified'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.member_turnin_stop()
+                runner = self.runner(store)
+                self.until(runner, lambda: runner.data['memory'].get('turninVisit'), limit=30)
+                memory = runner.data['memory']
+                arrival = memory['turninVisit']['at']
+                clocks = {key: memory[key]['since'] for key in ('progress', 'parentProgress')}
+
+                def check(offset, phase, status, fault=None):
+                    with mock.patch.object(time, 'time', return_value=arrival + offset):
+                        runner.tick()
+                    m = runner.data['memory']
+                    self.assertEqual(runner.data['phase'], phase)
+                    self.assertEqual(m['parentProgress']['status'], status)
+                    self.assertEqual((m.get('health') or {}).get('code'), fault)
+                    for key, since in clocks.items():
+                        self.assertEqual(m[key]['since'], since)
+
+                check(32, 'discovering_nearby_givers', 'dispatch')
+                check(34, 'nearby_givers_discovered', 'waiting')
+                check(36, 'waiting_for_member_turnin', 'paused')
+                if case == 'unverified':
+                    uncertain = dict(self.rpc.actions(), motionUnconfirmed=True)
+                    with mock.patch.object(self.rpc, 'actions', return_value=uncertain):
+                        check(48, 'discovering_nearby_givers', 'unverified', 'stalled')
+                        check(50, 'nearby_givers_discovered', 'unverified', 'stalled')
+                else:
+                    check(74, 'discovering_nearby_givers', 'dispatch')
+                    if case == 'departed':
+                        self.rpc.member_pose['present'] = False
+                    check(75 if case == 'elapsed' else 74.5, 'nearby_givers_discovered', 'waiting', 'stalled')
+
+    def test_member_turnin_requires_a_nearby_member_on_the_same_floor(self):
+        for i, change in enumerate((dict(positionKnown=False), dict(present=False), dict(z=65), dict(guid='90'))):
+            with self.subTest(change=change), host.Store(self.folder / str(i)) as store:
+                self.member_turnin_stop(change)
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 2, limit=30)
+                self.assertFalse(self.rpc.lease)
+
     def mine_leg(self, mode='partial'):
         # A long lead objective, distinct from both a turn-in and a regroup.
         self.rpc = rpc = Endpoint()
@@ -1202,6 +1309,200 @@ class QuestingTests(unittest.TestCase):
             need = self.rpc.sent_messages[0].split('|')
             self.assertEqual((need[0], need[1], need[2], need[3], need[8:]), ('NEED', '7', '0', '0', []))
             self.assertEqual([float(v) for v in need[4:7]], [100, 0, 5])
+
+    def item_member(self):
+        self.auto_goal()
+        self.rpc.leader = '88'
+        self.rpc.poi_blocks[1]['objectiveIndex'] = 4  # Item slot zero in an actual quest POI.
+        self.rpc.journal_targets = [dict(kind='ITEM', targetId=50432, requiredCount=8)]
+        self.rpc.loot_state = dict(sessionId=self.rpc.sid, phase='idle', recentItems=[])
+
+    def member_drop(self, runner, entry, item=50432):
+        loot = self.rpc.loot_state
+        window = int(loot.get('lootWindowsObserved', 0)) + 1
+        guid = str(5000 + window)
+        self.rpc.lootable_corpses = [dict(guid=guid, entry=entry)]
+        loot.update(phase='window_ready', pendingCorpseGuid=guid, lootWindowsObserved=str(window))
+        runner.tick()
+        loot.update(phase='idle', lastCorpseGuid=guid, pendingCorpseGuid='0',
+                    itemsStoredConfirmed=str(int(loot.get('itemsStoredConfirmed', 0)) + 1))
+        loot['recentItems'] = (loot['recentItems'] + [dict(itemId=item, count=1)])[-16:]
+        runner.tick()
+
+    def next_need(self, runner):
+        if self.rpc.sent_messages:
+            self.until(runner, lambda: '7' in runner.data['memory'].get('toldParty', {}))
+            runner.data['memory']['toldParty']['7']['at'] = 0
+        before = len(self.rpc.sent_messages)
+        self.until(runner, lambda: len(self.rpc.sent_messages) > before, limit=40)
+        return self.rpc.sent_messages[-1].split('|')
+
+    def test_member_item_need_carries_only_witnessed_sources_to_the_leader(self):
+        self.item_member()
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            area = self.next_need(runner)
+            self.assertEqual(area[:3], ['NEED', '7', '4'])
+            self.assertEqual(area[8:], [])
+            self.member_drop(runner, 299)
+            self.member_drop(runner, 721, item=123)  # Rolling loot still includes the older item.
+            self.member_drop(runner, 69)
+            self.member_drop(runner, 299)
+            self.assertEqual(len(self.rpc.sent_messages), 1)
+            need = self.next_need(runner)
+            self.assertEqual(need, area + ['69', '299'])
+            self.assertFalse(self.rpc.events)
+        self.rpc = Endpoint()
+        self.auto_goal()
+        self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=100, fields=need)]
+        with host.Store(self.folder / 'leader') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual((lead['task'], lead['entries'], lead['anchor']),
+                             ('lead_objective', [69, 299], dict(x=100, y=0, z=5)))
+
+    def test_member_need_does_not_attribute_old_or_ambiguous_item_receipts(self):
+        self.item_member()
+        loot = self.rpc.loot_state
+        item = dict(itemId=50432, count=1)
+        self.rpc.lootable_corpses = [dict(guid='41', entry=101), dict(guid='42', entry=102)]
+        loot.update(lastCorpseGuid='41', lootWindowsObserved='1', itemsStoredConfirmed='1', recentItems=[item])
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            runner.data['memory']['dropSources'] = {'50432': {'101': 4}}  # Old, unbound local hints.
+            area = self.next_need(runner)
+            self.assertEqual(area[8:], [])
+            loot.update(lastCorpseGuid='42', lootWindowsObserved='3', itemsStoredConfirmed='2', recentItems=[item, item])
+            runner.tick()  # Two missed windows. Neither last corpse nor receipt order proves the source.
+            loot.update(phase='window_ready', pendingGameObjectGuid='43', lootWindowsObserved='4')
+            runner.tick()
+            loot.update(phase='idle', pendingGameObjectGuid='0', itemsStoredConfirmed='3', recentItems=[item]*3)
+            runner.tick()  # A gather can add to exactly the same receipt tail.
+            loot.update(phase='waiting_item', pendingCorpseGuid='41', lootWindowsObserved='5')
+            runner.tick()
+            loot.update(phase='idle', pendingCorpseGuid='0', itemsStoredConfirmed='20', recentItems=[item]*16)
+            runner.tick()  # The increment no longer fits the retained tail.
+            self.assertEqual(self.next_need(runner), area)
+            loot.update(phase='window_ready', pendingCorpseGuid='42', lootWindowsObserved='6',
+                        itemsStoredConfirmed='23', recentItems=[item]*15 + [dict(item, count=3)])
+            runner.tick()  # A single new open window, with an observed three-unit slot.
+            self.assertEqual(self.next_need(runner), area + ['102'])
+            self.assertEqual(runner.data['memory']['dropSources']['50432'], {'102': 3})
+            loot.update(phase='idle', pendingCorpseGuid='0', lootWindowsObserved='5', itemsStoredConfirmed='20')
+            runner.tick()  # A counter regression cannot reattribute the old push to a later corpse.
+            loot.update(phase='window_ready', pendingCorpseGuid='41', lootWindowsObserved='6', itemsStoredConfirmed='23')
+            self.assertEqual(self.next_need(runner), area + ['102'])
+
+    def test_member_need_binds_exact_quest_item_and_limits_source_entries(self):
+        self.item_member()
+        sid = self.rpc.sid
+        source = ('local tasks=(function()\n' + (ROOT / 'behaviors/task-stack.lua').read_text() +
+                  '\nend)()\nlocal policy=(function()\n' + self.source.read_text() +
+                  '\nend)()\nreturn {decide=policy.questing.member_message}')
+        item = self.rpc.journal_targets[0]
+        journal = self.rpc.call('buddy-quests.journal', {})
+        scope = dict(sessionId=sid, selfGuid='87', visitId='5', mapId=0)
+        state = dict(body=dict(sessionId=sid, selfGuid='87'), now=100,
+                     observations=dict(quests=self.rpc.quest, journal=journal, party=self.rpc.call('buddy-party.state', {}),
+                                       world=dict(self=dict(guid='87', present=True, mapKnown=True)),
+                                       encounter=scope.copy(), loot=self.rpc.loot_state),
+                     memory=dict(lootSample=scope, dropSources={'50432': {'299': 1}, '99': {'721': 1}},
+                                 poi={'7': dict(sessionId=sid, objective=dict(objectiveIndex=4, radiusYards=100))}))
+
+        def entries():
+            return self.bridge.evaluate(source, state)['body'].split('|')[8:]
+
+        row = journal['entries'][0]
+        self.assertEqual(entries(), ['299'])
+        for targets, expected in [
+                ([dict(item, targetId=100)], []),
+                ([dict(item, kind='SOURCE_ITEM')], []),
+                ([dict(item, index=1)], []),
+                ([dict(item, currentKnown=True, currentCount=8)], []),
+                ([item, dict(item, index=1, targetId=99)], []),
+                ([item, dict(kind='CREATURE', targetId=6)], ['6'])]:
+            row['targets'] = targets
+            self.assertEqual(entries(), expected, targets)
+        row['targets'] = [item]
+        journal['entries'].insert(0, dict(row, questId=8, targets=[dict(item, targetId=99)]))
+        self.assertEqual(entries(), ['299'])
+        journal['entries'][0]['questId'] = 7
+        self.assertEqual(entries(), [])
+        journal['entries'].pop(0)
+        journal['questLogRevision'] = '0'
+        self.assertEqual(entries(), [])
+        journal['questLogRevision'] = self.rpc.quest['questLogRevision']
+        journal['sessionId'] = 'other'
+        self.assertEqual(entries(), [])
+        journal['sessionId'] = sid
+        for key in ('sessionId', 'selfGuid', 'visitId'):
+            state['observations']['encounter'][key] = 'other'
+            self.assertEqual(entries(), [], key)
+            state['observations']['encounter'][key] = scope[key]
+        self.rpc.loot_state['sessionId'] = 'other'
+        self.assertEqual(entries(), [])
+        self.rpc.loot_state['sessionId'] = sid
+        state['memory']['dropSources']['50432'] = {'0': 1, '-1': 1, '1.5': 1, '1e300': 1,
+                                                   '4294967296': 1, 'bad': 1, '2': 0, '3': -5, '4': 1}
+        self.assertEqual(entries(), ['4'])
+        state['memory']['dropSources']['50432'] = {str(4000000000 + i): 1 for i in range(10)}
+        bounded = entries()
+        self.assertEqual(bounded, [str(4000000000 + i) for i in range(8)])
+        self.assertLessEqual(len(self.bridge.evaluate(source, state)['body'].encode()), 200)
+        state['memory'].pop('lootSample')
+        self.assertEqual(entries(), [])
+
+    def test_member_need_does_not_rebind_a_window_across_visits_or_gathers(self):
+        self.item_member()
+        loot = self.rpc.loot_state
+        item = dict(itemId=50432, count=1)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            area = self.next_need(runner)
+            self.member_drop(runner, 299)
+            self.assertEqual(self.next_need(runner), area + ['299'])
+            self.rpc.lootable_corpses = [dict(guid='44', entry=721)]
+            loot.update(phase='window_ready', pendingCorpseGuid='44', lootWindowsObserved='2')
+            runner.tick()
+            self.rpc.visit_id = '6'
+            self.rpc.lootable_corpses = []
+            loot.update(phase='idle', pendingCorpseGuid='0', lastCorpseGuid='44',
+                        itemsStoredConfirmed='2', recentItems=[item]*2)
+            self.assertEqual(self.next_need(runner), area)  # Neither old pick nor crossing push.
+            self.rpc.lootable_corpses = [dict(guid='45', entry=69)]
+            loot.update(phase='window_ready', pendingCorpseGuid='45', pendingGameObjectGuid='46',
+                        lootWindowsObserved='3', itemsStoredConfirmed='3', recentItems=[item]*3)
+            runner.tick()  # Contradictory source evidence must not teach the party a drop.
+            loot.update(phase='idle', pendingCorpseGuid='0', pendingGameObjectGuid='0')
+            runner.tick()
+            self.assertEqual(self.next_need(runner), area)
+            self.member_drop(runner, 69)
+            self.assertEqual(self.next_need(runner), area + ['69'])
+            loot.update(lastGather=dict(questId=7, itemId=50432))
+            self.assertEqual(self.next_need(runner), area)
+
+    def test_member_drop_requires_the_same_world_character_and_map(self):
+        for mode, mismatch in [('character', dict(guid='999')), ('map', dict(mapKnown=True, mapId=1))]:
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                self.rpc = Endpoint()
+                self.item_member()
+                runner = self.runner(store)
+                area = self.next_need(runner)
+                call = self.rpc.call
+
+                def other_world(method, params, timeout=5):
+                    reply = call(method, params, timeout)
+                    if method == 'buddy-world.snapshot':
+                        reply['self'].update(mismatch)
+                    return reply
+
+                with mock.patch.object(self.rpc, 'call', other_world):
+                    self.member_drop(runner, 299)
+                self.assertEqual(self.next_need(runner), area)
+                self.member_drop(runner, 69)
+                self.assertEqual(self.next_need(runner), area + ['69'])
 
     def test_auto_leader_takes_up_an_area_need_that_names_no_creature(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
