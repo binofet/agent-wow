@@ -13,6 +13,14 @@ import (
 	"time"
 )
 
+// A living transfer may still lack its original destination witness after
+// the body has died and returned to the exterior. Only a proven departure
+// releases its motion hold. Keep the original operation and outcome intact.
+func (s *Service) livingTriggerBlocksCorpseEntryLocked(w *worldv1.SnapshotResponse) bool {
+	op := s.areaTrigger.operation
+	return (op.GetPending() || op.GetTransportUnknown()) && !s.areaTriggerSourceVisitEndedLocked(op, w)
+}
+
 // One explicit death/query-bound normal entrance notification. Living exploration
 // admission is unchanged. A written/unknown trigger is never resent in this death.
 func (s *Service) enterCorpseInstanceLocked(ctx context.Context, q *actionsv1.CorpseApproachRequest, w *worldv1.SnapshotResponse, volume areatriggerreference.Trigger) (*actionsv1.State, error) {
@@ -21,7 +29,7 @@ func (s *Service) enterCorpseInstanceLocked(ctx context.Context, q *actionsv1.Co
 	if r.state.CorpseEntryAttempted {
 		return s.stateLocked(), nil
 	}
-	if r.state.ReclaimAttempted || s.resurrectionOffer != nil && s.resurrectionOffer.consumed || s.areaTrigger.operation.GetPending() || s.areaTrigger.operation.GetTransportUnknown() || s.followPortal.notified || !s.recoveryOwnsLocked() || !volume.Contains(w.Self.MapId, float64(s.pos.x), float64(s.pos.y), float64(s.pos.z), .03) {
+	if r.state.ReclaimAttempted || s.resurrectionOffer != nil && s.resurrectionOffer.consumed || s.livingTriggerBlocksCorpseEntryLocked(w) || s.followPortal.notified || !s.recoveryOwnsLocked() || !volume.Contains(w.Self.MapId, float64(s.pos.x), float64(s.pos.y), float64(s.pos.z), .03) {
 		return nil, status.Error(codes.FailedPrecondition, "current owned ghost inside exact queried dungeon entrance required")
 	}
 	p := s.areaTriggerProposalLocked(w)
@@ -32,7 +40,7 @@ func (s *Service) enterCorpseInstanceLocked(ctx context.Context, q *actionsv1.Co
 			r.state.GhostMovementSupported && r.state.CorpseFound && r.state.CorpseLocation.GetMapKnown() &&
 			r.state.CorpseLocation.MapId == volume.SourceMap && r.state.CorpseMapId == volume.DestinationMap &&
 			!r.state.ReclaimAttempted && (s.resurrectionOffer == nil || !s.resurrectionOffer.consumed) &&
-			!s.areaTrigger.operation.GetPending() && !s.areaTrigger.operation.GetTransportUnknown() && !s.followPortal.notified &&
+			!s.livingTriggerBlocksCorpseEntryLocked(fresh) && !s.followPortal.notified &&
 			volume.Contains(p.mapID, float64(p.pose.x), float64(p.pose.y), float64(p.pose.z), .03)
 	})
 	r.state.CorpseEntryAttempted = true
