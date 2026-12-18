@@ -3741,6 +3741,20 @@ class QuestingTests(unittest.TestCase):
         state['memory']['bagsTold']['started'] = 1200  # A subsequent new shortage.
         self.assertEqual(self.lua_bags(state), {})
 
+    def test_native_unconfirmed_sale_from_a_legacy_frame_blocks_withdrawal(self):
+        with host.Store(self.folder / 'state') as store:
+            native = {}
+            runner, vendor, sold = self.interrupted_vendor(store, native=native)
+            runner.data['memory'].pop('vendorSale')  # Older bundles persisted only the task frame.
+            runner.persist()
+            runner = self.runner(store)
+            native.update(status='OUTCOME_UNCONFIRMED', leaseReleased=True)
+            for _ in range(16): runner.tick()
+            self.assertEqual(len(sold), 1)
+            self.assertEqual(runner.data['memory']['vendorSale']['requestId'], sold[0]['requestId'])
+            self.assertNotIn(vendor, runner.data['memory'].get('vendorVisits', {}))
+            self.assertFalse(any(m.startswith('BAGS') for m in self.rpc.sent_messages))
+
     def test_leader_leaves_after_a_bounded_vendor_deferral_without_restarting(self):
         self.vendor_goal(free=5, junk=False)
         self.rpc.extra_members = ['89', '90', '91']
@@ -3749,7 +3763,8 @@ class QuestingTests(unittest.TestCase):
             runner = self.runner(store)
             self.until(runner, lambda: runner.data['phase'] == 'waiting_for_party_vendor_sales', limit=50)
             clock.return_value += 44
-            self.rpc.party_messages = [dict(senderGuid='88', sequence='2', ageMs=50, fields=['BAGS', '6', '1', 'DEFER', '5000'])]
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='2', ageMs=50,
+                                            fields=['BAGS', '6', '1', 'DEFER', '17379390965227856435'])]
             runner.tick()
             self.assertIn(runner.data['phase'], ('waited_at_vendor', 'waiting_for_party_vendor_sales'))
             clock.return_value += 14

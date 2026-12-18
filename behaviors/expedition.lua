@@ -652,14 +652,29 @@ local VENDOR_SCAN_SECONDS, VENDOR_NEAR_YARDS, VENDOR_SALES_PER_VISIT, VENDOR_REV
 local function vendor_cooling(visit,now)
     return visit and number(now)-number(visit.at)<VENDOR_REVISIT_SECONDS
 end
+-- Creature GUIDs can exceed the bridge's signed numeric range. Keep
+-- inventory and party references as exact decimal strings.
+local function inventory_guid(id)
+    if type(id)~="string" or #id<1 or #id>20 or byte_at(id,1)==48 or #id==20 and id>"18446744073709551615" then return false end
+    for i=1,#id do local b=byte_at(id,i);if b<48 or b>57 then return false end end
+    return true
+end
 -- Sell may return a reservation before any packet or server outcome.
 -- Keep its identity across scans and reloads until the same operation
 -- finishes and its native lease is released. Never reissue it to find out.
 local function observe_sale(context,inv)
     local sale=context.memory.vendorSale
     local op=inv.operation or {}
-    if sale and equal(inv.sessionId,context.state.body.sessionId) and equal(inv.selfGuid,context.state.body.selfGuid)
-       and not inv.active and op.leaseReleased and op.kind=="sell" and op.requestId==sale.requestId
+    if not equal(inv.sessionId,context.state.body.sessionId) or not equal(inv.selfGuid,context.state.body.selfGuid)
+       or op.kind~="sell" then return end
+    -- A saved frame from the previous bundle can outlive the RPC that
+    -- reserved this operation. Acknowledge only the native identity here.
+    if not sale and type(op.requestId)=="string" and op.requestId~="" and inventory_guid(op.vendorGuid)
+       and inventory_guid((op.source or {}).itemGuid) and (inv.active or not op.leaseReleased
+            or op.status=="REQUESTED" or op.status=="OUTCOME_UNCONFIRMED") then
+        context.memory.vendorSale={requestId=op.requestId,vendor=op.vendorGuid,item=op.source.itemGuid}
+    end
+    if sale and not inv.active and op.leaseReleased and op.requestId==sale.requestId
        and equal(op.vendorGuid,sale.vendor) and equal((op.source or {}).itemGuid,sale.item)
        and (op.status=="BLOCKED" or op.status=="SERVER_REJECTED"
             or op.status=="CONFIRMED" and op.inventoryConfirmed and op.copperConfirmed) then
@@ -1703,7 +1718,7 @@ handlers.journal_sync=function(context,frame)
 end
 
 local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding,has_auto_work=has_auto_work,
-    vendor_cooling=vendor_cooling,
+    vendor_cooling=vendor_cooling,inventory_guid=inventory_guid,
     browse_status=browse_status,browse_due=browse_due,distance=distance,giver_at=giver_at,local_inquiry=local_inquiry}
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)

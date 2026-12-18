@@ -719,7 +719,7 @@ end
 -- withdraw (DEFER) or still need room at a different vendor (OTHER).
 -- Keep the real count so older readers retain their bounded wait.
 local function unavailable_here(f, vendor)
-    if f[4] == "DEFER" then return #f == 5 and number(f[5]) > 0 end
+    if f[4] == "DEFER" then return #f == 5 and expedition.inventory_guid(f[5]) end
     if f[4] == "OTHER" and #f <= 12 then
         for i = 5, #f do if equal(f[i], vendor) then return true end end
     end
