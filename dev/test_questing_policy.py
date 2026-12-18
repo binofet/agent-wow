@@ -3226,7 +3226,7 @@ class QuestingTests(unittest.TestCase):
             memory['givers'] = {rpc.npc: dict(trips=0, entry=1234, mapId=0, x=610, y=0, z=5, seen=time.time())}
         return runner
 
-    def inn_stairs(self, store, reported=False):
+    def inn_stairs(self, store, reported=False, movement=False):
         # Two live targets viewed from the inn floor, the member's pin and
         # the nearby giver herself. Only the test supplies map observations.
         self.rpc = rpc = Endpoint()
@@ -3281,9 +3281,17 @@ class QuestingTests(unittest.TestCase):
             return reply
 
         rpc.call = observe
+        if movement:
+            self.held = expedition_test.ExpeditionTests.movement_hold(self)
+            self.goal['allow'] = list(dict.fromkeys(self.goal['allow']))
+            actions = self.goal['observations']['actions']
+            actions['select'] = list(dict.fromkeys(actions['select']))
         runner = self.runner(store)
         stack = [dict(kind='journal_sync', stage='start', data={})]
         runner.data['memory'] = dict(stack=stack, giverScope=rpc.sid+'|87|5|0', discoveredAt=time.time())
+        if movement:
+            runner.data['memory'].update(poi={'701': dict(sessionId=rpc.sid, state='located', at=time.time())},
+                haveSent=dict(body='HAVE|701', key='88|5|87|88|89|90|91', at=time.time()))
         trip = dict(rpc.target)
         if reported:
             rpc.quest['questLog'][0] = {}
@@ -3297,6 +3305,137 @@ class QuestingTests(unittest.TestCase):
             stack.append(dict(kind='browse', data=dict(actual, guid=rpc.npc, npcEntry=1234), stage='start'))
         stack.append(dict(kind='travel', data=trip, stage='start'))
         return runner
+
+    def test_stairs_hold_renewal_does_not_spend_an_unissued_landing_or_final_route(self):
+        for final in (False, True):
+            with self.subTest(final=final), host.Store(self.folder / str(final)) as store:
+                runner = self.inn_stairs(store, movement=True)
+                rpc = self.rpc
+                rpc.layers = {10: 57.886, 27: 60.315}
+                self.until(runner, lambda: runner.data['phase'] == ('travel_leg_arrived' if final else 'checking_alternate_floor')
+                           and (not final or rpc.pose['z'] > 60), limit=24)
+                before = copy.deepcopy(runner.data['memory']['stack'][-1]['climb'])
+                count = self.count_calls('buddy-actions.plan_route_leg')
+                original = rpc.actions
+
+                def expiring():
+                    value = original()
+                    value['movementOwner']['remainingMs'] = 12250
+                    return value
+
+                with mock.patch.object(rpc, 'actions', expiring):
+                    runner.tick()
+                self.assertEqual(runner.data['phase'], 'holding_movement_for_own_task')
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), count)
+                self.assertEqual(runner.data['memory']['stack'][-1]['climb'], before)
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 3)
+                self.assertEqual([p['z'] for m, p in rpc.calls if m == 'buddy-actions.travel_to'], [57.659, 60.189, 63.9038])
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 1)
+
+    def test_stairs_nested_browse_keeps_current_hold_for_one_scoped_handin(self):
+        intervals = [3.234, 3.946, 5.473, 3.919, 3.168, 4.106, 3.401, 3.757, 3.482, 3.205, 4.096, 3.947]
+        for i, cadence in enumerate(([2], [2.18], [3.3], intervals, [4.5], [2.18])):
+            expire = i == 5
+            with self.subTest(interval=cadence[0], expire=expire), host.Store(self.folder / str(i)) as store, mock.patch.object(
+                    time, 'time', return_value=time.time()) as clock:
+                runner = self.inn_stairs(store, movement=True)
+                rpc, held = self.rpc, self.held
+                call, start = rpc.call, rpc.pose.copy()
+                end = 0
+                delayed = False
+
+                def timed(method, params, timeout=5):
+                    nonlocal end
+                    if method == 'buddy-actions.acquire_movement':
+                        self.assertEqual(params.get('token'), held.get('token'))
+                    value = call(method, params, timeout)
+                    if method == 'buddy-actions.acquire_movement': end = clock.return_value + 30
+                    if method == 'buddy-actions.status' and held.get('token'):
+                        value['movementOwner']['remainingMs'] = round((end-clock.return_value)*1000)
+                    return value
+
+                rpc.call = timed
+                for step in range(42):
+                    # A late settlement can observe an expired token at the
+                    # verified landing before ordinary follow moves us.
+                    landed = expire and not delayed and self.count_calls('buddy-actions.release_interaction') == 3
+                    if landed:
+                        delayed = True
+                        clock.return_value = max(clock.return_value, end + 0.1)
+                    if clock.return_value >= end: held['token'] = None
+                    # Ordinary follow can pull the member downstairs as soon
+                    # as custody ends, even on the tick after a real offer.
+                    if not landed and not held.get('token') and rpc.pose['z'] > 60 and not self.count_calls('buddy-quests.claim_reward'):
+                        rpc.pose.update(start, revision=str(int(rpc.pose['revision'])+1))
+                        rpc.discover()
+                    runner.tick()
+                    if self.count_calls('buddy-quests.claim_reward') and not rpc.quest.get('lastReward'):
+                        self.assertNotIn('701', runner.data['memory'].get('completed', {}))
+                        rpc.confirm_reward()
+                    if '701' in runner.data['memory'].get('completed', {}) and not held.get('token'): break
+                    clock.return_value += cadence[step % len(cadence)]
+                self.assertEqual(delayed, expire)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 3)
+                for method in ('buddy-quests.offer', 'buddy-quests.turn_in', 'buddy-quests.claim_reward'):
+                    self.assertEqual(self.count_calls(method), 1)
+                self.assertEqual(runner.data['memory']['completed']['701']['status'], 'REWARD_CONFIRMED')
+                self.assertFalse(held.get('token'))
+
+    def test_stairs_expiring_or_foreign_hold_cannot_consume_the_trip_in_a_renewal_loop(self):
+        for foreign in (True, False):
+            with self.subTest(foreign=foreign), host.Store(self.folder / str(foreign)) as store:
+                runner = self.inn_stairs(store, movement=True)
+                rpc = self.rpc
+                self.until(runner, lambda: runner.data['phase'] == 'checking_alternate_floor')
+                original = rpc.actions
+                if foreign: self.held['refuse'] = 10
+
+                def unavailable():
+                    value = original()
+                    if foreign:
+                        value['movementOwner'] = dict(active=True, owner='other', remainingMs=29000)
+                    else:
+                        value['movementOwner']['remainingMs'] = 12500
+                    return value
+
+                rpc.actions = unavailable
+                count = self.count_calls('buddy-actions.acquire_movement')
+                runner.tick()
+                self.assertEqual(self.count_calls('buddy-actions.acquire_movement'), count+1)
+                grant = next(p for m, p in reversed(rpc.calls) if m == 'buddy-actions.acquire_movement')
+                self.assertEqual(grant.get('token'), None if foreign else self.held['token'])
+                runner = self.runner(store)
+                self.until(runner, lambda: runner.data['memory']['stack'][-1]['kind'] != 'travel', limit=5)
+                self.assertEqual(self.count_calls('buddy-actions.acquire_movement'), count+1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertFalse(runner.data['pending'])
+                if foreign: self.assertEqual(self.count_calls('buddy-actions.release_movement'), 0)
+
+    def test_stairs_hold_handoff_rechecks_leader_and_keeps_unknown_claim_after_reopen(self):
+        for lost in (True, False):
+            with self.subTest(lost=lost), host.Store(self.folder / str(lost)) as store:
+                runner = self.inn_stairs(store, movement=True)
+                rpc = self.rpc
+                rpc.fail_claim = True
+                self.until(runner, lambda: runner.data['phase'] == 'giver_quest_list_read', limit=32)
+                if lost:
+                    rpc.leader = '89'
+                    self.until(runner, lambda: not self.held.get('token'))
+                    self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+                    self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+                    continue
+                self.until(runner, lambda: self.count_calls('buddy-quests.claim_reward') > 0)
+                pending = copy.deepcopy(runner.data['pending'])
+                self.assertEqual(len(pending), 1)
+                self.held['token'], rpc.leader = None, '89'
+                runner = self.runner(store)
+                for _ in range(4): runner.tick()
+                self.assertEqual(runner.data['pending'], pending)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 1)
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+                self.assertNotIn('701', runner.data['memory'].get('completed', {}))
 
     def test_stairs_one_survey_and_independent_routes_to_giver_and_member_pin(self):
         for reported in (False, True):
