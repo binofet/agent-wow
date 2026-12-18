@@ -1636,8 +1636,12 @@ local function progress(state,out)
     end
     local pose=position(context)
     if pose and not pose.estimated then
-        if not p.pose or not equal(p.pose.mapId or 0,pose.mapId or 0) or distance(p.pose,pose)>=1 then
-            p.pose={mapId=pose.mapId or 0,x=number(pose.x),y=number(pose.y),z=number(pose.z)};advanced=true;activity=true
+        local sameMap=p.pose and equal(p.pose.mapId or 0,pose.mapId or 0)
+        if not sameMap or distance(p.pose,pose)>=1 then
+            -- The first pose establishes the baseline for a displacement.
+            activity=sameMap
+            p.pose={mapId=pose.mapId or 0,x=number(pose.x),y=number(pose.y),z=number(pose.z)}
+            advanced=true
         end
     end
     local last=state.last or {};local reply=last.response or {}

@@ -865,6 +865,16 @@ class ExpeditionTests(unittest.TestCase):
             return out['memory']
         return state, step
 
+    def test_parent_progress_initial_pose_and_one_actual_change_are_not_a_loop(self):
+        for mode in ('arrival', 'lateral'):
+            with self.subTest(mode=mode):
+                _, step = self.parent_diagnostic()
+                step(100)
+                m = step(131, lateral=mode=='lateral', arrival=mode=='arrival')
+                self.assertNotIn('health', m)
+                self.assertEqual(m['progress']['since'], 131)
+                self.assertEqual(m['parentProgress']['count'], 1)
+
     def test_parent_progress_repeated_arrivals_or_sideways_motion_are_only_liveness(self):
         for mode in ('arrival', 'lateral'):
             with self.subTest(mode=mode):
