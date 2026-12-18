@@ -308,12 +308,77 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(runner.data['phase'], 'nearby_givers_discovered')
             self.assertTrue(runner.data['memory']['giverScope'])
 
+    def test_discovery_resolution_interrupted_before_pending_retirement_stays_in_custody(self):
+        directory = self.folder / 'state'
+        with host.Store(directory) as store:
+            runner = self.lost_journal_discovery(store)
+            old = runner.data['pending'][0]['id']
+            save = store.save
+
+            def interrupt(data, *args, **kwargs):
+                if not data['pending'] and any(row['id'] == old and row['outcome'] == 'policy_observation_resolution'
+                                               for row in data['attempts']):
+                    raise OSError('interrupted before retirement')
+                save(data, *args, **kwargs)
+
+            with mock.patch.object(store, 'save', interrupt), self.assertRaisesRegex(OSError, 'before retirement'):
+                runner.tick()
+        with host.Store(directory) as store:
+            runner = self.runner(store)
+            self.assertEqual(runner.data['pending'][0]['id'], old)
+            self.rpc.visit_id = '6'
+            runner.tick()
+            self.assertEqual(runner.data['phase'], 'blocked_on_ambiguous_call')
+            self.assertEqual(runner.data['pending'][0]['id'], old)
+            self.rpc.visit_id = '5'
+            runner.tick()
+            self.assertFalse(runner.data['pending'])
+            self.assertEqual(self.count_calls('buddy-quests.discover'), 1)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+            self.assertEqual([r['id'] for r in runner.data['attempts']
+                              if r['outcome'] == 'policy_observation_resolution'], [old])
+
+    def test_discovery_deadline_before_reservation_never_replays_the_waiting_id(self):
+        directory = self.folder / 'state'
+        self.auto_goal()
+        self.rpc.leader = '88'
+        self.rpc.extra_members = ['89', '90', '91']
+        with host.Store(directory) as store:
+            runner = self.runner(store)
+            runner.data['last'] = dict(id='earlier', method='buddy-actions.send_party_message',
+                                       effect='mutation', response=dict(transportWritten=True))
+            runner.stopped = lambda: bool(runner.data['memory'].get('stack') and
+                                           runner.data['memory']['stack'][0].get('waiting'))
+            with self.assertRaisesRegex(host.Error, 'task_stopped_or_deadline'):
+                runner.tick()
+        with host.Store(directory) as store:
+            runner = self.runner(store)
+            waiting = runner.data['memory']['stack'][0]['waiting']
+            self.assertEqual(waiting['method'], 'buddy-quests.discover')
+            self.assertFalse(runner.data['pending'])
+            self.assertFalse(any(row['id'] == waiting['id'] for row in runner.data['attempts']))
+            now = time.time() + 90
+            with mock.patch.object(time, 'time', return_value=now):
+                runner.tick()
+            self.assertEqual(runner.data['phase'], 'waiting_for_next_discovery')
+            self.assertEqual(runner.data['last']['id'], 'earlier')
+            self.assertEqual(self.count_calls('buddy-quests.discover'), 0)
+            with mock.patch.object(time, 'time', return_value=now + 10):
+                self.until(runner, lambda: self.count_calls('buddy-quests.discover') == 1, limit=8)
+                self.assertNotEqual(runner.data['last']['id'], waiting['id'])
+                self.assertFalse(any(row['id'] == waiting['id'] for row in runner.data['attempts']))
+                runner.tick()
+            # The ordinary successful reply must still be consumed.
+            self.assertEqual(runner.data['phase'], 'nearby_givers_discovered')
+            self.assertEqual(self.count_calls('buddy-quests.discover'), 1)
+
     def test_lost_discovery_requires_its_bound_query_and_a_current_journal(self):
         with host.Store(self.folder / 'state') as store:
             runner = self.lost_journal_discovery(store)
             saved = copy.deepcopy(runner.data)
             original = self.rpc.call
-            for case in ('wrong-session', 'partial', 'changed-visit', 'wrong-id', 'not-query', 'child'):
+            for case in ('wrong-session', 'partial', 'changed-visit', 'other-self', 'other-map', 'no-scope',
+                         'wrong-id', 'not-query', 'child', 'other-pending'):
                 with self.subTest(case=case):
                     def changed(method, params, timeout=5):
                         response = original(method, params, timeout)
@@ -322,6 +387,11 @@ class QuestingTests(unittest.TestCase):
                                 response['sessionId'] = 'other'
                             if case == 'partial':
                                 response['questLog'].pop()
+                        if method == 'buddy-actions.encounter_observation':
+                            if case == 'other-self':
+                                response['selfGuid'] = '91'
+                            if case == 'other-map':
+                                response['mapId'] = 1
                         return response
 
                     self.rpc.call = changed
@@ -334,6 +404,12 @@ class QuestingTests(unittest.TestCase):
                         runner.data['pending'][0]['effect'] = 'mutation'
                     if case == 'child':
                         frame['kind'] = 'browse'
+                    if case == 'no-scope':
+                        frame.pop('giverScope')
+                    if case == 'other-pending':
+                        other = dict(runner.data['pending'][0], id='other', method='buddy-quests.offer', effect='mutation')
+                        runner.data['pending'].append(other)
+                        runner.data['attempts'].append(other)
                     runner.tick()
                     self.assertEqual(runner.data['phase'], 'blocked_on_ambiguous_call')
                     self.assertEqual(runner.data['pending'][0]['id'], saved['pending'][0]['id'])
