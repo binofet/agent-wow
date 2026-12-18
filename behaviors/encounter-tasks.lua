@@ -610,8 +610,9 @@ local function ranged_read_event(task,event)
             local row=type(res)=="table" and res[1]
             local clear=type(row)=="table" and row.clear
             if task.ambush then
-                -- An unreadable sight counts as clear: the server decides.
-                task.ambush.sight={to=so.to,at=so.at,clear=clear~=false}
+                -- Keep positive evidence separate from the usual server fallback.
+                task.ambush.sight={to=so.to,at=so.at,clear=clear~=false,
+                    verified=clear==true and (row.error==nil or row.error=="") and not sr.payload.reconciliationRequired or nil}
             end
         end
         return
@@ -6582,16 +6583,20 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
     if plan.stage=="sight" then
         -- Keep the points static collision does not block. A query that could
         -- not run keeps them all: the server still decides each shot.
-        local kept,blocked={},0
+        local kept,blocked,sighted={},0,{}
         for i,q in ipairs(cur.points or {}) do
             local r=cur.sight and cur.sight[i]
             local tested=type(r)=="table" and (r.error==nil or r.error=="")
             if cur.sight and tested and r.clear~=true then blocked=blocked+1
-            elseif #kept<M.plan_tuning.max_firing_points then kept[#kept+1]=q end
+            elseif #kept<M.plan_tuning.max_firing_points then
+                kept[#kept+1]=q
+                sighted[#kept]=tested and r.clear==true and not cur.sightUncertain or false
+            end
         end
         plan_note(plan,{event="sight_check",targetGuid=cur.targetGuid,points=#kept,blocked=blocked,error=cur.sightError})
         cur.points=#kept>0 and kept or nil
-        cur.sight,cur.sightError=nil,nil;plan.stage="planned"
+        cur.sighted=sighted
+        cur.sight,cur.sightError,cur.sightUncertain=nil,nil,nil;plan.stage="planned"
         -- Nothing in the normal lane sees it (around a corner): search again
         -- farther out, once. The tank walks out until it sees the target,
         -- shoots, and runs back so the pull comes around the corner to us.
@@ -6811,6 +6816,11 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
             plan_note(plan,{event="pull_not_admitted",targetGuid=cur.targetGuid,index=cur.index,error=state.inputError})
             plan.child=nil;cur.index=cur.index+1;return wait("pull_not_admitted")
         end
+        -- Pin the whole survey to its first admitted child. A point
+        -- already waiting at the cutoff cannot buy time on the next one.
+        if cur.index==1 and cur.ambush and cur.ambush.qualifiedBy=="firing_points" then
+            cur.closingSince=now
+        end
         return wait("pulling")
     end
     return wait(plan.stage)
@@ -6829,7 +6839,7 @@ function plan_receipt(event)
             local cur=plan.current
             local res=r.outcome=="confirmed" and type(p.result)=="table" and p.result.results
             if cur then
-                if type(res)=="table" and #res==op.pairs then cur.sight=res
+                if type(res)=="table" and #res==op.pairs then cur.sight=res;cur.sightUncertain=op.uncertain
                 else cur.sightError=p.error or ("sight_"..tostring(r.outcome)) end
             end
         end
@@ -6980,12 +6990,32 @@ local function plan_child_watchdog(plan,frame,obs)
     -- aren't attacking the next thing, you fucked up." DMW 21:41-21:55: two
     -- ambushes waited until the plan froze. After ambush_child_ms the ambush
     -- counts as failed and the next attempt shoots the patrol where it stands.
-    local limit=(plan.current or {}).ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
-    local ambush=(plan.current or {}).ambush
+    local cur=plan.current or {}
+    local ambush=cur.ambush
+    local limit=ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
     -- A never-stop intercept runs after the budget by design: its own bound.
-    local intercept=(plan.current or {}).intercept
+    local intercept=cur.intercept
     if intercept then limit=M.plan_tuning.ladder_intercept_ms or 20000 end
-    if not plan.childTimedOut and (now-plan.childSince.at>=limit or ambush and not intercept and idle_left_ms(now)<=0) then
+    local at=plan.childSince.at
+    local expired=ambush and not intercept and idle_left_ms(now)<=0
+    -- DMW: a fresh survey found five clear points after 326 s idle. The
+    -- watchdog canceled every closing check before its first observation.
+    -- Share one sight interval across the whole survey to check a closing
+    -- shot. Only a verified hit-point sight and a fired ambush can use the
+    -- rest of the reserve. Preserve any earlier deadline and the idle clock.
+    if expired and ambush.qualifiedBy=="firing_points" and number(cur.closingSince) and idle_left_ms(cur.closingSince)<=0 then
+        local child=state.current or state.next
+        local a=child and child.id==plan.child and child.ambush
+        if cur.sighted and cur.sighted[cur.index] and a and a.closing and M.tuning.ambush_sight~=false and
+           (a.sight and a.sight.verified or not a.sight and not a.fired) then
+            local reserve=M.plan_tuning.idle_reserve_ms or 15000
+            local left=idle_left_ms(cur.closingSince)+reserve
+            local window=left>0 and left or reserve
+            if not a.fired then window=math.min(window,M.tuning.ambush_sight_ms or 1500) end
+            expired=now<cur.closingSince or now-cur.closingSince>=window
+        end
+    end
+    if not plan.childTimedOut and (now-at>=limit or expired) then
         plan.childTimedOut=true
         plan_note(plan,{event="pull_child_watchdog",child=plan.child})
         M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
