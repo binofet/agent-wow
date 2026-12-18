@@ -1443,8 +1443,8 @@ local function regroup_scope(state)
     return tostring(binding.groupGuid) .. "|" .. tostring(enc.mapId) .. "|" .. roster_key(state)
 end
 
--- A lead has its own missing-member recovery. Optional trips have no
--- readiness report, so bind an all-party sighting to this trip instead.
+-- A lead has its own missing-member recovery. Optional trips and a
+-- reported hand-in bind an all-party sighting to this trip instead.
 local function road_party(state, p, scope)
     local obs, errors = state.observations, state.observationErrors or {}
     local world, a = obs.world or {}, obs.actions or {}
@@ -1481,8 +1481,10 @@ local function optional_return(context, frame, stopped)
     local stack, now = memory.stack, number(state.now)
     if #stack ~= 2 or stack[1].kind ~= "journal_sync" or #(state.pending or {}) > 0 then return end
     local root, back = stack[1], data.partyReturn
-    if not back and (not state.goal.params.autoQuests or data.questId or data.giverTrip
-       or not (data.giverGuid or root.rendezvousPending)) then return end
+    local memberTrip = data.turnin and data.turnin.member and data.questId and not data.toward
+    local optional = not data.questId and (data.giverGuid or root.rendezvousPending)
+    if not back and (not state.goal.params.autoQuests or data.giverTrip or frame.turninWithdrawn
+       or not (memberTrip or optional)) then return end
     local p = own_pose(state)
     -- A leader can depart before every member is visible. Losing that
     -- role still retires the unissued steps, even without a meeting.
@@ -1533,6 +1535,9 @@ local function optional_return(context, frame, stopped)
     memory.roadReturn = {scope=scope, sessionId=anchor.sessionId, at=now}
     root.coolRendezvous = true
     anchor.started, anchor.member = now, missing
+    -- Keep the original request for cancellation only. This return cannot
+    -- establish a giver visit or consume another member's hand-in.
+    if memberTrip then anchor.request = data end
     stack[2] = {kind="travel", stage="start", data={mapId=anchor.mapId, x=anchor.x, y=anchor.y, z=anchor.z,
         regroupScope=scope, partyReturn=anchor}}
     return "return"
@@ -1806,6 +1811,8 @@ local function update_turnin_trip(state)
     local stack = memory.stack or {}
     local frame = #stack == 2 and stack[2]
     local trip = frame and frame.kind == "travel" and frame.data
+    local request = trip and (trip.partyReturn or {}).request
+    trip = request or trip
     local binding = trip and not trip.toward and trip.turnin
     local visit = memory.turninVisit
     if not binding and not visit then return end
@@ -1828,7 +1835,10 @@ local function update_turnin_trip(state)
         end
         -- DONE or a replacement report cancels only the unissued steps.
         -- The travel handler still settles any reserved call and its lease.
-        if binding and binding.member and not wanted then frame.turninWithdrawn = true end
+        if binding and binding.member and not wanted then
+            if request then frame.regroupEnd = frame.regroupEnd or "turnin_changed"
+            else frame.turninWithdrawn = true end
+        end
     end
     if not binding or frame.stage ~= "start" or frame.waiting or frame.child or frame.token then return end
     local log = quest_log(state.observations)
