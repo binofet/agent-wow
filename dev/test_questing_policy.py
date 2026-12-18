@@ -307,6 +307,7 @@ class QuestingTests(unittest.TestCase):
                 runner = self.runner(store)
                 self.until(runner, lambda: runner.data['memory'].get('turninVisit'), limit=30)
                 arrival = runner.data['memory']['turninVisit']['at']
+                clocks = {key: runner.data['memory'][key]['since'] for key in ('progress', 'parentProgress')}
                 runner = self.runner(store)
                 with mock.patch.object(time, 'time', return_value=arrival + 55):
                     # A repeat is not a new arrival. Allow time for the actual
@@ -316,6 +317,9 @@ class QuestingTests(unittest.TestCase):
                         runner.tick()
                     self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
                     self.assertEqual(runner.data['phase'], 'waiting_for_member_turnin')
+                    self.assertEqual(runner.data['memory']['parentProgress']['status'], 'paused')
+                    for key, since in clocks.items():
+                        self.assertEqual(runner.data['memory'][key]['since'], since)
                     self.assertFalse(runner.data['memory'].get('health'))
                     self.assertFalse(self.rpc.lease)
                     self.assertFalse(runner.data['pending'])
