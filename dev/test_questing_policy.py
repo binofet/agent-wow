@@ -254,6 +254,261 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: self.rpc.pose['x'] == -60, limit=35)
             self.assertEqual(self.count_calls('buddy-quests.accept'), 1)
 
+    def member_offer_gap(self, store):
+        self.rpc = rpc = Endpoint()
+        self.auto_goal()
+        rpc.extra_members = ['89', '90', '91']
+        rpc.leader = '88'
+        rpc.quest['questLog'][0] = dict(questId=701, complete=True)
+        rpc.poi_blocks = [dict(id=1, objectiveIndex=-1, mapId=0, points=[dict(x=10, y=0)])]
+        rpc.offer_quests = [dict(questId=701, icon=4, available=False)]
+        self.owner = dict(guid='88', present=True, positionKnown=True, mapKnown=True, x=11, y=0, z=5)
+        call = rpc.call
+
+        def member(method, params, timeout=5):
+            reply = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                reply['owner'] = copy.deepcopy(self.owner)
+            if method == 'buddy-quests.offer' and self.count_calls(method) == 2:
+                revision = getattr(rpc, 'new_revision', '9')
+                rpc.quest['offer']['revision'] = reply['state']['offer']['revision'] = revision
+                if getattr(rpc, 'direct_panel', False):
+                    rpc.quest.pop('offer')
+                    rpc.quest['turnInOffer'] = dict(npcGuid=rpc.npc, questId=701, revision=revision,
+                        source='requirements', canComplete=True, expiresInMs='10000')
+                    reply['state'] = copy.deepcopy(rpc.quest)
+            return reply
+
+        rpc.call = member
+        runner = self.runner(store)
+        self.until(runner, lambda: runner.data['memory'].get('autoTodo'), limit=35)
+        self.assertEqual(runner.data['memory']['autoTodo'][0]['kind'], 'hand_in')
+        self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+        self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+        return runner
+
+    def hide_offering_giver(self, runner):
+        rpc = self.rpc
+        discover = rpc.discover
+        rpc.discover = lambda: rpc.quest.update(nearby=[])
+        rpc.discover()
+        for _ in range(6): runner.tick()
+        rpc.discover = discover
+        rpc.discover()
+        self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+        self.assertFalse(runner.data['memory'].get('autoTodo'))
+
+    def test_member_revisits_an_unsubmitted_hand_in_only_after_a_fresh_offer(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.member_offer_gap(store)
+            rpc = self.rpc
+            self.hide_offering_giver(runner)
+            now = time.time()
+            with mock.patch.object(time, 'time', return_value=now + 25):
+                for _ in range(6): runner.tick()
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+            with mock.patch.object(time, 'time', return_value=now + 61):
+                for _ in range(21):
+                    runner.tick()
+                    if self.count_calls('buddy-quests.turn_in'): break
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 2)
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 1)
+                self.until(runner, lambda: self.count_calls('buddy-quests.claim_reward'))
+                self.assertNotIn('701', runner.data['memory'].get('completed', {}))
+                rpc.confirm_reward()
+                self.until(runner, lambda: '701' in runner.data['memory'].get('completed', {}))
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 1)
+                self.until(runner, lambda: any(m.startswith('DONE|701|') for m in rpc.sent_messages))
+            self.assertGreaterEqual(len([m for m in rpc.sent_messages if m.startswith('TURNIN|701|')]), 2)
+
+    def test_interrupted_offer_cannot_infer_a_hand_in_or_send_a_third_inquiry(self):
+        for change in ('negative', 'unrelated_pickup', 'stale_reply', 'visit_changed', 'lost_again'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                runner = self.member_offer_gap(store)
+                self.hide_offering_giver(runner)
+                now = time.time()
+                if change == 'negative':
+                    self.rpc.offer_quests = [dict(questId=703, icon=4, available=False)]
+                elif change == 'unrelated_pickup':
+                    self.rpc.offer_quests = [dict(questId=702, icon=2, available=True)]
+                elif change == 'stale_reply':
+                    self.rpc.new_revision = '8'
+                with mock.patch.object(time, 'time', return_value=now + 61):
+                    self.until(runner, lambda: self.count_calls('buddy-quests.offer') == 2)
+                    if change == 'visit_changed':
+                        self.rpc.visit_id = '7'
+                    if change == 'lost_again':
+                        self.until(runner, lambda: runner.data['memory'].get('autoTodo'))
+                        self.hide_offering_giver(runner)
+                    for _ in range(6): runner.tick()
+                with mock.patch.object(time, 'time', return_value=now + 130):
+                    for _ in range(12): runner.tick()
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 2)
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.accept'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+
+    def test_interrupted_offer_needs_proof_and_an_eligible_local_meeting(self):
+        for change in ('legacy', 'wrong_read', 'new_visit', 'away', 'leader_gone'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                runner = self.member_offer_gap(store)
+                memory = runner.data['memory']
+                if change == 'legacy':
+                    memory['autoTodo'][0].pop('list', None)
+                elif change == 'wrong_read':
+                    memory['browsed'][self.rpc.npc]['offerRevision'] = '21'
+                self.hide_offering_giver(runner)
+                if change == 'new_visit':
+                    self.rpc.visit_id = '6'
+                elif change == 'away':
+                    self.rpc.giver_x = 18
+                    self.rpc.discover()
+                elif change == 'leader_gone':
+                    self.owner.update(present=False)
+                with mock.patch.object(time, 'time', return_value=time.time() + 65):
+                    for _ in range(11): runner.tick()
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+
+    def test_interrupted_offer_keeps_an_uncertain_inquiry_across_reopen(self):
+        directory = self.folder / 'state'
+        with host.Store(directory) as store:
+            runner = self.member_offer_gap(store)
+            self.hide_offering_giver(runner)
+            call = self.rpc.call
+
+            def unknown(method, params, timeout=5):
+                reply = call(method, params, timeout)
+                if method == 'buddy-quests.offer':
+                    raise host.Error('rpc_result_unconfirmed')
+                return reply
+
+            self.rpc.call = unknown
+            with mock.patch.object(time, 'time', return_value=time.time() + 65):
+                self.until(runner, lambda: runner.data['pending'])
+                receipt = runner.data['pending'][0]['id']
+        with host.Store(directory) as store, mock.patch.object(time, 'time', return_value=time.time() + 150):
+            runner = self.runner(store)
+            for _ in range(5): runner.tick()
+            self.assertEqual(runner.data['pending'][0]['id'], receipt)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 2)
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+
+    def test_local_recheck_keeps_every_discovery_bound_before_the_next_press(self):
+        cases = [(stage, change) for stage in ('browse', 'hand_in')
+                 for change in ('visit', 'leader', 'group', 'guid', 'move')]
+        for stage, change in cases + [('panel', 'visit'), ('panel', 'move')]:
+            with self.subTest(stage=stage, change=change), host.Store(self.folder / (stage + change)) as store:
+                runner = self.member_offer_gap(store)
+                rpc = self.rpc
+                self.hide_offering_giver(runner)
+                rpc.direct_panel = stage == 'panel'
+                before = 1 if stage == 'browse' else 2
+                with mock.patch.object(time, 'time', return_value=time.time() + 65):
+                    self.until(runner, lambda: runner.data['phase'] == 'discovering_actual_giver'
+                               and self.count_calls('buddy-quests.offer') == before, limit=28)
+                    if change == 'visit':
+                        rpc.visit_id = '6'
+                    elif change == 'leader':
+                        self.owner.update(present=False)
+                    elif change == 'group':
+                        rpc.group_guid = '901'
+                    elif change == 'guid':
+                        rpc.npc = str(int(rpc.npc) + 1)
+                        rpc.discover()
+                    else:
+                        rpc.giver_x = 18
+                        rpc.discover()
+                    runner.tick()
+                    self.assertEqual(self.count_calls('buddy-quests.offer'), before)
+                    self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+                    self.assertEqual(len(runner.data['memory']['stack']), 1)
+                    # A different visible giver remains eligible through a
+                    # separate ordinary discovery, never the old child.
+                    start = len(rpc.calls)
+                    for _ in range(2): runner.tick()
+                    if change == 'guid':
+                        fresh = [(m, p.get('npcGuid')) for m, p in rpc.calls[start:]
+                                 if m in ('buddy-quests.discover', 'buddy-quests.offer')]
+                        self.assertEqual(fresh, [('buddy-quests.discover', None), ('buddy-quests.offer', rpc.npc)])
+                        self.assertNotIn('localOffer', runner.data['memory']['stack'][-1]['data'])
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.offer'), before + int(change == 'guid'))
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+
+    def test_missed_recheck_cannot_erase_the_original_read(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.member_offer_gap(store)
+            self.hide_offering_giver(runner)
+            now = time.time()
+            with mock.patch.object(time, 'time', return_value=now + 65):
+                self.until(runner, lambda: runner.data['phase'] == 'discovering_actual_giver')
+                self.rpc.quest['nearby'] = []
+                runner.tick()
+            for elapsed in (136, 207, 420):
+                with mock.patch.object(time, 'time', return_value=now + elapsed):
+                    self.rpc.discover()
+                    for _ in range(10): runner.tick()
+                    self.assertEqual(runner.data['memory']['browsed'][self.rpc.npc]['offerRevision'], '8')
+                    self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+                    self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+            # A genuinely changed log still makes the giver interesting.
+            self.rpc.quest['questLogRevision'] = '2'
+            with mock.patch.object(time, 'time', return_value=now + 425):
+                self.until(runner, lambda: self.count_calls('buddy-quests.offer') == 2)
+
+    def test_local_recheck_keeps_a_claim_already_sent_when_ownership_changes(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.member_offer_gap(store)
+            self.hide_offering_giver(runner)
+            self.rpc.direct_panel = self.rpc.fail_claim = True
+            with mock.patch.object(time, 'time', return_value=time.time() + 65):
+                self.until(runner, lambda: runner.data['pending'], limit=35)
+                receipt = runner.data['pending'][0]['id']
+                self.rpc.leader = '90'
+                for _ in range(5): runner.tick()
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), 1)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 1)
+                self.assertEqual(runner.data['pending'][0]['id'], receipt)
+                self.assertNotIn('701', runner.data['memory'].get('completed', {}))
+
+    def test_local_recheck_requires_its_actual_discovery_and_turn_in_replies(self):
+        for change in ('foreign', 'absent', 'wrong_body', 'old_panel', 'refusal'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                runner = self.member_offer_gap(store)
+                self.hide_offering_giver(runner)
+                rpc = self.rpc
+                call = rpc.call
+
+                def changed(method, params, timeout=5):
+                    reply = call(method, params, timeout)
+                    # Current state still displays an eligible NPC and a valid
+                    # panel. Only the reply to this new action is inconsistent.
+                    if method == 'buddy-quests.discover' and self.count_calls('buddy-quests.offer') == 2:
+                        if change == 'foreign':
+                            reply['sessionId'] = 'other'
+                        elif change == 'absent':
+                            reply['nearby'] = []
+                    if method == 'buddy-quests.turn_in':
+                        if change == 'wrong_body':
+                            reply['state']['sessionId'] = 'other'
+                        elif change == 'old_panel':
+                            reply['state']['turnInOffer']['revision'] = '2'
+                        elif change == 'refusal':
+                            reply['transportWritten'] = reply['serverResponseReceived'] = False
+                    return reply
+
+                rpc.call = changed
+                with mock.patch.object(time, 'time', return_value=time.time() + 65):
+                    self.until(runner, lambda: self.count_calls('buddy-quests.offer') == 2)
+                    for _ in range(9): runner.tick()
+                self.assertEqual(self.count_calls('buddy-quests.turn_in'), int(change not in ('foreign', 'absent')))
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+
     def test_auto_leader_skips_inapplicable_giver_work_for_other_trip(self):
         for change in ('remote', 'incomplete', 'deferred'):
             with self.subTest(change=change), host.Store(self.folder / change) as store:
