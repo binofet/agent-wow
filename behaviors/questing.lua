@@ -1353,6 +1353,101 @@ local function regroup_scope(state)
     return tostring(binding.groupGuid) .. "|" .. tostring(enc.mapId) .. "|" .. roster_key(state)
 end
 
+-- A lead has its own missing-member recovery. Optional trips have no
+-- readiness report, so bind an all-party sighting to this trip instead.
+local function road_party(state, p, scope)
+    local obs, errors = state.observations, state.observationErrors or {}
+    local world, a = obs.world or {}, obs.actions or {}
+    local me = world.self or {}
+    if not scope or errors.world or errors.party or errors.actions or errors.encounter
+       or not p or number(p.revision) <= 0 or not equal(p.mapId or 0, obs.encounter.mapId)
+       or not equal(a.sessionId, state.body.sessionId) or not equal(a.selfGuid, state.body.selfGuid)
+       or not equal(me.guid, state.body.selfGuid) or not me.present or not me.mapKnown
+       or not equal(me.mapId or 0, p.mapId or 0) then return end
+
+    local players, members, self, missing = {}, {}, false, nil
+    for _,row in ipairs(world.nearbyPlayers or {}) do
+        if row.present then players[tostring(row.guid)] = row end
+    end
+    for _,m in ipairs(party_group(obs).members) do
+        local id = tostring(m.guid)
+        if not m.online or number(id) <= 0 or members[id] then return end
+        members[id] = true
+        if m.self then
+            if not equal(id, state.body.selfGuid) then return end
+            self = true
+        else
+            local row = players[id]
+            if not row then missing = missing or id
+            elseif not row.mapKnown or not row.positionKnown or (row.aliveKnown and not row.alive)
+               or not equal(row.mapId or 0, p.mapId or 0) then return end
+        end
+    end
+    if self then return scope, missing, players end
+end
+
+local function optional_return(context, frame, stopped)
+    local state, memory, data = context.state, context.memory, frame.data
+    local stack, now = memory.stack, number(state.now)
+    if #stack ~= 2 or stack[1].kind ~= "journal_sync" or #(state.pending or {}) > 0 then return end
+    local root, back = stack[1], data.partyReturn
+    if not back and (not state.goal.params.autoQuests or data.questId or data.giverTrip
+       or not (data.giverGuid or root.rendezvousPending)) then return end
+    local p = own_pose(state)
+    -- A leader can depart before every member is visible. Losing that
+    -- role still retires the unissued steps, even without a meeting.
+    local leader = regroup_scope(state)
+    local owner = leader and tostring(state.body.sessionId) .. "|" .. leader
+    frame.roadLeader = frame.roadLeader or owner
+    local scope, missing, players = road_party(state, p, leader)
+    local anchor = frame.meeting or back
+    if M.role(state) == "member" or frame.roadLeader ~= owner
+       or (anchor and (anchor.scope ~= scope or not equal(anchor.sessionId, state.body.sessionId)
+           or not state.goal.params.autoQuests)) then
+        frame.regroupEnd = "regroup_changed"
+        root.coolRendezvous = true
+        return
+    end
+    if back then
+        if players[back.member] then frame.regroupEnd = frame.regroupEnd or "missing_member_found" end
+        -- Never retire a submitted step or lease here. The travel handler
+        -- consumes its own reply and releases before returning this result.
+        if now < back.started or now - back.started >= 45 or now - back.at > 120 or number(frame.legs) >= 3 then
+            frame.regroupEnd = frame.regroupEnd or "regroup_expired"
+        end
+        return
+    end
+    if not scope then return end
+    local free = stopped and not frame.waiting and not frame.child and not frame.token and frame.stage == "start"
+        and number(context.observations.actions.interactionLeaseRemainingMs) == 0
+    if not missing then
+        frame.lost = nil
+        if free and state.partyTogether and expedition.distance(p, data) > 45 then
+            frame.meeting = {scope=scope, sessionId=state.body.sessionId, visitId=state.observations.encounter.visitId,
+                mapId=p.mapId or 0, x=number(p.x), y=number(p.y), z=number(p.z), at=now}
+        end
+        return
+    end
+    if not anchor or now < anchor.at or now - anchor.at > 120 then return end
+    if not frame.lost or missing ~= frame.lost.guid then frame.lost = {guid=missing, at=now} end
+    if number(frame.legs) < 1 or now - frame.lost.at < 8 or expedition.distance(p, data) <= 45
+       or expedition.distance(p, anchor) <= 15 or expedition.distance(p, anchor) > 540 then return end
+    local last = memory.roadReturn
+    if last and last.scope == scope and equal(last.sessionId, anchor.sessionId) and now >= last.at and now - last.at < 300 then return end
+
+    -- A threshold crossed during a read or acquisition retires that
+    -- proposal first. Recheck the loss from a fresh, unreserved start.
+    if not free then return "recheck" end
+    -- Keep the giver's ordinary booking. The root cools its fallback
+    -- once the return settles, even on a longer walk or a handoff.
+    memory.roadReturn = {scope=scope, sessionId=anchor.sessionId, at=now}
+    root.coolRendezvous = true
+    anchor.started, anchor.member = now, missing
+    stack[2] = {kind="travel", stage="start", data={mapId=anchor.mapId, x=anchor.x, y=anchor.y, z=anchor.z,
+        regroupScope=scope, partyReturn=anchor}}
+    return "return"
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
@@ -1656,7 +1751,7 @@ local function update_turnin_trip(state)
     end
 end
 
-expedition.attach({waitingForMemberTurnin=waiting_for_member_turnin, handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
+expedition.attach({optionalReturn=optional_return, waitingForMemberTurnin=waiting_for_member_turnin, handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
