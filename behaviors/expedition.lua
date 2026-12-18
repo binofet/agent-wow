@@ -282,12 +282,24 @@ local function browse_leader_left(context)
     local parent=stack[#stack-1]
     return parent and parent.kind=="browse" and not leader_near(context)
 end
+-- A displaced endpoint must be newer than the planned start. A later
+-- observation may correct that endpoint, but only at a newer revision.
+local function same_or_newer(p,prior)
+    return number(p.revision)>number(prior.revision)
+        or (equal(p.revision,prior.revision) and same_point(p,prior))
+end
+local function mission_settled(frame,p)
+    local stop=frame.missionStop
+    local release=frame.releasePose or stop
+    return stop and number(stop.revision)>number(frame.planStart.revision)
+        and geometry(release,frame.destination.mapId)
+        and same_or_newer(release,stop) and same_or_newer(p,release)
+end
 -- The operation and its later settled pose must each show real progress.
 -- Movement by a new owner after release cannot rescue a stationary attempt.
 local function mission_progress(frame,p)
     local start=frame.planStart
-    return number(p.revision)>number(start.revision)
-        and distance(start,frame.destination)-distance(p,frame.destination)>=3
+    return distance(start,frame.destination)-distance(p,frame.destination)>=3
         and distance(start,frame.data)-distance(p,frame.data)>=3
 end
 -- Retire only the travel child, never a call already issued.
@@ -425,7 +437,10 @@ handlers.travel=function(context,frame)
                 and equal(reply.selfGuid,context.state.body.selfGuid) and not reply.motionUnconfirmed
                 and not (mission and (reply.moving or reply.traveling))
                 and geometry(p,to.mapId) and number(p.revision)>0
-            if mission then frame.missionProgress=frame.partialReplyKnown and mission_progress(frame,p) end
+            if mission then
+                frame.missionStop=frame.partialReplyKnown and p or nil
+                frame.releasePose=nil
+            end
             -- A definite native safety stop is not a failed destination. Keep
             -- its correlated reason, release custody, then await the ordinary
             -- safety gate before planning a fresh leg. This proves no arrival.
@@ -433,7 +448,7 @@ handlers.travel=function(context,frame)
                 and reply.reason=="exploration_character_unsafe_or_in_combat"
             if not equal(reply.sessionId,context.state.body.sessionId) or not equal(reply.selfGuid,context.state.body.selfGuid)
                or reply.reason~="exploration_within_distance" or reply.motionUnconfirmed or reply.moving or reply.traveling
-               or not geometry(p,to.mapId) or distance(p,to)>0.75 then
+               or (mission and not frame.partialReplyKnown) or not geometry(p,to.mapId) or distance(p,to)>0.75 then
                 frame.blocked="travel_arrival_not_confirmed"
                 if frame.partialReplyKnown then
                     context.memory.lastTravelStop={requestId=context.state.last.id,reason=reply.reason,
@@ -455,6 +470,7 @@ handlers.travel=function(context,frame)
                or (reply.interactionOwner or "")~="" or reply.motionUnconfirmed or reply.moving or reply.traveling then
                 return tasks.await(context,"travel_cleanup_unconfirmed")
             end
+            if mission and (reply.position or {}).known then frame.releasePose=reply.position end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
         if ended then return finish_interrupted_trip(context,ended) end
@@ -486,7 +502,8 @@ handlers.travel=function(context,frame)
                 return tasks.await(context,"travel_waiting_for_safe_idle")
             end
             frame.idleSince=nil
-            if not geometry(p,frame.destination.mapId) or number(p.revision)<=0 then
+            if not geometry(p,frame.destination.mapId) or number(p.revision)<=0
+               or (mission and not mission_settled(frame,p)) then
                 travel_blocked(context,"travel_arrival_not_observed");return
             end
             if not frame.blocked and distance(p,frame.destination)>0.75 then
@@ -503,7 +520,7 @@ handlers.travel=function(context,frame)
            and geometry(frame.planStart,frame.destination.mapId)
            and distance(p,frame.planStart)>=3
            and distance(frame.planStart,frame.destination)-distance(p,frame.destination)>=3
-           and (not mission or (frame.missionProgress and mission_progress(frame,p))) then
+           and (not mission or (mission_progress(frame,frame.missionStop) and mission_progress(frame,p))) then
             context.memory.verifiedPartialLegs=number(context.memory.verifiedPartialLegs)+1
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.destination=nil;frame.planStart=nil
             frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil;frame.stage="start"

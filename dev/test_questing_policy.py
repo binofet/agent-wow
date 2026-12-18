@@ -480,6 +480,58 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
                 self.assertFalse(self.rpc.lease or self.rpc.events)
 
+    def test_mission_orders_reported_and_settled_positions_before_credit(self):
+        for change in ('partial rollback', 'partial conflict', 'partial same', 'arrived rollback',
+                       'arrived old', 'arrived missing', 'arrived conflict', 'arrived detour',
+                       'release earlier', 'release conflict', 'release later'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                arrived = change.startswith('arrived')
+                self.mine_leg('arrived' if arrived else 'partial')
+                rpc = self.rpc
+                if change == 'arrived detour':
+                    rpc.plan_endpoints = [dict(x=-9500, y=135, z=56)]  # Legitimate full leg away from final goal.
+                call, stop = rpc.call, {}
+
+                def observed(method, params, timeout=5):
+                    value = call(method, params, timeout)
+                    if method == 'buddy-actions.travel_to':
+                        stop.update(value['position'])
+                        if change.endswith('rollback'):
+                            stop['revision'] = '9'
+                        if change == 'arrived old':
+                            stop['revision'] = '5'
+                        if change == 'arrived missing':
+                            stop.pop('revision')
+                        value['position'] = dict(stop)
+                    elif method == 'buddy-actions.release_interaction':
+                        rpc.pose.update(stop)
+                        if change.endswith('rollback'):
+                            rpc.pose['revision'] = '7'
+                        if change == 'release earlier':
+                            value['position']['revision'] = '5'
+                        elif change == 'release conflict':
+                            value['position']['x'] += .25
+                        elif change == 'release later':
+                            value['position']['revision'] = '8'
+                        elif change.endswith('conflict'):
+                            rpc.pose['x'] += .25
+                    return value
+
+                rpc.call = observed
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                runner = self.runner(store)
+                runner.tick()
+                if change == 'arrived detour':
+                    self.assertEqual(runner.data['phase'], 'travel_leg_arrived')
+                elif change == 'partial same':
+                    self.assertEqual(runner.data['phase'], 'partial_progress_replan')
+                else:
+                    self.assertEqual(runner.data['phase'], 'quest_child_deferred')
+                self.assertEqual(runner.data['memory'].get('verifiedPartialLegs', 0), int(change == 'partial same'))
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                self.assertFalse(self.rpc.lease or runner.data['pending'] or self.rpc.events)
+
     def road_turnins(self, at_giver=False):
         self.final_turnin('reported')
         rpc = self.rpc
