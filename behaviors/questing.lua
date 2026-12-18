@@ -96,14 +96,16 @@ end
 
 local function drop_scope(state)
     local body, obs = state.body or {}, state.observations or {}
-    local enc = obs.encounter or {}
+    local enc, me = obs.encounter or {}, (obs.world or {}).self or {}
     if body.sessionId and equal(body.sessionId, (obs.loot or {}).sessionId) and equal(body.sessionId, enc.sessionId)
-       and number(body.selfGuid) > 0 and equal(body.selfGuid, enc.selfGuid) and number(enc.visitId) > 0 then return enc end
+       and number(body.selfGuid) > 0 and equal(body.selfGuid, enc.selfGuid) and number(enc.visitId) > 0
+       and me.present == true and equal(me.guid, body.selfGuid) and me.mapKnown == true
+       and equal(me.mapId or 0, enc.mapId) then return enc end
 end
 
 local function same_drop_scope(sample, enc)
     return sample and enc and equal(sample.sessionId, enc.sessionId) and equal(sample.selfGuid, enc.selfGuid)
-        and equal(sample.visitId, enc.visitId)
+        and equal(sample.visitId, enc.visitId) and equal(sample.mapId, enc.mapId)
 end
 
 -- recentItems is a rolling tail (including gathers). A new lastCorpseGuid
@@ -112,7 +114,7 @@ end
 local function witnessed_drops(state, loot, enc)
     local memory, prior = state.memory, state.memory.lootSample
     local phase = loot.phase
-    local sample = {sessionId=enc.sessionId, selfGuid=enc.selfGuid, visitId=enc.visitId,
+    local sample = {sessionId=enc.sessionId, selfGuid=enc.selfGuid, visitId=enc.visitId, mapId=enc.mapId,
         windows=number(loot.lootWindowsObserved), stored=number(loot.itemsStoredConfirmed)}
     if prior and (sample.windows < prior.windows or sample.stored < prior.stored) then
         prior.corpse, prior.beforeOpen = nil, nil

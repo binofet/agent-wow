@@ -849,9 +849,10 @@ class QuestingTests(unittest.TestCase):
                   '\nend)()\nreturn {decide=policy.questing.member_message}')
         item = self.rpc.journal_targets[0]
         journal = self.rpc.call('buddy-quests.journal', {})
-        scope = dict(sessionId=sid, selfGuid='87', visitId='5')
+        scope = dict(sessionId=sid, selfGuid='87', visitId='5', mapId=0)
         state = dict(body=dict(sessionId=sid, selfGuid='87'), now=100,
                      observations=dict(quests=self.rpc.quest, journal=journal, party=self.rpc.call('buddy-party.state', {}),
+                                       world=dict(self=dict(guid='87', present=True, mapKnown=True)),
                                        encounter=scope.copy(), loot=self.rpc.loot_state),
                      memory=dict(lootSample=scope, dropSources={'50432': {'299': 1}, '99': {'721': 1}},
                                  poi={'7': dict(sessionId=sid, objective=dict(objectiveIndex=4, radiusYards=100))}))
@@ -927,6 +928,27 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.next_need(runner), area + ['69'])
             loot.update(lastGather=dict(questId=7, itemId=50432))
             self.assertEqual(self.next_need(runner), area)
+
+    def test_member_drop_requires_the_same_world_character_and_map(self):
+        for mode, mismatch in [('character', dict(guid='999')), ('map', dict(mapKnown=True, mapId=1))]:
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                self.rpc = Endpoint()
+                self.item_member()
+                runner = self.runner(store)
+                area = self.next_need(runner)
+                call = self.rpc.call
+
+                def other_world(method, params, timeout=5):
+                    reply = call(method, params, timeout)
+                    if method == 'buddy-world.snapshot':
+                        reply['self'].update(mismatch)
+                    return reply
+
+                with mock.patch.object(self.rpc, 'call', other_world):
+                    self.member_drop(runner, 299)
+                self.assertEqual(self.next_need(runner), area)
+                self.member_drop(runner, 69)
+                self.assertEqual(self.next_need(runner), area + ['69'])
 
     def test_auto_leader_takes_up_an_area_need_that_names_no_creature(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
