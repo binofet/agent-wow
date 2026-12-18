@@ -841,6 +841,167 @@ class ExpeditionTests(unittest.TestCase):
         self.assertNotIn('health',evaluate(170)['memory'])
         self.assertEqual(evaluate(171)['memory']['health']['noProgressSince'],141)
 
+    def parent_diagnostic(self):
+        # A real journal_sync tick with no giver and no known rendezvous.
+        source = 'local tasks=(function()\n' + (ROOT/'behaviors/task-stack.lua').read_text() + '\nend)();\n' + self.source.read_text()
+        self.rpc.pose.update(estimated=False)
+        state = dict(body=dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid), goal=copy.deepcopy(self.goal),
+                     memory={}, pending=[], observations=dict(actions=self.rpc.actions(),
+                     world=self.rpc.call('buddy-world.snapshot', {}), quests=copy.deepcopy(self.rpc.quest)))
+        state['observations']['quests']['questLog'] = [{} for _ in range(25)]
+        def step(now, lateral=False, arrival=False):
+            state['now'] = now
+            a = state['observations']['actions']
+            a['position'].update(revision=str(now), y=1.5 if lateral and now%20 else -1.5 if lateral else 0)
+            if arrival:
+                state['last'] = dict(id='arrival-'+str(now), method='buddy-actions.travel_to', effect='mutation',
+                                     response=dict(copy.deepcopy(a), reason='exploration_within_distance'))
+            pending = copy.deepcopy(state['pending'])
+            out = self.bridge.evaluate(source, state)
+            self.assertEqual(state['pending'], pending)
+            self.assertFalse(out.get('done'))
+            self.assertFalse({'action','resolve'} & out.keys())
+            state['memory'] = out['memory']
+            return out['memory']
+        return state, step
+
+    def test_parent_progress_repeated_arrivals_or_sideways_motion_are_only_liveness(self):
+        for mode in ('arrival', 'lateral'):
+            with self.subTest(mode=mode):
+                state, step = self.parent_diagnostic()
+                for now in (100, 110, 120, 130, 140):
+                    m = step(now, lateral=mode=='lateral', arrival=mode=='arrival')
+                    self.assertEqual(m['progress']['since'], now)
+                    if now < 130:
+                        self.assertNotIn('health', m)
+                    else:
+                        self.assertEqual(m.get('health', {}).get('code'), 'stalled')
+                        self.assertEqual(m['health']['scope'], 'parent')
+                        self.assertEqual(m['health']['noProgressSince'], 100)
+                        self.assertEqual(m['health']['since'], now)
+                        self.assertEqual(m['health']['phase'], 'remaining_objectives_rendezvous_unknown')
+                # The log can show new work, but this diagnostic cannot credit a reward.
+                state['observations']['quests']['questLogRevision'] = '2'
+                m = step(141)
+                self.assertNotIn('health', m)
+                self.assertEqual(m['parentProgress']['since'], 141)
+                self.assertFalse(m.get('completed'))
+
+    def test_parent_progress_does_not_turn_waits_or_unknown_actions_into_failed_routes(self):
+        for mode in ('pending', 'hold', 'uncertain', 'follower', 'foreign', 'combat', 'missing_party'):
+            with self.subTest(mode=mode):
+                state, step = self.parent_diagnostic()
+                for t in (100, 110, 120):
+                    step(t, lateral=True)
+                obs = state['observations']
+                if mode=='pending':
+                    state['pending'] = [dict(id='original', outcome='pending', method='buddy-actions.travel_to', reservedAt=110)]
+                    state['last'] = dict(id='original', method='buddy-actions.travel_to', error='rpc_result_unconfirmed')
+                elif mode=='hold':
+                    state['memory']['partyPauseUntil'] = 160
+                elif mode=='uncertain':
+                    obs['actions']['motionUnconfirmed'] = True
+                elif mode=='follower':
+                    obs['party'] = dict(group=dict(inGroup=True, leaderGuid='91'))
+                elif mode=='foreign':
+                    obs['actions']['sessionId'] = 'other'
+                elif mode=='missing_party':
+                    state['observationErrors'] = dict(party=dict(error='read failed'))
+                else:
+                    obs['world']['self']['unitFlags'] = 0x80000
+                m = step(130, lateral=True)
+                self.assertNotIn('health', m)
+                self.assertNotEqual(m['parentProgress']['status'], 'stalled')
+
+    def test_parent_progress_checks_best_observed_approach_to_a_blocked_rendezvous(self):
+        state, step = self.parent_diagnostic()
+        target = dict(known=True, mapId=0, x=100, y=0, z=5)
+        state['goal']['params']['rendezvous'] = target
+        state['memory']['rendezvous'] = dict(status='blocked', retryAfter=500)
+        # A verified approach can be made between two route attempts.
+        for i, x in enumerate((10, 12, 14, 16, 18, 16, 18, 16)):
+            state['observations']['actions']['position']['x'] = x
+            m = step(100+i*10)
+            if i<7:
+                self.assertNotIn('health', m)
+        self.assertEqual(m['health']['noProgressSince'], 140)
+        self.assertEqual(m['health']['phase'], 'rendezvous_blocked')
+        self.assertEqual(m['parentProgress']['bestRemaining'], 82)
+        self.assertEqual(m['rendezvous']['status'], 'blocked')
+
+    def test_parent_progress_credits_distinct_settled_detours_but_not_a_return_loop(self):
+        # Route around an obstacle. The first two legs move farther from the giver.
+        self.rpc.giver_x = 310
+        self.goal['params']['handIns'][0]['x'] = 310
+        self.rpc.discover()
+        self.rpc.plan_endpoints = [dict(x=10, y=y, z=5) for y in (15, 35, 15, 35, 15)]
+        clock = [100.]
+        with patch.object(host.time, 'time', side_effect=lambda:clock[0]), host.Store(self.folder) as store:
+            runner = self.runner(store)
+            arrivals = []
+            for _ in range(25):
+                runner.tick()
+                m = runner.data['memory']
+                if runner.data['phase']=='travel_leg_arrived':
+                    self.assertFalse(runner.data['pending'] or self.rpc.lease)
+                    arrivals.append((clock[0],copy.deepcopy(m)))
+                else:
+                    self.assertNotIn('health', m)  # No alert on a dispatch.
+                clock[0] += 4
+            self.assertEqual(len(arrivals), 5)
+            for _, m in arrivals[:3]:
+                self.assertNotIn('health', m)
+            for now, m in arrivals[3:]:
+                self.assertEqual(m.get('health', {}).get('scope'), 'parent')
+                self.assertEqual(m['health']['noProgressSince'], arrivals[1][0])
+                self.assertEqual(m['health']['since'], now)
+                self.assertFalse(m.get('completed'))
+            self.assertEqual(self.count('buddy-actions.travel_to'), 5)
+            self.assertEqual(self.count('buddy-actions.release_interaction'), 5)
+
+    def test_parent_progress_current_work_and_bounded_party_pause(self):
+        state, step = self.parent_diagnostic()
+        q = state['observations']['quests']
+        q['questLog'][0] = dict(questId=702, complete=False)
+        player = state['observations']['world']['self']
+        player.update(levelKnown=True, level=5)
+        step(100)
+        state['memory']['partyPauseUntil'] = 150
+        paused = step(140)
+        self.assertNotIn('health', paused)
+        self.assertEqual(paused['progress']['since'], 100)
+        self.assertEqual(paused['parentProgress']['since'], 100)
+        self.assertEqual(paused['parentProgress']['status'], 'paused')
+        # Completed in the same log revision. No credit for an unobserved reward.
+        q['questLog'][0]['complete'] = True
+        m = step(155)
+        self.assertNotIn('health', m)
+        self.assertEqual(m['parentProgress']['since'], 155)
+        self.assertNotIn('completed', m)
+        player['level'] = 6
+        m = step(190)
+        self.assertNotIn('health', m)
+        self.assertEqual(m['parentProgress']['since'], 190)
+        self.assertEqual(step(220)['health']['noProgressSince'], 190)
+
+    def test_parent_progress_resets_on_fresh_visit_and_never_silences_a_missing_combat_read(self):
+        state, step = self.parent_diagnostic()
+        obs = state['observations']
+        obs['encounter'] = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid, mapId=0, visitId='1')
+        for now in (100, 110, 120):
+            step(now, lateral=True)
+        obs['encounter']['visitId'] = '2'
+        self.assertNotIn('health', step(130, lateral=True))
+        self.assertEqual(state['memory']['parentProgress']['since'], 130)
+        # Real travel handler waits for safe idle. Missing readiness cannot
+        # masquerade as a witnessed fight.
+        state['memory']['stack'].append(dict(kind='travel', stage='start', data=dict(mapId=0,x=70,y=0,z=5)))
+        obs['world']['self'].update(unitFlagsKnown=False, unitFlags=0x80000)
+        step(131, lateral=True)
+        m = step(170, lateral=True)
+        self.assertEqual(m['health']['phase'], 'travel_waiting_for_safe_idle')
+        self.assertNotEqual(m['parentProgress']['status'], 'paused')
+
     def test_just_deferred_child_health_uses_its_blocker_without_progress(self):
         source='local tasks=(function()\n'+(ROOT/'behaviors/task-stack.lua').read_text()+'\nend)();\n'+self.source.read_text()
         source=source.replace('policy.decide=function(state) return progress(state,decide(state)) end',
