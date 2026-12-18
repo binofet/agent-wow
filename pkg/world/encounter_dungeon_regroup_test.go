@@ -16,7 +16,7 @@ import (
 // only one another. The leader's roster says online, never who died.
 func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel"} {
+	for _, mode := range []string{"release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order", "leader restored", "mismatched guid", "contradicted life", "dead with HP", "bad epoch", "bad visit", "bad responder visit", "lost fight", "unsent order", "held order"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			type actor struct {
@@ -128,8 +128,18 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 				if next, _ := tick(member).Output["action"].(map[string]any); next["capability"] == "send_party_message" {
 					t.Fatal("duplicate report")
 				}
+				if id == 3 {
+					switch mode {
+					case "bad epoch":
+						answer.Body = strings.TrimSuffix(answer.Body, "|1") + "|-3"
+					case "bad visit":
+						answer.Body = strings.Replace(answer.Body, "|1|5|1", "|x|5|1", 1)
+					}
+				}
 				if id == 6 {
 					switch mode {
+					case "bad responder visit":
+						answer.Body = strings.Replace(answer.Body, "|1|4|0", "|18446744073709551616|4|0", 1)
 					case "foreign":
 						answer.SenderGuid = 8
 					case "expired":
@@ -141,6 +151,30 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 					}
 				}
 				l.o.Party.Messages = append(l.o.Party.Messages, answer)
+			}
+			switch mode {
+			case "leader restored", "lost fight", "contradicted life":
+				l.o.HostOwned = proto.Bool(mode != "leader restored")
+				l.o.Players["4"].InCombat = mode == "lost fight"
+				if mode == "contradicted life" {
+					h := l.o.Players["3"]
+					h.Present, h.Alive, h.Health = true, proto.Bool(true), 100
+				}
+				if a, _ := tick(l).Output["action"].(map[string]any); a["capability"] == "send_party_message" {
+					t.Fatal("known conflict", a)
+				}
+				l.o.HostOwned = proto.Bool(true)
+				l.o.Players["4"].InCombat = false
+				l.o.Players["3"].Present = false
+				if _, err := l.p.host.Reload(ctx, src+"\n-- conflict", l.p.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+			case "mismatched guid":
+				l.o.Players["3"].Present = true
+				l.o.Players["3"].Guid = 6
+			case "dead with HP":
+				l.o.Players["3"].Present = true
+				l.o.Players["3"].Health = 12
 			}
 			if mode == "lost leader" {
 				l.o.Party.Group.LeaderGuid = 7
@@ -154,15 +188,47 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 			d := tick(l)
 			a, _ := d.Output["action"].(map[string]any)
 			switch mode {
-			case "release", "old visit", "new death", "pending offer", "unknown reply":
+			case "release", "old visit", "new death", "pending offer", "unknown reply", "unsent order", "held order", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order":
 			default:
 				if a["capability"] == "send_party_message" {
 					t.Fatal("unverified order", a)
 				}
 				return
 			}
+			if mode == "unsent order" || mode == "held order" {
+				result := behavior.ActionUnknown
+				if mode == "unsent order" {
+					result = behavior.ActionNotDispatched
+				}
+				send(l, d, result, 15)
+				if a, _ := tick(l).Output["action"].(map[string]any); a["capability"] == "send_party_message" {
+					t.Fatal("instant replay", a)
+				}
+				// Simulate the later clock without touching the goal's idle timer.
+				snapshot, err := l.p.host.State(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q := snapshot.Checkpoint["data"].(map[string]any)["deathRecovery"].(map[string]any)["exchange"].(map[string]any)
+				q["at"], q["untilMs"] = float64(-35000), float64(-25000)
+				resumed, err := behavior.NewSessionWithOptions(ctx, fallbackSession, src, behavior.SessionOptions{ExecutionLimit: time.Second, Restore: &behavior.SessionRestore{Checkpoint: snapshot.Checkpoint, FromSessionID: fallbackSession}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resumed.Close()
+				l.p.host = resumed
+				a, _ := tick(l).Output["action"].(map[string]any)
+				if mode == "held order" {
+					if a["capability"] == "send_party_message" {
+						t.Fatal("retried UNKNOWN", a)
+					}
+				} else if body, _ := a["body"].(string); !strings.HasPrefix(body, "regroup_check|") || body == request.Body {
+					t.Fatal("wanted new evidence after confirmed non-dispatch", a)
+				}
+				return
+			}
 			order := send(l, d, behavior.ActionSettledUnverified, 15)
-			if !strings.HasPrefix(order.Body, "release|") || !strings.HasSuffix(order.Body, "|3|429|7|1|1") {
+			if !strings.HasPrefix(order.Body, "regroup_release|") || !strings.HasSuffix(order.Body, "|3|429|7|1|1") {
 				t.Fatal(order)
 			}
 			if a, _ := tick(l).Output["action"].(map[string]any); a["capability"] == "send_party_message" {
@@ -173,6 +239,28 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 			}
 			healer.o.Party.Messages = []*actionsv1.PartyAddonMessage{order}
 			switch mode {
+			case "owner restored":
+				healer.o.Navigation.OwnerGuid = 6
+				healer.o.Party.Messages = nil
+				tick(healer)
+				healer.o.Navigation.OwnerGuid = 4
+				healer.o.Party.Messages = []*actionsv1.PartyAddonMessage{order}
+			case "unverified motion":
+				healer.o.Navigation.MotionUnconfirmed = true
+			case "recovery off":
+				healer.o.Recovery.Enabled = false
+			case "not requested":
+				healer.o.HostRequested = proto.Bool(false)
+			case "independent":
+				healer.o.Navigation.Independent = true
+			case "follower changed":
+				healer.o.Navigation.OwnerGuid = 6
+			case "released":
+				healer.o.Recovery.ReleaseWritten = true
+			case "earlier order":
+				order.AgeMs = 2500
+			case "short order":
+				order.Body = strings.Join(strings.Split(order.Body, "|")[:5], "|")
 			case "old visit":
 				healer.o.VisitId++
 			case "new death":
