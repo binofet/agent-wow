@@ -559,7 +559,7 @@ handlers.travel=function(context,frame)
             local c=frame.climb
             if frame.landing==0 then c.direct=nil else c.candidates[frame.landing].tried=true end
             c.remaining=c.remaining-1
-            frame.landing=nil
+            frame.landing=nil;frame.floorHoldRequested=nil
         end
         if ended then return finish_interrupted_trip(context,ended) end
         if meeting=="recheck" then
@@ -2297,34 +2297,47 @@ local function hold_movement(state,out)
     -- is not, so the member keeps following.
     local stack=memory.stack or {}
     local busy=#stack>1 and HOLD_KINDS[(stack[#stack] or {}).kind]==true and not out.done
+    local context={state=state,memory=memory,observations=state.observations or {}}
+    local renew=not ours or number(owner.remainingMs)<HOLD_RENEW_MS
     if out.action then
         -- A route plan is a pure read planned from the current pose. Without a
         -- hold, drop this undispatched read and hold first; travel plans again.
-        local renew=not ours or number(owner.remainingMs)<HOLD_RENEW_MS
-        if not (busy and renew and out.action.method=="buddy-actions.plan_route_leg") then return out end
+        if not busy or out.action.method~="buddy-actions.plan_route_leg" then return out end
+        local top=stack[#stack]
+        -- Leave room for the four decisions through settlement on slower
+        -- climbs. One refresh per proposal, even across a journal reload.
+        local floor=top.kind=="travel" and top.climb and top.landing
+        if floor and number(owner.remainingMs)<22000 then renew=true end
+        if not renew then return out end
         for _,frame in ipairs(memory.stack or {}) do
             if frame.waiting and frame.waiting.id==out.action.id then frame.waiting=nil end
         end
+        if floor then
+            if top.floorHoldRequested then
+                travel_blocked(context,"floor_movement_hold_unavailable")
+                return tasks.await(context,"floor_movement_hold_unavailable")
+            end
+            top.floorHoldRequested=true
+        end
     end
     for _,frame in ipairs(memory.stack or {}) do if frame.waiting then return out end end
-    local context={state=state,memory=memory,observations=state.observations or {}}
     -- The verified final landing, still in the member's travel child, is
     -- the last idle tick before discovery, offer and hand-in calls. Renew
-    -- only our own finite token here, never while waiting at the root.
+    -- our token or acquire a fresh one if it expired at this landing.
     local trip=stack[3]
-    local landing=ours and #stack==3 and stack[2].kind=="browse" and trip.kind=="travel"
+    local landing=(ours or not owner.active) and #stack==3 and stack[2].kind=="browse" and trip.kind=="travel"
         and out.phase=="travel_leg_arrived" and trip.climb and trip.climb.direct
         and not equal(((context.observations.party or {}).group or {}).leaderGuid,state.body.selfGuid)
         and quiet(context,false) and distance(position(context),trip.data)<=3 and climb_current(context,trip)
-    if landing then
-        hold.travelScope=inquiry_scope(state)
-        hold.travelGiver=stack[2].data.guid
-    end
-    if busy and (not ours or landing or number(owner.remainingMs)<HOLD_RENEW_MS) then
+    if busy and (renew or landing) then
         if not ours then
             hold.travelScope=#stack==2 and stack[2].kind=="travel" and inquiry_scope(state) or nil
             hold.travelGiver=nil
             hold.keptDiscovery=nil;hold.keptOffer=nil
+        end
+        if landing then
+            hold.travelScope=inquiry_scope(state)
+            hold.travelGiver=stack[2].data.guid
         end
         hold.call="acquire"
         local _,wait=tasks.call(context,hold.frame,"buddy-actions.acquire_movement",{sessionId=state.body.sessionId,
