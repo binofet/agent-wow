@@ -238,7 +238,7 @@ local function return_message(frame,o,seq,q,visits,anchor_of)
     q.rally="home-"..q.tag
     return message(o,seq,q.rally,"inviting_separated_party",body)
 end
--- This grants one new terrain read and at most one leg, never a position
+-- This allows fresh terrain reads and at most one leg, never a position
 -- observation. A question and this member's own written answer must coexist.
 function M.home_invitation(o,m,now)
     local q=exchange
@@ -255,12 +255,14 @@ function M.home_invitation(o,m,now)
         seen[id]=f[i+1]
     end
     if seen[q.self]~=q.visit or (o.players[q.leader] or {}).present then return end
-    for _,sign in pairs(q.sight) do if sign<0 then return end end
+    for id,sign in pairs(q.sight) do
+        if sign<0 or id==f[5] and not (classes.get(sign) or {}).can_resurrect then return end
+    end
     local nav=o.navigation or {}
     if nav.followRevision~=q.followRevision then return end
     q.used=true
     return {leader=q.leader,group=q.group,members=q.members,epoch=q.epoch,followRevision=q.followRevision,
-        observedAt=now,expires=q.untilMs}
+        observedAt=now,expires=q.untilMs,patient=f[5],classes=q.sight}
 end
 local function split_order(frame,goal,o,seq,anchor_of)
     local run=goal.instance
@@ -290,7 +292,8 @@ local function split_order(frame,goal,o,seq,anchor_of)
     elseif not same_exchange(q,o,now) or q.home~=home then
         -- Never retry an uncertain send. A later check is a new question,
         -- with a new nonce and a new set of required observations.
-        if not q.outcome or q.outcome=="unknown" or now<q.at+30000 or
+        local interval=q.home and q.rallyOutcome=="written" and report_lifetime or 30000
+        if not q.outcome or q.outcome=="unknown" or now<q.at+interval or
            q.rally and (not q.rallyOutcome or q.rallyOutcome=="unknown") then return end
         q=nil
     end

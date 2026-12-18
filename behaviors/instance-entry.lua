@@ -593,6 +593,9 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
     if task.arrivalPending and not arrived then
         task.arrivalPending=nil;task.cleanupStatus=nil;task.stage="status"
     end
+    if task.regroupLeg and task.regroupLeg.sent and task.stoppedLeaseProgress then
+        task.finishing=task.finishing or "regroup_leg_stopped_short"
+    end
     local interruption=task.stage=="check_travel_interruption" and task.lastTravelInterruption
     if interruption and not task.finishing and not task.blocked then
         local a,done=cleanup(task,obs)
@@ -643,6 +646,9 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         task.arrivalPending=true;task.cleanupStatus={visitId=obs.visitId,state=status}
         return view(task,"settled_at_destination")
     end
+    if task.regroupLeg and task.regroupLeg.sent then
+        task.finishing="canceled";return view(task,"waiting_for_fresh_regroup")
+    end
     local owner=status.interactionOwner or ""
     if owner~="" and (owner~="exploration" or not task.token) then
         task.stage="status";return view(task,"foreign_interaction_custody")
@@ -670,6 +676,10 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
             return view(task,"destination_position_changed_replan")
         end
         local endpoint=route.endpoint
+        if task.regroupLeg then
+            endpoint=route.plannedPoints[task.regroupLeg.stopIndex]
+            if not endpoint then task.finishing="canceled";return view(task,"missing_regroup_leg") end
+        end
         -- Native TravelTo can already be within a half yard of a projected
         -- leg endpoint while the requested destination remains out of range.
         local detour=task.recoveryLeg
@@ -684,9 +694,6 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         local a=request(task,obs,"travel_to");a.token=task.token;a.mapId=task.mapId
         a.x,a.y,a.z=endpoint.x,endpoint.y,endpoint.z;a.arrivalDistance=.5
         return propose("traveling_verified_destination_leg",a)
-    end
-    if task.regroupLeg and task.regroupLeg.sent then
-        task.finishing="canceled";return view(task,"waiting_for_fresh_regroup")
     end
     local a=request(task,obs,"plan_route_leg");a.expectedPositionRevision=p.revision;a.mapId=task.mapId
     local leg=task.recoveryLeg
@@ -785,6 +792,13 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
        old.capability=="travel_to" and old.sessionId==task.sessionId and old.selfGuid==task.selfGuid and
        old.visitId==task.visitId and old.mapId==task.mapId and old.token==task.token and task.token then
         local c=task.travelCleanup
+        if task.regroupLeg and not (c and c.entered) then
+            local owner=obs.interaction or {}
+            if owner.owner~="exploration" or owner.token~=task.token or
+               ((obs.navigation or {}).movementOwner or {}).active or (obs.recovery or {}).active then
+                return view(task,"regroup_cleanup_ownership_changed")
+            end
+        end
         if not c then
             c={original=detached(task),requestId=task.id..":cleanup-stop",receipts={}}
             task.travelCleanup=c

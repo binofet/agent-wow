@@ -458,7 +458,7 @@ func TestDungeonReportStandsAloneWhenFollowingLastSeen(t *testing.T) {
 // The normal go_to adapter must still own cleanup and never relog.
 func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"walk", "retained", "foreign interaction", "replaced lease", "missing lease", "dead health", "peer health", "ghost", "stale", "foreign", "wrong visit", "unknown report", "interrupted", "leader lost", "new authority", "late threat", "unwalked", "unverified points", "nonprogress", "combat", "canceled", "no answer", "another visit", "unknown travel", "owner present"} {
+	for _, mode := range []string{"walk", "delayed", "arrived", "cancel owned", "cancel foreign", "cancel trade", "cancel movement owner", "stopped short", "retained", "foreign interaction", "replaced lease", "missing lease", "dead health", "self class", "patient class", "peer health", "ghost", "stale", "foreign", "wrong visit", "unknown report", "interrupted", "leader lost", "new authority", "late threat", "unwalked", "unverified points", "nonprogress", "combat", "canceled", "no answer", "another visit", "unknown travel", "owner present"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := dungeonFixture(t, src)
 			self, owner := o.Players["4"], o.Players["3"]
@@ -528,13 +528,35 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 				}
 				return
 			}
+			settle := func(d behavior.Decision, result map[string]any) {
+				t.Helper()
+				if mode != "delayed" {
+					rangedReadReceipt(t, p, d, result, behavior.ActionConfirmed)
+					return
+				}
+				id, err := p.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cap := d.Output["action"].(map[string]any)["capability"]
+				if cap == "acquire_idle_interaction" {
+					o.Interaction = &actionsv1.InteractionObservation{Owner: "exploration", Token: "my-lease"}
+				}
+				if n := tick(); n.Output["action"] != nil {
+					t.Fatal("acted during reservation", n.Output["action"])
+				}
+				_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": cap, "policy_request_id": d.Output["actionRequestId"], "transport_written": false, "result": result}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			d := require("instance_entry_status")
-			rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+			settle(d, rangedStatusReply(o))
 			d = require("acquire_idle_interaction")
 			st := rangedStatusReply(o)
 			st["interactionOwner"] = "exploration"
 			st["interactionLeaseRemainingMs"] = "30000"
-			rangedReadReceipt(t, p, d, map[string]any{"token": "my-lease", "state": st}, behavior.ActionConfirmed)
+			settle(d, map[string]any{"token": "my-lease", "state": st})
 			o.Interaction = &actionsv1.InteractionObservation{Owner: "exploration", Token: "my-lease"}
 			d = require("plan_route_leg")
 			var pts [][3]float32
@@ -566,7 +588,7 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				rangedReadReceipt(t, p, d, route, behavior.ActionConfirmed)
+				settle(d, route)
 			}
 			switch mode {
 			case "foreign interaction":
@@ -577,10 +599,16 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 				o.Interaction = nil
 			case "dead health":
 				self.Health = 0
-			case "peer health":
+			case "self class":
+				self.ClassId = 4
+			case "peer health", "patient class":
 				peer := fallbackPlayer(5)
 				peer.MapId, peer.CombatKnown, peer.HealthKnown, peer.Health = o.MapId, true, true, 0
 				peer.ClassKnown, peer.ClassId = true, 5
+				if mode == "patient class" {
+					peer.Health = 2000
+					peer.ClassId = 4
+				}
 				o.Players["5"] = peer
 			case "ghost":
 				o.Recovery.GhostObserved = true
@@ -599,21 +627,98 @@ func TestDungeonReturningMemberVerifiesOneLeg(t *testing.T) {
 				o.Targets = map[string]*actionsv1.EncounterCreature{fallbackGUID(fallbackNPC): danger}
 			}
 			switch mode {
-			case "walk", "retained", "unknown travel":
+			case "walk", "delayed", "arrived", "cancel owned", "cancel foreign", "cancel trade", "cancel movement owner", "stopped short", "retained", "unknown travel":
 				d = require("travel_to")
 				a := d.Output["action"].(map[string]any)
-				if a["x"] != float64(160) {
+				if a["x"] != float64(42) {
 					t.Fatal("went past verified leg", a)
 				}
 				if mode == "retained" && len(p.host.Outstanding()) != 80 {
 					t.Fatal("lost approach custody")
 				}
 				outcome := behavior.ActionConfirmed
-				if mode == "unknown travel" {
+				if mode == "unknown travel" || strings.HasPrefix(mode, "cancel ") {
 					outcome = behavior.ActionUnknown
 				}
 				st["reason"] = "exploration_within_distance"
+				if mode == "arrived" || mode == "stopped short" {
+					self.X, self.PositionEstimated, self.WrittenPositionRevision = 42, true, 110
+					if mode == "stopped short" {
+						self.X = 40
+						st["reason"] = "exploration_lease_changed_or_expiring"
+					}
+					st["moving"], st["traveling"] = false, false
+					st["position"] = rangedStatusReply(o)["position"]
+					st["position"].(map[string]any)["estimated"] = true
+				}
 				rangedReadReceipt(t, p, d, st, outcome)
+			}
+			if strings.HasPrefix(mode, "cancel ") {
+				self.Moving = true
+				switch mode {
+				case "cancel foreign":
+					o.Interaction.Token = "other"
+				case "cancel trade":
+					o.Interaction.Owner = "trade"
+				case "cancel movement owner":
+					o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "other"}
+				case "cancel owned":
+					waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "sig:r17-200-1"})
+				}
+				if _, err := p.host.Reload(context.Background(), src+"\n-- replaced", p.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+				a, _ := tick().Output["action"].(map[string]any)
+				if (a["capability"] == "stop_movement") != (mode == "cancel owned") {
+					t.Fatal("wrong custody", a)
+				}
+				return
+			}
+			if mode == "arrived" || mode == "stopped short" {
+				released := false
+				for range 10 {
+					decision := tick()
+					a, _ := decision.Output["action"].(map[string]any)
+					switch a["capability"] {
+					case "instance_entry_status":
+						rangedReadReceipt(t, p, decision, st, behavior.ActionConfirmed)
+					case "release_interaction":
+						if released {
+							t.Fatal("two releases")
+						}
+						id, err := p.host.ReserveAction(decision)
+						if err != nil {
+							t.Fatal(err)
+						}
+						_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "release_interaction", "phase": "interaction_released", "transport_written": false}}})
+						if err != nil {
+							t.Fatal(err)
+						}
+						o.Interaction = nil
+						st["interactionOwner"] = ""
+						released = true
+						if _, err := p.host.Reload(context.Background(), src+"\n-- stopped", p.host.Status().Revision); err != nil {
+							t.Fatal(err)
+						}
+					case nil:
+					default:
+						t.Fatal("spent leg restarted", a)
+					}
+					if f, _ := decision.Output["followFormation"].(map[string]any); f["phase"] == "following_last_seen_position" {
+						t.Error("backtracked to superseded sighting", f["x"])
+					}
+				}
+				if !released {
+					t.Fatal("old leg not closed")
+				}
+				owner.Present, owner.PositionRevision, owner.X = true, 18, self.X+8
+				tick()
+				owner.Present = false
+				next := tick()
+				if f, _ := next.Output["followFormation"].(map[string]any); f["phase"] != "following_last_seen_position" || f["x"] != float64(owner.X) {
+					t.Fatal("lost reacquired owner", f)
+				}
+				return
 			}
 			for range 4 {
 				decision := tick()

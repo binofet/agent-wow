@@ -2667,7 +2667,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
         if task.regroupLeg and not task.finishing then
             local h=task.regroupLeg
             if in_combat or not M.regroup_step(task,obs,(frame.clock or {}).monotonicMs) or
-               not h.sent and (#frame.pending~=0 or frame.pending_active~="0" or frame.pending_truncated) or
+               not h.sent and not task.operation and (#frame.pending~=0 or frame.pending_active~="0" or frame.pending_truncated) or
                task.route and not h.sent and not M.regroup_path(task,obs) then finish(task,"canceled") end
         end
         local view=instance_entry and instance_entry.step(task,obs,frame,sequence,in_combat,can_act)
@@ -7398,7 +7398,8 @@ function M.regroup_step(t,o,now)
     local own=lease.owner=="exploration" and t.token and t.token==lease.token
     -- Status can precede the acquisition reply. Never act on an old
     -- token after another interaction has taken the movement lease.
-    if not own and (foreign or not h.sent and t.route) then return end
+    local acquiring=t.operation and t.operation.capability=="acquire_idle_interaction" and lease.owner=="exploration"
+    if not own and not acquiring and (foreign or not h.sent and t.route) then return end
     local me=(o.players or {})[o.selfGuid]
     if o.sessionId~=t.sessionId or o.selfGuid~=t.selfGuid or o.visitId~=t.visitId or o.mapId~=t.mapId or
        not g.known or not g.inGroup or g.groupGuid~=h.group or g.leaderGuid~=h.leader or
@@ -7408,14 +7409,21 @@ function M.regroup_step(t,o,now)
        r.ghostObserved and not r.aliveObserved or
        not number(now) or now<h.observedAt or not h.sent and now>h.expires or
        not alive(me) or not position(me,o.mapId) or me.positionInferred or not me.movementKnown or
-       not me.combatKnown or party_fighting(o) or (o.players[h.leader] or {}).present then return end
+       not me.combatKnown or party_fighting(o) or
+       (o.players[h.leader] or {}).present or (nav.followOwner or {}).present then return end
     local seen={}
     for _,m in ipairs(g.members or {}) do
         if seen[m.guid] or not m.online or not h.members[m.guid] then return end
         seen[m.guid]=true
         local p=o.players[m.guid]
-        if p and p.present and (not alive(p) or not p.mapKnown or p.mapId~=o.mapId or
-            p.guid~=m.guid or not p.healthKnown or not number(p.health) or p.health<=0 or not p.combatKnown or p.inCombat) then return end
+        if p and p.present then
+            local class=encounter_classes and encounter_classes.for_player(p)
+            if not alive(p) or not p.mapKnown or p.mapId~=o.mapId or p.guid~=m.guid or not p.healthKnown or
+               not number(p.health) or p.health<=0 or not p.combatKnown or p.inCombat or not class or
+               m.guid==h.patient and not class.can_resurrect or
+               h.classes[m.guid] and h.classes[m.guid]~=class.id then return end
+            h.classes[m.guid]=class.id
+        end
     end
     for id in pairs(h.members) do if not seen[id] then return end end
     return true
@@ -7430,11 +7438,20 @@ function M.regroup_path(t,o)
     if not pts or #pts<2 or #pts>256 then return end
     local nearby=advance_nearby(o,level,pts)
     local legs=patrol_legs(o,level)
+    -- Travel runs asynchronously. Limit exposure to a short checked prefix
+    -- even if the party disappears just after dispatch. Still reject a
+    -- known obstruction anywhere on the planned corridor.
+    local walked=dist3(pts[1],r.start)
+    local stop
     for i=2,#pts do
+        walked=walked+dist3(pts[i],pts[i-1])
+        if walked<=32 and dist3(pts[i],t.routeGoal)+1<dist3(r.start,t.routeGoal) then stop=i end
         local p=pts[i]
         if not advance_clear(o,level,p,nil,nil,nearby) or patrol_hit(o,p,level,nearby) or
            patrol_leg_hit(legs,p) then return end
     end
+    if not stop then return end
+    t.regroupLeg.stopIndex=stop
     return true
 end
 local function plan_advance_watch(plan,obs)
@@ -7753,7 +7770,9 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,goal)
     plan_advance_watch(plan_top(state.plan),obs)
     local leg=state.current
     if leg and leg.regroupLeg and leg.regroupLeg.sent and leg.route and not leg.finishing then
-        plan_advance_watch({childKind="advance",child=leg.id,advanceRoute=leg.route.plannedPoints,history={}},obs)
+        local prefix={}
+        for i=1,leg.regroupLeg.stopIndex do prefix[i]=leg.route.plannedPoints[i] end
+        plan_advance_watch({childKind="advance",child=leg.id,advanceRoute=prefix,history={}},obs)
     end
     plan_child_defend(plan_top(state.plan),obs)
     patrol_evade(obs,frame,in_combat,can_act)
@@ -7880,6 +7899,9 @@ function M.commit(view,chosen)
         -- Defense may win the scheduler while this task retains travel
         -- uncertainty. Its separate press is not the destination's operation.
         if chosen and chosen==view.action and view.task.regroupLeg and chosen.capability=="travel_to" then
+            if encounter_movement and encounter_movement.retire_regroup_sighting then
+                encounter_movement.retire_regroup_sighting(view.task)
+            end
             view.task.regroupLeg.sent=true
             view.task.routeGoal={x=chosen.x,y=chosen.y,z=chosen.z}
         end
