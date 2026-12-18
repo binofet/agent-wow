@@ -19,7 +19,10 @@ GPU_FILES = ("d3d9.dll", "libwb_gpu_capture.so", "VkLayer_wb_gpu_capture.json", 
 RUNTIME_FILES = ("proton", "files/bin/wine", "files/bin/wineserver",
                  "files/lib/wine/x86_64-unix/winevulkan.so", "files/lib/wine/dxvk/i386-windows/d3d9.dll")
 DEVICE = "NVIDIA GeForce RTX 4090"
-FRAME = re.compile(r"WB_GPU_FRAME sequence=(\d+) monotonic_us=(\d+) submit_to_write_ms=([0-9.]+)")
+# ALSA can write the diagnostic prefix and its text separately to the same
+# renderer log. Keep fullmatch and all frame checks even on that shared line.
+FRAME = re.compile(r"(?:ALSA lib pcm\.c:[0-9]+:\(snd_pcm_recover\) )?"
+                   r"WB_GPU_FRAME sequence=(\d+) monotonic_us=(\d+) submit_to_write_ms=([0-9.]+)")
 ORIGIN = re.compile(r"WB GPU capture initialized native_bits=64 size=(\d+)x(\d+).*"
                     r"container=matroska.*origin_monotonic_us=(\d+) "
                     r"origin_wall_before_us=(\d+) origin_wall_after_us=(\d+)")
@@ -378,10 +381,15 @@ class GpuCapture:
                     self.origin = {"width": width, "height": height, "originMonotonicUs": mono,
                                    "originWallBeforeUs": before, "originWallAfterUs": after}
                 if match := FRAME.fullmatch(line):
-                    sequence, pts, latency = int(match[1]), int(match[2]), float(match[3])
+                    try:
+                        sequence, pts, latency = int(match[1]), int(match[2]), float(match[3])
+                    except ValueError:
+                        self.error = "invalid GPU frame number"
+                        continue
                     if (not math.isfinite(latency) or latency < 0 or sequence != self.count + 1
                             or self.last_pts is not None and pts <= self.last_pts):
                         self.error = "nonconsecutive GPU frame or timestamp"
+                        continue
                     self.count = sequence
                     self.first_pts = pts if self.first_pts is None else self.first_pts
                     self.last_pts = pts
