@@ -1641,6 +1641,32 @@ M_proximity_danger=function(obs)
     local level=prox_finite(me.level) and me.level or 60
     return prox_reach(obs,q,level)
 end
+-- A stationary owner's feet can be clear while the follower's offset is
+-- inside a patrol lane. Replace the old finite goal with a near-owner hold
+-- for this observation only. Keep the normal slot memory for the next one.
+local function prox_idle_slot(frame,obs,view,f,me,q,owner,op,level)
+    local nav=obs.navigation or {}
+    if not encounter_formation or f.phase~="following_formation" or f.hold or f.surfaceMode or
+       nav.groundNavigationConfigured~=true or nav.ownerArrival or nav.motionUnconfirmed or
+       (nav.movementOwner or {}).active or frame.session_id~=obs.sessionId or f.sessionId~=obs.sessionId or
+       f.selfGuid~=obs.selfGuid or f.visitId~=obs.visitId or f.observationSequence~=state.sequence or
+       f.ownerGuid~=nav.ownerGuid or f.ownerGuid~=owner.guid or f.followRevision~=nav.followRevision or
+       not guid(f.ownerPositionRevision) or f.ownerPositionRevision~=owner.positionRevision or
+       me.mapKnown~=true or me.mapId~=obs.mapId or (me.positionEstimated and not guid(me.writtenPositionRevision)) or
+       owner.mapKnown~=true or owner.positionInferred or (nav.followOwner or {}).moving or
+       owner.positionEstimated or me.movementKnown~=true or me.moving or owner.movementKnown~=true or owner.moving or
+       me.combatKnown~=true or me.inCombat or owner.combatKnown~=true or owner.inCombat then return end
+    local near=encounter_formation.decide({mode="near_owner",nowMs=frame.clock.monotonicMs,
+        selfGuid=obs.selfGuid,classId=me.classKnown and me.classId or 0,
+        self={x=q.x,y=q.y,z=q.z,moving=false},owner={x=op.x,y=op.y,z=op.z,o=op.o,moving=false}})
+    if near.phase~="within_follow_distance" then return end
+    local g,kind=prox_reach(obs,f,level)
+    if not g then return end
+    f.x,f.y,f.z,f.orientation=op.x,op.y,op.z,op.o
+    f.startDistance,f.stopDistance=near.startDistance,near.stopDistance
+    f.ready,f.hold,f.phase=near.ready,near.hold,near.phase
+    view.phase,view.sourceGuid,view.kind="unsafe_follow_slot",g,kind
+end
 local function proximity_guard(frame,current,out)
     if not proximity.enabled or not movement or not movement.anchor_step or not current or frame.input.kind~="encounter" or
        frame.input.observationSequence~=state.sequence or not host_can_decide(current) or not current_visit(current) or
@@ -1716,6 +1742,8 @@ local function proximity_guard(frame,current,out)
             -- Safe here: never follow the owner into an unengaged enemy's reach.
             if out.followFormation and op and prox_reach(current,op,level) then
                 out.followFormation,out.portalCatchup=nil,nil;view.phase="not_following_into_reach"
+            elseif out.followFormation and op then
+                prox_idle_slot(frame,current,view,out.followFormation,me,q,owner,op,level)
             end
             return
         end

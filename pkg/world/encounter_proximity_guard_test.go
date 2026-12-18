@@ -153,3 +153,141 @@ func TestFollowerKeepsAttackingWhileTheOwnerRepositionsInMelee(t *testing.T) {
 		t.Fatal("want the follower attacking the enemy its owner tanks")
 	}
 }
+
+// The rogue was already 0.23 yd from a stationary owner. A formation refresh
+// moved it 4 yd into a patrol lane. The proximity escape put it back at the
+// same safe spot, where the next refresh started the cycle again.
+func TestIdleFollowerChecksTheActualSlot(t *testing.T) {
+	for _, mode := range []string{
+		"patrol", "direct", "known dead", "visit", "away", "leader moved", "already exposed", "other floor", "still safe",
+		"moving leader", "owner revision mismatch", "no written pose", "combat", "motion unknown", "task", "full observations",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			p, o := stationaryBuffPolicy(t), leaderPlanObservation()
+			me, owner := o.Players["4"], o.Players["3"]
+			o.Party.Group.LeaderGuid = 3
+			me.ClassKnown, me.ClassId = true, 4
+			me.PositionEstimated, me.WrittenPositionRevision = true, 201
+			me.CombatKnown, owner.CombatKnown = true, true
+			me.GroundRunSpeed = proto.Float32(7)
+			me.Y = 10.23
+			owner.X, owner.Orientation, owner.PositionRevision = 10, 6.0177164, 27
+			o.Navigation.GroundNavigationConfigured = true
+			o.Navigation.FollowFormationSupported = true
+			o.Navigation.FollowRevision = 1
+			npc := o.Targets[fallbackGUID(fallbackNPC)]
+			npc.X, npc.Y = 10, 73
+			now := 1000
+			staleOwner := false
+			if mode == "full observations" {
+				o.Navigation.FollowRevision = 0
+			}
+			tick := func() map[string]any {
+				now += 500
+				o.Navigation.FollowOwner = proto.Clone(owner).(*actionsv1.EncounterPlayer)
+				if staleOwner {
+					o.Navigation.FollowOwner.PositionRevision++
+				}
+				o.WorldObservationRevision++
+				return stationaryBuffDecision(t, p, o, mode != "full observations", now).Output
+			}
+			tick()
+			npc.Y = 61
+			if mode == "direct" {
+				npc.Y = 73
+			}
+			out := tick()
+			slot, _ := out["followFormation"].(map[string]any)
+			if slot == nil || slot["phase"] != "following_formation" || slot["hold"] != false {
+				t.Fatalf("normal follow unavailable: %v, proximity %v, phase %v", slot, out["proximity"], out["phase"])
+			}
+			npc.Y = 45
+			if mode == "direct" {
+				npc.Y = 36
+			}
+			if mode == "other floor" {
+				npc.Z = 35
+			}
+			if mode == "still safe" {
+				npc.Y = 50
+			}
+			if mode == "already exposed" {
+				me.X = float32(slot["x"].(float64))
+				me.Y = float32(slot["y"].(float64))
+				me.PositionRevision++
+				out = tick()
+				a, _ := out["action"].(map[string]any)
+				if a["capability"] != "move_body" || out["followFormation"] != nil {
+					t.Fatalf("lost defensive step: %v, %v", a, out["proximity"])
+				}
+				return
+			}
+			if mode != "other floor" && mode != "still safe" {
+				for i := 0; i < 4; i++ {
+					out = tick()
+					f, _ := out["followFormation"].(map[string]any)
+					v, _ := out["proximity"].(map[string]any)
+					kind := "patrol_path"
+					if mode == "direct" {
+						kind = "aggro"
+					}
+					if out["action"] != nil || f["hold"] != true || f["phase"] != "within_follow_distance" || f["x"] != float64(owner.X) || f["y"] != float64(owner.Y) ||
+						v["phase"] != "unsafe_follow_slot" || v["kind"] != kind || v["sourceGuid"] != fallbackGUID(fallbackNPC) {
+						t.Fatalf("unsafe formation refresh: %v, proximity %v, action %v", f, v, out["action"])
+					}
+				}
+			}
+			switch mode {
+			case "direct", "patrol", "full observations":
+				return
+			case "known dead":
+				npc.Alive = proto.Bool(false)
+			case "visit":
+				o.VisitId++
+				out = tick()
+				f, _ := out["followFormation"].(map[string]any)
+				if f["phase"] != "formation_reaction_delay" || f["visitId"] != "2" {
+					t.Fatalf("old hold crossed visit: %v", f)
+				}
+			case "moving leader", "owner revision mismatch", "no written pose", "combat", "motion unknown", "task":
+				switch mode {
+				case "moving leader":
+					owner.Moving = true
+				case "owner revision mismatch":
+					staleOwner = true
+				case "no written pose":
+					me.WrittenPositionRevision = 0
+				case "combat":
+					me.InCombat = true
+				case "motion unknown":
+					o.Navigation.MotionUnconfirmed = true
+				case "task":
+					waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "stay"})
+				}
+				out = tick()
+				v, _ := out["proximity"].(map[string]any)
+				if v["phase"] == "unsafe_follow_slot" {
+					t.Fatalf("retained idle hold with %s: %v", mode, v)
+				}
+				if mode == "task" {
+					task, _ := out["task"].(map[string]any)
+					if out["followFormation"] != nil || task["id"] != "stay" {
+						t.Fatalf("task lost to formation: %v, %v", task, out["followFormation"])
+					}
+				}
+				return
+			case "away":
+				me.X = 1
+				me.PositionRevision++
+			case "leader moved":
+				owner.Y = 3
+				owner.PositionRevision++
+			}
+			out = tick()
+			f, _ := out["followFormation"].(map[string]any)
+			if f["phase"] != "following_formation" || f["hold"] != false || out["action"] != nil {
+				t.Fatalf("follow did not resume: %v, %v, action %v", f, out["proximity"], out["action"])
+			}
+		})
+	}
+}
