@@ -1794,6 +1794,13 @@ class QuestingTests(unittest.TestCase):
             if method == 'buddy-actions.travel_to' and case == 'unknown':
                 rpc.calls.append((method, copy.deepcopy(params)))
                 raise host.Error('rpc_result_unconfirmed')
+            if method == 'buddy-actions.travel_to' and case in ('partial', 'progress', 'unsafe'):
+                if case == 'unsafe':
+                    rpc.nav_reason = 'exploration_character_unsafe_or_in_combat'
+                else:
+                    rpc.nav_reason = 'exploration_navigation_unavailable'
+                    rpc.pose.update(x=rpc.pose['x']+4, revision=str(int(rpc.pose['revision'])+1))
+                if case != 'progress': rpc.poi_blocks[1]['points'] = [dict(x=680, y=0)]
             reply = call(method, params, timeout)
             if method == 'buddy-world.snapshot':
                 reply['self'].update(rpc.pose)
@@ -1874,6 +1881,18 @@ class QuestingTests(unittest.TestCase):
                 self.assertFalse(self.rpc.lease or self.rpc.events)
                 self.assertFalse(runner.data['memory']['poi']['7'].get('objective'))
 
+    def test_distant_item_refreshes_after_partial_progress_and_stops_on_interruption(self):
+        for case, moves, reads in (('partial', 1, 2), ('unsafe', 1, 1), ('progress', 6, 7)):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.distant_item(store, case)
+                self.until(runner, lambda: runner.data['phase'] in (
+                    'survey_changed', 'survey_leg_limit', 'survey_stopped'), limit=56)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), moves)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), moves)
+                self.assertEqual(self.count_calls('buddy-quests.quest_poi'), reads)
+                self.assertFalse(self.rpc.lease or self.rpc.events or runner.data['pending'])
+                self.assertFalse(runner.data['memory']['poi']['7'].get('objective'))
+
     def test_distant_item_unknown_approach_retains_the_same_pending_call(self):
         with host.Store(self.folder / 'unknown') as store:
             runner = self.distant_item(store, 'unknown')
@@ -1888,6 +1907,20 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
             self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
             self.assertFalse(self.rpc.events)
+
+    def test_distant_item_survey_expires_after_five_minutes_even_mid_acquire(self):
+        for seconds in (256, 300):
+            with self.subTest(seconds=seconds), host.Store(self.folder / str(seconds)) as store, mock.patch.object(
+                    time, 'time', return_value=time.time()) as clock:
+                runner = self.distant_item(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                clock.return_value += seconds-1
+                self.until(runner, lambda: bool(self.rpc.lease))
+                clock.return_value += 1
+                self.until(runner, lambda: not self.rpc.lease)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1 + int(seconds < 300))
+                self.assertFalse(self.rpc.events)
 
     def member_drop(self, runner, entry, item=50432):
         loot = self.rpc.loot_state

@@ -1820,7 +1820,7 @@ end
 
 local function survey_current(state, data)
     local now, row, pose = survey_target(state, data.questId)
-    if now and row.surveyAt==data.started and state.now>=data.started and state.now-data.started<240
+    if now and row.surveyAt==data.started and state.now>=data.started and state.now-data.started<300
        and now.scope == data.scope and equal(now.sessionId,data.sessionId)
        and equal(now.visitId,data.visitId) and equal(now.mapId,data.mapId)
        and now.objectiveIndex == data.objectiveIndex and now.item == data.item then return row, pose end
