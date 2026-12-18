@@ -129,7 +129,7 @@ local function reward_choice(context,choices,override)
 end
 
 local handlers,extensions={},{}
-local waiting_for_member_turnin
+local waiting_for_member_turnin, optional_return
 local function defer_child(context,frame,reason)
     -- Only a definite, fully idle child can yield to another quest. Pending
     -- calls, an owned/replacement lease and uncertain cleanup stay on stack.
@@ -364,9 +364,12 @@ local function member_at_giver(context,frame)
     end
     return false
 end
-local function wait_for_member(context,frame)
+local function clear_plan(frame)
     frame.planStart=nil;frame.destination=nil;frame.planGoal=nil;frame.planAnchor=nil
     frame.stage="start"
+end
+local function wait_for_member(context,frame)
+    clear_plan(frame)
     if frame.waitDeparture then
         -- The release consumed a tick. Recheck the peer and deadline from
         -- start, with no token, old route, or remaining call to settle.
@@ -382,7 +385,12 @@ local function finish_interrupted_trip(context,reason)
 end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
+    local meeting=optional_return and optional_return(context,frame,quiet(context,false))
+    if meeting=="return" then
+        return tasks.await(context,"returning_for_missing_member")
+    end
     local ended=frame.regroupEnd or frame.objectiveEnd
+    local bound=frame.data.mission or frame.data.partyReturn
     local mission=frame.data.mission
     if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
@@ -440,6 +448,10 @@ handlers.travel=function(context,frame)
             x=goal.x,y=goal.y,z=goal.z},"planning_verified_native_route_leg")
         if out then return out end
         if ended then return finish_interrupted_trip(context,ended) end
+        if meeting=="recheck" then
+            clear_plan(frame)
+            return tasks.await(context,"rechecking_missing_member")
+        end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
@@ -457,7 +469,7 @@ handlers.travel=function(context,frame)
         end
         local p=position(context);local endpoint=reply.endpoint
         if not equal(reply.sessionId,context.state.body.sessionId) or not equal(reply.selfGuid,context.state.body.selfGuid)
-           or (mission and not equal(reply.visitId,mission.visitId))
+           or (bound and not equal(reply.visitId,bound.visitId))
            or not equal(reply.mapId or 0,frame.data.mapId or 0) or not same_point(reply.start,start)
            or not equal((reply.start or {}).revision,start.revision) or not same_point(p,start)
            or not equal(p.revision,start.revision) or number(reply.serverPositionRevision)<=0
@@ -498,10 +510,12 @@ handlers.travel=function(context,frame)
         elseif not frame.waiting and browse_leader_left(context) then
             frame.blocked="leader_moved_on";frame.stage="release"
         elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
-           or (mission and (not same_point(position(context),frame.planStart)
+           or (bound and (not same_point(position(context),frame.planStart)
                or not equal(position(context).revision,frame.planStart.revision)))
            or not turnin_current(context,frame)) then
             frame.blocked="travel_guard_changed";frame.stage="release"
+        elseif not frame.waiting and meeting=="recheck" then
+            frame.recheckMeeting=true;frame.stage="release"
         elseif not frame.waiting and member_at_giver(context,frame) then
             frame.waitDeparture=true;frame.stage="release"
         else
@@ -551,6 +565,11 @@ handlers.travel=function(context,frame)
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
         if ended then return finish_interrupted_trip(context,ended) end
+        if frame.recheckMeeting then
+            frame.recheckMeeting=nil
+            clear_plan(frame)
+            return tasks.await(context,"rechecking_missing_member")
+        end
         if frame.waitDeparture then return wait_for_member(context,frame) end
         frame.legs=number(frame.legs)+1
         frame.stage="settled"
@@ -854,18 +873,40 @@ end
 local function auto_mode(context)
     return context.state.goal.params.autoQuests==true and near_limit(context)~=nil
 end
-local function giver_near(context,entry)
+local function giver_near(context,entry,expectedGuid)
     local yards=near_limit(context)
     if not yards then return true end
     local near,p=giver(context,entry),position(context)
     return near~=nil and p~=nil and near.distanceKnown==true and distance(p,near.creature)<=yards
+       and (not expectedGuid or equal(near.creature.guid,expectedGuid))
+end
+local function inquiry_scope(state)
+    local visit=discovery_scope(state)
+    local party=(state.observations or {}).party or {}
+    local group=party.group or {}
+    if visit and equal(party.sessionId,state.body.sessionId) and group.known and group.inGroup
+       and number(group.groupGuid)>0 and number(group.leaderGuid)>0 then
+        return visit.."|"..tostring(group.groupGuid).."|"..tostring(group.leaderGuid)
+    end
+end
+local function inquiry_current(context,proof,near)
+    local p=position(context)
+    return proof.scope==inquiry_scope(context.state) and leader_near(context)
+       and near and near.canInteract and near.distanceKnown and equal(near.creature.guid,proof.key)
+       and p and equal(p.mapId or 0,near.creature.mapId or 0) and distance(p,near.creature)<=4
 end
 local function locate(context,frame)
     if frame.waiting and frame.waiting.method=="buddy-quests.discover" then
         local reply,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_actual_giver")
         if out then return nil,out end
-        if frame.kind=="browse" and not equal(reply.sessionId,context.state.body.sessionId) then
+        if (frame.kind=="browse" or frame.data.localOffer) and not equal(reply.sessionId,context.state.body.sessionId) then
             return nil,defer_child(context,frame,"giver_discovery_unconfirmed")
+        end
+        if frame.data.localOffer then
+            local snapshot={observations={world=context.observations.world,quests=reply}}
+            if not inquiry_current(context,frame.data.localOffer,giver(snapshot,frame.data.npcEntry)) then
+                return nil,defer_child(context,frame,"local_offer_changed")
+            end
         end
         frame.discoveryAt=context.state.now
     end
@@ -875,6 +916,9 @@ local function locate(context,frame)
     end
     local near=giver(context,frame.data.npcEntry)
     local p=position(context)
+    if frame.data.localOffer and not inquiry_current(context,frame.data.localOffer,near) then
+        return nil,defer_child(context,frame,"local_offer_changed")
+    end
     if near and p and near.canInteract and near.distanceKnown and distance(p,near.creature)<=4
        and frame.discoveryAt and context.state.now-frame.discoveryAt<=10 then
         frame.guid=near.creature.guid;return near,nil
@@ -952,8 +996,16 @@ handlers.hand_in=function(context,frame)
         frame.stage="claim"
     end
     if frame.stage=="query" and frame.waiting then
-        local _,out=tasks.call(context,frame,"buddy-quests.turn_in",{},"requesting_actual_reward_offer")
+        local reply,out=tasks.call(context,frame,"buddy-quests.turn_in",{},"requesting_actual_reward_offer")
         if out then return out end
+        if frame.data.localOffer then
+            local snapshot=reply.state or {}
+            local panel=snapshot.turnInOffer or {}
+            if reply.transportWritten and reply.serverResponseReceived and equal(snapshot.sessionId,context.state.body.sessionId)
+               and equal(panel.npcGuid,frame.guid) and equal(panel.questId,frame.data.questId) then
+                frame.panelRevision=panel.revision
+            end
+        end
         frame.stage="claim"
     end
     local own=log[tostring(frame.data.questId)]
@@ -980,6 +1032,10 @@ handlers.hand_in=function(context,frame)
     if frame.stage=="claim" then
         local near=giver(context,frame.data.npcEntry)
         local offer=q.turnInOffer or {}
+        if frame.data.localOffer and (not inquiry_current(context,frame.data.localOffer,near)
+           or not equal(frame.panelRevision,offer.revision)) then
+            return defer_child(context,frame,"local_offer_changed")
+        end
         if not near or not near.canInteract or not equal(near.creature.guid,frame.guid)
            or not equal(offer.npcGuid,frame.guid) or not equal(offer.questId,frame.data.questId)
            or offer.source~="reward_offer" or not offer.canComplete or offer.rewardRequested
@@ -1164,7 +1220,9 @@ local function next_auto_task(context,log)
         local own=log[tostring(data.questId)]
         local wanted=entry.kind=="hand_in" and own and own.complete and not own.failed
             or entry.kind=="followup" and not own and not rewarded(context,data.questId) and log_count(log)<25
-        if wanted and not deferred(context,entry.kind,data.questId) and giver_near(context,data.npcEntry) then return i end
+        if wanted and not deferred(context,entry.kind,data.questId)
+           and (not entry.list or entry.list.scope==inquiry_scope(context.state))
+           and giver_near(context,data.npcEntry,(entry.list or {}).key) then return i end
     end
 end
 local function has_auto_work(state,log)
@@ -1183,31 +1241,40 @@ local function browse_status(state,key)
 end
 -- Offers can change when a quest completes without a log revision
 -- change. In reach and across floors use the same reason to read again.
-local function browse_due(state,key,log)
+local function browse_due(state,key,log,usable)
     local seen,cooling=browse_status(state,key)
     if cooling then return false end
     local q=(state.observations or {}).quests or {}
     local marks=state.goal.params.giverMarks==true and giver_marks(q)
     local mark=marks and marks[key]
     if marks and not (mark and GIVER_WANTED[mark.statusName]) then return false end
-    return not seen or not equal(seen.revision,q.questLogRevision) or number(seen.level)~=self_level(state)
-        or seen.complete~=complete_key(log)
+    if not seen or not equal(seen.revision,q.questLogRevision) or number(seen.level)~=self_level(state)
+       or seen.complete~=complete_key(log) then return true end
+    local missed=seen.missed
+    if usable and missed and number(state.now)>=missed.after and current_discovery(state)
+       and missed.scope==inquiry_scope(state) then
+        local own=log[tostring(missed.questId)]
+        if own and own.complete and not own.failed then return true,missed end
+    end
+    return false
 end
 local function next_browse(context,q,log)
     local p,yards=position(context),near_limit(context)
-    local best,bestDistance,ready
+    local best,bestDistance,ready,proof
     for _,near in ipairs(q.nearby or {}) do
         local npc=near.creature or {}
-        if p and near.distanceKnown and browse_due(context.state,tostring(npc.guid),log)
-           and giver(context,npc.entry)==near then
+        if p and near.distanceKnown then
             local d=distance(p,npc)
             local usable=near.canInteract==true and d<=4
             if d<=yards and (not best or usable and not ready or usable==ready and d<bestDistance) then
-                best,bestDistance,ready=npc,d,usable
+                local due,missed=browse_due(context.state,tostring(npc.guid),log,usable)
+                if due and giver(context,npc.entry)==near then
+                    best,bestDistance,ready,proof=npc,d,usable,missed
+                end
             end
         end
     end
-    return best,ready
+    return best,ready,proof
 end
 -- A fresh, usable giver takes precedence over another marker trip.
 -- Browse still discovers the exact body again and reads its actual offer.
@@ -1264,31 +1331,43 @@ handlers.browse=function(context,frame)
         local near,out=locate(context,frame)
         if out or not near then
             if not out then return end
-            if context.memory.stack[#context.memory.stack]~=frame then schedule_browse_retry(context,frame) end
+            if not frame.data.localOffer and context.memory.stack[#context.memory.stack]~=frame then schedule_browse_retry(context,frame) end
             return out
         end
         frame.stage="offer"
+        frame.offerScope=inquiry_scope(context.state)
         local _,out2=tasks.call(context,frame,"buddy-quests.offer",{sessionId=context.state.body.sessionId,npcGuid=frame.guid},
                                 "reading_giver_quest_list")
         if out2 then return out2 end
         frame.stage="read"
     end
     if frame.stage~="read" then return tasks.await(context,"browse_stage_unknown") end
+    local key=tostring(frame.guid)
+    local recheck=frame.data.localOffer
+    if recheck then
+        -- The old UI may still be visible. Only a newer answer can count.
+        if number(frame.offerRevision)<=number(recheck.revision) then frame.offerRevision=nil end
+        if number(frame.panelRevision)<=number(recheck.revision) then frame.panelRevision=nil end
+    end
+    if frame.offerScope and frame.offerScope~=inquiry_scope(context.state) then
+        frame.offerRevision=nil;frame.panelRevision=nil
+    end
     local offer=q.offer or {}
     if not equal(offer.npcGuid,frame.guid) or number(offer.revision)<=0 or number(offer.expiresInMs)<=0
        or not equal(offer.revision,frame.offerRevision) then
-        schedule_browse_retry(context,frame)
+        if not recheck then schedule_browse_retry(context,frame) end
         -- Hello can open a single turn-in panel directly. Only the own log
         -- proves completion. Hand_in still obtains its normal bound receipt.
         local panel=q.turnInOffer or {}
         local own=log[tostring(frame.panelQuest)]
         if own and own.complete and not own.failed and equal(panel.npcGuid,frame.guid)
+           and (not recheck or equal(panel.questId,recheck.questId))
            and equal(panel.questId,frame.panelQuest) and equal(panel.revision,frame.panelRevision)
            and number(panel.revision)>0 and number(panel.expiresInMs)>0 and panel.canComplete and not panel.rewardRequested
            and (panel.source=="reward_offer" or panel.source=="requirements") then
             local row=frame.data
             local queue=context.memory.autoTodo or {}
-            queue[#queue+1]={kind="hand_in",data={questId=panel.questId,npcEntry=row.npcEntry,
+            queue[#queue+1]={kind="hand_in",data={questId=panel.questId,npcEntry=row.npcEntry,localOffer=recheck,
                 mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
             context.memory.autoTodo=queue
             tasks.pop(context,{status="giver_turn_in_observed"})
@@ -1304,9 +1383,16 @@ handlers.browse=function(context,frame)
     for _,quest in ipairs(offer.quests or {}) do
         local id=number(quest.questId)
         local own=log[tostring(id)]
-        if id>0 and own and own.complete and not own.failed and not quest.available then
-            todo[#todo+1]={kind="hand_in",data={questId=id,npcEntry=row.npcEntry,mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
-        elseif id>0 and quest.available and not own and not quest.acceptRequested then
+        -- This one local inquiry can only recover the missing hand-in.
+        if id>0 and own and own.complete and not own.failed and not quest.available
+           and (not recheck or equal(id,recheck.questId) and number(quest.icon)==4) then
+            local proof
+            if number(quest.icon)==4 and frame.offerScope then
+                proof={key=tostring(frame.guid),revision=offer.revision,scope=frame.offerScope}
+            end
+            todo[#todo+1]={kind="hand_in",list=proof,data={questId=id,npcEntry=row.npcEntry,
+                localOffer=recheck,mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
+        elseif not recheck and id>0 and quest.available and not own and not quest.acceptRequested then
             local list=contains(preferred,id) and party or other
             list[#list+1]={kind="followup",data={questId=id,npcEntry=row.npcEntry,mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
         end
@@ -1318,10 +1404,9 @@ handlers.browse=function(context,frame)
     end
     context.memory.autoTodo=context.memory.autoTodo or {}
     for _,entry in ipairs(todo) do context.memory.autoTodo[#context.memory.autoTodo+1]=entry end
-    local key=tostring(frame.guid)
     if context.memory.browseRetryAfter then context.memory.browseRetryAfter[key]=nil end
     context.memory.browsed=context.memory.browsed or {}
-    context.memory.browsed[key]={revision=q.questLogRevision,offerRevision=offer.revision,
+    context.memory.browsed[key]={revision=q.questLogRevision,offerRevision=offer.revision,rechecked=recheck and true or nil,
         level=self_level(context),complete=complete_key(log),at=context.state.now}
     tasks.pop(context,{status="browsed",taskKind="browse",data=frame.data})
     return tasks.await(context,"giver_quest_list_read")
@@ -1347,6 +1432,12 @@ local function rendezvous(context,frame,target,cooling)
         if cooling then return tasks.await(context,"waiting_for_deferred_quests") end
         return tasks.await(context,memory.journalSync.targetIdsPresent and "journal_ids_present_rendezvous_arrived"
             or "rendezvous_arrived_missing_target_ids")
+    end
+    -- A former auto-quest leader retains the fixed destination in its
+    -- goal. It must now follow the new leader like any other member.
+    local group=(context.observations.party or {}).group or {}
+    if optional_return and auto_mode(context) and group.inGroup and not equal(group.leaderGuid,context.state.body.selfGuid) then
+        return tasks.await(context,"following_leader")
     end
     local previous=memory.rendezvous or {}
     if previous.status=="blocked" and number(context.state.now)<number(previous.retryAfter) then
@@ -1388,6 +1479,22 @@ local function completed_query(context,frame,log)
     return out
 end
 
+-- A positive quest list was read, but its giver disappeared before
+-- the hand-in was even started. Permit one fresh local list read on a
+-- later meeting. Never retain an old offer as authority for a hand-in.
+local function missed_handin(context,entry,log)
+    local proof,data=entry.list,entry.data
+    if entry.kind~="hand_in" or not proof or proof.scope~=inquiry_scope(context.state) then return end
+    local read=(context.memory.browsed or {})[proof.key]
+    local own=log[tostring(data.questId)]
+    if read and not read.rechecked and equal(read.offerRevision,proof.revision)
+       and own and own.complete and not own.failed and not deferred(context,entry.kind,data.questId)
+       and not giver_near(context,data.npcEntry,proof.key) then
+        read.missed={questId=data.questId,scope=proof.scope,key=proof.key,revision=proof.revision,
+            after=context.state.now+BROWSE_RETRY_SECONDS}
+    end
+end
+
 handlers.journal_sync=function(context,frame)
     local q,log=journal(context)
     if not q then return tasks.await(context,"own_quest_log_unknown") end
@@ -1397,7 +1504,13 @@ handlers.journal_sync=function(context,frame)
     assert(type(cooldown)=="number" and cooldown>=5 and cooldown<=300,"bounded blocked-child cooldown required")
     if frame.child then
         local child=frame.child;frame.child=nil
-        if frame.rendezvousPending then
+        if frame.coolRendezvous then
+            frame.coolRendezvous=nil;frame.rendezvousPending=nil
+            if (params.rendezvous or {}).known then
+                context.memory.rendezvous={status="blocked",reason="party_separated",
+                    retryAfter=number(context.state.now)+math.min(15,cooldown)}
+            end
+        elseif frame.rendezvousPending then
             frame.rendezvousPending=nil
             context.memory.rendezvous={status=child.status=="blocked" and "blocked" or "arrival_unconfirmed",
                 reason=child.reason,retryAfter=number(context.state.now)+cooldown}
@@ -1464,6 +1577,7 @@ handlers.journal_sync=function(context,frame)
         local queue=context.memory.autoTodo or {}
         if #queue>0 then
             local index=next_auto_task(context,log)
+            for i=1,(index or #queue+1)-1 do missed_handin(context,queue[i],log) end
             local rest={}
             for i=(index or #queue)+1,#queue do rest[#rest+1]=queue[i] end
             context.memory.autoTodo=rest
@@ -1495,9 +1609,15 @@ handlers.journal_sync=function(context,frame)
                 return tasks.await(context,"giver_marks_read")
             end
         end
-        local best=next_browse(context,q,log)
+        local best,_,proof=next_browse(context,q,log)
         if best then
-            tasks.push(context,"browse",{guid=best.guid,npcEntry=best.entry,mapId=best.mapId or 0,
+            if proof then
+                -- Spend this one opportunity before discovery. Losing the
+                -- giver must not erase the original read and start a loop.
+                local read=context.memory.browsed[proof.key]
+                read.missed=nil;read.rechecked=true
+            end
+            tasks.push(context,"browse",{guid=best.guid,npcEntry=best.entry,mapId=best.mapId or 0,localOffer=proof,
                 x=number(best.x),y=number(best.y),z=number(best.z)});return
         end
     end
@@ -1560,6 +1680,7 @@ local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_bindi
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
+    optional_return=child.optionalReturn or optional_return
     waiting_for_member_turnin=child.waitingForMemberTurnin or waiting_for_member_turnin
     for kind,handler in pairs(child.handlers) do
         assert(type(kind)=="string" and type(handler)=="function" and not handlers[kind],"distinct child handler required")
@@ -1872,6 +1993,38 @@ end
 -- runner stops. A refused or unknown hold call is retired by observation.
 local HOLD_OWNER,HOLD_LEASE_MS,HOLD_RENEW_MS="expedition_member_work",30000,15000
 local HOLD_KINDS={travel=true,pickup=true,browse=true,hand_in=true,followup=true}
+-- A completed travel child can leave the member at an interactable giver.
+-- On the root tick between discovery, browse and hand-in, keep an existing
+-- hold for the next decision only. Never acquire or renew one to bridge a gap.
+local function local_handoff(context,hold,phase)
+    local group=(context.observations.party or {}).group or {}
+    if not hold.travelScope or hold.travelScope~=inquiry_scope(context.state)
+       or equal(group.leaderGuid,context.state.body.selfGuid)
+       or not auto_mode(context) or not leader_near(context) or not quiet(context,false) then return end
+    local q,log=journal(context)
+    if not q or q.actionInFlight then return end
+    if phase=="nearby_givers_discovered" and current_discovery(context.state) and not hold.keptDiscovery then
+        local _,ready=next_browse(context,q,log)
+        if ready then hold.keptDiscovery=true;return true end
+    elseif (phase=="giver_quest_list_read" or phase=="giver_turn_in_observed") and not hold.keptOffer then
+        local index=next_auto_task(context,log)
+        local entry=index and context.memory.autoTodo[index]
+        if not entry or entry.kind~="hand_in" then return end
+        local panel,offer=q.turnInOffer or {},q.offer or {}
+        local proof=entry.list
+        if phase=="giver_turn_in_observed" then
+            if not equal(entry.data.questId,panel.questId) then return end
+            proof={key=panel.npcGuid,scope=hold.travelScope}
+        elseif not proof or not equal(proof.key,offer.npcGuid) or not equal(proof.revision,offer.revision) then return end
+        if inquiry_current(context,proof,giver(context,entry.data.npcEntry)) then
+            -- Keep this evidence on the selected hand-in after the queue
+            -- entry is popped. The ordinary scoped discovery, panel and
+            -- claim checks still own every subsequent press.
+            entry.data.localOffer=entry.data.localOffer or {scope=proof.scope,key=proof.key}
+            hold.keptOffer=true;return true
+        end
+    end
+end
 local function hold_movement(state,out)
     local params=(state.goal or {}).params or {}
     if params.holdMovementWhileBusy~=true then return out end
@@ -1901,12 +2054,17 @@ local function hold_movement(state,out)
     for _,frame in ipairs(memory.stack or {}) do if frame.waiting then return out end end
     local context={state=state,memory=memory,observations=state.observations or {}}
     if busy and (not ours or number(owner.remainingMs)<HOLD_RENEW_MS) then
+        if not ours then
+            hold.travelScope=#stack==2 and stack[2].kind=="travel" and inquiry_scope(state) or nil
+            hold.keptDiscovery=nil;hold.keptOffer=nil
+        end
         hold.call="acquire"
         local _,wait=tasks.call(context,hold.frame,"buddy-actions.acquire_movement",{sessionId=state.body.sessionId,
             selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=ours and hold.token or nil,leaseMs=HOLD_LEASE_MS},"holding_movement_for_own_task")
         return wait
     end
     if not busy and ours then
+        if #stack==1 and not out.done and local_handoff(context,hold,out.phase) then return out end
         hold.call="release"
         local _,wait=tasks.call(context,hold.frame,"buddy-actions.release_movement",{sessionId=state.body.sessionId,
             selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=hold.token},"releasing_movement_hold")
