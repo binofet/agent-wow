@@ -1189,6 +1189,73 @@ class QuestingTests(unittest.TestCase):
         self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)  # Only the outbound walk.
         return runner, self.rpc.events[0]['value']['id']
 
+    def test_route_exhaustion_yields_to_next_quest(self):
+        self.goal['params']['objectives'].append(dict(questId=8, mapId=0, x=100, y=0, z=5,
+                                                       radiusYards=30, entries=[88]))
+        self.rpc.quest['questLog'][1] = dict(questId=8)
+        with host.Store(self.folder / 'routes') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'remaining_targets_route_unavailable'
+            self.until(runner, lambda: len(self.rpc.events) > 1, limit=12)
+            self.assertEqual([(v['value']['task'], v['value']['entries']) for v in self.rpc.events],
+                             [('lead_objective', [6]), ('lead_objective', [88])])
+            row = runner.data['memory']['deferredQuests']['quest_objective:7']
+            self.assertEqual(row['reason'], 'remaining_targets_route_unavailable')
+            self.assertGreater(row['retryAfter'], time.time())
+
+    def test_no_target_wait_is_bounded_and_reset_by_work(self):
+        with host.Store(self.folder / 'candidates') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            lead = self.rpc.events[0]['value']['id']
+            now = time.time()
+            for offset, phase in [(0, 'waiting_for_fresh_objective_target'), (19, 'waiting_for_authorized_guardians'),
+                                  (20, 'defending_current_encounter'), (25, 'waiting_for_action_receipt'),
+                                  (29, 'guardian_selected'), (31, 'waiting_for_fresh_objective_target'),
+                                  (50, 'waiting_for_objective_candidates')]:
+                self.rpc.lead_phase = phase
+                with mock.patch.object(time, 'time', return_value=now + offset):
+                    runner.tick()
+                self.assertEqual(len(self.rpc.events), 1)
+            runner = self.runner(store)
+            with mock.patch.object(time, 'time', return_value=now + 51):
+                runner.tick()
+                self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+                self.until(runner, lambda: 'quest_objective:7' in (runner.data['memory'].get('deferredQuests') or {}))
+            self.assertEqual(len(self.rpc.events), 2)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+
+    def test_lost_lead_cancellation_unknown_survives_reopen(self):
+        with host.Store(self.folder / 'lost') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            lead = self.rpc.events[0]['value']['id']
+            self.rpc.lead_phase = 'waiting_for_fresh_objective_target'
+            runner.tick()
+            call = self.rpc.call
+
+            def uncertain(method, params, timeout=5):
+                value = call(method, params, timeout)
+                if method == 'session.send_event':
+                    raise host.Error('rpc_result_unconfirmed')
+                return value
+
+            self.rpc.call = uncertain
+            with mock.patch.object(time, 'time', return_value=time.time() + 22):
+                runner.tick()
+                self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+                pending = copy.deepcopy(runner.data['pending'])
+                self.assertTrue(pending)
+                self.rpc.lead_phase = 'canceled'
+                runner = self.runner(store)
+                for _ in range(3):
+                    runner.tick()
+                    self.assertEqual(runner.data['phase'], 'blocked_on_ambiguous_call')
+                    self.assertEqual(runner.data['pending'], pending)
+                self.assertEqual(len(self.rpc.events), 2)
+                self.assertFalse(runner.data['memory'].get('deferredQuests'))
+
     def test_regroup_temporary_identity_gap_keeps_the_lead(self):
         with host.Store(self.folder / 'transient') as store:
             runner, lead = self.waiting_lead_without_group_id(store)
