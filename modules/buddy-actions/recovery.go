@@ -94,6 +94,38 @@ type personalCombat struct {
 	visit, killTarget, killRevision uint64
 	source, candidate               uint64
 	candidateAt                     time.Time
+	melee                           incomingMelee
+}
+
+// Retain a bounded set of distinct player sources. A new hit updates only that
+// player's clock. Age is an observation. Lua chooses the relevance window.
+type incomingMelee [16]struct {
+	source uint64
+	at     time.Time
+}
+
+func (hits *incomingMelee) record(source uint64, now time.Time) {
+	i := 0
+	for i < len(hits)-1 && hits[i].source != 0 && hits[i].source != source {
+		i++
+	}
+	copy(hits[1:i+1], hits[:i])
+	hits[0].source, hits[0].at = source, now
+}
+
+func (hits *incomingMelee) age(source uint64, now time.Time) *uint64 {
+	for i := range hits {
+		if hits[i].source == 0 {
+			break
+		}
+		if hits[i].source == source {
+			if elapsed := now.Sub(hits[i].at); elapsed >= 0 {
+				return proto.Uint64(uint64(elapsed.Milliseconds()))
+			}
+			break
+		}
+	}
+	return nil
 }
 
 const overkillObservationWindow = 3 * time.Second
@@ -256,6 +288,7 @@ func (s *Service) observeRecoveryLifeLocked(w *worldv1.SnapshotResponse) {
 		*c = personalCombat{visit: w.VisitRevision}
 	}
 	if !p.Alive && (!r.lifeKnown || r.lastObservedAlive) {
+		c.melee = incomingMelee{}
 		c.source = 0
 		// The two packet queues can be sampled a little apart. Never carry
 		// a stale hit into an unrelated death or a later life.
