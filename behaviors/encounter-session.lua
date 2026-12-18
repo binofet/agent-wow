@@ -91,7 +91,7 @@ local function on_event(event)
         return not commands or commands.on_event(event,observation)
     end
     if goal_intent then
-        local handled,child,prior=goal_intent.on_event(event,goal_child_kind)
+        local handled,child,prior=goal_intent.on_event(event,goal_child_kind,transient_tasks)
         if prior and not on_event(prior) then return false end
         if child and not on_event(child) then return false end
         if handled then return true end
@@ -180,7 +180,7 @@ end
 local function import_state(checkpoint)
     if checkpoint.data and checkpoint.data.goalIntent then
         if goal_intent then
-            if not goal_intent.import_state(checkpoint.data.goalIntent) then return false end
+            if not goal_intent.import_state(checkpoint.data.goalIntent,checkpoint.session_id) then return false end
         elseif checkpoint.data.goalIntent.goal then return false end
     end
     if checkpoint.version ~= 1 or type(checkpoint.data) ~= "table" then return false end
@@ -816,7 +816,7 @@ local function decide_encounter(frame)
         local available=current
         local travel_safe=commands.ranged_travel_safe(obs,ranged_config,in_combat)
         task_view=transient_tasks.step(obs,frame,state.sequence,targets,in_combat,available,
-            ranged_config and ranged_config.origin=="learned_prior" and not travel_safe)
+            ranged_config and ranged_config.origin=="learned_prior" and not travel_safe,goal_intent and goal_intent.instance and goal_intent.instance())
         task_view.rangedTravelSafe=travel_safe
         out.task=task_view.status
         if transient_tasks.withholds_assistance and transient_tasks.withholds_assistance() then
@@ -2128,6 +2128,9 @@ local function goal_child_retained(child)
             ((row.receipt or {}).payload or {}).reconciliationRequired==true) or false
     elseif child.kind=="task" and transient_tasks then
         local data=transient_tasks.export_state().data
+        if child.dungeon then
+            return data.plan and data.plan.runId==child.dungeon or data.clearResume and data.clearResume.runId==child.dungeon or false
+        end
         return data.current and data.current.id==child.id or data.next and data.next.id==child.id or false
     elseif child.kind=="objective" and commands then
         local data=commands.export_state().data
