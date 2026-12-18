@@ -254,6 +254,92 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: self.rpc.pose['x'] == -60, limit=35)
             self.assertEqual(self.count_calls('buddy-quests.accept'), 1)
 
+    def lost_journal_discovery(self, store):
+        self.auto_goal()
+        self.rpc.leader = '88'
+        self.rpc.extra_members = ['89', '90', '91']
+        call = self.rpc.call
+
+        def interrupted(method, params, timeout=5):
+            reply = call(method, params, timeout)
+            if method == 'buddy-quests.discover' and self.count_calls(method) == 1:
+                raise host.Error('rpc_result_unconfirmed')
+            return reply
+
+        self.rpc.call = interrupted
+        runner = self.runner(store)
+        self.until(runner, lambda: runner.data['pending'])
+        self.assertEqual(runner.data['phase'], 'discovering_nearby_givers')
+        self.assertEqual(runner.data['pending'][0]['effect'], 'query')
+        return runner
+
+    def test_lost_journal_discovery_reopens_as_unknown_and_requires_another_sample(self):
+        directory = self.folder / 'state'
+        with host.Store(directory) as store:
+            runner = self.lost_journal_discovery(store)
+            old = runner.data['pending'][0]['id']
+            # The query may already have replaced Nearby with a giver in reach.
+            self.assertTrue(self.rpc.quest['nearby'][0]['canInteract'])
+            runner.data['memory']['giverScope'] = runner.data['memory']['stack'][0]['giverScope']
+            runner.persist()
+        now = time.time() + 90
+        with host.Store(directory) as store, mock.patch.object(time, 'time', return_value=now):
+            runner = self.runner(store)
+            runner.tick()
+            self.assertFalse(runner.data['pending'])
+            prior = next(r for r in runner.data['attempts'] if r['id'] == old)
+            self.assertEqual(prior['outcome'], 'policy_observation_resolution')
+            self.assertEqual(prior['resolution']['outcome'], 'giver_discovery_query_read_only_outcome_unknown')
+            self.assertNotIn('response', prior)
+            self.assertNotIn('giverScope', runner.data['memory'])
+            self.assertNotIn('giverScope', runner.data['memory']['stack'][0])
+            self.assertEqual(self.count_calls('buddy-quests.discover'), 1)
+        with host.Store(directory) as store:
+            runner = self.runner(store)
+            with mock.patch.object(time, 'time', return_value=now + 9):
+                runner.tick()
+            self.assertEqual(self.count_calls('buddy-quests.discover'), 1)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+            with mock.patch.object(time, 'time', return_value=now + 10):
+                self.until(runner, lambda: self.count_calls('buddy-quests.discover') == 2, limit=8)
+                self.assertNotEqual(runner.data['last']['id'], old)
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+                runner.tick()
+            self.assertEqual(runner.data['phase'], 'nearby_givers_discovered')
+            self.assertTrue(runner.data['memory']['giverScope'])
+
+    def test_lost_discovery_requires_its_bound_query_and_a_current_journal(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.lost_journal_discovery(store)
+            saved = copy.deepcopy(runner.data)
+            original = self.rpc.call
+            for case in ('wrong-session', 'partial', 'changed-visit', 'wrong-id', 'not-query', 'child'):
+                with self.subTest(case=case):
+                    def changed(method, params, timeout=5):
+                        response = original(method, params, timeout)
+                        if method == 'buddy-quests.state':
+                            if case == 'wrong-session':
+                                response['sessionId'] = 'other'
+                            if case == 'partial':
+                                response['questLog'].pop()
+                        return response
+
+                    self.rpc.call = changed
+                    runner.data = copy.deepcopy(saved)
+                    frame = runner.data['memory']['stack'][0]
+                    self.rpc.visit_id = '6' if case == 'changed-visit' else '5'
+                    if case == 'wrong-id':
+                        frame['waiting']['id'] = 'another'
+                    if case == 'not-query':
+                        runner.data['pending'][0]['effect'] = 'mutation'
+                    if case == 'child':
+                        frame['kind'] = 'browse'
+                    runner.tick()
+                    self.assertEqual(runner.data['phase'], 'blocked_on_ambiguous_call')
+                    self.assertEqual(runner.data['pending'][0]['id'], saved['pending'][0]['id'])
+            self.assertEqual(self.count_calls('buddy-quests.discover'), 1)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
+
     def member_offer_gap(self, store):
         self.rpc = rpc = Endpoint()
         self.auto_goal()

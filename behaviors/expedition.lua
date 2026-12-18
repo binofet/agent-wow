@@ -1495,6 +1495,7 @@ local function missed_handin(context,entry,log)
     end
 end
 
+local DISCOVERY_INTERVAL=10
 handlers.journal_sync=function(context,frame)
     local q,log=journal(context)
     if not q then return tasks.await(context,"own_quest_log_unknown") end
@@ -1547,10 +1548,10 @@ handlers.journal_sync=function(context,frame)
     -- Member mode sees givers only through a fresh read-only discovery.
     if near_limit(context) then
         local wanted=frame.waiting and frame.waiting.method=="buddy-quests.discover"
-        if not wanted and auto_mode(context) and number(context.state.now)-number(context.memory.discoveredAt)>=10 then
+        if not wanted and auto_mode(context) and number(context.state.now)-number(context.memory.discoveredAt)>=DISCOVERY_INTERVAL then
             wanted=true
         end
-        if not wanted and number(context.state.now)-number(context.memory.discoveredAt)>=10 then
+        if not wanted and number(context.state.now)-number(context.memory.discoveredAt)>=DISCOVERY_INTERVAL then
             for _,row in ipairs(params.handIns or {}) do
                 local own=log[tostring(row.questId)]
                 if own and own.complete and not own.failed and not deferred(context,"hand_in",row.questId) then wanted=true end
@@ -1561,6 +1562,10 @@ handlers.journal_sync=function(context,frame)
             end
         end
         if wanted then
+            if number(context.state.now)<number(frame.discoverAfter) then
+                return tasks.await(context,"waiting_for_next_discovery")
+            end
+            frame.discoverAfter=nil
             local scope=discovery_scope(context.state)
             if not frame.waiting then frame.giverScope=scope end
             local reply,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_nearby_givers")
@@ -1769,6 +1774,18 @@ local function decide(state)
             if receipt then
                 frame.stage="receipt"
                 return tasks.resolve(context,frame,"quests","lastAcceptance.confirmedLogRevision",receipt.confirmedLogRevision,"acceptance_in_own_log_observed")
+            end
+            -- Discover refreshes a local Nearby cache. A current journal
+            -- proves the session, never which givers the lost query saw.
+            if #memory.stack==1 and frame.kind=="journal_sync" and row.method=="buddy-quests.discover"
+               and #state.pending==1 and row.effect=="query" and row.error=="rpc_result_unconfirmed"
+               and frame.giverScope and frame.giverScope==discovery_scope(state) then
+                local q=journal(context)
+                if q then
+                    memory.giverScope=nil;memory.discoveredAt=nil;frame.giverScope=nil
+                    frame.discoverAfter=state.now+DISCOVERY_INTERVAL
+                    return tasks.resolve(context,frame,"quests","sessionId",q.sessionId,"giver_discovery_query_read_only_outcome_unknown")
+                end
             end
             -- The completed-quest query is a pure server read; an uncertain
             -- outcome cannot have changed gameplay, so retire it and continue.
