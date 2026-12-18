@@ -347,6 +347,40 @@ class QuestingTests(unittest.TestCase):
                         self.assertEqual(plan['x'], -210 if case == 'corrected' else -190)
                 self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
 
+    def test_giver_discovery_during_member_turnin_preserves_progress_clocks(self):
+        for case in ('elapsed', 'departed', 'unverified'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.member_turnin_stop()
+                runner = self.runner(store)
+                self.until(runner, lambda: runner.data['memory'].get('turninVisit'), limit=30)
+                memory = runner.data['memory']
+                arrival = memory['turninVisit']['at']
+                clocks = {key: memory[key]['since'] for key in ('progress', 'parentProgress')}
+
+                def check(offset, phase, status, fault=None):
+                    with mock.patch.object(time, 'time', return_value=arrival + offset):
+                        runner.tick()
+                    m = runner.data['memory']
+                    self.assertEqual(runner.data['phase'], phase)
+                    self.assertEqual(m['parentProgress']['status'], status)
+                    self.assertEqual((m.get('health') or {}).get('code'), fault)
+                    for key, since in clocks.items():
+                        self.assertEqual(m[key]['since'], since)
+
+                check(32, 'discovering_nearby_givers', 'dispatch')
+                check(34, 'nearby_givers_discovered', 'waiting')
+                check(36, 'waiting_for_member_turnin', 'paused')
+                if case == 'unverified':
+                    uncertain = dict(self.rpc.actions(), motionUnconfirmed=True)
+                    with mock.patch.object(self.rpc, 'actions', return_value=uncertain):
+                        check(48, 'discovering_nearby_givers', 'unverified', 'stalled')
+                        check(50, 'nearby_givers_discovered', 'unverified', 'stalled')
+                else:
+                    check(74, 'discovering_nearby_givers', 'dispatch')
+                    if case == 'departed':
+                        self.rpc.member_pose['present'] = False
+                    check(75 if case == 'elapsed' else 74.5, 'nearby_givers_discovered', 'waiting', 'stalled')
+
     def test_member_turnin_requires_a_nearby_member_on_the_same_floor(self):
         for i, change in enumerate((dict(positionKnown=False), dict(present=False), dict(z=65), dict(guid='90'))):
             with self.subTest(change=change), host.Store(self.folder / str(i)) as store:

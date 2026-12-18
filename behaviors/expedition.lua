@@ -1694,6 +1694,11 @@ local function progress(state,out)
     parent_progress(context,out,log,activity,partial)
     local parent=memory.parentProgress or {}
     if parent.status=="working" or parent.status=="routing" then p.since=now end
+    -- Local discovery interrupts a member wait every ten seconds. Keep the
+    -- real read status and check the same arrival again on its reply.
+    local memberRead=(parent.status=="dispatch" and out.phase=="discovering_nearby_givers"
+        or parent.status=="waiting" and out.phase=="nearby_givers_discovered")
+        and waiting_for_member_turnin and waiting_for_member_turnin(state)
     -- A bounded party pause or a confirmed ongoing fight can outlast the
     -- watchdog. Do not report either as a fault or advance either clock.
     local me=(context.observations.world or {}).self or {}
@@ -1705,7 +1710,7 @@ local function progress(state,out)
     memory.health=nil
     if paused and parent.status=="waiting" then
         parent.status="paused"
-    elseif not out.done and not out.resolve and not freshDispatch and not travelWaiting and now-number(p.since)>=30 then
+    elseif not memberRead and not out.done and not out.resolve and not freshDispatch and not travelWaiting and now-number(p.since)>=30 then
         memory.health={code="stalled",phase=p.blockedReason,since=now,noProgressSince=p.since}
     elseif parent.status=="stalled" then
         memory.health={code="stalled",scope="parent",phase=p.blockedReason,since=now,noProgressSince=parent.since}
