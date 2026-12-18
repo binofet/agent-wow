@@ -3587,6 +3587,32 @@ local function plan_unready(plan,obs)
     local who=ambush_unready(obs)
     if who then return who,"not_rested" end
 end
+local function shot_range(plan,obs,npc)
+    local self=(obs.players or {})[obs.selfGuid] or {}
+    local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
+    local reach=(number(self.combatReach) and self.combatReach or 1.5)+(number(npc.combatReach) and npc.combatReach or 1.5)
+    return (number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)+reach-M.plan_tuning.shot_margin
+end
+-- A received movement path can outlive its duration with the old position
+-- still at the path's start. Neither endpoint is a new position observation.
+-- If one shot cannot cover both, prefer another observed target. This filter
+-- is only for planning ordinary pulls. Keep the original danger observations.
+local function old_path_origin(plan,obs,npc)
+    local t=npc and npc.trajectory
+    if plan.kind~="clear_area" or plan.targetGuid or type(t)~="table" or not guid(npc.positionRevision) or
+       t.known~=true or t.linearPathKnown~=true or t.destinationKnown~=true or t.cyclic==true or t.transportRelative==true or
+       t.stopped==true or (t.flags or 0)~=0 or type(t.linearPath)~="table" or not uint32(t.nodeCount) or
+       #t.linearPath~=t.nodeCount+1 or not uint32(t.durationMs) then return false end
+    local age,pose=tonumber(t.ageMs),tonumber(npc.positionAgeMs)
+    if not number(age) or not number(pose) or age<t.durationMs or math.abs(age-pose)>2 then return false end
+    local p=position(npc,obs.mapId)
+    local first,last=t.linearPath[1],t.linearPath[#t.linearPath]
+    local dest={x=t.destinationX,y=t.destinationY,z=t.destinationZ}
+    if type(first)~="table" or type(last)~="table" or not number(first.x) or not number(first.y) or not number(first.z) or
+       not number(last.x) or not number(last.y) or not number(last.z) or not number(dest.x) or not number(dest.y) or
+       not number(dest.z) or not near(p,first,.01) or not near(last,dest,.01) then return false end
+    return dist3(p,dest)>2*shot_range(plan,obs,npc)
+end
 local patrol_ambush
 local function choose_target(plan,obs)
     local T=M.plan_tuning
@@ -3599,7 +3625,7 @@ local function choose_target(plan,obs)
     -- Khadgar, 16 Dec: an unsafe way is a different action, not a wait. A
     -- pack a refused walk named (boss_way_blocked, intercept_no_safe_way) is
     -- pulled from this anchor first; then the way is open.
-    if plan.wayBlocker then
+    if plan.wayBlocker and not old_path_origin(plan,obs,(obs.targets or {})[plan.wayBlocker]) then
         local g=plan.wayBlocker;local npc=(obs.targets or {})[g]
         if alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
            npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId) then return g end
@@ -3624,7 +3650,7 @@ local function choose_target(plan,obs)
     end
     -- A patrol that kept a body pull waiting (patrol_never_passes) is pulled
     -- before anything else.
-    if plan.pullFirst then
+    if plan.pullFirst and not old_path_origin(plan,obs,(obs.targets or {})[plan.pullFirst]) then
         local g=plan.pullFirst;local npc=(obs.targets or {})[g]
         if alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
            npc.engaged~=true and not excluded(plan,npc) and position(npc,obs.mapId) and not plan.skipped[g] then return g end
@@ -3640,7 +3666,7 @@ local function choose_target(plan,obs)
     for g,npc in pairs(obs.targets or {}) do
         local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
             npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
-        if p then
+        if p and not old_path_origin(plan,obs,npc) then
             local d=dist3(p,plan.anchor)
             local inArea=d<=plan.areaYards
             -- Short of rest: fewer pack mates first, then the nearest.
@@ -3655,7 +3681,7 @@ local function choose_target(plan,obs)
     end
     -- An observed creature blocking the walk toward the frontier is pulled
     -- from this anchor, wherever it stands.
-    if not best and plan.frontierPull then
+    if not best and plan.frontierPull and not old_path_origin(plan,obs,(obs.targets or {})[plan.frontierPull]) then
         local g=plan.frontierPull;local npc=(obs.targets or {})[g]
         if alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
            npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId) then return g end
@@ -3819,7 +3845,7 @@ local function frontier_objective(npc,mapId)
 end
 local function frontier_candidate(plan,obs,g,npc)
     return alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
-        npc.engaged~=true and not plan.frontierSkipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
+        npc.engaged~=true and not plan.frontierSkipped[g] and not excluded(plan,npc) and not old_path_origin(plan,obs,npc) and position(npc,obs.mapId)
 end
 -- The frontier: the nearest observed live hostile, objectives first, then this
 -- floor before other floors (other floors only with advance_other_floors; the
@@ -3939,7 +3965,7 @@ end
 local function frontier_blocker(plan,obs,g)
     local npc=g and (obs.targets or {})[g]
     return npc and alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
-        npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId) and true or false
+        npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and not old_path_origin(plan,obs,npc) and position(npc,obs.mapId) and true or false
 end
 -- A spot a straggler_revert blocked for later plans on this map is blocked
 -- for straggler_block_ms (Khadgar, DMW 16 Dec 14:37: the 14:18 revert for a
@@ -4194,9 +4220,7 @@ local function firing_points(plan,obs,target,laneYards)
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local npc=obs.targets[target];local tp=position(npc,obs.mapId);local z=plan.anchor.z
-    local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
-    local reach=(number(self.combatReach) and self.combatReach or 1.5)+(number(npc.combatReach) and npc.combatReach or 1.5)
-    local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)+reach-T.shot_margin
+    local shot=shot_range(plan,obs,npc)
     local lane=(laneYards or lane_yards())-1
     local rt=plan_aggro(npc,level)
     -- The target's pack: creatures within pack_yards of it (3D, so another
@@ -5533,6 +5557,22 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan_note(plan,{event="advance_skipped",reason="floor_continuation_interrupted"})
             return wait("floor_continuation_interrupted")
         end
+    end
+    -- A path can age out during a route or sight read or after the last
+    -- failed shot. Wait for actual receipts and children above. Retire
+    -- only the proposal, never the target or its group.
+    if cur and cur==plan.current and cur.targetGuid and not cur.ambush and
+       (plan.stage=="advance_status" or plan.stage=="advance_route" or plan.stage=="flank_survey" or
+        plan.stage=="survey" or plan.stage=="sight" or plan.stage=="planned" or plan.stage=="pack_control" or
+        plan.stage=="announce" or plan.stage=="settle" or plan.stage=="pull") and
+       old_path_origin(plan,obs,(obs.targets or {})[cur.targetGuid]) and not in_combat and not party_fighting(obs) then
+        local release=cur.pullId and (cur.announced and not plan.pendingSignal or
+            cur.control and (not plan.pendingSignal or plan.stage~="pack_control"))
+        plan_note(plan,{event="pull_origin_expired",targetGuid=cur.targetGuid})
+        if cur.advance then plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=nil end
+        plan.current=nil;plan.pendingSignal=nil;plan.stage="gather"
+        if release then next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId}) end
+        return wait("pull_origin_expired")
     end
     -- Pending signal presses.
     local ps=plan.pendingSignal
