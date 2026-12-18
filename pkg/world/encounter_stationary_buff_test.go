@@ -15,7 +15,7 @@ import (
 )
 
 // Full canonical composition, with only the test clock supplied by the caller.
-func stationaryBuffPolicy(t *testing.T) *fallbackPolicyTest {
+func formationPolicySource(t *testing.T) string {
 	t.Helper()
 	formation, err := os.ReadFile("../../behaviors/follow-formation.lua")
 	if err != nil {
@@ -23,7 +23,12 @@ func stationaryBuffPolicy(t *testing.T) *fallbackPolicyTest {
 	}
 	source := "local encounter_formation=(function()\n" + string(formation) + "\nend)()\n" + readEncounterBundle(t)
 	source = strings.Replace(source, "local function decide(frame)", "local function decide(frame)\n if frame.input.testInstantProof then return {eligible=stationary_instant_buff(frame.input.observation,frame.input.action)} end\n frame.clock.monotonicMs=frame.input.testMonotonicMs", 1)
-	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
+	return withClassModules(source)
+}
+
+func stationaryBuffPolicy(t *testing.T) *fallbackPolicyTest {
+	t.Helper()
+	host, err := behavior.NewSession(context.Background(), fallbackSession, formationPolicySource(t))
 	if err != nil {
 		t.Fatal(err)
 	}

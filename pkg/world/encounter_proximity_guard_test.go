@@ -5,6 +5,7 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -161,6 +162,7 @@ func TestIdleFollowerChecksTheActualSlot(t *testing.T) {
 	for _, mode := range []string{
 		"patrol", "direct", "known dead", "visit", "away", "leader moved", "already exposed", "other floor", "still safe",
 		"moving leader", "owner revision mismatch", "no written pose", "combat", "motion unknown", "task", "full observations",
+		"reload", "restored visit one", "restored fresh danger",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := stationaryBuffPolicy(t), leaderPlanObservation()
@@ -240,6 +242,48 @@ func TestIdleFollowerChecksTheActualSlot(t *testing.T) {
 			switch mode {
 			case "direct", "patrol", "full observations":
 				return
+			case "reload", "restored visit one", "restored fresh danger":
+				// A new world session can start its visit counter at one
+				// again. A same-session reload must keep witnessed lanes.
+				source := formationPolicySource(t)
+				if mode == "reload" {
+					if _, err := p.host.Reload(t.Context(), source+"\n-- refresh", p.host.Status().Revision); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					old, err := p.host.State(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					o.SessionId = "second"
+					h, err := behavior.NewSessionWithOptions(t.Context(), o.SessionId, source, behavior.SessionOptions{
+						Restore: &behavior.SessionRestore{Checkpoint: old.Checkpoint, FromSessionID: fallbackSession},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(h.Close)
+					p = &fallbackPolicyTest{t: t, host: h}
+				}
+				if mode == "restored fresh danger" {
+					npc.Y = 36
+				} else {
+					delete(o.Targets, fallbackGUID(fallbackNPC))
+				}
+				tick()
+				if mode != "restored visit one" {
+					out = tick()
+					v, _ := out["proximity"].(map[string]any)
+					f, _ := out["followFormation"].(map[string]any)
+					want := "patrol_path"
+					if mode == "restored fresh danger" {
+						want = "aggro"
+					}
+					if v["kind"] != want || f["hold"] != true {
+						t.Fatalf("lost %s across %s: %v %v", want, mode, v, f)
+					}
+					return
+				}
 			case "known dead":
 				npc.Alive = proto.Bool(false)
 			case "visit":
