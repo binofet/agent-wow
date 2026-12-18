@@ -1487,6 +1487,42 @@ local function same_party_visit(binding, earlier)
     return binding and binding.grouped and equal(binding.groupGuid, earlier.groupGuid) and equal(binding.visitId, earlier.visitId)
 end
 
+-- The member still has to walk from the marker to the giver, read the
+-- offer and collect the reward. Only delay a new departure while we see
+-- that member here, with the same outstanding request. Measure once from
+-- our arrival, never from the latest resend or a child's completion.
+local function waiting_for_member_turnin(state)
+    local visit = (state.memory or {}).turninVisit
+    local trip = visit and visit.point
+    local binding = trip and trip.turnin
+    -- Starting a new trip at an unchanged position (e.g. after a party
+    -- change) must not restart a wait based on a cached report.
+    if not binding or not binding.member or not visit.afterTravel or not visit.pose
+       or number(visit.pose.revision) <= 0 then return false end
+    local age = number(state.now) - number(visit.at)
+    if age < 0 or age >= 75 or not same_party_visit(expedition.turnin_binding(state, binding.member), binding) then return false end
+    local p = own_pose(state)
+    if not p or number(p.revision) <= 0 or not equal(p.mapId or 0, trip.mapId or 0) then return false end
+    local function nearby(row, limit)
+        return (number(row.x)-number(p.x))^2 + (number(row.y)-number(p.y))^2
+            + (number(row.z)-number(p.z))^2 <= limit*limit
+    end
+    if not nearby(visit.pose, 3) then return false end
+    local world = (state.observations or {}).world or {}
+    for _,player in ipairs(world.nearbyPlayers or {}) do
+        if equal(player.guid, binding.member) and player.present and player.positionKnown
+           and (not player.mapKnown or equal(player.mapId or 0, trip.mapId or 0)) and nearby(player, 45) then
+            local _, reports = M.party_needs(state)
+            for _,report in ipairs(reports) do
+                if equal(report.member, binding.member) and equal(report.questId, trip.questId)
+                   and same_destination(trip, report) then return true end
+            end
+            break
+        end
+    end
+    return false
+end
+
 local function remember_party_trip(memory, report, binding, at)
     local key = tostring(report.member) .. ":" .. tostring(report.questId)
     memory.partyTurninTrips = memory.partyTurninTrips or {}
@@ -1533,7 +1569,7 @@ local function update_turnin_trip(state)
     end
 end
 
-expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
+expedition.attach({waitingForMemberTurnin=waiting_for_member_turnin, handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
@@ -1556,7 +1592,7 @@ function policy.decide(state)
     local stack = memory.stack
     local root = stack and #stack == 1 and stack[1]
     if root and root.kind == state.goal.kind and not root.waiting and not root.child and not root.token
-       and #(state.pending or {}) == 0 then
+       and #(state.pending or {}) == 0 and not waiting_for_member_turnin(state) then
         local log = quest_log(state.observations or {})
         local auto = (state.goal.params or {}).autoQuests == true
         local idle = log and not expedition_has_work(state, log)

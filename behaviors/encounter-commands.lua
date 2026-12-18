@@ -728,6 +728,44 @@ local function unissued_ranged_pick_left_lane(o,obs)
     return not inside_objective(o,npc) or minimum<rank.maxRange and d<minimum*minimum
 end
 
+-- Losing a future target is not a death. A stale selection can no longer
+-- request a pull or accumulate route refusals. Require repeated complete
+-- idle observations before another candidate may take its place.
+local PICK_GRACE_MS,PICK_COOLDOWN_MS=3000,15000
+local function pick_cooling(o,id,frame)
+    local untilMs=(o.unavailableUntil or {})[id]
+    return untilMs and frame.clock.monotonicMs<untilMs
+end
+local function available_guardian(o,id,npc)
+    return o.observed[id] and not o.defeated[id] and npc and npc.guid==id and npc.present and
+        npc.attackable and not npc.protected and npc.aliveKnown and npc.alive and
+        npc.entry==o.observed[id] and inside_objective(o,npc)
+end
+local function reconsider_pick(o,frame,obs,out,busy,reason)
+    if frame.input.kind~="encounter" or frame.input.observationSequence~=state.sequence then return end
+    local id=o.selected
+    local self=(obs.players or {})[o.selfGuid]
+    if not id or reason or busy or o.pullSpellId or o.issued or confirmed_swing(o) or
+       out.action or out.focusGuid or out.portalCatchup or (out.consumable or {}).hold or
+       not self or self.movementKnown~=true or self.moving or (obs.targetMovement or {}).phase=="approaching" or
+       available_guardian(o,id,(obs.targets or {})[id]) and objective_queue_eligible(out,id) then
+        o.missingPick=nil;return
+    end
+    local now=frame.clock.monotonicMs
+    local gap=o.missingPick
+    if not gap or gap.target~=id or now<gap.since then
+        gap={target=id,since=now,count=0};o.missingPick=gap
+    end
+    if not later_revision(state.sequence,gap.sequence) then return end
+    gap.count,gap.sequence=gap.count+1,state.sequence
+    if gap.count<3 or now-gap.since<PICK_GRACE_MS then return end
+    o.unavailableUntil=o.unavailableUntil or {}
+    o.unavailableUntil[id]=now+PICK_COOLDOWN_MS
+    if o.positionCheck then o.lastPositionCheck=o.positionCheck end
+    o.selected,o.selectedAt,o.missingPick,o.routeBlocked,o.approach,o.positionCheck=nil,nil,nil,nil,nil,nil
+    proposed_objective=nil
+end
+
 -- Only an untouched automatic future choice may yield to the maintained
 -- queue. Entered aim/approach/shot and its UNKNOWN receipt keep their owner.
 -- The lead's authored entries are the leader's explicit request for those
@@ -749,7 +787,7 @@ local function patrol_first(frame,obs,id)
     local o=state.leadObjective
     if not o or o.ended then return true end
     local npc=(obs.targets or {})[id]
-    if objective_scope(o,obs) or not npc or o.observed[id]~=npc.entry or o.defeated[id] or
+    if objective_scope(o,obs) or pick_cooling(o,id,frame) or not npc or o.observed[id]~=npc.entry or o.defeated[id] or
        not inside_objective(o,npc) then return false end
     if o.selected and o.selected~=id then
         local receipt=o.lastReceipt and o.lastReceipt.payload
@@ -796,6 +834,7 @@ local function objective_status(frame,obs,out,busy,directive)
         o.selected,o.selectedAt=nil,nil
         proposed_objective=nil
     end
+    reconsider_pick(o,frame,obs,out,busy,reason)
     if not reason and not o.selected then
         if busy or out.focusGuid or out.action or (out.consumable or {}).hold or out.portalCatchup then reason="waiting_for_current_work"
         else
@@ -803,9 +842,10 @@ local function objective_status(frame,obs,out,busy,directive)
             for _,row in ipairs(out.queue or {}) do
                 local id=row.targetGuid
                 local npc=(obs.targets or {})[id]
-                if (not preferred or id==preferred) and o.observed[id] and not o.defeated[id] and not route_excluded(o,id) and not row.protected and npc and npc.attackable and
-                   npc.aliveKnown and npc.alive and npc.entry==o.observed[id] and inside_objective(o,npc) and
+                if (not preferred or id==preferred) and not row.protected and not route_excluded(o,id) and
+                   not pick_cooling(o,id,frame) and available_guardian(o,id,npc) and
                    (not o.pullSpellId or ranged_objective_lane(o,obs,id)) then
+                    if o.unavailableUntil then o.unavailableUntil[id]=nil end
                     o.selected,o.selectedAt=id,state.sequence;break
                 end
             end
@@ -816,14 +856,16 @@ local function objective_status(frame,obs,out,busy,directive)
                     observed=observed+1
                     if not o.defeated[id] then remaining=remaining+1 end
                 end
-                local excluded,open=0,0
+                local excluded,open,unavailable=0,0,false
                 for id in pairs(o.observed) do
                     if not o.defeated[id] then
                         if route_excluded(o,id) then excluded=excluded+1 else open=open+1 end
+                        if (o.unavailableUntil or {})[id] then unavailable=true end
                     end
                 end
                 if observed>0 and remaining==0 then o.ended="observed_guardians_defeated_pylon_unverified";reason=o.ended
                 elseif excluded>0 and open==0 then o.ended="remaining_targets_route_unavailable";reason=o.ended
+                elseif unavailable then reason="waiting_for_fresh_objective_target"
                 elseif objective_observation_empty(o,obs) then reason="waiting_for_objective_candidates" end
             end
         end
@@ -899,9 +941,10 @@ local function objective_status(frame,obs,out,busy,directive)
     out.leadObjective={id=o.id,phase=o.ended or (o.operation and "waiting_for_action_receipt") or reason or
         (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated,
         partyReadiness=readiness,
-        goalStatus=(reason=="waiting_for_objective_candidates" or area_blocked or route_phase) and "blocked" or nil,
+        goalStatus=(reason=="waiting_for_objective_candidates" or reason=="waiting_for_fresh_objective_target" or area_blocked or route_phase) and "blocked" or nil,
         movementReceipt=route_receipt,routeGiveUp=o.lastRouteGiveUp,
         reason=reason=="waiting_for_objective_candidates" and "no_observed_living_targets_in_objective_area" or
+            reason=="waiting_for_fresh_objective_target" and "selected_target_unavailable" or
             area_blocked and "leader_outside_authorized_objective_area" or route_phase}
 end
 
@@ -1951,6 +1994,11 @@ local function valid_saved_objective(o,seen)
         (o.openingStarted==nil or type(o.openingStarted)=="boolean") and
         (o.unroutable==nil or type(o.unroutable)=="table" and (function()
             for id,until_seq in pairs(o.unroutable) do if not guid(id) or type(until_seq)~="number" then return false end end
+            return true end)()) and
+        (o.missingPick==nil or type(o.missingPick)=="table" and guid(o.missingPick.target) and
+            guid(o.missingPick.sequence) and finite(o.missingPick.since) and finite(o.missingPick.count)) and
+        (o.unavailableUntil==nil or type(o.unavailableUntil)=="table" and (function()
+            for id,ms in pairs(o.unavailableUntil) do if not guid(id) or not finite(ms) then return false end end
             return true end)()) and
         (o.routeBlocked==nil or type(o.routeBlocked)=="table" and guid(o.routeBlocked.target) and
             type(o.routeBlocked.decisions)=="number") and
