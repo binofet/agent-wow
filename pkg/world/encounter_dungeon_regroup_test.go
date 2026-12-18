@@ -1,0 +1,223 @@
+package world
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
+)
+
+// A leader and warlock are back at the entrance. The other three still see
+// only one another. The leader's roster says online, never who died.
+func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
+	src := dungeonSource(t)
+	for _, mode := range []string{"release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			type actor struct {
+				p *fallbackPolicyTest
+				o *actionsv1.EncounterObservationResponse
+			}
+			makeActor := func(id uint64) actor {
+				p, o := dungeonFixture(t, src)
+				group := o.Party.Group
+				group.Members = nil
+				o.Players = map[string]*actionsv1.EncounterPlayer{}
+				for j, class := range []uint32{5, 1, 8, 4, 9} {
+					guid := uint64(3 + j)
+					group.Members = append(group.Members, &partyv1.Member{Guid: guid, Self: id == guid, Online: true})
+					q := fallbackPlayer(guid)
+					q.ClassKnown, q.ClassId, q.MapId, q.CombatKnown = true, class, o.MapId, true
+					q.MovementKnown, q.PositionKnown, q.PositionRevision = true, true, 10
+					q.HealthKnown, q.Health, q.MaxHealth = true, 2000, 2000
+					q.X, q.Y, q.Z = 10, 10, 10
+					if guid == 3 {
+						q.Alive = proto.Bool(false)
+						q.Health = 0
+					}
+					q.Present = (id == 4 || id == 7) == (guid == 4 || guid == 7)
+					o.Players[fallbackGUID(guid)] = q
+				}
+				o.SelfGuid = id
+				o.HostRequested, o.HostOwned = proto.Bool(true), proto.Bool(id != 3)
+				o.Navigation.OwnerGuid = 4
+				o.Recovery = &actionsv1.RecoveryState{Enabled: true, DeathEpoch: 1, AliveObserved: id != 3}
+				if id == 4 || id == 7 {
+					o.VisitId = 3
+				}
+				o.Targets = nil
+				return actor{p, o}
+			}
+			tick := func(r actor) behavior.Decision { withFields(r.o); return r.p.decide(r.p.observe(r.o)) }
+			send := func(r actor, d behavior.Decision, outcome behavior.ActionOutcome, seq uint64) *actionsv1.PartyAddonMessage {
+				t.Helper()
+				a, _ := d.Output["action"].(map[string]any)
+				if a["capability"] != "send_party_message" || a["selfGuid"] != fallbackGUID(r.o.SelfGuid) || a["visitId"] != fallbackGUID(r.o.VisitId) || a["expectedGroupGuid"] != "7" {
+					t.Fatal("no exact signal", r.o.SelfGuid, a, d.Output["deathRecovery"])
+				}
+				settleSignal(t, r.p, d, outcome)
+				if err := r.p.host.Drain(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return &actionsv1.PartyAddonMessage{SenderGuid: r.o.SelfGuid, Sequence: seq, Body: a["body"].(string)}
+			}
+			l := makeActor(4)
+			// Restore the post-return state without advancing a timer or opening a new child.
+			l.o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Owner: "fixture", Active: true}
+			tick(l)
+			waitTaskCommand(t, l.p, dungeonOrder())
+			tick(l)
+			snapshot, err := l.p.host.State(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			goal := snapshot.Checkpoint["data"].(map[string]any)["goalIntent"].(map[string]any)["goal"].(map[string]any)
+			run := goal["instance"].(map[string]any)
+			run["regroup"], run["regroupSince"], run["phase"], run["returns"] = true, float64(-65000), "regroup_stalled", float64(1)
+			restored, err := behavior.NewSessionWithOptions(ctx, fallbackSession, src, behavior.SessionOptions{ExecutionLimit: time.Second, Restore: &behavior.SessionRestore{Checkpoint: snapshot.Checkpoint, FromSessionID: fallbackSession}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			l.p.host = restored
+			l.o.Navigation.MovementOwner = nil
+			outcome := behavior.ActionSettledUnverified
+			if mode == "unknown request" {
+				outcome = behavior.ActionUnknown
+			}
+			request := send(l, tick(l), outcome, 1)
+			if !strings.HasPrefix(request.Body, "regroup_check|") {
+				t.Fatal(request)
+			}
+			var healer actor
+			for _, id := range []uint64{3, 5, 6, 7} {
+				if id == 5 && mode == "missing" {
+					continue
+				}
+				member := makeActor(id)
+				if id == 3 {
+					healer = member
+				}
+				if id == 6 && mode == "release" {
+					seedUncertainApproaches(t, member.p, member.o, src)
+				}
+				if mode == "live rescuer" && id == 5 {
+					member.o.Players["5"].ClassId = 2
+				}
+				member.o.Party.Messages = []*actionsv1.PartyAddonMessage{request}
+				outcome = behavior.ActionSettledUnverified
+				if id == 3 && mode == "unknown reply" {
+					outcome = behavior.ActionUnknown
+				}
+				d := tick(member)
+				if id == 6 && mode == "release" {
+					holds, _ := d.Output["retainedUnknownActions"].([]any)
+					if len(holds) != 80 || len(member.p.host.Outstanding()) != 80 {
+						t.Fatal("lost movement receipts", len(holds))
+					}
+				}
+				answer := send(member, d, outcome, id)
+				if id == 6 && mode == "release" && len(member.p.host.Outstanding()) != 80 {
+					t.Fatal("consumed old movement")
+				}
+				if next, _ := tick(member).Output["action"].(map[string]any); next["capability"] == "send_party_message" {
+					t.Fatal("duplicate report")
+				}
+				if id == 6 {
+					switch mode {
+					case "foreign":
+						answer.SenderGuid = 8
+					case "expired":
+						answer.AgeMs = 12000
+					case "other map":
+						answer.Body = strings.Replace(answer.Body, "|429|", "|1|", 1)
+					case "old ticket":
+						answer.Body = strings.Replace(answer.Body, "regroup_state|", "regroup_state|old", 1)
+					}
+				}
+				l.o.Party.Messages = append(l.o.Party.Messages, answer)
+			}
+			if mode == "lost leader" {
+				l.o.Party.Group.LeaderGuid = 7
+			}
+			if mode == "no owner" {
+				l.o.HostOwned = proto.Bool(false)
+			}
+			if mode == "cancel" {
+				waitTaskCommand(t, l.p, ownerGoalCommand("goal_stop"))
+			}
+			d := tick(l)
+			a, _ := d.Output["action"].(map[string]any)
+			switch mode {
+			case "release", "old visit", "new death", "pending offer", "unknown reply":
+			default:
+				if a["capability"] == "send_party_message" {
+					t.Fatal("unverified order", a)
+				}
+				return
+			}
+			order := send(l, d, behavior.ActionSettledUnverified, 15)
+			if !strings.HasPrefix(order.Body, "release|") || !strings.HasSuffix(order.Body, "|3|429|7|1|1") {
+				t.Fatal(order)
+			}
+			if a, _ := tick(l).Output["action"].(map[string]any); a["capability"] == "send_party_message" {
+				t.Fatal("duplicate order")
+			}
+			if _, err := healer.p.host.Reload(ctx, src+"\n-- patient", healer.p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			healer.o.Party.Messages = []*actionsv1.PartyAddonMessage{order}
+			switch mode {
+			case "old visit":
+				healer.o.VisitId++
+			case "new death":
+				healer.o.Recovery.DeathEpoch++
+			case "pending offer":
+				healer.o.Recovery.ResurrectionOffer = &actionsv1.ResurrectionOffer{CasterGuid: 5, Revision: 1, DeathEpoch: 1}
+			}
+			release, _ := tick(healer).Output["action"].(map[string]any)
+			if (release["capability"] == "release_spirit") != (mode == "release") {
+				t.Fatal("wrong patient response", release)
+			}
+		})
+	}
+}
+
+// Seed real one-use decisions and retain their identities across an actual
+// session reload into the unmodified bundle. No movement is executed.
+func seedUncertainApproaches(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, src string) {
+	t.Helper()
+	ctx := context.Background()
+	const entry = "local function decide(frame)"
+	seed := strings.Replace(src, entry, entry+`
+    if frame.input.kind=="approach_fixture" then
+        return {action={capability="approach_target",sessionId=frame.session_id,selfGuid="6",visitId="1"}}
+    end`, 1)
+	if _, err := p.host.Reload(ctx, seed, p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	for range 80 {
+		d, err := p.host.Decide(ctx, map[string]any{"kind": "approach_fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := p.host.ReserveAction(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: o.SessionId, ActionID: id, Outcome: behavior.ActionUnknown, Payload: map[string]any{"capability": "approach_target"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.host.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.host.Reload(ctx, src, p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+}

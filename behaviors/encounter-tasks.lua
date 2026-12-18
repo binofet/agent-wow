@@ -769,7 +769,11 @@ local function party_signal(o,clock)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
         end
-    elseif f[1]=="release" and #f==5 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
+    elseif f[1]=="regroup_check" and #f==4 then
+        if not busy and not state.plan and not state.clearResume and encounter_death_recovery and encounter_death_recovery.regroup_question then
+            encounter_death_recovery.regroup_question(o,pick,(clock or {}).monotonicMs)
+        end
+    elseif f[1]=="release" and (#f==5 or #f==7) and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
         if encounter_death_recovery and encounter_death_recovery.fallen_order then
             encounter_death_recovery.fallen_order(o,leader,pick,(clock or {}).monotonicMs,M.signal_tuning.max_age_ms)
         end
