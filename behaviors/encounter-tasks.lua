@@ -769,6 +769,10 @@ local function party_signal(o)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
         end
+    elseif f[1]=="release" and #f==5 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
+        if encounter_death_recovery and encounter_death_recovery.fallen_order then
+            encounter_death_recovery.fallen_order(o,leader,f)
+        end
     elseif f[1]=="release" and #f==3 and f[3]==o.selfGuid and group.known==true and group.inGroup==true then
         -- The leader orders this dead body's release (see release_due). The
         -- death policy honours a release instruction from the party leader.

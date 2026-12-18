@@ -205,3 +205,133 @@ func TestDungeonGoalCorpseReturn(t *testing.T) {
 		})
 	}
 }
+
+func TestDungeonLeaderOrdersTheFallenHealerBeforeRelease(t *testing.T) {
+	src := dungeonSource(t)
+	for _, mode := range []string{"order", "first frame", "leader unknown write", "visit changed", "future death", "foreign sender", "old order", "other group", "leader changed", "resurrection offer", "live rescuer", "invisible peer", "offline", "alive healer", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			p, o := dungeonFixture(t, src)
+			victim, lead := o.Players["3"], o.Players["4"]
+			victim.ClassKnown, victim.ClassId = true, 5
+			lead.ClassKnown, lead.ClassId = true, 1
+			die := func(q *actionsv1.EncounterPlayer) { q.Alive, q.HealthKnown, q.Health = proto.Bool(false), true, 0 }
+			o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "fixture"}
+			waitTaskCommand(t, p, dungeonOrder())
+			tick := func() behavior.Decision { return p.decide(p.observe(o)) }
+			tick()
+			o.Navigation.MovementOwner = nil
+			die(lead)
+			die(victim)
+			o.Recovery = &actionsv1.RecoveryState{Enabled: true, DeathEpoch: 1}
+			switch mode {
+			case "cancel":
+				waitTaskCommand(t, p, ownerGoalCommand("goal_stop"))
+			case "invisible peer":
+				victim.Present = false
+			case "alive healer":
+				victim.Alive = proto.Bool(true)
+				victim.Health = 100
+			case "offline":
+				o.Party.Group.Members[1].Online = false
+			}
+			d := tick()
+			a, _ := d.Output["action"].(map[string]any)
+			switch mode {
+			case "cancel", "invisible peer", "alive healer", "offline":
+				if a["capability"] == "send_party_message" {
+					t.Fatal("unjustified order", a)
+				}
+				return
+			}
+			if a["capability"] != "send_party_message" || a["expectedGroupGuid"] != "7" {
+				t.Fatal("no scoped order", a, d.Output["deathRecovery"])
+			}
+			body := a["body"].(string)
+			if mode == "leader unknown write" {
+				settleSignal(t, p, d, behavior.ActionUnknown)
+			} else {
+				settleSignal(t, p, d, behavior.ActionSettledUnverified)
+			}
+			if err := p.host.Drain(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.host.Reload(context.Background(), src+"\n-- sent", p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			follow := tick()
+			b, _ := follow.Output["action"].(map[string]any)
+			if b["capability"] == "send_party_message" || mode != "leader unknown write" && b["capability"] != "release_spirit" {
+				t.Fatal("sent twice or leader stranded", b, follow.Output["deathRecovery"])
+			}
+			if mode == "leader unknown write" && len(p.host.Outstanding()) != 1 {
+				t.Fatal("lost original unknown")
+			}
+			// Deliver the selected wire body to a second policy in the same party.
+			h, q := dungeonFixture(t, src)
+			q.SelfGuid = 3
+			q.Party.Group.Members[0].Self = false
+			q.Party.Group.Members[1].Self = true
+			q.Players["3"] = proto.Clone(victim).(*actionsv1.EncounterPlayer)
+			q.Players["4"] = proto.Clone(lead).(*actionsv1.EncounterPlayer)
+			q.Recovery = &actionsv1.RecoveryState{Enabled: true, DeathEpoch: 9}
+			receive := func() behavior.Decision { return h.decide(h.observe(q)) }
+			if mode != "first frame" {
+				if a := receive().Output["action"]; a != nil {
+					t.Fatal("healer did not wait", a)
+				}
+			}
+			m := &actionsv1.PartyAddonMessage{SenderGuid: 4, Sequence: 1, Body: body}
+			q.Party.Messages = []*actionsv1.PartyAddonMessage{m}
+			withFields(q)
+			switch mode {
+			case "foreign sender":
+				m.SenderGuid = 7
+			case "old order":
+				m.AgeMs = 20000
+			case "other group":
+				q.Party.Group.GroupGuid++
+			case "leader changed":
+				q.Party.Group.LeaderGuid = 6
+			case "live rescuer":
+				q.Players["4"].Alive = proto.Bool(true)
+				q.Players["4"].ClassId = 2
+			case "resurrection offer":
+				q.Recovery.ResurrectionOffer = &actionsv1.ResurrectionOffer{DeathEpoch: 9, Revision: 1, CasterGuid: 4}
+			}
+			d = receive()
+			a, _ = d.Output["action"].(map[string]any)
+			switch mode {
+			case "foreign sender", "old order", "other group", "leader changed", "live rescuer":
+				if a["capability"] == "release_spirit" {
+					t.Fatal("unsafe release", a)
+				}
+				return
+			case "resurrection offer":
+				if a["capability"] != "accept_resurrection" {
+					t.Fatal("missed offered life", a)
+				}
+				return
+			}
+			if a["capability"] != "release_spirit" || a["deathEpoch"] != "9" {
+				t.Fatal("no healer response", a, d.Output["deathRecovery"])
+			}
+			if mode == "visit changed" {
+				q.VisitId++
+			} else if mode == "future death" {
+				q.Recovery.DeathEpoch++
+			} else {
+				id, err := h.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = h.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown, Payload: map[string]any{"capability": "release_spirit", "self_guid": "3", "death_epoch": "9"}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d = receive()
+			if a, _ := d.Output["action"].(map[string]any); a["capability"] == "release_spirit" {
+				t.Fatal("stale order or uncertain release replay", a)
+			}
+		})
+	}
+}
