@@ -207,16 +207,22 @@ local RPC API for gameplay actions.`,
 			playCtx, cancelPlay := context.WithCancel(ctx)
 			defer cancelPlay()
 			runtime := modrt.New(registry, nil, logger)
-			session, err := deps.play(playCtx, realm, saved, args[0], logger, world.Options{
-				Modules: runtime, ModuleTimeout: moduleTimeout, EntryTimeout: *timeout, ObserverCapturePath: observerCapture,
+			entryOptions := world.Options{
+				ModuleTimeout: moduleTimeout, EntryTimeout: *timeout,
 				ObserverLiveCapturePath: observerLivePath, ObserverLiveCaptureLimits: observercapture.LiveLimits{TotalBytes: observerLiveMaxBytes},
-			})
+			}
+			if observerLivePath != "" {
+				entryOptions.ObserverLiveCaptureSeries = &observercapture.LiveSeries{}
+			}
+			first := entryOptions
+			first.Modules, first.ObserverCapturePath = runtime, observerCapture
+			session, err := deps.play(playCtx, realm, saved, args[0], logger, first)
 			if err != nil {
 				return errors.Join(err, runtime.Close())
 			}
 			cancelPlay() // Startup cancellation cannot affect the transferred connection.
 			// A self relog re-enters as this exact GUID, in this process, behind
-			// the same RPC listener. Spectator captures belong to the first visit.
+			// the same RPC listener. Only the live capture follows self relogs.
 			guid := session.Snapshot().Character.GUID
 			enter := func(ctx context.Context, reauth bool) (relogBody, error) {
 				target, signed := realm, saved
@@ -232,9 +238,9 @@ local RPC API for gameplay actions.`,
 				entry, cancel := context.WithCancel(ctx)
 				defer cancel()
 				next := modrt.New(registry, nil, logger)
-				entered, err := deps.play(entry, target, signed, strconv.FormatUint(guid, 10), logger, world.Options{
-					Modules: next, ModuleTimeout: moduleTimeout, EntryTimeout: *timeout,
-				})
+				opts := entryOptions
+				opts.Modules = next
+				entered, err := deps.play(entry, target, signed, strconv.FormatUint(guid, 10), logger, opts)
 				if err != nil {
 					return relogBody{}, errors.Join(err, next.Close())
 				}
@@ -288,7 +294,7 @@ local RPC API for gameplay actions.`,
 	command.Flags().StringVar(&observerCapture, "observer-capture", "", "Record world packets and own movement to a new private file for local spectator playback")
 	command.Flags().StringVar(&observerLiveCapture, "observer-live-capture", "", "Stream world frames and own movement to a new private local file (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE)")
 	command.Flags().Int64Var(&observerLiveMaxBytes, "observer-live-capture-max-bytes", 0,
-		"Total bytes across all 64 MiB segments of the live capture (path, path.1, path.2, ...); 0 uses 1 GiB (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE_MAX_BYTES)")
+		"Total bytes across all 64 MiB segments and self relogs, 0 uses 1 GiB (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE_MAX_BYTES)")
 	command.Flags().StringVar(&policyRecordRoot, "policy-record", "", "Record policy training rows (observation, action, outcome) under this private directory; off when empty (env: AGENT_WOW_POLICY_RECORD)")
 	command.Flags().Int64Var(&policyRecordMaxBytes, "policy-record-max-bytes", 0,
 		"Compressed byte budget for this character's recordings; no new episode starts once it is reached; 0 uses 2 GiB (env: AGENT_WOW_POLICY_RECORD_MAX_BYTES)")

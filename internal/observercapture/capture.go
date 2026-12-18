@@ -88,6 +88,12 @@ func createWithLimits(path string, metadata header, limits LiveLimits) (*Recorde
 		return nil, err
 	}
 	live := metadata.Format == LiveFormat
+	if live {
+		minimum := len(preamble) + 1 + liveTerminalReserve
+		if minimum > limits.segmentBytes() || int64(minimum) > limits.totalBytes() {
+			return nil, errors.New("live spectator capture cannot fit header and terminal within byte limit")
+		}
+	}
 	file, err := openCaptureFile(path, preamble, live)
 	if err != nil {
 		return nil, err
