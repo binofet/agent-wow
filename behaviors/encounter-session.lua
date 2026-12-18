@@ -1982,7 +1982,14 @@ local function decide_core(frame)
     if not out.action and death_recovery then
         local recovery=death_recovery.decide(frame,current,state.sequence,goal_intent and goal_intent.instance and goal_intent.instance())
         out.deathRecovery=recovery
-        if recovery.action then out.action=recovery.action;out.actionRequestId=recovery.request end
+        if recovery.action then
+            out.action,out.actionRequestId=recovery.action,recovery.request
+            -- The host validates a formation refresh before dispatching a
+            -- report. Its last owner sighting may have expired independently.
+            -- Leave follow memory intact for the next ordinary decision.
+            if recovery.phase=="reporting_regroup_state" and
+               (out.followFormation or {}).phase=="following_last_seen_position" then out.followFormation=nil end
+        end
     end
     interaction_access(frame, current, out)
     -- A caller-selected cancellation must remain reachable while the original

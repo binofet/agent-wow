@@ -296,7 +296,7 @@ func seedUncertainApproaches(t *testing.T, p *fallbackPolicyTest, o *actionsv1.E
 	const entry = "local function decide(frame)"
 	seed := strings.Replace(src, entry, entry+`
     if frame.input.kind=="approach_fixture" then
-        return {action={capability="approach_target",sessionId=frame.session_id,selfGuid="6",visitId="1"}}
+        return {action={capability="approach_target",sessionId=frame.session_id,selfGuid="`+fallbackGUID(o.SelfGuid)+`",visitId="`+fallbackGUID(o.VisitId)+`"}}
     end`, 1)
 	if _, err := p.host.Reload(ctx, seed, p.host.Status().Revision); err != nil {
 		t.Fatal(err)
@@ -319,5 +319,67 @@ func seedUncertainApproaches(t *testing.T, p *fallbackPolicyTest, o *actionsv1.E
 	}
 	if _, err := p.host.Reload(ctx, src, p.host.Status().Revision); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// When the owner has left sight, a last-seen follow refresh is a separate
+// proposal. A refused refresh must not swallow an unrelated party report.
+func TestDungeonReportStandsAloneWhenFollowingLastSeen(t *testing.T) {
+	src := dungeonSource(t)
+	for _, class := range []uint32{8, 4} {
+		t.Run(fallbackGUID(uint64(class)), func(t *testing.T) {
+			p, o := dungeonFixture(t, src)
+			self, owner := o.Players["4"], o.Players["3"]
+			self.ClassKnown, self.ClassId = true, class
+			self.CombatKnown, self.InCombat = true, false
+			self.HealthKnown, self.Health, self.MaxHealth = true, 1600, 2000
+			self.PositionKnown, self.MovementKnown, self.PositionRevision = true, true, 11
+			o.HostRequested, o.HostOwned = proto.Bool(true), proto.Bool(true)
+			o.Party.Group.LeaderGuid = 3
+			o.Navigation.OwnerGuid = 3
+			o.Navigation.FollowFormationSupported, o.Navigation.GroundNavigationConfigured = true, true
+			o.Navigation.FollowRevision = 12
+			o.Navigation.Following = true
+			o.Recovery = &actionsv1.RecoveryState{Enabled: true}
+			o.Targets = nil
+			owner.PositionKnown, owner.PositionRevision, owner.X = true, 17, self.X+15
+			owner.ClassKnown, owner.ClassId = true, 1
+			owner.HealthKnown, owner.Health = true, 1200
+			o.Navigation.FollowOwner = owner
+			tick := func() behavior.Decision { withFields(o); return p.decide(p.observe(o)) }
+			if class == 4 {
+				seedUncertainApproaches(t, p, o, src)
+			}
+			tick()
+			owner.Present = false
+			checkFollow := func(d behavior.Decision) {
+				f, _ := d.Output["followFormation"].(map[string]any)
+				if f["phase"] != "following_last_seen_position" {
+					t.Fatal("expected ordinary follow", f, d.Output["phase"], d.Output["action"])
+				}
+			}
+			checkFollow(tick())
+			o.Party.Messages = []*actionsv1.PartyAddonMessage{{Sequence: 17, SenderGuid: 3, Body: "regroup_check|r17-200-1|429|7"}}
+			d := tick()
+			a, _ := d.Output["action"].(map[string]any)
+			if a["capability"] != "send_party_message" || a["body"] != "regroup_state|r17-200-1|429|7|1|"+fallbackGUID(uint64(class))+"|0" || d.Output["encounterOwnership"] == nil {
+				t.Fatal("missing owned report", a, d.Output["deathRecovery"], d.Output["phase"], o.Party.Group)
+			}
+			if d.Output["followFormation"] != nil {
+				t.Fatal("stale follow blocks report", d.Output["followFormation"])
+			}
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+			if _, err := p.host.Reload(context.Background(), src+"\n-- after report", p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			next := tick()
+			checkFollow(next)
+			if next.Output["action"] != nil {
+				t.Fatal("repeated report", next.Output["action"])
+			}
+			if class == 4 && len(p.host.Outstanding()) != 80 {
+				t.Fatal("lost unrelated UNKNOWNs")
+			}
+		})
 	}
 }
