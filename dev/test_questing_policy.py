@@ -3650,6 +3650,245 @@ class QuestingTests(unittest.TestCase):
         state['now'] = 1241
         self.assertEqual(self.lua_call('party_vendor_trip', state), {})  # 241 s waited: on with questing.
 
+    def interrupted_vendor(self, store, lose_reply=False, native=None, unchanged=False):
+        # Use the real sell child and service policy. One junk item goes away,
+        # another remains, and the vendor is out of reach on the next read.
+        sold, vendor, junk = expedition_test.ExpeditionTests.vendor_body(self)
+        self.rpc.leader, self.rpc.giver_x = '88', 1000
+        call = self.rpc.call
+
+        def rpc(method, params, timeout=5):
+            reply = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                reply['owner'] = dict(guid='88', present=True, positionKnown=True, x=10, y=0, z=5)
+            if method == 'buddy-inventory.sell':
+                if lose_reply: raise host.Error('rpc_result_unconfirmed')
+                if native is not None:
+                    native.update(requestId=params['requestId'], kind='sell', source=junk,
+                                  vendorGuid=vendor, status='REQUESTED')
+                    reply.update(active=True, operation=copy.deepcopy(native))
+            if method == 'buddy-inventory.discover' and sold:
+                reply['nearby'][0]['interactable'] = False
+                inv = reply['state']
+                if native is not None:
+                    inv.update(active=native['status'] == 'REQUESTED', operation=copy.deepcopy(native))
+                if unchanged:
+                    reply['nearby'][0]['interactable'] = True
+                    inv['inventoryBags'][0]['slots'] = [dict(itemGuid='1')] * 16
+                    inv['items'] = [dict(item=junk, metadataKnown=True, safeJunkSaleEligible=True, unitSellPriceCopper=1)]
+                    return reply
+                inv['inventoryBags'][0]['slots'] = [dict(itemGuid='1')] * 10 + [{}] * 6
+                inv['items'] = [dict(item=dict(junk, itemGuid='401', slot=4), metadataKnown=True,
+                                     safeJunkSaleEligible=True, unitSellPriceCopper=1)]
+            return reply
+
+        self.rpc.call = rpc
+        runner = self.runner(store)
+        runner.data['memory'] = dict(bagsTold=dict(pressure=True, sales=1, at=time.time()))
+        self.until(runner, lambda: sold, limit=40)
+        return runner, vendor, sold
+
+    def test_member_defers_unavailable_vendor_even_with_same_sale_count(self):
+        with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner, vendor, sold = self.interrupted_vendor(store)
+            self.until(runner, lambda: runner.data['phase'] == 'quest_child_deferred')
+            memory = runner.data['memory']
+            self.assertEqual(memory['vendorVisits'][vendor]['reason'], 'vendor_not_interactable')
+            self.assertEqual((memory['bagState']['pressure'], memory['bagState']['sales']), (False, 1))
+            self.until(runner, lambda: any(m.startswith('BAGS') for m in self.rpc.sent_messages))
+            self.assertIn('BAGS|6|1|DEFER|' + vendor, self.rpc.sent_messages)
+            self.until(runner, lambda: not runner.data['memory']['bagsTold']['pressure'])
+            clock.return_value += 65
+            for _ in range(12): runner.tick()
+            self.assertEqual(len(sold), 1)
+            self.assertEqual([m for m in self.rpc.sent_messages if m.startswith('BAGS')], ['BAGS|6|1|DEFER|' + vendor])
+
+    def test_unconfirmed_vendor_sale_never_signals_a_deferral(self):
+        with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner, vendor, sold = self.interrupted_vendor(store, lose_reply=True)
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertEqual([p['method'] for p in pending], ['buddy-inventory.sell'])
+            clock.return_value += 700
+            runner = self.runner(store)
+            for _ in range(4): runner.tick()
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(len(sold), 1)
+            self.assertNotIn(vendor, runner.data['memory'].get('vendorVisits', {}))
+            self.assertFalse(any(m.startswith('BAGS') for m in self.rpc.sent_messages))
+
+    def test_native_sale_in_progress_or_unknown_does_not_release_the_party(self):
+        with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            native = {}
+            runner, vendor, sold = self.interrupted_vendor(store, native=native)
+            self.until(runner, lambda: runner.data['phase'] == 'quest_child_deferred')
+            self.assertFalse(runner.data['pending'])  # The RPC replied. The operation has not settled.
+            self.assertNotIn(vendor, runner.data['memory'].get('vendorVisits', {}))
+            runner = self.runner(store)
+            for change in (dict(status='OUTCOME_UNCONFIRMED', leaseReleased=True),
+                           dict(status='CONFIRMED', requestId='foreign'), dict(requestId=sold[0]['requestId'], leaseReleased=False)):
+                native.update(change)
+                clock.return_value += 70
+                for _ in range(10): runner.tick()
+                self.assertEqual(len(sold), 1)
+                self.assertEqual(runner.data['memory']['vendorSale']['requestId'], sold[0]['requestId'])
+                self.assertFalse(any(m.startswith('BAGS') for m in self.rpc.sent_messages))
+            native.update(leaseReleased=True, inventoryConfirmed=True, copperConfirmed=True)
+            clock.return_value += 70
+            self.until(runner, lambda: 'vendorSale' not in runner.data['memory'])
+            self.assertEqual(len(sold), 1)
+
+    def test_delayed_vendor_rejection_cools_the_same_vendor_before_ranking(self):
+        with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            native = {}
+            runner, vendor, sold = self.interrupted_vendor(store, native=native, unchanged=True)
+            self.until(runner, lambda: runner.data['phase'] == 'quest_child_deferred')
+            self.assertIn('vendorSale', runner.data['memory'])
+            native.update(status='SERVER_REJECTED', leaseReleased=True)
+            clock.return_value += 70
+            for _ in range(20): runner.tick()
+            self.assertEqual(len(sold), 1)
+            self.assertNotIn('vendorSale', runner.data['memory'])
+            self.assertEqual(runner.data['memory']['vendorVisits'][vendor]['status'], 'blocked')
+            self.assertIn('BAGS|0|1|OTHER|' + vendor, self.rpc.sent_messages)
+
+    def test_member_can_retire_old_pressure_after_missing_the_vendor_cooldown(self):
+        # A retained journal has kept sending its unchanged count every minute.
+        state = dict(now=1844, memory=dict(bagState=dict(at=1840, free=6, sales=1, pressure=False),
+                     bagsTold=dict(pressure=True, sales=1, at=1824),
+                     vendorVisits={'5000': dict(at=1000, status='blocked', reason='vendor_not_interactable')}))
+        self.assertEqual(self.lua_bags(state).get('body'), 'BAGS|6|1|DEFER|5000')
+        state['memory']['bagsTold']['started'] = 1200  # A subsequent new shortage.
+        self.assertEqual(self.lua_bags(state), {})
+
+    def test_native_unconfirmed_sale_from_a_legacy_frame_blocks_withdrawal(self):
+        with host.Store(self.folder / 'state') as store:
+            native = {}
+            runner, vendor, sold = self.interrupted_vendor(store, native=native)
+            runner.data['memory'].pop('vendorSale')  # Older bundles persisted only the task frame.
+            runner.persist()
+            runner = self.runner(store)
+            native.update(status='OUTCOME_UNCONFIRMED', leaseReleased=True)
+            for _ in range(16): runner.tick()
+            self.assertEqual(len(sold), 1)
+            self.assertEqual(runner.data['memory']['vendorSale']['requestId'], sold[0]['requestId'])
+            self.assertNotIn(vendor, runner.data['memory'].get('vendorVisits', {}))
+            self.assertFalse(any(m.startswith('BAGS') for m in self.rpc.sent_messages))
+
+    def test_leader_leaves_after_a_bounded_vendor_deferral_without_restarting(self):
+        self.vendor_goal(free=5, junk=False)
+        self.rpc.extra_members = ['89', '90', '91']
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '0', '2'])]
+        with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            runner = self.runner(store)
+            self.until(runner, lambda: runner.data['phase'] == 'waiting_for_party_vendor_sales', limit=50)
+            clock.return_value += 44
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='2', ageMs=50,
+                                            fields=['BAGS', '6', '1', 'DEFER', '17379390965227856435'])]
+            runner.tick()
+            self.assertIn(runner.data['phase'], ('waited_at_vendor', 'waiting_for_party_vendor_sales'))
+            clock.return_value += 14
+            self.rpc.party_messages[0]['sequence'] = '3'
+            runner.tick()
+            self.assertEqual(self.rpc.events, [])
+            clock.return_value += 1
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            self.assertEqual(self.rpc.events[0]['value']['task'], 'lead_objective')
+            clock.return_value += 65
+            self.rpc.party_messages[0]['sequence'] = '4'
+            for _ in range(5): runner.tick()
+            self.assertEqual(len(self.rpc.events), 1)
+            self.assertEqual(self.rpc.pose['x'], 100)
+
+    def test_a_blocked_seller_does_not_end_another_members_work(self):
+        state = dict(now=1020, observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5)),
+                     party=dict(group=dict(inGroup=True, members=[dict(guid='88'), dict(guid='89')]))),
+                     memory=dict(vendors={'5000': dict(guid='5000', mapId=0, x=5)},
+                                 vendorTrip=dict(started=910, arrived=990, vendor='5000', deferredAt=1000),
+                                 partyHeard={'88:bags': dict(sender='88', at=1019, fields=['BAGS', '6', '1', 'DEFER', '5000']),
+                                             '89:bags': dict(sender='89', at=1019, fields=['BAGS', '5', '2'])}))
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))
+        state['memory']['partyHeard']['89:bags']['fields'] = ['BAGS', '7', '0']
+        self.assertEqual(self.lua_call('party_vendor_trip', state), {})
+        state['memory'].pop('vendorTrip')
+        state['memory']['partyHeard']['88:bags']['fields'] = ['BAGS', '0', '1', 'OTHER', '5000']
+        self.assertEqual(self.lua_call('party_vendor_trip', state), {})
+        state['memory']['vendors'] = {'6000': dict(guid='6000', mapId=0, x=5)}
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))
+
+    def test_urgent_member_and_leader_skip_only_the_cooling_vendor(self):
+        state = dict(now=1500, memory=dict(bagState=dict(free=0, sales=1, pressure=True),
+                     bagsTold=dict(pressure=True, sales=1, at=1490),
+                     vendorVisits={'5000': dict(at=1000, status='blocked', reason='vendor_not_interactable')},
+                     vendors={'5000': dict(guid='5000', mapId=0, x=5)}),
+                     observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5))))
+        self.assertEqual(self.lua_bags(state).get('body'), 'BAGS|0|1|OTHER|5000')
+        self.assertEqual(self.lua_call('party_vendor_trip', state), {})
+        state['memory']['bagsTold'].update(at=1598, deferred='|OTHER|5000')
+        state['now'] = 1600
+        self.assertEqual(self.lua_bags(state)['body'], 'BAGS|0|1')
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=True))
+
+    def test_multiple_blocked_vendors_cannot_send_the_party_back_and_forth(self):
+        member = dict(now=1050, memory=dict(bagState=dict(free=0, sales=2, pressure=True),
+                      bagsTold=dict(pressure=True, sales=2, at=1025, deferred='|OTHER|5000', started=960),
+                      vendorVisits={'5000': dict(at=1000, status='blocked'), '6000': dict(at=1040, status='blocked')}))
+        report = self.lua_bags(member)['body']
+        leader = dict(now=1052, observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5)),
+                      party=dict(group=dict(inGroup=True, members=[dict(guid='88')]))),
+                      memory=dict(partyHeard={'88:bags': dict(sender='88', at=1051, fields=report.split('|'))}))
+        for guid in ('5000', '6000', '7000'):
+            leader['memory']['vendors'] = {guid: dict(guid=guid, mapId=0, x=105)}
+            self.assertEqual('travel' in self.lua_call('party_vendor_trip', leader), guid == '7000')
+        member['memory']['vendorVisits'] = {str(2**64-i): dict(at=1000+i, status='blocked') for i in range(1, 12)}
+        self.assertLessEqual(len(self.lua_bags(member)['body']), 200)
+
+    def test_arrived_vendor_keeps_active_seller_by_a_closer_blocked_vendor(self):
+        near, here = '17379390965227856435', '17379390965227856436'
+        report = dict(sender='88', at=1519, fields=['BAGS', '0', '1', 'OTHER', near])
+        state = dict(now=1520, observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5)),
+                     party=dict(group=dict(inGroup=True, members=[dict(guid='88')]))),
+                     memory=dict(vendors={near: dict(guid=near, mapId=0, x=5), here: dict(guid=here, mapId=0, x=9)},
+                                 partyHeard={'88:bags': report},
+                                 vendorTrip=dict(vendor=here, started=1460, arrived=1490, deferredAt=1500)))
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))
+        state['now'], report['at'] = 1730, 1729
+        self.assertEqual(self.lua_call('party_vendor_trip', state), {})  # The original arrival deadline still wins.
+
+    def test_new_vendor_trip_chooses_nearest_available_for_remaining_work(self):
+        here, other, far = (str(17379390965227856435 + i) for i in range(3))
+        state = dict(now=1052, observations=dict(actions=dict(position=dict(known=True, mapKnown=True, mapId=0, x=5)),
+                     party=dict(group=dict(inGroup=True, members=[dict(guid='88'), dict(guid='89')]))),
+                     memory=dict(vendors={key: dict(guid=key, mapId=0, x=x, y=0, z=5)
+                                          for key, x in ((here, 5), (other, 117), (far, 180))},
+                                 partyHeard={'88:bags': dict(sender='88', at=1051, fields=['BAGS', '0', '1', 'OTHER', here])}))
+        memory = state['memory']
+        self.assertEqual(self.lua_call('party_vendor_trip', state).get('travel', {}).get('x'), 117)
+        memory['partyHeard']['89:bags'] = dict(sender='89', at=1051, fields=['BAGS', '0', '1'])
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))
+        memory['partyHeard'].clear()
+        memory.update(bagState=dict(pressure=True, sales=1), vendorVisits={here: dict(status='blocked', at=1010)})
+        self.assertEqual(self.lua_call('party_vendor_trip', state).get('travel', {}).get('x'), 117)
+        memory['vendorVisits'][other] = dict(status='blocked', at=1011)
+        self.assertEqual(self.lua_call('party_vendor_trip', state).get('travel', {}).get('x'), 180)
+
+    def test_two_empty_leader_scans_yield_until_fresh_bag_work(self):
+        self.vendor_goal(free=0)
+        with host.Store(self.folder / 'state') as store, mock.patch.object(time, 'time', return_value=time.time()):
+            runner = self.runner(store)
+            runner.data['memory'] = dict(stack=[dict(kind='journal_sync', stage='start', data={})],
+                poi={'7': dict(state='located', sessionId=self.rpc.sid, at=time.time(),
+                               objective=dict(mapId=0, x=100, y=0, z=5, radiusYards=20))},
+                vendors={'5000': dict(guid='5000', mapId=0, x=10, y=0, z=5, at=time.time())},
+                vendorTrip=dict(vendor='5000', arrived=time.time()-20, started=time.time()-40, ownScans=2),
+                bagState=dict(free=0, sales=1, pressure=True), bagFacts=dict(inventoryRevision='7'),
+                vendorsScannedAt=time.time())
+            self.until(runner, lambda: self.rpc.events, limit=24)
+            self.assertEqual(self.rpc.events[0]['value']['task'], 'lead_objective')
+            runner.data['memory']['bagFacts']['inventoryRevision'] = '8'
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertEqual(self.rpc.events[1]['value']['task'], 'cancel_task')
+
     def lua_bags(self, state): return self.lua_call('bags_message', state)
 
     def lua_call(self, name, state):

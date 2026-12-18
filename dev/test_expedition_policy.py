@@ -2021,6 +2021,8 @@ return mission
                 self.rpc.calls.append((method, copy.deepcopy(params)))
                 sold.append(params); inv['items'] = []; inv['inventoryRevision'] = '8'
                 inv['inventoryBags'][0]['slots'] = inv['inventoryBags'][0]['slots'][:-1] + [dict()]
+                inv['operation'] = dict(requestId=params['requestId'], kind='sell', source=junk, vendorGuid=vendor,
+                                        status='CONFIRMED', inventoryConfirmed=True, copperConfirmed=True, leaseReleased=True)
                 return copy.deepcopy(inv)
             return call(method, params, timeout)
         self.rpc.call = fake
