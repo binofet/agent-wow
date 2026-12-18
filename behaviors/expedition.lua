@@ -1495,6 +1495,7 @@ local function missed_handin(context,entry,log)
     end
 end
 
+local DISCOVERY_INTERVAL=10
 handlers.journal_sync=function(context,frame)
     local q,log=journal(context)
     if not q then return tasks.await(context,"own_quest_log_unknown") end
@@ -1547,10 +1548,10 @@ handlers.journal_sync=function(context,frame)
     -- Member mode sees givers only through a fresh read-only discovery.
     if near_limit(context) then
         local wanted=frame.waiting and frame.waiting.method=="buddy-quests.discover"
-        if not wanted and auto_mode(context) and number(context.state.now)-number(context.memory.discoveredAt)>=10 then
+        if not wanted and auto_mode(context) and number(context.state.now)-number(context.memory.discoveredAt)>=DISCOVERY_INTERVAL then
             wanted=true
         end
-        if not wanted and number(context.state.now)-number(context.memory.discoveredAt)>=10 then
+        if not wanted and number(context.state.now)-number(context.memory.discoveredAt)>=DISCOVERY_INTERVAL then
             for _,row in ipairs(params.handIns or {}) do
                 local own=log[tostring(row.questId)]
                 if own and own.complete and not own.failed and not deferred(context,"hand_in",row.questId) then wanted=true end
@@ -1561,6 +1562,10 @@ handlers.journal_sync=function(context,frame)
             end
         end
         if wanted then
+            if number(context.state.now)<number(frame.discoverAfter) then
+                return tasks.await(context,"waiting_for_next_discovery")
+            end
+            frame.discoverAfter=nil
             local scope=discovery_scope(context.state)
             if not frame.waiting then frame.giverScope=scope end
             local reply,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_nearby_givers")
@@ -1741,7 +1746,51 @@ local function stale_offer_refusal(context,frame,row)
     return q.questLogRevision
 end
 
+-- Journal discovery only refreshes a local Nearby cache. The host can
+-- stop after saving the waiting frame but before reserving its query.
+-- A matching ordinary result always belongs to tasks.call.
+local function discovery_readback(state)
+    local memory=state.memory or {}
+    local stack,pending=memory.stack or {},state.pending or {}
+    local frame=stack[1]
+    local waiting=frame and frame.waiting
+    if #stack~=1 or frame.kind~="journal_sync" or not waiting or waiting.method~="buddy-quests.discover"
+       or waiting.id~=state.goal.id..":"..tostring(memory.serial) then return end
+    local row=pending[1]
+    local context={state=state,memory=memory,observations=state.observations or {}}
+    if row then
+        if #pending~=1 or row.id~=waiting.id or row.method~=waiting.method
+           or row.effect~="query" or row.error~="rpc_result_unconfirmed" then return end
+    elseif waiting.retiringScope then
+        -- The reservation is now absent from a subsequent host checkpoint.
+        frame.waiting=nil
+        return tasks.await(context,"waiting_for_next_discovery")
+    elseif (state.last or {}).id==waiting.id then
+        -- A deadline during the post-reservation bind leaves a matching
+        -- terminal record. Only the host can prove the query never left.
+        local last=state.last
+        if last.method~=waiting.method or last.effect~="query" or last.response~=nil
+           or last.outcome~="not_dispatched" or last.error~="task_stopped_or_deadline" then return end
+    end
+    local scope=frame.giverScope or waiting.retiringScope
+    local q=journal(context)
+    if not scope or scope~=discovery_scope(state) or not q then return end
+    memory.giverScope=nil;memory.discoveredAt=nil;frame.giverScope=nil
+    frame.discoverAfter=state.now+DISCOVERY_INTERVAL
+    if row then
+        -- The host persists memory before it removes the pending row.
+        -- Keep the real waiter through that gap so an interrupted save
+        -- can repeat only the readback, never the query.
+        waiting.retiringScope=scope
+        return tasks.resolve(context,{waiting=waiting},"quests","sessionId",q.sessionId,"giver_discovery_query_read_only_outcome_unknown")
+    end
+    frame.waiting=nil
+    return tasks.await(context,"waiting_for_next_discovery")
+end
+
 local function decide(state)
+    local readback=discovery_readback(state)
+    if readback then return readback end
     if #(state.pending or {})>0 then
         local memory=state.memory or {}
         local frame=(memory.stack or {})[#(memory.stack or {})]
