@@ -1558,7 +1558,10 @@ local function parent_progress(context,out,log,activity,partial)
     local visit=bound and enc and enc.visitId
     local w=memory.parentProgress
     if not w or w.goal~=goal.id or w.session~=body.sessionId or w.guid~=body.selfGuid or now<w.since
-       or bound and w.map~=nil and (w.map~=(pose.mapId or 0) or visit and w.visit and w.visit~=visit) then
+       or bound and (w.map~=(pose.mapId or 0) or visit and w.visit~=visit) then
+        -- The liveness clock can remember a pose or receipt from the prior
+        -- visit. Start measuring changes after this scope's first sample.
+        activity=false
         w={goal=goal.id,session=body.sessionId,guid=body.selfGuid,since=now,count=0,legs={}}
         memory.parentProgress=w
     end

@@ -994,15 +994,28 @@ class ExpeditionTests(unittest.TestCase):
         self.assertEqual(m['parentProgress']['since'], 190)
         self.assertEqual(step(220)['health']['noProgressSince'], 190)
 
-    def test_parent_progress_resets_on_fresh_visit_and_never_silences_a_missing_combat_read(self):
+    def test_parent_progress_needs_two_changes_in_the_current_visit(self):
+        for mode in ('arrival', 'lateral'):
+            with self.subTest(mode=mode):
+                state, step = self.parent_diagnostic()
+                obs = state['observations']
+                obs['encounter'] = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid, mapId=0, visitId='1')
+                for now in (100, 110, 120):
+                    step(now, lateral=True)
+                obs['encounter']['visitId'] = '2'
+                for now, count in ((130, 0), (160, 1)):
+                    m = step(now, lateral=mode=='lateral', arrival=mode=='arrival')
+                    self.assertNotIn('health', m)
+                    self.assertEqual(m['progress']['since'], now)
+                    self.assertEqual(m['parentProgress']['since'], 130)
+                    self.assertEqual(m['parentProgress']['count'], count)
+                m = step(170, lateral=mode=='lateral', arrival=mode=='arrival')
+                self.assertEqual(m['health']['noProgressSince'], 130)
+
+    def test_parent_progress_never_silences_a_missing_combat_read(self):
         state, step = self.parent_diagnostic()
         obs = state['observations']
-        obs['encounter'] = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid, mapId=0, visitId='1')
-        for now in (100, 110, 120):
-            step(now, lateral=True)
-        obs['encounter']['visitId'] = '2'
-        self.assertNotIn('health', step(130, lateral=True))
-        self.assertEqual(state['memory']['parentProgress']['since'], 130)
+        step(130)
         # Real travel handler waits for safe idle. Missing readiness cannot
         # masquerade as a witnessed fight.
         state['memory']['stack'].append(dict(kind='travel', stage='start', data=dict(mapId=0,x=70,y=0,z=5)))
