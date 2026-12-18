@@ -1504,6 +1504,205 @@ class QuestingTests(unittest.TestCase):
                 self.member_drop(runner, 69)
                 self.assertEqual(self.next_need(runner), area + ['69'])
 
+    def configured_member(self):
+        self.item_member()
+        self.rpc.poi_blocks = self.rpc.poi_blocks[:1]  # A real turn-in block and no hunting pin.
+        self.goal['params']['objectives'] = [dict(questId=7, objectiveIndex=4, mapId=0, x=91, y=7, z=5,
+                                                  radiusYards=28, entries=[40, 475])]
+
+    def test_member_keeps_configured_item_need_after_leader_finishes_first(self):
+        self.configured_member()
+        with host.Store(self.folder / 'member') as store:
+            runner = self.runner(store)
+            need = self.next_need(runner)
+            self.assertEqual(need, ['NEED', '7', '4', '0', '91', '7', '5', '28'])
+            self.assertNotIn('objective', runner.data['memory']['poi']['7'])
+            self.member_drop(runner, 40)
+            for _ in range(3):
+                runner.tick()
+            self.assertEqual(len(self.rpc.sent_messages), 1)  # No spurious DONE, no repeated NEED.
+            need = self.next_need(runner)
+            self.assertEqual(need[8:], ['40'])  # The configured candidate 475 has no witnessed drop.
+            self.assertFalse(self.rpc.events)
+            self.rpc.quest['questLog'][0]['complete'] = True
+            self.until(runner, lambda: len(self.rpc.sent_messages) >= 4)
+            done = self.rpc.sent_messages[2].split('|')
+            self.assertEqual(done, ['DONE', '7', '4'])
+            self.assertEqual(self.rpc.sent_messages[3].split('|')[:4], ['TURNIN', '7', '0', '-60'])
+
+        self.rpc = Endpoint()
+        self.auto_goal()
+        self.rpc.quest['questLog'][0]['complete'] = True
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=100, fields=need)]
+        with host.Store(self.folder / 'leader') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual((lead['task'], lead['entries'], lead['anchor']),
+                             ('lead_objective', [40], dict(x=91, y=7, z=5)))
+            self.rpc.party_messages.append(dict(senderGuid='88', sequence='2', ageMs=10, fields=done))
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead['id']))
+
+    def test_configured_member_matches_one_current_journal_target_and_preserves_unknowns(self):
+        self.configured_member()
+        sid = self.rpc.sid
+        source = ('local tasks=(function()\n' + (ROOT / 'behaviors/task-stack.lua').read_text() +
+                  '\nend)()\nlocal policy=(function()\n' + self.source.read_text() +
+                  '\nend)()\nreturn {decide=function(s) local r=policy.questing.member_message(s); '
+                  'return {body=r and r.body or "",scope=s.memory.toldKey} end}')
+        base = dict(body=dict(sessionId=sid, selfGuid='87'), goal=self.goal, now=150,
+                    observations=dict(quests=self.rpc.quest, journal=self.rpc.call('buddy-quests.journal', {}),
+                        party=self.rpc.call('buddy-party.state', {}), world=self.rpc.call('buddy-world.snapshot', {}),
+                        encounter=self.rpc.call('buddy-actions.encounter_observation', {}), actions=self.rpc.actions()),
+                    memory=dict(poi={'7': dict(sessionId=sid, state='no_map_hint', at=145)}))
+        area = base['goal']['params']['objectives'][0]
+        area.pop('objectiveIndex')  # A one-target goal need not repeat the slot.
+        expected = 'NEED|7|4|0|91|7|5|28'
+        sample = self.bridge.evaluate(source, base)
+        self.assertEqual(sample['body'], expected)
+        self.assertNotIn('objectiveIndex', area)
+        state = copy.deepcopy(base)
+        state['observations']['journal']['entries'][0]['targets'] = [
+            dict(kind='CREATURE', index=1, targetId=6, requiredCount=3)]
+        self.assertEqual(self.bridge.evaluate(source, state)['body'], 'NEED|7|1|0|91|7|5|28|6')
+        state['memory']['poi']['7'].update(state='located', objective=dict(objectiveIndex=1, mapId=0, x=130, y=2, z=6, radiusYards=44))
+        self.assertEqual(self.bridge.evaluate(source, state)['body'], 'NEED|7|1|0|130|2|6|44|6')
+
+        for change in ('old journal', 'foreign journal', 'other quest', 'duplicate', 'targets', 'slot', 'unsupported',
+                       'two areas', 'invalid area', 'old map', 'no reply', 'read error', 'no floor', 'unknown group',
+                       'foreign encounter', 'other map', 'foreign world', 'offline leader', 'bad visit', 'torn log'):
+            with self.subTest(change=change):
+                state = copy.deepcopy(base)
+                obs = state['observations']
+                journal, row = obs['journal'], obs['journal']['entries'][0]
+                rows = state['goal']['params']['objectives']
+                poi = state['memory']['poi']['7']
+                if change == 'old journal':
+                    journal['questLogRevision'] = '2'
+                elif change == 'foreign journal':
+                    journal['sessionId'] = 'foreign'
+                elif change == 'other quest':
+                    row['questId'] = 8
+                elif change == 'duplicate':
+                    journal['entries'].append(dict(row))
+                elif change == 'targets':
+                    row['targets'].append(dict(kind='ITEM', index=1, targetId=20, requiredCount=3))
+                elif change == 'slot':
+                    rows[0]['objectiveIndex'] = 1
+                elif change == 'unsupported':
+                    row['targets'][0]['kind'] = 'GAMEOBJECT'
+                elif change == 'two areas':
+                    rows.append(dict(rows[0], x=100))
+                elif change == 'invalid area':
+                    rows[0]['radiusYards'] = 101
+                elif change == 'old map':
+                    poi['sessionId'] = 'old'
+                elif change in ('no reply', 'no floor', 'read error'):
+                    poi['state'] = change.replace(' ', '_')
+                elif change == 'unknown group':
+                    obs['party']['group'].pop('known')
+                elif change == 'foreign encounter':
+                    obs['encounter']['selfGuid'] = '88'
+                elif change == 'other map':
+                    obs['encounter']['mapId'] = 1
+                elif change == 'foreign world':
+                    obs['world']['self']['guid'] = '88'
+                elif change == 'offline leader':
+                    obs['party']['group']['members'][1]['online'] = False
+                elif change == 'bad visit':
+                    obs['encounter']['visitId'] = '0'
+                else:
+                    obs['quests']['questLog'].pop()
+                self.assertEqual(self.bridge.evaluate(source, state)['body'], '')
+                state['memory'].update(toldKey=sample['scope'], toldParty={'7': dict(kind='NEED', objectiveIndex=4, at=50)})
+                self.assertEqual(self.bridge.evaluate(source, state)['body'], '')  # Neither resend nor spurious DONE.
+
+        for change in ('complete', 'abandoned'):
+            # The two reads can straddle a log update. A newer journal
+            # still has this quest open, so a stale DONE would mislead the party.
+            state = copy.deepcopy(base)
+            state['memory'].update(toldKey=sample['scope'], toldParty={'7': dict(kind='NEED', objectiveIndex=4, at=149)})
+            quests, journal = state['observations']['quests'], state['observations']['journal']
+            quests['questLog'][0] = dict(questId=7, complete=True) if change == 'complete' else {}
+            journal['questLogRevision'] = '2'
+            self.assertEqual(self.bridge.evaluate(source, state)['body'], '', change)
+            quests['questLogRevision'] = '2'
+            quests['questLog'][0] = dict(questId=7)
+            self.assertEqual(self.bridge.evaluate(source, state)['body'], '', change)
+            quests['questLogRevision'] = '3'
+            quests['questLog'][0] = dict(questId=7, complete=True) if change == 'complete' else {}
+            self.assertEqual(self.bridge.evaluate(source, state)['body'], 'DONE|7|4', change)
+            journal['questLogRevision'] = '3'
+            if change == 'complete':
+                journal['entries'][0]['complete'] = True
+            else:
+                journal['entries'] = []
+            self.assertEqual(self.bridge.evaluate(source, state)['body'], 'DONE|7|4', change)
+
+        for change in ('complete', 'failed', 'abandoned', 'finished target', 'withdrawn area'):
+            state = copy.deepcopy(base)
+            state['memory'].update(toldKey=sample['scope'], toldParty={'7': dict(kind='NEED', objectiveIndex=4, at=149)})
+            if change == 'withdrawn area':
+                state['goal']['params']['objectives'] = []
+            elif change == 'finished target':
+                state['observations']['journal']['entries'][0]['targets'][0].update(currentKnown=True, currentCount=8)
+            elif change == 'abandoned':
+                state['observations']['quests']['questLog'][0] = {}
+            else:
+                state['observations']['quests']['questLog'][0][change] = True
+            self.assertEqual(self.bridge.evaluate(source, state)['body'], 'DONE|7|4', change)
+
+    def test_configured_member_does_not_replace_a_failed_objective_floor_with_a_guess(self):
+        self.item_member()
+        self.goal['params']['objectives'] = [dict(questId=7, mapId=0, x=91, y=7, z=5, radiusYards=28)]
+        call = self.rpc.call
+
+        def no_floor(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-actions.ground_layers' and params['points'][0]['x'] > 0:
+                value['columns'] = []
+            return value
+
+        self.rpc.call = no_floor
+        with host.Store(self.folder / 'no floor') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.have_messages, limit=35)
+            for _ in range(4):
+                runner.tick()
+            located = runner.data['memory']['poi']['7']
+            self.assertTrue(located['turnin'] and located['objectiveUnresolved'])
+            self.assertFalse(self.rpc.sent_messages or self.rpc.events)
+
+    def test_configured_member_preserves_unknown_need_and_done_after_handoff(self):
+        for kind in ('NEED', 'DONE'):
+            with self.subTest(kind=kind), host.Store(self.folder / kind) as store:
+                self.rpc = Endpoint()
+                self.configured_member()
+                call = self.rpc.call
+
+                def uncertain(method, params, timeout=5):
+                    value = call(method, params, timeout)
+                    if method == 'buddy-actions.send_party_message' and params['body'].startswith(kind + '|'):
+                        raise host.Error('rpc_result_unconfirmed')
+                    return value
+
+                self.rpc.call = uncertain
+                runner = self.runner(store)
+                if kind == 'DONE':
+                    self.next_need(runner)
+                    self.rpc.quest['questLog'][0]['complete'] = True
+                self.until(runner, lambda: any(m.startswith(kind + '|') for m in self.rpc.sent_messages), limit=35)
+                pending = copy.deepcopy(runner.data['pending'])
+                self.assertTrue(pending)
+                self.rpc.leader = self.rpc.guid
+                runner = self.runner(store)
+                for _ in range(3):
+                    runner.tick()
+                self.assertEqual(runner.data['pending'], pending)
+                self.assertEqual(sum(m.startswith(kind + '|') for m in self.rpc.sent_messages), 1)
+                self.assertFalse(self.rpc.events)
+
     def test_auto_leader_takes_up_an_area_need_that_names_no_creature(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
         self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000,

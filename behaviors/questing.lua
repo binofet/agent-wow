@@ -564,6 +564,8 @@ function M.locate_quests(context, frame)
             end
         end
         local row = memory.poi[tostring(area.questId)] or {}
+        -- Resolving the turn-in later must not erase an unresolved hunt.
+        if area.kind == "objective" and not spot then row.objectiveUnresolved = true end
         if spot then
             row[area.kind] = {mapId=number(p.mapId), x=spot.x, y=spot.y, z=spot.z, radiusYards=radius,
                 objectiveIndex=number(area.block.objectiveIndex)}
@@ -857,23 +859,76 @@ end
 
 local function fmt(v) return tostring(math.floor(number(v) * 10 + 0.5) / 10) end
 
--- A single collection target can identify the item behind this area.
--- Do not substitute another quest's item, an area guess or a gather.
-local function member_drop_entries(state, id, area)
-    local memory, obs = state.memory, state.observations
+-- A configured area or learned drop needs one current objective from
+-- this body's journal. Multiple rows or targets have no unique binding.
+local function member_target(state, id)
+    local obs, sid = state.observations, state.body.sessionId
     local q, journal = obs.quests or {}, obs.journal or {}
-    local sid = state.body.sessionId
-    if not same_drop_scope(memory.lootSample, drop_scope(state)) or not equal(journal.sessionId, sid)
-       or not equal(q.sessionId, sid) or number(q.questLogRevision) <= 0 or not equal(journal.questLogRevision, q.questLogRevision)
-       or (memory.gatheredQuests or {})[tostring(id)] then return {} end
-    local item
+    if not equal(journal.sessionId, sid) or not equal(q.sessionId, sid)
+       or number(q.questLogRevision) <= 0 or not equal(journal.questLogRevision, q.questLogRevision) then return end
+    local target
     for _,row in ipairs(journal.entries or {}) do
         if number(row.questId) == id then
-            if item or not row.templateKnown or row.failed or row.complete or #(row.targets or {}) ~= 1 then return {} end
-            item = row.targets[1]
+            if target or not row.templateKnown or row.failed or row.complete or #(row.targets or {}) ~= 1 then return end
+            target = row.targets[1]
         end
     end
-    if not item or item.kind ~= "ITEM" or number(item.targetId) <= 0 or number(item.requiredCount) <= 0
+    if target and number(target.targetId) > 0 and number(target.requiredCount) > 0 then return target end
+end
+
+-- The second result means there is insufficient evidence to announce OR
+-- retract an unfinished need. A real map area wins over a configured one.
+local function member_area(state, id)
+    local body, obs = state.body, state.observations
+    local located = (state.memory.poi or {})[tostring(id)] or {}
+    if not equal(located.sessionId, body.sessionId) then return nil, true end
+    if located.objective then return located.objective end
+    if located.objectiveUnresolved or not (located.state == "no_map_hint"
+       or (located.state == "located" and located.turnin) or (located.state == "distant" and located.turninHint)) then
+        return nil, true
+    end
+    local rows = (((state.goal or {}).params or {}).objectives or {})
+    if type(rows) ~= "table" or #rows > 32 then return nil, true end
+    local area
+    for _,row in ipairs(rows) do
+        if type(row) == "table" and number(row.questId) == id then
+            if area or not valid_objective(row) then return nil, true end
+            area = row
+        end
+    end
+    if not area then return end
+    local group, enc = party_group(obs), obs.encounter or {}
+    local me = (obs.world or {}).self or {}
+    if M.role(state) ~= "member" or not group.known or number(group.groupGuid) <= 0 or number(group.leaderGuid) <= 0
+       or not equal(obs.party.sessionId, body.sessionId) or not equal(enc.sessionId, body.sessionId)
+       or not me.present or not equal(me.guid, body.selfGuid) or not me.mapKnown or not equal(me.mapId or 0, area.mapId)
+       or not equal(enc.selfGuid, body.selfGuid) or number(enc.visitId) <= 0 or not equal(enc.mapId, area.mapId) then
+        return nil, true
+    end
+    local member, leader = false, false
+    for _,m in ipairs(group.members or {}) do
+        if m.online and equal(m.guid, body.selfGuid) then member = true end
+        if m.online and equal(m.guid, group.leaderGuid) then leader = true end
+    end
+    if not member or not leader then return nil, true end
+    local target = member_target(state, id)
+    if not target or (target.kind ~= "ITEM" and target.kind ~= "CREATURE") then return nil, true end
+    local slot, item = target.index or 0, target.kind == "ITEM"
+    if type(slot) ~= "number" or slot < 0 or slot % 1 ~= 0 or slot > (item and 5 or 3) then return nil, true end
+    local index = area.objectiveIndex
+    if index == nil then index = item and slot + 4 or slot end
+    if index ~= slot and not (item and index == slot + 4) then return nil, true end
+    if target.currentKnown and number(target.currentCount) >= number(target.requiredCount) then return end
+    return {mapId=area.mapId, x=area.x, y=area.y, z=area.z, radiusYards=area.radiusYards, objectiveIndex=index}
+end
+
+-- Do not substitute a configured creature, another quest's item or a gather.
+local function member_drop_entries(state, id, area)
+    local memory = state.memory
+    if not same_drop_scope(memory.lootSample, drop_scope(state))
+       or (memory.gatheredQuests or {})[tostring(id)] then return {} end
+    local item = member_target(state, id)
+    if not item or item.kind ~= "ITEM"
        or (item.currentKnown and number(item.currentCount) >= number(item.requiredCount)) then return {} end
     -- Quest templates number item slots from zero. POIs can use the slot
     -- directly or put it after the four creature/object slots.
@@ -897,21 +952,25 @@ end
 function M.member_message(state)
     local memory = state.memory or {}
     local log = quest_log(state.observations or {})
-    if not log then return nil end
+    local q, journal = state.observations.quests or {}, state.observations.journal or {}
+    if not log or not equal(q.sessionId, state.body.sessionId) or #q.questLog ~= 25 or number(q.questLogRevision) <= 0 then return nil end
+    -- These are separate reads. A newer journal invalidates both positive
+    -- and negative statements from this log until the next observation.
+    if equal(journal.sessionId, q.sessionId) and number(journal.questLogRevision) > number(q.questLogRevision) then return nil end
     -- A new leader, roster or visit has not heard earlier announcements:
     -- say everything again. (A restarted leader runner still hears the
     -- periodic resend within NEED_TTL_MS.)
     local group = party_group(state.observations or {})
-    local key = tostring(group.leaderGuid) .. "|" .. tostring((((state.observations or {}).encounter) or {}).visitId)
+    local key = tostring(group.groupGuid) .. "|" .. tostring(group.leaderGuid) .. "|" .. tostring((state.observations.encounter or {}).visitId)
     for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
     if memory.toldKey ~= key then memory.toldParty, memory.toldKey = {}, key end
     local told = memory.toldParty or {}
     -- First retract announcements that no longer hold.
     for key,row in pairs(told) do
         local own = log[key]
-        local area = (((memory.poi or {})[key] or {}).objective)
-        local still = own and not own.complete and not own.failed and area and row.kind == "NEED"
-            and number(area.objectiveIndex) == number(row.objectiveIndex)
+        local area, unresolved = member_area(state, number(key))
+        local still = own and not own.complete and not own.failed and row.kind == "NEED"
+            and (unresolved or (area and number(area.objectiveIndex) == number(row.objectiveIndex)))
         local turnin = own and own.complete and row.kind == "TURNIN"
         if not still and not turnin and row.kind ~= "DONE" then
             return {key=key, kind="DONE", objectiveIndex=row.objectiveIndex,
@@ -928,10 +987,10 @@ function M.member_message(state)
                 local t = located.turnin
                 return {key=key, kind="TURNIN", body="TURNIN|" .. key .. "|" .. tostring(number(t.mapId)) .. "|" ..
                         fmt(t.x) .. "|" .. fmt(t.y) .. "|" .. fmt(t.z)}
-            elseif not own.complete and located.objective then
-                local o = located.objective
-                local entries = journal_entries(state.observations or {}, id)
-                if journal_known(state.observations or {}, id) then
+            elseif not own.complete then
+                local o = member_area(state, id)
+                if o and journal_known(state.observations or {}, id) then
+                    local entries = journal_entries(state.observations or {}, id)
                     local body = "NEED|" .. key .. "|" .. tostring(number(o.objectiveIndex)) .. "|" .. tostring(number(o.mapId)) .. "|" ..
                         fmt(o.x) .. "|" .. fmt(o.y) .. "|" .. fmt(o.z) .. "|" .. tostring(math.floor(number(o.radiusYards)))
                     if #entries == 0 then entries = member_drop_entries(state, id, o) end
