@@ -389,7 +389,7 @@ function on_event(task,event)
     -- between this decision and the writer) was never sent. That is a
     -- scheduling race, not a refusal: propose the same leg again, at most
     -- reservation_fence_retries times, then block as before.
-    if outcome=="not_dispatched" and op.capability=="travel_to" and task.kind=="go_to" and
+    if outcome=="not_dispatched" and op.capability=="travel_to" and task.kind=="go_to" and not task.regroupLeg and
        p.admissionPhase=="reservation" and p.transport_written==false and task.route and
        (tonumber(task.fenceRetries) or 0)<M.reservation_fence_retries then
         task.operation=nil;task.fenceRetries=(tonumber(task.fenceRetries) or 0)+1
@@ -454,7 +454,7 @@ function on_event(task,event)
         if p.phase~="interaction_released" then task.uncertain=op;task.error="release_reply_unverified";return end
         task.lastLease={token=task.token,visitId=task.leaseVisit};task.token=nil;task.leaseVisit=nil
     elseif op.capability=="plan_route_leg" then
-        local route,reason=M.route_leg(task,op,r,false)
+        local route,reason=M.route_leg(task,op,r,task.regroupLeg~=nil)
         if not route then
             task.error=reason;task.blocked=true
             -- The planner stopped at a step where the body stands: the same
@@ -684,6 +684,9 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         local a=request(task,obs,"travel_to");a.token=task.token;a.mapId=task.mapId
         a.x,a.y,a.z=endpoint.x,endpoint.y,endpoint.z;a.arrivalDistance=.5
         return propose("traveling_verified_destination_leg",a)
+    end
+    if task.regroupLeg and task.regroupLeg.sent then
+        task.finishing="canceled";return view(task,"waiting_for_fresh_regroup")
     end
     local a=request(task,obs,"plan_route_leg");a.expectedPositionRevision=p.revision;a.mapId=task.mapId
     local leg=task.recoveryLeg

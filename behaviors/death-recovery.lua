@@ -174,7 +174,7 @@ function M.regroup_question(o,m,now)
     if exchange and exchange.session==o.sessionId and exchange.visit==o.visitId and
        (exchange.tag==f[2] or exchange.sent and not exchange.outcome or exchange.outcome=="unknown") then return end
     local q=question(o,f[2],now,age,members)
-    q.source=m.sequence
+    q.source=m.sequence;q.followRevision=nav.followRevision
     if attached(q,o) then exchange=q end
 end
 local function report(frame,o,seq,dead)
@@ -205,18 +205,64 @@ local function reports(q,o,now)
             if not q.members[id] or id==o.selfGuid or seen[id] or not positive_id(m.sequence) or not age or
                age<0 or age>now-q.at or #f~=7 or f[3]~=tostring(q.map) or f[4]~=q.group or
                not positive_id(f[5]) or not class or tostring(class.id)~=f[6] then return false end
-            seen[id]=true
+            seen[id]=f[5]
             if q.sight[id] and q.sight[id]~=(f[7]=="0" and class.id or -class.id) then return false end
-            if class.can_resurrect then
+            if q.home then
+                if f[7]~="0" or id==q.home and not class.can_resurrect then return false end
+            elseif class.can_resurrect then
                 if patient or not positive_id(f[7]) then return false end
                 patient,visit,epoch=id,f[5],f[7]
             elseif f[7]~="0" then return false end
         end
     end
     for id in pairs(q.members) do if id~=o.selfGuid and not seen[id] then return end end
+    if q.home then return seen end
     return patient,visit,epoch
 end
-local function split_order(frame,goal,o,seq)
+local function return_message(frame,o,seq,q,visits,anchor_of)
+    local anchor=anchor_of and anchor_of(o,seq)
+    if not anchor then return end
+    local body="regroup_home|"..q.tag.."|"..q.map.."|"..q.group.."|"..q.home.."|"..
+        anchor.x.."|"..anchor.y.."|"..anchor.z
+    local missing=false
+    for _,member in ipairs(o.party.group.members) do
+        local p=o.players[member.guid]
+        if not p or not p.present then
+            if not visits[member.guid] then return end
+            body=body.."|"..member.guid.."|"..visits[member.guid]
+            missing=true
+        end
+    end
+    if not missing or #body>200 then return end
+    q.ordered=true
+    q.rally="home-"..q.tag
+    return message(o,seq,q.rally,"inviting_separated_party",body)
+end
+-- This grants one new terrain read and at most one leg, never a position
+-- observation. A question and this member's own written answer must coexist.
+function M.home_invitation(o,m,now)
+    local q=exchange
+    local f=m.fields
+    local age=tonumber(m.ageMs)
+    if not same_exchange(q,o,now) or not q.source or q.dead or q.used or q.outcome~="written" or
+       not q.reportAt or not age or age<0 or age>now-q.reportAt or m.senderGuid~=q.leader or
+       not positive_id(m.sequence) or f[2]~=q.tag or f[3]~=tostring(q.map) or f[4]~=q.group or
+       not q.members[f[5]] or f[5]==q.self or f[5]==q.leader or #f<10 or #f%2~=0 then return end
+    local seen={}
+    for i=9,#f,2 do
+        local id=f[i]
+        if not q.members[id] or seen[id] or id==q.leader or id==f[5] or not positive_id(f[i+1]) then return end
+        seen[id]=f[i+1]
+    end
+    if seen[q.self]~=q.visit or (o.players[q.leader] or {}).present then return end
+    for _,sign in pairs(q.sight) do if sign<0 then return end end
+    local nav=o.navigation or {}
+    if nav.followRevision~=q.followRevision then return end
+    q.used=true
+    return {leader=q.leader,group=q.group,members=q.members,epoch=q.epoch,followRevision=q.followRevision,
+        observedAt=now,expires=q.untilMs}
+end
+local function split_order(frame,goal,o,seq,anchor_of)
     local run=goal.instance
     local g=(o.party or {}).group or {}
     local r=o.recovery
@@ -228,7 +274,12 @@ local function split_order(frame,goal,o,seq)
        not available(frame,o) or not r.aliveObserved or not valid_id(r.deathEpoch) or
        not me.mapKnown or me.mapId~=o.mapId or me.inCombat or not run.roster then return end
     local last=run.order
-    if last and (last.outcome~="unsent" or last.attempts>=2) then return end
+    -- A past order is not a return. The original patient must actually be
+    -- back in sight, alive on this map, before polling for a living regroup.
+    local peer=last and o.players[last.patient]
+    local home=peer and consistent(peer,last.patient,o.mapId,false) and
+        (classes.for_player(peer) or {}).can_resurrect and last.patient or nil
+    if last and not home and (last.outcome~="unsent" or last.attempts>=2) then return end
     local members=party_scope(o,run.roster)
     local own=classes.for_player(me)
     local now=frame.clock.monotonicMs
@@ -236,10 +287,11 @@ local function split_order(frame,goal,o,seq)
     local q=exchange
     if not q or q.goal~=goal.id or q.epoch~=r.deathEpoch or q.visit~=o.visitId or q.session~=o.sessionId then
         q=nil
-    elseif not same_exchange(q,o,now) then
+    elseif not same_exchange(q,o,now) or q.home~=home then
         -- Never retry an uncertain send. A later check is a new question,
         -- with a new nonce and a new set of required observations.
-        if not q.outcome or q.outcome=="unknown" or now<q.at+30000 then return end
+        if not q.outcome or q.outcome=="unknown" or now<q.at+30000 or
+           q.rally and (not q.rallyOutcome or q.rallyOutcome=="unknown") then return end
         q=nil
     end
     if not q then
@@ -254,13 +306,14 @@ local function split_order(frame,goal,o,seq)
         local serial=(exchange and exchange.serial or 0)+1
         q=question(o,"r"..seq.."-"..now.."-"..serial,now,0,members)
         if #q.tag>40 or not attached(q,o) then return end
-        q.sent="check-"..q.tag;q.goal=goal.id;q.serial=serial
+        q.sent="check-"..q.tag;q.goal=goal.id;q.serial=serial;q.home=home
         exchange=q
         return message(o,seq,q.sent,"checking_separated_party","regroup_check|"..q.tag.."|"..q.map.."|"..q.group)
     end
     if q.outcome~="written" or q.ordered then return end
     local patient,visit,epoch=reports(q,o,now)
     if not patient then return end
+    if q.home then return return_message(frame,o,seq,q,patient,anchor_of) end
     q.ordered=true
     local id="release-"..q.tag
     run.order={patient=patient,id=id,attempts=last and last.attempts+1 or 1}
@@ -291,8 +344,10 @@ function M.on_event(event)
             local o,now=event.value,(event.clock or {}).monotonicMs
             if not same_exchange(q,o,now) or q.goal and reports(q,o,now)==false then q.invalid=true end
         elseif event.kind=="command" and q.source then q.invalid=true end
-        if q.sent and not q.outcome and p.policy_request_id==q.sent and p.capability=="send_party_message" then
-            q.outcome=receipt.outcome=="not_dispatched" and p.transport_written==false and "unsent" or
+        local key=q.rally and p.policy_request_id==q.rally and "rallyOutcome" or
+            q.sent and p.policy_request_id==q.sent and "outcome"
+        if key and not q[key] and p.capability=="send_party_message" then
+            q[key]=receipt.outcome=="not_dispatched" and p.transport_written==false and "unsent" or
                 receipt.outcome=="settled_unverified" and p.transport_written==true and not p.reconciliationRequired and "written" or "unknown"
         end
     end
@@ -458,7 +513,7 @@ local function current_order(frame,obs,r,now)
     return not order.remote or available(frame,obs)
 end
 
-function M.decide(frame,obs,sequence,goal)
+function M.decide(frame,obs,sequence,goal,anchor_of)
     if type(obs)~='table' or frame.input.observationSequence~=sequence or obs.sessionId~=frame.session_id then return {} end
     local self=(obs.players or {})[obs.selfGuid]
     local r=obs.recovery
@@ -466,7 +521,7 @@ function M.decide(frame,obs,sequence,goal)
     if alive(self) and r.active~=true then
         state={}
         if goal and #frame.pending==0 then
-            local order=fallen_healer(goal,obs,sequence,true) or split_order(frame,goal,obs,sequence)
+            local order=fallen_healer(goal,obs,sequence,true) or split_order(frame,goal,obs,sequence,anchor_of)
             if order then return order end
         elseif not goal then
             local answer=report(frame,obs,sequence,false)
