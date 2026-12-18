@@ -1236,6 +1236,26 @@ function M.quest_objective(context, frame)
     end
     local phase, lead = nil, nil
     if frame.leadId and not frame.canceled then phase, lead = lead_phase(context.observations, frame.leadId) end
+    -- A completed route survey has already retired this exact lead. Do not
+    -- walk back into the same area or send a cancellation to a finished task.
+    if phase == "remaining_targets_route_unavailable" then
+        frame.leadId = nil
+        return defer_objective(context, frame, phase)
+    end
+    -- Give the encounter policy time to find a replacement from new sightings.
+    -- These phases describe the same lack of candidates. A fight, approach,
+    -- receipt wait or different lead must never inherit an old target timer.
+    if phase == "waiting_for_fresh_objective_target" or phase == "waiting_for_objective_candidates"
+       or phase == "waiting_for_authorized_guardians" then
+        local gap = frame.targetGap
+        if not gap or gap.lead ~= frame.leadId or number(state.now) < gap.since then
+            frame.targetGap = {lead=frame.leadId, since=number(state.now)}
+        elseif number(state.now) - gap.since >= 20 then
+            return defer_objective(context, frame, "objective_targets_unavailable")
+        end
+    else
+        frame.targetGap = nil
+    end
     -- A live lead owns its area and fights; chasing a creature past the edge
     -- is part of that fight. Walk back in only when no lead is running.
     local live = frame.leadId and not frame.canceled and not (phase and M.ENDED[phase])
