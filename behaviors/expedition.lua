@@ -472,13 +472,13 @@ local function survey_floors(context,frame,ended)
 end
 local function next_landing(frame,p)
     local c=frame.climb
-    if c.direct then c.direct=nil;return frame.data end
-    local best
-    for _,point in ipairs(c.candidates) do
+    if c.direct then return frame.data,0 end
+    local best,index
+    for i,point in ipairs(c.candidates) do
         if not point.tried and point.z>number(p.z)+1.2
-           and (not best or distance(p,point)<distance(p,best)) then best=point end
+           and (not best or distance(p,point)<distance(p,best)) then best,index=point,i end
     end
-    if best then best.tried=true;return best end
+    return best,index
 end
 handlers.travel=function(context,frame)
     local a=context.observations.actions or {}
@@ -538,9 +538,8 @@ handlers.travel=function(context,frame)
                 -- The allowance comes from the original remaining budget.
                 -- Probing a refused route is not proof that we walked.
                 if frame.climb.remaining<=0 then travel_blocked(context,"floor_search_exhausted");return end
-                frame.planGoal=next_landing(frame,p)
+                frame.planGoal,frame.landing=next_landing(frame,p)
                 if not frame.planGoal then travel_blocked(context,"floor_search_exhausted");return end
-                frame.climb.remaining=frame.climb.remaining-1
             elseif not frame.nearPoint and distance(p,frame.data)>=1200 then
                 frame.planGoal,frame.planAnchor=travel_anchor(context,frame,p)
                 if not frame.planGoal then travel_blocked(context,"travel_goal_outside_native_plan_bound");return end
@@ -554,6 +553,14 @@ handlers.travel=function(context,frame)
             selfGuid=context.state.body.selfGuid,expectedPositionRevision=start.revision,mapId=frame.data.mapId or 0,
             x=goal.x,y=goal.y,z=goal.z},"planning_verified_native_route_leg")
         if out then return out end
+        -- A movement-hold renewal can replace a plan before dispatch. Only
+        -- a consumed read spends a choice, including an actual refusal.
+        if frame.landing then
+            local c=frame.climb
+            if frame.landing==0 then c.direct=nil else c.candidates[frame.landing].tried=true end
+            c.remaining=c.remaining-1
+            frame.landing=nil
+        end
         if ended then return finish_interrupted_trip(context,ended) end
         if meeting=="recheck" then
             clear_plan(frame)
@@ -1688,6 +1695,7 @@ handlers.journal_sync=function(context,frame)
     local params=context.state.goal.params
     local cooldown=params.blockedChildCooldownSeconds or 60
     assert(type(cooldown)=="number" and cooldown>=5 and cooldown<=300,"bounded blocked-child cooldown required")
+    local offered=frame.child and (frame.child.status=="browsed" or frame.child.status=="giver_turn_in_observed")
     if frame.child then
         local child=frame.child;frame.child=nil
         if frame.coolRendezvous then
@@ -1730,8 +1738,19 @@ handlers.journal_sync=function(context,frame)
     end
     local querying=completed_query(context,frame,log)
     if querying then return querying end
+    -- A scoped hand-in performs its own fresh discovery. Keep that next
+    -- action ahead of a periodic scan while still beside the same giver.
+    local hold=context.memory.movementHold
+    local handoff=false
+    if offered and hold and hold.travelGiver and hold.keptOffer and not frame.waiting and auto_mode(context) then
+        local index=next_auto_task(context,log)
+        local entry=index and context.memory.autoTodo[index]
+        local proof=entry and entry.kind=="hand_in" and entry.data.localOffer
+        handoff=proof and equal(proof.key,hold.travelGiver) and proof.scope==hold.travelScope
+            and inquiry_current(context,proof,giver(context,entry.data.npcEntry))
+    end
     -- Member mode sees givers only through a fresh read-only discovery.
-    if near_limit(context) then
+    if not handoff and near_limit(context) then
         local wanted=frame.waiting and frame.waiting.method=="buddy-quests.discover"
         if not wanted and auto_mode(context) and number(context.state.now)-number(context.memory.discoveredAt)>=DISCOVERY_INTERVAL then
             wanted=true
@@ -1762,7 +1781,7 @@ handlers.journal_sync=function(context,frame)
             return tasks.await(context,"nearby_givers_discovered")
         end
     end
-    if vendor_step(context,leader_near(context)) then return end
+    if not handoff and vendor_step(context,leader_near(context)) then return end
     if auto_mode(context) and leader_near(context) then
         local queue=context.memory.autoTodo or {}
         if #queue>0 then
@@ -2251,6 +2270,7 @@ local function local_handoff(context,hold,phase)
             if not equal(entry.data.questId,panel.questId) then return end
             proof={key=panel.npcGuid,scope=hold.travelScope}
         elseif not proof or not equal(proof.key,offer.npcGuid) or not equal(proof.revision,offer.revision) then return end
+        if hold.travelGiver and not equal(hold.travelGiver,proof.key) then return end
         if inquiry_current(context,proof,giver(context,entry.data.npcEntry)) then
             -- Keep this evidence on the selected hand-in after the queue
             -- entry is popped. The ordinary scoped discovery, panel and
@@ -2288,9 +2308,22 @@ local function hold_movement(state,out)
     end
     for _,frame in ipairs(memory.stack or {}) do if frame.waiting then return out end end
     local context={state=state,memory=memory,observations=state.observations or {}}
-    if busy and (not ours or number(owner.remainingMs)<HOLD_RENEW_MS) then
+    -- The verified final landing, still in the member's travel child, is
+    -- the last idle tick before discovery, offer and hand-in calls. Renew
+    -- only our own finite token here, never while waiting at the root.
+    local trip=stack[3]
+    local landing=ours and #stack==3 and stack[2].kind=="browse" and trip.kind=="travel"
+        and out.phase=="travel_leg_arrived" and trip.climb and trip.climb.direct
+        and not equal(((context.observations.party or {}).group or {}).leaderGuid,state.body.selfGuid)
+        and quiet(context,false) and distance(position(context),trip.data)<=3 and climb_current(context,trip)
+    if landing then
+        hold.travelScope=inquiry_scope(state)
+        hold.travelGiver=stack[2].data.guid
+    end
+    if busy and (not ours or landing or number(owner.remainingMs)<HOLD_RENEW_MS) then
         if not ours then
             hold.travelScope=#stack==2 and stack[2].kind=="travel" and inquiry_scope(state) or nil
+            hold.travelGiver=nil
             hold.keptDiscovery=nil;hold.keptOffer=nil
         end
         hold.call="acquire"
