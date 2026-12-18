@@ -532,6 +532,203 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
                 self.assertFalse(self.rpc.lease or runner.data['pending'] or self.rpc.events)
 
+    def town_departure(self, mode=None):
+        self.rpc = rpc = Endpoint()
+        rpc.extra_members = ['89', '90', '91']
+        rpc.quest['questLog'][0] = dict(questId=60)
+        self.goal['params'].update(targetQuestIds=[60], objectives=[
+            dict(questId=60, mapId=0, x=-9730.9, y=189.7, z=50.5, radiusYards=34, entries=[40, 475])])
+        rpc.pose.update(x=-9484.037, y=48.176693, z=56.9352)
+        rpc.plan_endpoints = [dict(x=-9603.7, y=118, z=55)] * 2
+        rpc.nearby_creatures = [dict(guid='403', entry=241, present=True, aliveKnown=True, alive=True,
+            positionKnown=True, mapKnown=True, npcFlagsKnown=True, npcFlags=2, x=-9496.32, y=72.8264, z=56.598)]
+        rpc.peer = dict(guid='88', present=True, aliveKnown=True, alive=True, positionKnown=True, mapKnown=True,
+                        positionRevision='28', positionAgeMs=1200, movementFlagsKnown=True,
+                        x=-9496.3, y=72.8, z=56.6)
+        call = rpc.call
+
+        def sighting(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-actions.travel_to' and mode == 'unknown':
+                raise host.Error('rpc_result_unconfirmed')
+            if method == 'buddy-world.snapshot':
+                value['nearbyPlayers'] = [copy.deepcopy(rpc.peer)] + [
+                    dict(guid=g, present=True, mapKnown=True, positionKnown=True,
+                         x=rpc.pose['x'] - 4, y=rpc.pose['y'], z=rpc.pose['z'])
+                    for g in rpc.extra_members]
+            return value
+
+        rpc.call = sighting
+
+    def test_departure_gives_a_visible_member_at_a_giver_one_short_grace(self):
+        for when in ('before planning', 'plan reply', 'lease reply'):
+            with self.subTest(when=when), host.Store(self.folder / when) as store:
+                self.town_departure()
+                runner = self.runner(store)
+                if when != 'before planning':
+                    self.rpc.peer['movementFlags'] = 1
+                    self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 1)
+                    if when == 'lease reply':
+                        self.until(runner, lambda: self.rpc.lease)
+                    self.rpc.peer['movementFlags'] = 0
+                self.until(runner, lambda: runner.data['phase'] == 'waiting_for_member_at_giver', limit=5)
+                self.assertFalse(self.rpc.lease or runner.data['pending'])
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(when == 'lease reply'))
+                self.assertFalse(runner.data['memory'].get('verifiedPartialLegs'))
+                self.assertFalse(runner.data['memory'].get('completed'))
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                runner = self.runner(store)
+                now = time.time()
+                with mock.patch.object(time, 'time', return_value=now + 8):
+                    runner.tick()
+                    self.assertEqual(runner.data['phase'], 'waiting_for_member_at_giver')
+                    self.assertFalse(self.rpc.lease or runner.data['pending'])
+                self.rpc.pose['revision'] = '8'
+                if when == 'plan reply':
+                    self.rpc.peer.update(x=-9480, y=50)  # Back in formation, can leave early.
+                with mock.patch.object(time, 'time', return_value=now + (10 if when == 'plan reply' else 16)):
+                    self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1, limit=4)
+                plans = [p for m, p in self.rpc.calls if m == 'buddy-actions.plan_route_leg']
+                self.assertEqual(plans[-1]['expectedPositionRevision'], '8')
+                self.assertEqual(len(plans), 1 + int(when != 'before planning'))
+
+    def test_departure_needs_a_fresh_stationary_online_member_beside_a_real_giver(self):
+        for change in ('unknown flags', 'moving', 'old', 'outside', 'foreign', 'offline', 'other map', 'no giver'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                self.town_departure()
+                peer = self.rpc.peer
+                if change == 'unknown flags':
+                    peer.pop('movementFlagsKnown')
+                elif change == 'moving':
+                    peer['movementFlags'] = 1
+                elif change == 'old':
+                    peer['positionAgeMs'] = '25000'
+                elif change == 'outside':
+                    peer['z'] += 6
+                elif change == 'foreign':
+                    peer['guid'] = '999'
+                elif change == 'offline':
+                    self.rpc.member_offline = True
+                elif change == 'other map':
+                    peer['mapId'] = 1
+                else:
+                    self.rpc.nearby_creatures[0]['npcFlags'] = 128
+                runner = self.runner(store)
+                self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1, limit=7)
+                self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 1)
+
+    def test_departure_does_not_touch_an_uncertain_movement_or_cross_a_handoff(self):
+        for change in ('unknown', 'handoff'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                self.town_departure(change)
+                runner = self.runner(store)
+                if change == 'unknown':
+                    self.rpc.peer['movementFlags'] = 1
+                    self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1)
+                    self.rpc.peer['movementFlags'] = 0
+                    pending = copy.deepcopy(runner.data['pending'])
+                    self.assertTrue(pending)
+                    runner = self.runner(store)
+                    for _ in range(3):
+                        runner.tick()
+                    self.assertEqual(runner.data['pending'], pending)
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                    self.assertTrue(self.rpc.lease)
+                else:
+                    self.until(runner, lambda: runner.data['phase'] == 'waiting_for_member_at_giver', limit=5)
+                    self.rpc.leader = '88'
+                    runner.tick()
+                    self.assertEqual(runner.data['phase'], 'objective_changed')
+                    self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 0)
+                    self.assertFalse(self.rpc.events)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
+
+    def test_departure_idle_sightings_do_not_extend_until_the_group_is_ready(self):
+        self.town_departure()
+        self.rpc.plan_endpoints.insert(1, dict(x=-9500, y=50, z=57))
+        now = [time.time()]
+        with host.Store(self.folder / 'idle') as store, mock.patch.object(time, 'time', side_effect=lambda: now[0]):
+            self.rpc.peer['movementFlags'] = 1
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.lease)
+            token = self.rpc.lease
+            self.rpc.peer['movementFlags'] = 0
+            self.until(runner, lambda: runner.data['phase'] == 'waiting_for_member_at_giver')
+            self.assertEqual([p['token'] for m, p in self.rpc.calls if m == 'buddy-actions.release_interaction'], [token])
+            for rev in range(29, 32):
+                now[0] += 4
+                self.rpc.peer['positionRevision'] = str(rev)
+                runner.tick()
+                self.assertEqual(runner.data['phase'], 'waiting_for_member_at_giver')
+                self.assertFalse(runner.data['pending'] or self.rpc.lease)
+            runner = self.runner(store)
+            now[0] += 3
+            # Still idle by the giver, including on the next short leg. No
+            # second grace, even if we receive another position revision.
+            self.rpc.peer['positionRevision'] = '32'
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 2, limit=10)
+            self.rpc.peer['present'] = False
+            self.rpc.lead_phase = 'waiting_for_party_readiness'
+            self.rpc.readiness = dict(context={'88': 'member_observation_missing'})
+            self.until(runner, lambda: runner.data['phase'] == 'leading_objective:waiting_for_party_readiness')
+            self.assertEqual([p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.travel_to'], [-9500, -9603.7, -9730.9])
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 4)
+            self.assertFalse(self.rpc.lease or runner.data['pending'] or runner.data['memory'].get('verifiedPartialLegs'))
+            self.assertTrue(runner.data['memory']['stack'][-1]['missingSince'])
+            self.rpc.peer.update(present=True, x=-9728, y=188, z=51)
+            self.rpc.lead_phase, self.rpc.readiness = 'waiting_for_objective_candidates', None
+            runner.tick()
+            self.assertEqual(runner.data['phase'], 'leading_objective:waiting_for_objective_candidates')
+            self.assertNotIn('missingSince', runner.data['memory']['stack'][-1])
+            self.assertEqual(runner.data['memory']['regroup']['x'], -9730.9)
+            self.assertEqual([e['value']['task'] for e in self.rpc.events], ['lead_objective'])
+
+    def test_departure_grace_preserves_both_progress_clocks(self):
+        self.town_departure()
+        self.rpc.peer['movementFlags'] = 1
+        start = time.time()
+        with host.Store(self.folder / 'slow-read') as store, mock.patch.object(time, 'time', return_value=start) as clock:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg') == 1)
+            clock.return_value = start + 24
+            self.rpc.peer['movementFlags'] = 0
+            runner.tick()
+            self.assertEqual(runner.data['phase'], 'waiting_for_member_at_giver')
+            clock.return_value = start + 32
+            runner.tick()
+            memory = runner.data['memory']
+            self.assertEqual(runner.data['phase'], 'waiting_for_member_at_giver')
+            self.assertNotIn('health', memory)
+            self.assertEqual(memory['parentProgress']['status'], 'paused')
+            self.assertEqual((memory['progress']['since'], memory['parentProgress']['since']), (start, start))
+            self.assertFalse(self.rpc.lease or runner.data['pending'])
+            clock.return_value = start + 39
+            runner.tick()
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 2)
+            memory = runner.data['memory']
+            self.assertEqual((memory['progress']['since'], memory['parentProgress']['since']), (start, start))
+            self.assertEqual(memory['parentProgress']['status'], 'dispatch')
+
+    def test_departure_grace_rechecks_the_peer_after_confirmed_release(self):
+        for change in ('expired', 'returned'):
+            with self.subTest(change=change), host.Store(self.folder / change) as store:
+                self.town_departure()
+                self.rpc.peer['movementFlags'] = 1
+                runner = self.runner(store)
+                self.until(runner, lambda: self.rpc.lease)
+                self.rpc.peer['movementFlags'] = 0
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction') == 1)
+                if change == 'returned':
+                    self.rpc.peer.update(x=-9480, y=50)
+                self.rpc.pose['revision'] = '8'
+                with mock.patch.object(time, 'time', return_value=time.time() + (16 if change == 'expired' else 2)):
+                    runner.tick()
+                self.assertEqual(runner.data['phase'], 'planning_verified_native_route_leg')
+                self.assertEqual([p['expectedPositionRevision'] for m, p in self.rpc.calls
+                                  if m == 'buddy-actions.plan_route_leg'], ['5', '8'])
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertFalse(self.rpc.lease or runner.data['pending'])
+
     def road_turnins(self, at_giver=False):
         self.final_turnin('reported')
         rpc = self.rpc
