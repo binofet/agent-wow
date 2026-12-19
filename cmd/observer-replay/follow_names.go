@@ -17,6 +17,7 @@ const (
 // The roster comes from the authenticated source session's raw group updates.
 // All mutable fields here are protected by worldWire.namesMu.
 type followRosterNames struct {
+	wsg     *wsgNames
 	self    ViewCharacter
 	seen    bool
 	group   uint64
@@ -45,6 +46,9 @@ func (world *worldWire) followNameQuery(body []byte) error {
 	} else if !names.seen {
 		// Some captures carry scoped party chat before any roster update.
 		character, known = world.liveNames[guid]
+	}
+	if !known {
+		character, known = names.wsg.player(guid)
 	}
 	if known && guid != names.self.GUID {
 		fields, observed := names.players[guid]
@@ -121,6 +125,11 @@ func (world *worldWire) observeFollowRoster(op uint16, body []byte) []uint64 {
 func (world *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
 	blocks, err := movementinfo.ObjectUpdateBlocks(body, op == opcode.SMSGCompressedUpdateObject)
 	if err != nil {
+		world.namesMu.Lock()
+		if w := world.followNames.wsg; w != nil {
+			clear(w.visible)
+		}
+		world.namesMu.Unlock()
 		return nil // Leave original forwarding and other query handling intact.
 	}
 	world.namesMu.Lock()
@@ -128,6 +137,17 @@ func (world *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
 	names := world.followNames
 	var ready []uint64
 	for _, block := range blocks {
+		if w := names.wsg; w != nil {
+			if block.Kind == 4 {
+				for _, id := range block.GUIDs {
+					delete(w.visible, id)
+					delete(names.pending, id)
+				}
+			}
+			if block.Kind == 2 || block.Kind == 3 || block.Kind == 0 && len(block.Masks) >= 4 && binary.LittleEndian.Uint32(block.Masks)&(1<<0x17) != 0 {
+				delete(w.visible, block.GUID)
+			}
+		}
 		if block.ObjectType != 4 || block.GUID == names.self.GUID || len(block.Masks) < 4 {
 			continue
 		}
@@ -156,10 +176,14 @@ func (world *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
 			}
 		}
 		names.players[block.GUID] = fields
+		if names.wsg != nil {
+			names.wsg.observe(block, fields)
+		}
 		if _, waiting := names.pending[block.GUID]; waiting {
 			_, member := names.members[block.GUID]
 			_, chatSender := world.liveNames[block.GUID]
-			if member || !names.seen && chatSender {
+			_, wsg := names.wsg.player(block.GUID)
+			if member || wsg || !names.seen && chatSender {
 				ready = append(ready, block.GUID)
 			}
 		}

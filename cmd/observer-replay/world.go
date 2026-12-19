@@ -132,7 +132,7 @@ func (p *worldWire) writeThenDisableLocalInput(op uint16, original []byte, mover
 func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr error) {
 	world := &worldWire{Conn: conn, trace: s.trace, keepOpen: s.keepOpen, teleportAck: make(chan struct{}, 1)}
 	if follow, ok := s.recording.(*followCapture); ok {
-		world.followNames = &followRosterNames{self: follow.character}
+		world.followNames = &followRosterNames{self: follow.character, wsg: follow.wsg}
 	}
 	if err := world.SetReadDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 		return err
