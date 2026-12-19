@@ -61,8 +61,9 @@ def _directory(path):
     return info
 
 
-def run(root, session, until, allowance, permitted, standby, reader, event, *, stops=()):
-    """Called once by the show's operator with its own deadline and meter.
+def run(root, session, until, allowance, permitted, standby, reader, event, *,
+        stops=(), youtube_ongoing=False):
+    """Only an explicitly ongoing YouTube session can omit both limits.
 
     root is shared across runs. session is a fresh private child directory.
     permitted checks the independent owner and cumulative spend limits, never
@@ -85,7 +86,7 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *, s
     def hold():
         return not _clear((root / "STANDBY", run_dir / "STANDBY"))
 
-    window = Window(until, allowance, authorized)
+    window = Window(until, allowance, authorized, youtube_ongoing=youtube_ongoing)
     Splicer(standby)  # Refuse an unusable emergency loop before asking for any key.
     handlers = {}
     locked = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -102,7 +103,8 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *, s
             secret = read_key(terminal.fileno(), window.check)
         window.check()
         with os.fdopen(os.open(used, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as marker:
-            marker.write(f"{os.getpid()} {until} {allowance}\n")
+            limits = "youtube-ongoing" if youtube_ongoing else f"{until} {allowance}"
+            marker.write(f"{os.getpid()} {limits}\n")
             marker.flush()
             os.fsync(marker.fileno())
         parent = os.open(run_dir, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -117,4 +119,4 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *, s
         os.close(locked)
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
-    return allowance - window.remaining
+    return window.attempted
