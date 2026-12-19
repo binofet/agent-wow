@@ -276,6 +276,35 @@ end
 local function press_key(pet,kind,value,target) return pet.guid..":"..kind..":"..tostring(value)..":"..tostring(target or "0") end
 local function recently(key,now,ms) local at=state.petPress[key];return at and now-at<ms end
 
+-- The Warsong Imp may seek enemies even before a victim is observed.
+-- A packet write is not a new pet bar. Commit one reaction per observed
+-- Imp per visit and do not repeat Attack while the same focus remains selected.
+local function warsong_imp(obs,pet)
+ return obs.mapId==489 and pet and pet.name=="imp" and pet.revision~="0"
+end
+local function imp_order(frame,obs,sequence,pet,now,focus)
+ if #(frame.pending or {})>0 or obs.targetProtectionOverflow or focus and focus.protected then return end
+ for _,r in ipairs(frame.retainedUnknownActions or {}) do
+  local a=r.action or {}
+  if a.capability=="pet_action" and a.visitId==obs.visitId and a.petGuid==pet.guid then return end
+ end
+ local key=press_key(pet,"reaction",2)
+ if (pet.react==0 or pet.react==1) and state.petPress[key]~=obs.visitId then
+  local a=pet_press(obs,sequence,pet,"reaction",2)
+  proposed={action=a,kind="reaction",key=key,revision=obs.visitId}
+  return a
+ end
+ local last=state.petAttack
+ if focus and focus.player and focus.present and focus.mapKnown and focus.mapId==489 and
+    (not last or last.pet~=pet.guid or last.target~=focus.guid) then
+  local attack=press_key(pet,"command",2,focus.guid)
+  if recently(attack,now,M.tuning.pet_press_settle_ms) then return end
+  local a=pet_press(obs,sequence,pet,"command",2,focus.guid)
+  proposed={action=a,kind="pet",key=attack,now=now,attack=focus.guid}
+  return a
+ end
+end
+
 -- Out-of-combat upkeep: keep the right demon out, keep it from pulling,
 -- and set autocast for the party situation. Returns one press or nil.
 function M.idle(frame,obs,sequence,intent,following)
@@ -288,11 +317,15 @@ function M.idle(frame,obs,sequence,intent,following)
  if not pet then return end -- An older client cannot show the pet; never summon blindly.
  intent=intent or {}
  local party=M.party(obs,intent)
+ if warsong_imp(obs,pet) then
+  local order=imp_order(frame,obs,sequence,pet,now)
+  if order then return order end
+ end
  local want,reason=M.choose_pet(obs,intent,party)
  state.petPlan={want=want,reason=reason,have=pet.name,tank=party.tank}
  local summoning=state.summon and state.summon.visit==obs.visitId and now-state.summon.at<M.tuning.summon_settle_ms
  if summoning and pet.name==state.summon.name then state.summon=nil;summoning=false end
- if want and pet.name~=want and not summoning and self.combatKnown==true and self.inCombat~=true and
+ if not warsong_imp(obs,pet) and want and pet.name~=want and not summoning and self.combatKnown==true and self.inCombat~=true and
     self.movementKnown==true and self.moving~=true and #(frame.pending or {})==0 then
   local d=M.demons[want]
   -- A shard demon replacing a working pet needs an observed shard; with no pet
@@ -309,7 +342,7 @@ function M.idle(frame,obs,sequence,intent,following)
  end
  if not pet.guid then return end
  -- Aggressive pets pull packs on their own; defensive still defends the party.
- if pet.react==2 and not recently(press_key(pet,"reaction",1),now,M.tuning.pet_press_settle_ms*3) then
+ if not warsong_imp(obs,pet) and pet.react==2 and not recently(press_key(pet,"reaction",1),now,M.tuning.pet_press_settle_ms*3) then
   local a=pet_press(obs,sequence,pet,"reaction",1)
   proposed={action=a,kind="pet",key=press_key(pet,"reaction",1),now=now}
   return a
@@ -444,13 +477,20 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  local self=(obs.players or {})[obs.selfGuid]
  if not self or self.classKnown~=true or self.classId~=M.id or self.powerKnown~=true or self.powerType~=0 or
     not alive(self) or not focus or not alive(focus) or obs.targetProtectionOverflow==true or
-    focus.attackable~=true or focus.engaged~=true then return end
+    focus.attackable~=true then return end
  local now=frame.clock and number(frame.clock.monotonicMs)
  if not now then return end
  fresh(obs)
  intent=intent or {}
  local party=M.party(obs,intent)
- local petAction=pet_combat(frame,obs,self,focus,sequence,queue,party,now)
+ local pet=M.pet_view(obs)
+ local imp=warsong_imp(obs,pet)
+ if imp then
+  local order=imp_order(frame,obs,sequence,pet,now,focus)
+  if order then return order end
+ end
+ if focus.engaged~=true then return end
+ local petAction=not imp and pet_combat(frame,obs,self,focus,sequence,queue,party,now)
  if petAction then return petAction end
  if focus.protected==true then return end
  if now<(state.castUntil or 0) then return end
@@ -540,7 +580,7 @@ function M.commit(action)
   if p.cooldown then state.petPress[p.cooldown]=p.now end
   if p.attack then state.petAttack={pet=action.petGuid,target=p.attack,at=p.now} end
   if p.seduce then state.seduce={target=p.seduce,at=p.now} end
- elseif p.kind=="autocast" then
+ elseif p.kind=="autocast" or p.kind=="reaction" then
   state.petPress[p.key]=p.revision
  elseif p.kind=="cast" then
   local row=p.row
