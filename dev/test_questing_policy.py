@@ -2217,6 +2217,29 @@ class QuestingTests(unittest.TestCase):
 
         rpc.call = observe
 
+    def test_priority_returns_before_same_quest_party_hunt(self):
+        self.distant_turnin()
+        self.source.write_text(bundle.compose(priority_quest=54))
+        self.rpc.party_messages = [dict(senderGuid='88',sequence='1',ageMs=1000,
+            fields=['NEED','54','0','0','150','0','5','40','299'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.remaining[-1] < 3 and not self.rpc.lease, limit=80)
+            self.assertFalse(self.rpc.events)
+
+    def test_priority_resumes_matching_party_need_after_removal(self):
+        self.auto_goal()
+        self.source.write_text(bundle.compose(priority_quest=33))
+        self.rpc.extra_members = ['89']
+        self.rpc.party_messages = [dict(senderGuid=sender,sequence=str(i),ageMs=1000,
+            fields=['NEED',quest,'0','0','150','0','5','40',entry])
+            for i,(sender,quest,entry) in enumerate([('88','33','299'),('89','7','123')],1)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events,limit=45)
+            self.assertEqual(self.rpc.events[0]['value']['entries'],[299])
+            self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'),0)
+
     def test_distant_turnin_does_not_undo_each_leg_at_a_known_rendezvous(self):
         self.distant_turnin()
         self.goal['params']['rendezvous'] = dict(known=True, mapId=0,

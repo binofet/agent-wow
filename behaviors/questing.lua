@@ -294,6 +294,12 @@ local function objective_cooling(state, row)
     return UNSEEN[row.reason] == true and now < number(row.retryAfter) - cooldown + UNSEEN_BACKOFF_SECONDS
 end
 
+-- Restrict choices, never the observed log or receipts. The same source
+-- can keep serving members after the leader has collected its reward.
+local function selected(state,id)
+    return not state.priorityQuestId or equal(state.priorityQuestId,id)
+end
+
 function M.next_objective(state)
     local log = quest_log(state.observations or {})
     if not log then return nil end
@@ -304,7 +310,7 @@ function M.next_objective(state)
         assert(valid_objective(row), "objective needs questId, mapId, x/y/z, radiusYards 10..100, at most 8 entries")
         local own = log[tostring(row.questId)]
         local cooling = deferred["quest_objective:" .. tostring(row.questId)]
-        if own and not own.complete and not own.failed and not objective_cooling(state, cooling) then return row end
+        if selected(state,row.questId) and own and not own.complete and not own.failed and not objective_cooling(state, cooling) then return row end
     end
     if (state.goal.params or {}).autoQuests ~= true then return nil end
     local configured = {}
@@ -313,7 +319,7 @@ function M.next_objective(state)
         local own, key = log[tostring(id)], tostring(id)
         local area = (((state.memory or {}).poi or {})[key] or {}).objective
         local cooling = deferred["quest_objective:" .. key]
-        if not configured[key] and own and not own.complete and not own.failed and area
+        if selected(state,id) and not configured[key] and own and not own.complete and not own.failed and area
            and not objective_cooling(state, cooling) then
             return {questId=id, mapId=area.mapId, x=area.x, y=area.y, z=area.z, radiusYards=area.radiusYards, source="quest_map",
                     objectiveIndex=area.objectiveIndex}
@@ -331,10 +337,10 @@ local function expedition_has_work(state, log)
     end
     for _,row in ipairs(params.handIns or {}) do
         local own = log[tostring(row.questId)]
-        if own and own.complete and not own.failed and not cooling("hand_in", row.questId) then return true end
+        if selected(state,row.questId) and own and own.complete and not own.failed and not cooling("hand_in", row.questId) then return true end
     end
     for _,row in ipairs(params.pickups or {}) do
-        if not log[tostring(row.questId)] and not cooling("pickup", row.questId) and not cooling("followup", row.questId)
+        if not state.priorityQuestId and not log[tostring(row.questId)] and not cooling("pickup", row.questId) and not cooling("followup", row.questId)
            and not (expedition.rewarded and expedition.rewarded(state.observations, (state.body or {}).sessionId, row.questId)) then
             for _,id in ipairs(params.targetQuestIds or {}) do if id == row.questId then return true end end
         end
@@ -456,7 +462,7 @@ function M.unlocated(state)
         if area and M.finished_objectives(state.observations or {}, id)[tostring(number(area.objectiveIndex))] then
             fresh = false
         end
-        if not fresh and #out < 5 then out[#out+1] = id end
+        if selected(state,id) and not fresh and #out < 5 then out[#out+1] = id end
     end
     return out
 end
@@ -704,7 +710,7 @@ function M.party_needs(state)
     local needs, turnins = {}, {}
     for _,row in ipairs(rows) do
         local f, sender = row.fields or {}, row.sender
-        do
+        if selected(state,f[2]) then
             do
                 if f[1] == "NEED" and #f >= 8 then
                     -- Area only until the member has witnessed a source.
@@ -1063,7 +1069,7 @@ function M.member_message(state)
     for _,id in ipairs(M.log_ids(state.observations or {})) do
         local key, own = tostring(id), log[tostring(id)]
         local row = told[key]
-        local due = not row or row.kind == "DONE" or number(state.now) - number(row.at) >= NEED_RESEND_SECONDS
+        local due = selected(state,id) and (not row or row.kind == "DONE" or number(state.now) - number(row.at) >= NEED_RESEND_SECONDS)
         local located = (memory.poi or {})[key] or {}
         if due and own and not own.failed then
             if own.complete and located.turnin then
@@ -1708,11 +1714,28 @@ local function supply_turnin(state, log, booked, hunt, cooling)
     end
 end
 
+local function returning(state,log)
+    local id = state.priorityQuestId
+    if not id or not log then return false end
+    local own = log[tostring(id)]
+    if own and own.complete and not own.failed then return true end
+    if M.role(state) == "leader" then
+        local _, reports = M.party_needs(state)
+        for _,report in ipairs(reports) do
+            if expedition.turnin_binding(state,report.member) then return true end
+        end
+    end
+    return false
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
     if not log then return tasks.await(context, "own_quest_log_unknown") end
     local own = log[tostring(data.questId)]
+    if not selected(state,data.questId) or returning(state,log) then
+        frame.yieldTrip, frame.priorityReturn = true,true
+    end
     local done = not objective_open(state, data, own)
     -- A party that must sell first (full bags cannot loot the objective's
     -- items) ends the lead without cooling the quest; the trip comes next.
@@ -1767,6 +1790,10 @@ function M.quest_objective(context, frame)
             local _, wait = tasks.call(context, frame, "session.send_event",
                 {kind="command", value={task="cancel_task", id=frame.leadId}}, "ending_lead_objective")
             return wait
+        end
+        if frame.priorityReturn then
+            tasks.pop(context,{status="yielded",reason="priority_quest",data=data})
+            return tasks.await(context,"returning_for_priority_quest")
         end
         if frame.yieldTrip then
             tasks.pop(context, {status="yielded", reason="party_vendor_trip", data=data})
@@ -2153,7 +2180,8 @@ local function mission_current(state, parent, trip)
        or not equal((obs.encounter or {}).mapId, trip.mapId or 0)
        or (w.mapKnown and not equal(w.mapId or 0, trip.mapId or 0)) then return false end
     local log = quest_log(obs)
-    return equal((obs.quests or {}).sessionId, state.body.sessionId) and log
+    return selected(state,data.questId) and not returning(state,log)
+        and equal((obs.quests or {}).sessionId, state.body.sessionId) and log
         and objective_open(state, data, log[tostring(data.questId)], trip)
 end
 
@@ -2238,7 +2266,7 @@ local function update_turnin_trip(state)
     if not log then return end
     local row = M.next_objective(state)
     if M.role(state) == "leader" then row = party_first(state, row, M.next_party_need(state)) end
-    if expedition.has_auto_work(state, log) or (row and not trip.supplyScope and inside(own_pose(state), row, 0)) then
+    if expedition.has_auto_work(state, log) or (row and not returning(state,log) and not trip.supplyScope and inside(own_pose(state), row, 0)) then
         -- Between legs there is no movement reservation to abandon.
         stack[2] = nil
     end
@@ -2333,6 +2361,7 @@ expedition.attach({enterHunt=enter_hunt, optionalReturn=optional_return, waiting
 
 local policy = {questing=M}
 function policy.decide(state)
+    state.priorityQuestId = policy.priorityQuestId
     local memory = state.memory or {}
     state.memory = memory
     state.partyTogether = note_regroup(state)
@@ -2388,14 +2417,16 @@ function policy.decide(state)
         local role = M.role(state)
         local row = idle and #unlocated == 0 and role ~= "member" and M.next_objective(state)
         if idle and auto and #unlocated == 0 and role == "leader" then row = party_first(state, row, M.next_party_need(state)) end
+        local handin = idle and auto and returning(state,log)
+        if handin then row = nil end
         local message = idle and auto and #unlocated == 0 and role == "member" and M.member_message(state)
         if not message and idle and auto and role == "member" then message = M.bags_message(state) end
         local trip = idle and auto and role == "leader" and M.party_vendor_trip(state)
         if trip then row = nil end
-        local grouped = auto and role ~= "solo"
+        local grouped = auto and role ~= "solo" and not state.priorityQuestId
         local accept = grouped and M.share_to_accept(state)
         if grouped and not message then message = M.have_message(state) end
-        local sighting=grouped and not message and idle and #unlocated==0 and M.meeting(state)
+        local sighting=auto and role~="solo" and not message and idle and #unlocated==0 and M.meeting(state)
         local share = grouped and not message and M.next_share(state)
         if accept then stack[2] = {kind="accept_share", data=accept, stage="start"}
         elseif share then
@@ -2444,12 +2475,12 @@ function policy.decide(state)
                 local own, key = log[tostring(id)], tostring(id)
                 local location = (memory.poi or {})[key] or {}
                 local area = location.turnin
-                if binding and own.complete and not own.failed and area and not stack[2]
-                   and number(state.now) - number(memory.turninTrips[key]) >= 300 then
+                if selected(state,id) and binding and own.complete and not own.failed and area and not stack[2]
+                   and number(state.now) - number(memory.turninTrips[key]) >= (state.priorityQuestId and 30 or 300) then
                     memory.turninTrips[key] = state.now
                     stack[2] = {kind="travel", stage="start", data={questId=id, turnin=binding,
                         mapId=area.mapId, x=area.x, y=area.y, z=area.z}}
-                elseif binding and own.complete and not own.failed and location.turninHint and not stack[2]
+                elseif selected(state,id) and binding and own.complete and not own.failed and location.turninHint and not stack[2]
                    and number(state.now) >= number(location.retryAfter) then
                     stack[2] = {kind="approach_turnin", stage="start",
                         data={questId=id, turnin=binding}}
@@ -2462,17 +2493,17 @@ function policy.decide(state)
                 local reported = expedition.turnin_binding(state, t.member)
                 local prior = (memory.partyTurninTrips or {})[key]
                 local recent = type(prior) == "table" and same_party_visit(reported, prior)
-                    and same_destination(prior.point, t) and number(state.now) - number(prior.at) < 300
+                    and same_destination(prior.point, t) and number(state.now) - number(prior.at) < (state.priorityQuestId and 75 or 300)
                 if reported and not stack[2] and not recent then
                     remember_party_trip(memory, t, reported, state.now)
                     stack[2] = {kind="travel", stage="start", data={questId=t.questId, turnin=reported,
                         mapId=t.mapId, x=t.x, y=t.y, z=t.z}}
                 end
             end
-            if not stack[2] and role=="leader" then
+            if not stack[2] and not handin and role=="leader" then
                 for _,id in ipairs(M.log_ids(state.observations)) do
                     local data,pin=survey_target(state,id)
-                    if data and number(state.now)-number(pin.surveyAt or pin.at)>=POI_RETRY_SECONDS then
+                    if selected(state,id) and data and number(state.now)-number(pin.surveyAt or pin.at)>=POI_RETRY_SECONDS then
                         pin.surveyAt,data.started=state.now,state.now
                         stack[2]={kind="survey_objective",stage="start",data=data}
                         break
@@ -2481,11 +2512,11 @@ function policy.decide(state)
             end
             -- Then a giver seen earlier that may have something new.
             if not stack[2] then
-                local g = M.next_giver(state, binding, log)
+                local g = not state.priorityQuestId and M.next_giver(state, binding, log)
                 if g then stack[2] = {kind="travel", data=g, stage="start"} end
             end
             -- Nothing left to do here: on to the next town.
-            if not stack[2] and #M.log_ids(state.observations or {}) == 0 then
+            if not state.priorityQuestId and not stack[2] and #M.log_ids(state.observations or {}) == 0 then
                 if not (memory.towns or {}).scanned then stack[2] = {kind="scan_towns", data={}, stage="start"}
                 else
                     local town = M.next_town(state)

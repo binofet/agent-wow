@@ -1860,7 +1860,8 @@ local function next_auto_task(context,log)
         local own=log[tostring(data.questId)]
         local wanted=entry.kind=="hand_in" and own and own.complete and not own.failed
             or entry.kind=="followup" and not own and not rewarded(context,data.questId) and log_count(log)<25
-        if wanted and not deferred(context,entry.kind,data.questId)
+        if wanted and (not context.state.priorityQuestId or entry.kind=="hand_in" and equal(data.questId,context.state.priorityQuestId))
+           and not deferred(context,entry.kind,data.questId)
            and (not entry.list or entry.list.scope==inquiry_scope(context.state))
            and giver_near(context,data.npcEntry,(entry.list or {}).key) then return i end
     end
@@ -1925,20 +1926,40 @@ local function formation_step(context,q,near,missed,p,d)
 end
 local function next_browse(context,q,log)
     local p,yards=position(context),near_limit(context)
+    -- A turn-in POI only ranks nearby candidates. The normal discovery,
+    -- offer and own-log checks still identify the actual giver and reward.
+    local priority=context.state.priorityQuestId
+    local marker
+    if priority then
+        local key=tostring(priority)
+        local own=log[key]
+        local pin=(context.memory.poi or {})[key] or {}
+        marker=pin.turnin
+        local age=number(context.state.now)-number(context.memory.discoveredAt)
+        if not own or not own.complete or own.failed or deferred(context,"hand_in",priority)
+           or not p or not current_discovery(context.state) or age<0 or age>=10
+           or pin.state~="located" or not equal(pin.sessionId,context.state.body.sessionId)
+           or not marker or marker.objectiveIndex~=-1 or not equal(marker.mapId,p.mapId or 0)
+           or type(marker.x)~="number" or type(marker.y)~="number" or type(marker.z)~="number" then return end
+    end
     local best,bestDistance,ready,proof
     for _,near in ipairs(q.nearby or {}) do
         local npc=near.creature or {}
         if p and near.distanceKnown then
             local d=distance(p,npc)
             local usable=near.canInteract==true and d<=4
-            if d<=yards and (not best or usable and not ready or usable==ready and d<bestDistance) then
+            local rank=marker and distance(marker,npc) or d
+            if d<=yards and (not marker or rank<=16 and equal(npc.mapId or 0,marker.mapId))
+               and (not best or rank<bestDistance and (marker or usable==ready)
+                    or usable and not ready and (not marker or rank==bestDistance)) then
                 local due,missed=browse_due(context.state,tostring(npc.guid),log,usable or (d>4 and d<=20))
-                if missed and not usable then
+                if missed and priority and not equal(missed.questId,priority) then due=false end
+                if due and missed and not usable then
                     missed=formation_step(context,q,near,missed,p,d)
                     due=missed~=nil
                 end
                 if due and giver(context,npc.entry)==near then
-                    best,bestDistance,ready,proof=npc,d,usable,missed
+                    best,bestDistance,ready,proof=npc,rank,usable,missed
                 end
             end
         end
@@ -2020,6 +2041,7 @@ handlers.browse=function(context,frame)
     end
     if frame.stage~="read" then return tasks.await(context,"browse_stage_unknown") end
     local key=tostring(frame.guid)
+    local priority=context.state.priorityQuestId
     local recheck=frame.data.localOffer
     if recheck then
         -- The old UI may still be visible. Only a newer answer can count.
@@ -2037,7 +2059,7 @@ handlers.browse=function(context,frame)
         -- proves completion. Hand_in still obtains its normal bound receipt.
         local panel=q.turnInOffer or {}
         local own=log[tostring(frame.panelQuest)]
-        if own and own.complete and not own.failed and equal(panel.npcGuid,frame.guid)
+        if (not priority or equal(priority,panel.questId)) and own and own.complete and not own.failed and equal(panel.npcGuid,frame.guid)
            and (not recheck or equal(panel.questId,recheck.questId))
            and equal(panel.questId,frame.panelQuest) and equal(panel.revision,frame.panelRevision)
            and number(panel.revision)>0 and number(panel.expiresInMs)>0 and panel.canComplete and not panel.rewardRequested
@@ -2061,7 +2083,7 @@ handlers.browse=function(context,frame)
         local id=number(quest.questId)
         local own=log[tostring(id)]
         -- This one local inquiry can only recover the missing hand-in.
-        if id>0 and own and own.complete and not own.failed and not quest.available
+        if id>0 and (not priority or equal(priority,id)) and own and own.complete and not own.failed and not quest.available
            and (not recheck or equal(id,recheck.questId) and number(quest.icon)==4) then
             local proof
             if number(quest.icon)==4 and frame.offerScope then
@@ -2069,7 +2091,7 @@ handlers.browse=function(context,frame)
             end
             todo[#todo+1]={kind="hand_in",list=proof,data={questId=id,npcEntry=row.npcEntry,
                 localOffer=recheck,mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
-        elseif not recheck and id>0 and quest.available and not own and not quest.acceptRequested then
+        elseif not priority and not recheck and id>0 and quest.available and not own and not quest.acceptRequested then
             local list=contains(preferred,id) and party or other
             list[#list+1]={kind="followup",data={questId=id,npcEntry=row.npcEntry,mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
         end
@@ -2186,6 +2208,7 @@ handlers.journal_sync=function(context,frame)
     local params=context.state.goal.params
     local cooldown=params.blockedChildCooldownSeconds or 60
     assert(type(cooldown)=="number" and cooldown>=5 and cooldown<=300,"bounded blocked-child cooldown required")
+    local focus=context.state.priorityQuestId
     local finishedChild=frame.child~=nil
     local offered=frame.child and (frame.child.status=="browsed" or frame.child.status=="giver_turn_in_observed")
     if frame.child then
@@ -2217,7 +2240,7 @@ handlers.journal_sync=function(context,frame)
             -- do their own pickups and hand-ins before the leader moves on.
             context.memory.partyPauseUntil=number(context.state.now)+pause
         end
-        if child.status=="reward_confirmed" and number(child.data.followupQuestId)>0
+        if not focus and child.status=="reward_confirmed" and number(child.data.followupQuestId)>0
            and contains(params.targetQuestIds,child.data.followupQuestId)
            and not rewarded(context,child.data.followupQuestId) then
             local row=child.data
@@ -2327,7 +2350,7 @@ handlers.journal_sync=function(context,frame)
     for _,priority in ipairs({true,false}) do
         for _,row in ipairs(params.handIns or {}) do
             local own=log[tostring(row.questId)]
-            if own and own.complete and not own.failed then
+            if (not focus or equal(focus,row.questId)) and own and own.complete and not own.failed then
                 if deferred(context,"hand_in",row.questId) then cooling=true
                 elseif contains(params.initialHandInQuestIds,row.questId)==priority and giver_near(context,row.npcEntry) then
                     tasks.push(context,"hand_in",row);return
@@ -2338,13 +2361,13 @@ handlers.journal_sync=function(context,frame)
     -- A blocked pre-accept followup stays eligible after its cooldown. An
     -- acceptance already dispatched never reaches this queue without proof.
     for _,row in pairs(context.memory.deferredQuests or {}) do
-        if row.taskKind=="followup" and contains(params.targetQuestIds,row.data.questId) and not log[tostring(row.data.questId)]
+        if not focus and row.taskKind=="followup" and contains(params.targetQuestIds,row.data.questId) and not log[tostring(row.data.questId)]
            and not rewarded(context,row.data.questId) then
             if deferred(context,"followup",row.data.questId) then cooling=true
             else tasks.push(context,"followup",row.data);return end
         end
     end
-    local pickups=params.pickups or {}
+    local pickups=not focus and params.pickups or {}
     assert(type(pickups)=="table" and #pickups<=64,"bounded configured pickups required")
     for _,row in ipairs(pickups) do
         assert(type(row)=="table" and type(row.questId)=="number" and row.questId>0 and row.questId%1==0
@@ -2395,6 +2418,7 @@ handlers.journal_sync=function(context,frame)
             end
         end
     end
+    if focus then return tasks.await(context,"waiting_for_priority_quest") end
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 

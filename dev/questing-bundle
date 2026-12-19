@@ -12,9 +12,16 @@ import sys
 BEHAVIORS = Path(__file__).resolve().parent.parent / "behaviors"
 
 
-def compose(behaviors=BEHAVIORS):
+def compose(behaviors=BEHAVIORS, priority_quest=None):
     expedition = (behaviors / "expedition.lua").read_text(encoding="utf-8")
-    return "local expedition=(function()\n" + expedition + "\nend)()\n" + (behaviors / "questing.lua").read_text(encoding="utf-8")
+    source = "local expedition=(function()\n" + expedition + "\nend)()\n" + (behaviors / "questing.lua").read_text(encoding="utf-8")
+
+    if priority_quest is None:
+        return source
+    if type(priority_quest) is not int or not 0 < priority_quest <= 0xffffffff:
+        raise ValueError("expected a positive quest ID")
+    return ("local focused=(function()\n" + source + "\nend)()\n"
+            f"focused.priorityQuestId={priority_quest}\nreturn focused\n")
 
 
 def goal(goal_id, params):
@@ -68,11 +75,12 @@ def goal(goal_id, params):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--goal", nargs=2, metavar=("ID", "PARAMS_JSON"), help="print a goal instead of the Lua")
+    parser.add_argument("--priority-quest", type=int)
     args = parser.parse_args()
     if args.goal:
         print(json.dumps(goal(args.goal[0], json.loads(Path(args.goal[1]).read_text())), indent=1))
     else:
-        sys.stdout.write(compose())
+        sys.stdout.write(compose(priority_quest=args.priority_quest))
 
 
 if __name__ == "__main__":
