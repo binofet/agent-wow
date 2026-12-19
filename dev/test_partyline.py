@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from partyline import link, mux, release, sender, terminal
+from partyline import link, mux, release, sender, terminal, worker
 from test_partyline_mux import clip
 
 SLATE = clip(160, 375)
@@ -250,6 +250,29 @@ class Sender(unittest.TestCase):
         self.assertEqual([row[1:] for row in self.events if row[1] in ("program", "standby")],
                          [("standby", 0), ("program", 1), ("standby", 3)])
 
+    def test_uninterrupted_cut_is_one_worker_attempt_with_three_original_tags(self):
+        self.offer(1)
+        self.offer(2)
+        sink = memory_sink()
+        window = self.t.window(6)
+        initial = window.remaining
+        with patch.object(sender, "Feed", return_value=self.feed):
+            sender.broadcast(self.key, SLATE, None, window, self.log, connect=sink)
+        frames = [c.args[0] for c in sink.write.call_args_list]
+        groups = [worker.packets(data) for data in frames]
+        program = self.splicer.program(PROGRAM)
+        first, second = [[raw for _, raw in self.splicer.packets(program, n)] for n in (1, 2)]
+        slate = [raw for _, raw in self.splicer.packets(self.splicer.loop[0], 0)]
+        self.assertEqual([p for group in groups for p in group],
+                         [self.splicer.header] + slate + first + second[:-2])
+        self.assertEqual([group for group in groups if len(group) > 1],
+                         [(first[-2], first[-1], second[0])])
+        self.assertEqual(initial - window.remaining, 65536 + sum(map(len, frames)))
+        joined = first[-2] + first[-1] + second[0]
+        for invalid in (joined[:-1], joined + b"!", first[-2]+first[-1], first[-1]+second[0]):
+            with self.assertRaises(ValueError):
+                worker.packets(invalid)
+
     def test_oldest_frame_expires_in_queue_before_first_program_cut(self):
         for age in (68, 69):
             with self.subTest(age=age):
@@ -432,6 +455,102 @@ class Sender(unittest.TestCase):
                     stops[control].unlink()
                     with self.assertRaises(sender.Ended):
                         window.check()
+
+    def test_cutover_rechecks_the_picture_held_audio_and_both_controls(self):
+        # Each case goes through Link's real writable wait. Only its socket
+        # and the clocks are simulated. Keep the bytes and the charge total.
+        for cause in ("withdraw", "hold", "unreadable", "expiry", "stale tail", "tail expires",
+                      "permission hold", "permission error", "permission stop", "permission stall"):
+            with self.subTest(cause=cause):
+                clock = Clock()
+                feed = sender.Feed(self.splicer, clock, clock)
+                wire = bytearray()
+                waiting = checks = 0
+                stopped = held = False
+                final = cause.startswith("permission")
+                cut = 1 if final else 2
+                first = {"stale tail": -67.75, "tail expires": -65.75}.get(cause, -40)
+                for n, start in enumerate((first, first+2.5), 1):
+                    feed.offer(sender.Verified(n, start+2, PROGRAM, start), feed.epoch)
+
+                def hold():
+                    nonlocal stopped
+                    if not final and clock() == 4 and feed.high == 2 and first == -40:
+                        # A fast return after withdrawal has two muted packets
+                        # before the first picture of the new selection.
+                        feed.withdraw()
+                        for n in (4, 5):
+                            start = (-65.75 if cause == "expiry" else -35) + (n-4)*2
+                            feed.offer(sender.Verified(n, start+2, PROGRAM, start), feed.epoch)
+                    if cause == "permission stop" and checks == 2:
+                        stopped = True
+                    if held and cause in ("unreadable", "permission error"):
+                        raise OSError
+                    return held
+
+                def permitted():
+                    nonlocal checks, held
+                    if final and waiting == 1:
+                        checks += 1
+                        if ((checks == 2 and cause in ("permission hold", "permission error"))
+                                or (checks == 3 and cause == "permission stall")):
+                            clock.sleep(.25)
+                            held = True
+                    return not stopped
+
+                def ready(rx, tx, *_):
+                    nonlocal waiting, held
+                    if tx and clock() >= cut*2:
+                        waiting += 1
+                        if cause == "stale tail" and waiting == 1:
+                            clock.sleep(.5)  # A ended 70.25 s ago. B started 69.75 s ago.
+                        if cause == "tail expires" and waiting == 1:
+                            clock.sleep(.25)  # A reaches 70 s in the worker wait.
+                        if waiting == 3:
+                            if cause == "withdraw":
+                                feed.withdraw()
+                            elif cause == "expiry":
+                                clock.sleep(.25)
+                            elif cause in ("hold", "unreadable"):
+                                held = True
+                    return rx, tx, []
+
+                def write(data):
+                    wire.extend(data)
+                    return len(data)
+
+                def connect(key, check):
+                    worker = object.__new__(link.Link)
+                    worker.proc, worker.check, worker.sock = None, check, Mock()
+                    worker.sock.send.side_effect = write
+                    worker.sock.recv.return_value = b"."
+                    return worker
+
+                window = clock.window(2*cut+2, guard=permitted)
+                initial = window.remaining
+                with patch.object(sender, "Feed", return_value=feed), \
+                        patch.object(link, "select", SimpleNamespace(select=ready)):
+                    sender.broadcast(secret(), SLATE, None, window, self.log,
+                                     connect=connect, hold=hold)
+                expected = [self.splicer.header]
+                expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[0], 0))
+                program = self.splicer.program(PROGRAM)
+                if cut == 2:
+                    prior = list(self.splicer.packets(program, 1))
+                    expected.extend(b for _, b in prior[:-2])
+                    expected.extend(mux.packet(mux.AUDIO, t, self.splicer.silence)
+                                    for t, _ in prior[-2:])
+                if cause in ("stale tail", "tail expires"):
+                    expected.extend(b for _, b in list(self.splicer.packets(program, 2))[:-2])
+                elif cause == "permission stop":
+                    self.assertTrue(stopped)
+                else:
+                    expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[1], cut))
+                    self.assertFalse(feed.primed)
+                if cause in ("hold", "unreadable", "permission hold", "permission error", "permission stall"):
+                    self.assertFalse(feed.pending)
+                self.assertEqual(initial - window.remaining, 65536 + sum(map(len, expected)))
+                self.assertEqual(bytes(wire), b"".join(len(b).to_bytes(4, "big")+b for b in expected))
 
     def test_worker_can_stall_or_lose_input_before_first_write(self):
         # Exercise the real worker framing and readiness loop, without a

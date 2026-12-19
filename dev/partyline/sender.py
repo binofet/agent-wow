@@ -7,7 +7,7 @@ import threading
 import time
 
 from .link import Link
-from .mux import BLOCK_MS, Block, Splicer
+from .mux import BLOCK_MS, FRAME_MS, Block, Splicer
 
 
 def boot():
@@ -236,36 +236,66 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                 start = window.clock()
                 position, slate, previous = 0, 0, None
                 tail = []  # Never carry unsent audio across connections.
+                tail_source = None
 
-                def emit(block, selected=None):
-                    nonlocal tail
+                def send(ms, raw, selected=None, prior=None):
+                    target = start+ms/1000
+                    window.wait(target)
+                    if window.clock()-target > 2:
+                        raise TimeoutError("connection fell behind")
+
+                    def ready():
+                        # The last permission callback may itself have blocked
+                        # or observed a different hold. Sample again, then give
+                        # STOP priority if it arrived during either hold read.
+                        if on_hold():
+                            return False
+                        sampled = window.clock()
+                        window.check()
+                        # Never alternate blocking reads indefinitely. A final
+                        # owner read outlasting a video frame invalidates the
+                        # control sample. Re-prime from fresh media on standby.
+                        if window.clock() >= sampled + FRAME_MS/1000:
+                            feed.withdraw()
+                            return False
+                        return (feed.still_current(selected)
+                                and (prior is None or prior.current(window.wall())))
 
                     def begin():
-                        if first and selected is not None:
-                            # A hold can arrive during the worker wait or
-                            # permission check. STOP can in turn arrive while
-                            # reading the hold. Check ownership on both sides
-                            # and validate the shot after the last callback.
-                            window.check()
-                            if on_hold():
-                                return False
-                            return window.charge(len(raw), current=lambda: feed.still_current(selected))
-                        return window.charge(len(raw))
-
-                    packets, next_tail = mux.playout(
-                        block, position, tail, continuous=bool(selected and selected.continuous))
-                    # Commit a whole GOP on its first packet, including any
-                    # held audio. A failed check still owns the original tail.
-                    first = True
-                    for ms, raw in packets:
-                        target = start+ms/1000
-                        window.wait(target)
-                        if window.clock()-target > 2:
-                            raise TimeoutError("connection fell behind")
-                        if not link.put(raw, begin=begin):
+                        if selected is None:
+                            return window.charge(len(raw))
+                        window.check()
+                        if on_hold():
                             return False
-                        first = False
+                        return window.charge(len(raw), current=ready)
+
+                    return link.put(raw, begin=begin)
+
+                def emit(block, selected=None):
+                    nonlocal tail, tail_source
+                    # Prepare the safe prefix first. A continuous, still-current
+                    # tail can replace it only in the same worker write as the
+                    # first picture. No wait can separate those decisions.
+                    packets, next_tail = mux.playout(block, position, tail, continuous=False)
+                    prefix = len(tail)
+                    ms, picture = packets[prefix]
+                    committed = False
+                    if prefix and selected and selected.continuous and tail_source.current(window.wall()):
+                        joined = b"".join(raw for _, raw in tail) + picture
+                        if len(joined) <= 1 << 20:  # Respect the worker's existing limit.
+                            committed = send(ms, joined, selected, tail_source)
+                    if not committed:
+                        if selected and not feed.still_current(selected):
+                            return False
+                        for t, silence in packets[:prefix]:
+                            send(t, silence)
+                        tail = []  # Never replay the prefix on a late fallback.
+                        if not send(ms, picture, selected):
+                            return False
+                    for t, raw in packets[prefix+1:]:
+                        send(t, raw)
                     tail = next_tail
+                    tail_source = selected.item if selected else None
                     return True
 
                 while True:
