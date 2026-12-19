@@ -1877,7 +1877,7 @@ local function waiting_for_member_turnin(state)
         return (number(row.x)-number(p.x))^2 + (number(row.y)-number(p.y))^2
             + (number(row.z)-number(p.z))^2 <= limit*limit
     end
-    if not nearby(visit.pose, 3) then return false end
+    if not nearby(visit.giverPose or visit.pose, 3) then return false end
     local world = (state.observations or {}).world or {}
     for _,player in ipairs(world.nearbyPlayers or {}) do
         if equal(player.guid, binding.member) and player.present and player.positionKnown
@@ -1885,7 +1885,7 @@ local function waiting_for_member_turnin(state)
             local _, reports = M.party_needs(state)
             for _,report in ipairs(reports) do
                 if equal(report.member, binding.member) and equal(report.questId, trip.questId)
-                   and same_destination(trip, report) then return true end
+                   and same_destination(trip, report) then return true, player end
             end
             break
         end

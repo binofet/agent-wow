@@ -308,6 +308,16 @@ local function reported_stop(context,proof)
         return stop
     end
 end
+local function current_giver_body(world,npc,key)
+    for _,row in ipairs(world.nearbyCreatures or {}) do
+        if equal(row.guid,key) and equal(row.entry,npc.entry) and row.present and row.aliveKnown and row.alive
+           and row.positionKnown and row.mapKnown and equal(row.mapId or 0,npc.mapId) and distance(row,npc)==0
+           and row.unitFlagsKnown and not flag(row.unitFlags,0x80000) and flag(row.npcFlags,2)
+           and not flag(row.movementFlags,0x08000000)
+           and (number(row.movementFlags)%256==0 or number(row.positionAgeMs)<=1500) then return true end
+    end
+    return false
+end
 local function formation_at(context,proof)
     local state,obs=context.state,context.observations
     local group=(obs.party or {}).group or {}
@@ -334,14 +344,47 @@ local function formation_at(context,proof)
        or not (world.self or {}).positionKnown or not equal(world.self.mapId or 0,npc.mapId) or world.self.positionInferred
        or (owner.active and (owner.owner~=HOLD_OWNER or not hold.token or number(hold.revision)<=0
            or not equal(owner.revision,hold.revision) or number(owner.remainingMs)<=0)) then return false end
-    for _,row in ipairs(world.nearbyCreatures or {}) do
-        if equal(row.guid,proof.key) and equal(row.entry,npc.entry) and row.present and row.aliveKnown and row.alive
-           and row.positionKnown and row.mapKnown and equal(row.mapId or 0,npc.mapId) and distance(row,npc)==0
-           and row.unitFlagsKnown and not flag(row.unitFlags,0x80000) and flag(row.npcFlags,2)
-           and not flag(row.movementFlags,0x08000000)
-           and (number(row.movementFlags)%256==0 or number(row.positionAgeMs)<=1500) then return true end
+    return current_giver_body(world,npc,proof.key)
+end
+-- The leader has already earned this exact reward. A member's marker
+-- may miss that giver even when everyone meets at the marker. During
+-- the existing wait, approach that same live body once. No member's
+-- offer or ability to interact follows from our own receipt.
+local function member_giver(context,leased)
+    local state,obs=context.state,context.observations
+    local visit=context.memory.turninVisit
+    if not visit or not waiting_for_member_turnin or not state.goal.params.autoQuests or not current_discovery(state) then return end
+    local waiting,peer=waiting_for_member_turnin(state)
+    if not waiting or not peer or not peer.mapKnown or peer.positionInferred or not peer.aliveKnown
+       or not peer.alive or number(peer.positionRevision)<=0 or number(peer.positionAgeMs)>15000 then return end
+    local trip=visit.point
+    local binding,enc=trip.turnin,obs.encounter
+    local p=position(context)
+    local q,log=journal(context)
+    local id=tostring(trip.questId)
+    local receipt=(context.memory.completed or {})[id]
+    local age=number(state.now)-number(context.memory.discoveredAt)
+    local roster=formation_roster(obs.party.group,binding.member,binding.visitId)
+    if not receipt or receipt.status~="REWARD_CONFIRMED" or not receipt.serverRewardObserved
+       or not receipt.logRemovalConfirmed or not equal(receipt.questId,id) or not q or log[id] or q.actionInFlight
+       or not roster or roster~=formation_roster((enc.party or {}).group,binding.member,binding.visitId)
+       or not equal(enc.mapId,trip.mapId or 0)
+       or not equal(peer.mapId or 0,trip.mapId or 0) or not p or distance(p,peer)>8
+       or not same_point(p,visit.pose) or number(p.revision)<number(visit.pose.revision)
+       or (obs.actions.movementOwner or {}).active or not quiet(context,leased)
+       or number(context.memory.discoveredAt)<visit.at or age<0 or age>=20 then return end
+    for _,near in ipairs(q.nearby or {}) do
+        local npc=near.creature or {}
+        if equal(npc.guid,receipt.npcGuid) and near.blockedReason=="questgiver_outside_conservative_range"
+           and not near.canInteract and near.distanceKnown and giver_at(state,npc.guid,npc)
+           and current_giver_body(obs.world,npc,npc.guid) and distance(peer,npc)>4
+           and distance(p,npc)>4 and distance(p,npc)<=16 and math.abs(number(p.z)-number(npc.z))<=2
+           and math.abs(number(near.distance)-distance(p,npc))<=0.1 then
+            return {mapId=npc.mapId or 0,x=npc.x,y=npc.y,z=npc.z,
+                memberGiver={key=npc.guid,entry=npc.entry,at=visit.at,visitId=binding.visitId,member=binding.member,
+                    roster=roster,sessionId=state.body.sessionId,questId=trip.questId}}
+        end
     end
-    return false
 end
 -- A scoped inquiry still belongs to the original arrival while its own
 -- completed quest, marker and party are unchanged.
@@ -359,6 +402,15 @@ end
 -- Recheck trip ownership before planning, on the plan response and
 -- after acquisition. Never interrupt settlement of an already-sent call.
 local function turnin_current(context,frame,plan,beforePlan)
+    local goal=frame.data.memberGiver
+    if goal then
+        local trip=member_giver(context,frame.token~=nil)
+        local current=trip and trip.memberGiver
+        return current and current.at==goal.at and current.key==goal.key and current.entry==goal.entry
+           and equal(current.member,goal.member) and equal(current.questId,goal.questId)
+           and goal.sessionId==current.sessionId and current.roster==goal.roster
+           and equal(trip.mapId,frame.data.mapId) and distance(trip,frame.data)==0
+    end
     local step=frame.data.memberStep
     if step then
         local p=position(context)
@@ -419,6 +471,10 @@ local function travel_arrived(context,frame)
         local visit={at=context.state.now,point=frame.data,afterTravel=number(frame.legs)>0}
         if geometry(p,frame.data.mapId) and number(p.revision)>0 then visit.pose=p end
         context.memory.turninVisit=visit
+        if visit.afterTravel and frame.data.turnin.member and (context.memory.completed or {})[tostring(frame.data.questId)] then
+            context.memory.discoveredAt=nil
+            context.memory.giverScope=nil
+        end
     end
     tasks.pop(context,{status="arrived"})
 end
@@ -605,8 +661,9 @@ handlers.travel=function(context,frame)
     end
     local ended=frame.regroupEnd or frame.objectiveEnd
     local step=frame.data.memberStep
-    local bound=frame.data.mission or frame.data.partyReturn or step
-    local mission=frame.data.mission or frame.climb or step
+    local escort=frame.data.memberGiver
+    local bound=frame.data.mission or frame.data.partyReturn or step or escort
+    local mission=frame.data.mission or frame.climb or step or escort
     if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
     if frame.stage=="survey" then return survey_floors(context,frame,ended) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
@@ -702,7 +759,7 @@ handlers.travel=function(context,frame)
                 end
                 travel_blocked(context,"travel_route_plan_unavailable");return
             end
-            if step then travel_blocked(context,"member_step_no_route");return end
+            if step or escort then travel_blocked(context,"member_step_no_route");return end
             if mission and mission.huntStep then travel_blocked(context,"hunt_return_no_route");return end
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
                 frame.nearTried=number(frame.nearTried)+1
@@ -734,8 +791,9 @@ handlers.travel=function(context,frame)
            or distance(endpoint,mission.huntStep)>0.75) then
             travel_blocked(context,"hunt_return_no_route");return
         end
-        if step and (reply.unwalkedEdge or not reply.goalReached
-           or reply.guidanceStatus~="complete_corridor" or number(reply.pathLength)>(step.stop and 24 or 12) or distance(endpoint,step.npc)>0.75) then
+        if (step or escort) and (reply.unwalkedEdge or not reply.goalReached
+           or reply.guidanceStatus~="complete_corridor" or number(reply.pathLength)>((escort or step.stop) and 24 or 12)
+           or distance(endpoint,frame.data)>0.75) then
             travel_blocked(context,"member_step_no_route");return
         end
         if frame.localScope and (frame.localScope~=climb_scope(context,frame)
@@ -793,7 +851,7 @@ handlers.travel=function(context,frame)
         local reply,out=tasks.call(context,frame,"buddy-actions.acquire_interaction",
             {owner="exploration",leaseMs=30000},"acquiring_travel_custody")
         if out then return out end
-        if step and (type(reply.token)~="string" or reply.token=="") then
+        if (step or escort) and (type(reply.token)~="string" or reply.token=="") then
             travel_blocked(context,"member_step_no_custody");return
         end
         if mission and mission.reentry and reply.callRejected then
@@ -882,6 +940,19 @@ handlers.travel=function(context,frame)
     end
     if frame.stage=="settled" then
         local p=position(context)
+        if escort then
+            local visit=context.memory.turninVisit
+            if not visit or visit.at~=escort.at or frame.blocked or not quiet(context,false)
+               or not geometry(p,frame.destination.mapId) or distance(p,frame.destination)>0.75
+               or not mission_settled(frame,p) then
+                travel_blocked(context,frame.blocked or "member_stop_unconfirmed");return
+            end
+            -- Preserve the original arrival clock and request. The wait
+            -- still rechecks the report and the visible peer each tick.
+            visit.giverPose=p
+            tasks.pop(context,{status="arrived"})
+            return tasks.await(context,"travel_leg_arrived")
+        end
         -- A detour or a partial stop cannot start another formation walk.
         if step and (frame.blocked or not p or distance(p,frame.destination)>0.75) then
             travel_blocked(context,frame.blocked or "member_step_not_observed");return
@@ -2134,6 +2205,15 @@ handlers.journal_sync=function(context,frame)
     -- A travel arrival can reach this handler in the same decision. Check
     -- before leaving for the rendezvous, after all local work and receipts.
     if waiting_for_member_turnin and waiting_for_member_turnin(context.state) then
+        local visit=context.memory.turninVisit
+        if not visit.giverTried then
+            local trip=member_giver(context,false)
+            if trip then
+                visit.giverTried=true
+                tasks.push(context,"travel",trip)
+                return
+            end
+        end
         return tasks.await(context,"waiting_for_member_turnin")
     end
     return rendezvous(context,frame,params.rendezvous,cooling)
