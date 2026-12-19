@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -17,6 +18,19 @@ PROGRAM = clip()
 
 def secret():
     return bytearray(b"local_test_stream")
+
+
+def memory_sink():
+    sink = Mock()
+
+    def put(payload, *, begin):
+        if not begin():
+            return False
+        sink.write(payload)
+        return True
+
+    sink.return_value.put.side_effect = put
+    return sink
 
 
 class Clock:
@@ -63,10 +77,13 @@ class Sender(unittest.TestCase):
                 self.number = len(connections)
                 connections.append(self)
 
-            def put(self, payload):
+            def put(self, payload, *, begin):
+                if not begin():
+                    return False
                 if self.number == 0 and clock() >= 44:
                     raise ConnectionResetError
                 self.data.extend(payload)
+                return True
 
             def close(self):
                 self.closed = True
@@ -119,12 +136,31 @@ class Sender(unittest.TestCase):
         with self.assertRaises(sender.Ended):
             w.check()
 
+    def test_window_closes_during_permission_or_selection_before_any_charge(self):
+        for boundary in ("wall", "boot"):
+            for step in ("permission", "selection"):
+                with self.subTest(boundary=boundary, step=step):
+                    wall, boot = Clock(), Clock()
+
+                    def check(stage):
+                        if stage == step:
+                            (wall if boundary == "wall" else boot).now = 1
+                        return True
+
+                    w = sender.Window(1, 100, lambda: check("permission"), clock=boot, wall=wall)
+                    with self.assertRaises(sender.Ended):
+                        w.charge(50, current=lambda: check("selection"))
+                    self.assertEqual(w.remaining, 100)
+                    wall.now = boot.now = 0
+                    with self.assertRaises(sender.Ended):
+                        w.check()
+
     def test_telemetry_failure_does_not_break_output(self):
-        connected = Mock()
+        connected = memory_sink()
         sender.broadcast(self.key, SLATE, None, self.t.window(2),
                          Mock(side_effect=BrokenPipeError), connect=connected)
         connected.assert_called_once()
-        self.assertGreater(connected.return_value.put.call_count, 100)
+        self.assertGreater(connected.write.call_count, 100)
 
     def test_wipe_on_failed_setup(self):
         with self.assertRaises(ValueError):
@@ -152,7 +188,7 @@ class Sender(unittest.TestCase):
     def test_hold_flushes_unsent_and_needs_new_priming(self):
         for ix in (1, 2):
             self.offer(ix)
-        sink = Mock()
+        sink = memory_sink()
         paused = Mock(side_effect=[False, True, False, False])
         with patch.object(sender, "Feed", return_value=self.feed):
             sender.broadcast(self.key, SLATE, None, self.t.window(8), self.log,
@@ -200,10 +236,10 @@ class Sender(unittest.TestCase):
     def test_program_tail_replaced_only_at_unplanned_cut(self):
         for i in (1, 2):
             self.offer(i)
-        sink = Mock()
+        sink = memory_sink()
         with patch.object(sender, "Feed", return_value=self.feed):
             sender.broadcast(self.key, SLATE, None, self.t.window(8), self.log, connect=sink)
-        data = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+        data = b"".join(c.args[0] for c in sink.write.call_args_list)
         rows = list(mux.tags(data))[2:]
         self.assertEqual([ms for k, ms, _ in rows if k == mux.VIDEO], list(range(0, 8000, 50)))
         audio = [(ms, raw) for k, ms, raw in rows if k == mux.AUDIO]
@@ -222,7 +258,7 @@ class Sender(unittest.TestCase):
                 for n in (1, 2):
                     start = 2*(n-1) - age
                     feed.offer(sender.Verified(n, start+2.25, PROGRAM, start), feed.epoch)
-                sink = Mock()
+                sink = memory_sink()
                 events = []
                 with patch.object(sender, "Feed", return_value=feed):
                     sender.broadcast(secret(), SLATE, None, clock.window(4),
@@ -230,7 +266,7 @@ class Sender(unittest.TestCase):
                 # After the first slate, the first cut is 70 or 71 seconds
                 # old. The later block cannot get either track on air alone.
                 self.assertNotIn(("program", 1), events)
-                sent = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+                sent = b"".join(c.args[0] for c in sink.write.call_args_list)
                 expected = self.splicer.header + b"".join(
                     b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos))
                 self.assertEqual(sent, expected)
@@ -250,7 +286,7 @@ class Sender(unittest.TestCase):
 
                 offer(1)
                 offer(2)
-                sink = Mock()
+                sink = memory_sink()
 
                 def change():
                     # The second cut already has two fresh blocks. No full
@@ -267,7 +303,7 @@ class Sender(unittest.TestCase):
                 with patch.object(sender, "Feed", return_value=feed):
                     sender.broadcast(secret(), SLATE, None, clock.window(6),
                                      self.log, connect=sink, hold=change)
-                raw = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+                raw = b"".join(c.args[0] for c in sink.write.call_args_list)
                 audio = {t: b for k, t, b in mux.tags(raw) if k == mux.AUDIO}
                 for t in (3968, 3989):
                     self.assertEqual(audio[t], self.splicer.silence)
@@ -281,13 +317,13 @@ class Sender(unittest.TestCase):
                 for n in (1, 2):
                     oldest = -67.75 + (n-1)*2
                     feed.offer(sender.Verified(n, oldest+2, PROGRAM, oldest), feed.epoch)
-                sink = Mock()
+                sink = memory_sink()
                 def slow(mode, *args):
                     if mode == "program":
                         clock.sleep(delay)
                 with patch.object(sender, "Feed", return_value=feed):
                     sender.broadcast(secret(), SLATE, None, clock.window(4), slow, connect=sink)
-                raw = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+                raw = b"".join(c.args[0] for c in sink.write.call_args_list)
                 self.assertEqual(raw, self.splicer.header + b"".join(
                     b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos)))
 
@@ -308,16 +344,87 @@ class Sender(unittest.TestCase):
                             clock.sleep(.25)
                     return True
 
-                sink = Mock()
+                sink = memory_sink()
                 window = clock.window(4, guard=permitted)
                 initial = window.remaining
                 with patch.object(sender, "Feed", return_value=feed):
                     sender.broadcast(secret(), SLATE, None, window, self.log, connect=sink)
                 self.assertGreaterEqual(len(checks), stall)
-                raw = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+                raw = b"".join(c.args[0] for c in sink.write.call_args_list)
                 self.assertEqual(raw, self.splicer.header + b"".join(
                     b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos)))
                 self.assertEqual(initial - window.remaining, 65536 + len(raw))
+
+    def test_worker_can_stall_or_lose_input_before_first_write(self):
+        # Exercise the real worker framing and readiness loop, without a
+        # process or socket. A plain in-memory sink skips this last wait.
+        for case in ("expiry", "withdrawal", "deadline", "short write"):
+            with self.subTest(case=case):
+                clock = Clock()
+                feed = sender.Feed(self.splicer, clock, clock)
+                for n in (1, 2):
+                    oldest = -67.75 + (n-1)*2
+                    feed.offer(sender.Verified(n, oldest+2, PROGRAM, oldest), feed.epoch)
+                wire = bytearray()
+                stalled = False
+
+                def ready(rx, tx, *_):
+                    nonlocal stalled
+                    if tx and feed.primed and not stalled:
+                        stalled = True
+                        if case == "withdrawal":
+                            feed.withdraw()
+                        elif case != "short write":
+                            clock.sleep(.25)
+                    return rx, tx, []
+
+                def write(data):
+                    if case == "short write":
+                        data = data[:11]
+                    wire.extend(data)
+                    return len(data)
+
+                def connect(key, check):
+                    worker = object.__new__(link.Link)
+                    worker.proc = None
+                    worker.check = check
+                    worker.sock = Mock()
+                    worker.sock.send.side_effect = write
+                    worker.sock.recv.return_value = b"."
+                    return worker
+
+                window = clock.window(2.25 if case == "deadline" else 4)
+                initial = window.remaining
+                with patch.object(sender, "Feed", return_value=feed), \
+                        patch.object(link, "select", SimpleNamespace(select=ready)):
+                    sender.broadcast(secret(), SLATE, None, window, self.log, connect=connect)
+                self.assertTrue(stalled)
+                blocks = self.splicer.loop
+                expected = [self.splicer.header]
+                expected.extend(b for _, b in self.splicer.packets(blocks[0], 0))
+                if case == "short write":
+                    expected.extend(b for _, b in list(self.splicer.packets(
+                        self.splicer.program(PROGRAM), 1))[:-2])
+                elif case != "deadline":
+                    expected.extend(b for _, b in self.splicer.packets(blocks[1], 1))
+                self.assertEqual(bytes(wire), b"".join(len(b).to_bytes(4, "big") + b for b in expected))
+                self.assertEqual(initial - window.remaining, 65536 + sum(map(len, expected)))
+
+    def test_worker_failure_after_attempt_keeps_one_charge(self):
+        packet = self.splicer.header
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                window = self.t.window(allowance=2*len(packet))
+                worker = object.__new__(link.Link)
+                worker.check = window.check
+                worker.sock = Mock()
+                worker.sock.send.side_effect = ([2] if partial else []) + [BrokenPipeError]
+                ready = SimpleNamespace(select=lambda rx, tx, *_: (rx, tx, []))
+                with patch.object(link, "select", ready), self.assertRaises(BrokenPipeError):
+                    worker.put(packet, begin=lambda: window.charge(len(packet)))
+                self.assertEqual(window.remaining, len(packet))
+                self.assertEqual(worker.sock.send.call_count, 2 if partial else 1)
+                worker.sock.recv.assert_not_called()
 
     def test_rejects_early_stale_or_corrupted(self):
         for age in (-1, 29.99, 70, float("nan")):

@@ -31,17 +31,23 @@ class Window:
     def check(self, cost=0):
         self.charge(cost)
 
+    def _check_time(self):
+        if self.ended or self.wall() >= self.until or self.clock() >= self.deadline:
+            raise Ended
+
     def charge(self, cost, *, current=None):
         try:
-            if (self.ended or self.wall() >= self.until or self.clock() >= self.deadline
-                    or not 0 <= cost <= self.remaining or self.permitted() is not True):
+            self._check_time()
+            if not 0 <= cost <= self.remaining or self.permitted() is not True:
                 raise Ended
+            # Either the owner check or the feed lock can block. Neither
+            # can extend the window, even for a standby replacement.
+            ready = current is None or current()
+            self._check_time()
         except Exception:
             self.ended = True
             raise Ended from None
-        # A permission check can block. If the shot expired in the meantime,
-        # nothing was attempted. Charge the replacement through the same checks.
-        if current is not None and not current():
+        if not ready:
             return False
         # Charge attempted bytes even if the following socket operation fails.
         self.remaining -= cost
@@ -215,8 +221,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             link = None
             try:
                 link = connect(secret, window.check)
-                window.check(len(mux.header))
-                link.put(mux.header)
+                link.put(mux.header, begin=lambda: window.charge(len(mux.header)))
                 report("transport opened")
                 start = window.clock()
                 position, slate, previous = 0, 0, None
@@ -234,10 +239,9 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                         window.wait(target)
                         if window.clock()-target > 2:
                             raise TimeoutError("connection fell behind")
-                        if not window.charge(len(raw), current=current):
+                        if not link.put(raw, begin=lambda: window.charge(len(raw), current=current)):
                             return False
                         current = None
-                        link.put(raw)
                     tail = next_tail
                     return True
 
