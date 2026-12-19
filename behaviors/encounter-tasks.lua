@@ -236,6 +236,18 @@ local function request(v)
     end
     if v.task=="regain_floor" then
         if not state.observed then return end
+        if v.singleStep~=nil then
+            local b,w=v.singleStep,v.toward
+            if type(b)~="table" or type(w)~="table" or state.current or state.next or state.plan or
+               v.offmesh or v.unstick or v.relog or v.witness or v.walkable or
+               not id(b.sessionId) or not guid(b.selfGuid) or not guid(b.visitId) or not number(b.mapId) or
+               not guid(b.groupGuid) or b.leaderGuid~=b.selfGuid or not guid(b.positionRevision) or
+               not number(b.x) or not number(b.y) or not number(b.z) or not number(state.clockMs) or
+               not number(w.x) or not number(w.y) or not number(w.z) or w.z-b.z>1 or b.z-w.z>3 or
+               math.abs(math.sqrt((w.x-b.x)^2+(w.y-b.y)^2)-1.4)>.03 then return end
+            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,singleStep=b,
+                    stepAt=state.clockMs,floorTarget={x=w.x,y=w.y,z=w.z}}
+        end
         if v.toward~=nil then
             -- Straight walk: bounded observed steps toward a point, for a
             -- short hop the route verifier refuses (a step it calls a ledge).
@@ -466,6 +478,10 @@ local function floor_event(task,event)
         end
         if not best then finish(task,"no_floor_nearby");return end
         task.floorTarget=best;task.floorStage="step"
+    elseif task.singleStep and (r.outcome~="settled_unverified" or p.phase~="body_input_written" or
+           p.sequence_id~=tostring(op.sequence) or p.visit_id~=task.visitId or p.self_guid~=task.selfGuid or
+           p.transport_outcome_unknown or p.correlation_ambiguous or p.motion_unconfirmed) then
+        task.floorUnknown=true
     elseif p.transport_written==true and not p.grpc_status then
         task.floorStage="observe";task.floorStepFrom=op
     else finish(task,"floor_step_not_written") end
@@ -1490,6 +1506,9 @@ function M.on_event(event,poseOwner)
             if number(state.lastMapId) and state.lastMapId~=o.mapId then forget_map_memory(o.mapId) end
             state.lastMapId=o.mapId
         end
+        for _,c in pairs({state.current,state.next}) do
+            if c.singleStep and not M.stride_valid(c,o) then c.stepInterrupted=true end
+        end
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
@@ -2435,6 +2454,24 @@ local function heal_reach_step(task,obs,can_act)
     return view
 end
 local offmesh_clear
+-- The caller supplies a measured adjacent floor column. This is one
+-- ordinary clearance-checked stride, never a straight walk or a jump.
+function M.stride_valid(t,o)
+    local b,n,g=t.singleStep,o.navigation or {},(o.party or {}).group or {}
+    local u,h=(o.players or {})[o.selfGuid],o.selfMovementHealth or {}
+    local ia=o.interaction or {}
+    if t.stepInterrupted or o.sessionId~=b.sessionId or o.selfGuid~=b.selfGuid or
+       o.visitId~=b.visitId or o.mapId~=b.mapId or not o.hostOwned or not o.hostRequested or
+       n.independent~=true or n.following or (n.movementOwner or {}).active or n.motionUnconfirmed or
+       ia.active or ia.owner and ia.owner~="" or (o.recovery or {}).active or h.ownFalling or h.knockbackUnlanded or
+       not g.known or not g.inGroup or g.groupGuid~=b.groupGuid or g.leaderGuid~=b.leaderGuid or
+       not alive(u) or u.combatKnown~=true or u.inCombat or party_down_or_fighting(o) then return end
+    if t.floorSerial then return true end
+    return state.clockMs>=t.stepAt and state.clockMs-t.stepAt<=2500 and u.movementKnown==true and not u.moving and
+        u.positionKnown==true and not u.positionInferred and not u.positionEstimated and u.positionRevision==b.positionRevision and
+        number(u.x) and number(u.y) and number(u.z) and (u.x-b.x)^2+(u.y-b.y)^2+(u.z-b.z)^2<=.0001
+end
+
 local function floor_step(task,obs,sequence,can_act)
     local bound=task.requested or obs
     task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
@@ -2448,6 +2485,25 @@ local function floor_step(task,obs,sequence,can_act)
     elseif self and self.aliveKnown==true and self.alive==false then finish(task,"dead") end
     if task.floorUnknown and not task.finishing then finish(task,"floor_outcome_unknown") end
     if task.floorPending then return view end
+    if task.singleStep and not task.finishing then
+        if not M.stride_valid(task,obs) or task.floorStage=="step" and (task.floorSerial or not can_act) then
+            finish(task,"stride_interrupted")
+        elseif task.floorStage=="observe" then
+            local b,w,op=task.singleStep,task.floorTarget,task.floorStepFrom
+            local q=position(self,obs.mapId)
+            if op and state.clockMs-task.stepAt<5000 and sequence~=op.sequence and q and not self.positionInferred and self.movementKnown and not self.moving and
+               (self.positionEstimated and guid(self.writtenPositionRevision) and
+                (not op.clientRevision or newer_revision(self.writtenPositionRevision,op.clientRevision)) or
+                not self.positionEstimated and guid(self.positionRevision) and newer_revision(self.positionRevision,b.positionRevision)) and
+               (q.x-b.x)^2+(q.y-b.y)^2>=.25 and (q.x-w.x)^2+(q.y-w.y)^2<=.25 and
+               ((math.abs(q.z-b.z)<=1 and b.z-w.z<=1) or
+                (b.z-w.z>1 and b.z-q.z<=3 and math.abs(q.z-w.z)<=.5)) then
+                task.floorSteps=1
+                finish(task,"arrived")
+            elseif state.clockMs-task.stepAt>=5000 then finish(task,"floor_step_evidence_missing")
+            else return view end
+        end
+    end
     if task.finishing then
         pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget,error=task.floorError})
         local after=task.after
@@ -2599,7 +2655,7 @@ local function floor_step(task,obs,sequence,can_act)
         -- The straight walk's height check is per step: a step down or up a
         -- short rise is the server's to resolve, so the goal height is the
         -- body's own, nudged toward the point by at most a yard.
-        if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
+        if task.toward or task.singleStep then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
         -- A body stuck "moving" on stale flags may step: that step clears them.
         if task.offmesh then
             -- DMW 17 Dec 01:52-02:03: from a body off the ground mesh every
