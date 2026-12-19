@@ -19,13 +19,15 @@ class Ended(Exception):
 
 
 class Window:
-    def __init__(self, until, allowance, permitted, *, clock=boot, wall=time.time, sleep=time.sleep):
+    def __init__(self, until, allowance, permitted, *, local_clear=lambda: True,
+                 clock=boot, wall=time.time, sleep=time.sleep):
         if (not math.isfinite(until) or until <= wall() or type(allowance) is not int
                 or allowance <= 0 or not callable(permitted)):
             raise ValueError("invalid broadcast window")
         self.clock, self.wall, self.sleep = clock, wall, sleep
         self.deadline = clock() + (until-wall())
         self.until, self.remaining, self.permitted = until, allowance, permitted
+        self.local_clear = local_clear
         self.ended = False
 
     def check(self, cost=0):
@@ -35,11 +37,18 @@ class Window:
         if self.ended or self.wall() >= self.until or self.clock() >= self.deadline:
             raise Ended
 
+    def _check_local(self):
+        if self.ended or self.local_clear() is not True:
+            raise Ended
+        self._check_time()
+
     def charge(self, cost, *, current=None):
         try:
-            self._check_time()
+            self._check_local()
             if not 0 <= cost <= self.remaining or self.permitted() is not True:
                 raise Ended
+            # A local STOP can arrive inside the independent owner check.
+            self._check_local()
             # Either the owner check or the feed lock can block. Neither
             # can extend the window, even for a standby replacement.
             ready = current is None or current()
@@ -148,16 +157,21 @@ class Feed:
             self.primed = False
             return None
 
-    def still_current(self, selected):
-        # Mode reporting runs outside the lock and can stall or span a
-        # withdrawal. Recheck the selected media before committing any bytes.
-        with self.lock:
+    def still_current(self, selected, *, wait=True):
+        # No control I/O under the producer lock. Once we have our final
+        # local sample, contention must invalidate it, never delay its use.
+        if not self.lock.acquire(blocking=wait):
+            self.withdraw()
+            return False
+        try:
             if (self.primed and selected.epoch == self.epoch
                     and 0 <= self.clock() - selected.when <= 5
                     and selected.item.current(self.wall())):
                 return True
             self.primed = False
             return False
+        finally:
+            self.lock.release()
 
     def pump(self, reader, stop, event):
         retry = .4
@@ -244,32 +258,36 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if window.clock()-target > 2:
                         raise TimeoutError("connection fell behind")
 
-                    def ready():
-                        # The last permission callback may itself have blocked
-                        # or observed a different hold. Sample again, then give
-                        # STOP priority if it arrived during either hold read.
-                        if on_hold():
-                            return False
+                    if selected is None:
+                        return link.put(raw, begin=lambda: window.charge(len(raw)))
+
+                    def authorize(cost):
+                        # Time the entire scan, including the first path in
+                        # each control set and the wait for the feed lock.
                         sampled = window.clock()
                         window.check()
-                        # Never alternate blocking reads indefinitely. A final
-                        # owner read outlasting a video frame invalidates the
-                        # control sample. Re-prime from fresh media on standby.
-                        if window.clock() >= sampled + FRAME_MS/1000:
-                            feed.withdraw()
-                            return False
-                        return (feed.still_current(selected)
-                                and (prior is None or prior.current(window.wall())))
-
-                    def begin():
-                        if selected is None:
-                            return window.charge(len(raw))
-                        window.check()
                         if on_hold():
                             return False
-                        return window.charge(len(raw), current=ready)
 
-                    return link.put(raw, begin=begin)
+                        def ready():
+                            if on_hold():
+                                return False
+                            window.check()
+                            # Sample local controls after the owner callback
+                            # and any wait on the producer. STOP wins.
+                            current = feed.still_current(selected)
+                            held = on_hold()
+                            window._check_local()
+                            valid = (current and not held and feed.still_current(selected, wait=False)
+                                     and (prior is None or prior.current(window.wall())))
+                            if window.clock() >= sampled + FRAME_MS/1000:
+                                feed.withdraw()
+                                return False
+                            return valid
+
+                        return window.charge(cost, current=ready)
+
+                    return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 
                 def emit(block, selected=None):
                     nonlocal tail, tail_source
