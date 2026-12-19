@@ -1498,7 +1498,7 @@ function M.on_event(event,poseOwner)
         if state.plan then
             local p=state.plan
             local r=p.rampWalk or (p.current or {}).ramp
-            if r and not M.ramp_valid(p,o,r,p.rampWalk~=nil) then r.lost=true end
+            if r and not M.ramp_valid(p,o,r) then r.lost=true end
         end
         if state.plan and state.plan.returnPocket then M.observe_return(state.plan,o) end
         if state.plan and (state.plan.capWalk or state.plan.capped) then M.cap_observe(state.plan,o) end
@@ -2711,6 +2711,17 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
             if in_combat or not M.regroup_step(task,obs,(frame.clock or {}).monotonicMs) or
                not h.sent and not task.operation and (#frame.pending~=0 or frame.pending_active~="0" or frame.pending_truncated) or
                task.route and not h.sent and not M.regroup_path(task,obs) then finish(task,"canceled") end
+        end
+        local ramp=state.plan and state.plan.rampWalk
+        if ramp and ramp.child==task.id and not task.finishing and not task.operation and not task.uncertain and task.stage=="travel" then
+            local route=task.route
+            local points=route and route.plannedPoints
+            local ok=not ramp.sentTravel and not ramp.lost and points and route.goalReached==true and
+                not route.unwalkedEdge and #points==#ramp.points and near(route.endpoint,ramp.points[#points],.001)
+            if ok then
+                for i,p in ipairs(points) do if not near(p,ramp.points[i],.001) then ok=false;break end end
+            end
+            if not ok then finish(task,"canceled") end
         end
         local view=instance_entry and instance_entry.step(task,obs,frame,sequence,in_combat,can_act)
         if not view then return {status={phase="instance_entry_handler_unavailable"},hold=true,task=task} end
@@ -4450,13 +4461,18 @@ end
 -- A lower ramp can pass under an occupied ledge. Check the same eye
 -- rays as GroundClearance before allowing a single upward prefix. The
 -- actuator independently checks its actual path with the full radii.
-function M.ramp_valid(plan,o,r,walking)
+function M.ramp_valid(plan,o,r)
+    local walking=r.sentTravel
     if r.lost or o.sessionId~=plan.sessionId or o.selfGuid~=plan.selfGuid or o.mapId~=plan.mapId or o.visitId~=plan.visitId or
        not r.team or M.pull_team(o)~=r.team or party_fighting(o) or o.hostOwned~=true then return false end
     local nav=o.navigation or {}
     if not nav.creatureClearancesSupported or not nav.movementPointsSupported or nav.motionUnconfirmed then return false end
     local me=o.players[o.selfGuid]
-    if not alive(me) or not me.levelKnown or me.level~=r.level or me.positionInferred then return false end
+    if not alive(me) or not me.levelKnown or me.level~=r.level or me.positionInferred or not position(me,o.mapId) then return false end
+    for _,m in ipairs(o.party.group.members) do
+        local u=o.players[m.guid]
+        if not m.online or not alive(u) or u.positionInferred or not position(u,o.mapId) then return false end
+    end
     if not walking and (not near(position(me,o.mapId),r.from,.05) or me.positionRevision~=r.rev or
        me.movementKnown~=true or me.moving or not M.fallback_ready(plan,o)) then return false end
     local n=o.targets[r.guid]
@@ -4468,12 +4484,24 @@ function M.ramp_valid(plan,o,r,walking)
            u.trajectory or u.engaged or u.protected or u.attackable~=true or u.factionTemplateHostileToSelf~=true or
            u.positionInferred or not near(position(u,o.mapId),p,.001) or patrol_moving(((state.patrols or {}).creatures or {})[g]) then return false end
     end
+    if r.points and not walking then
+        local nearby=advance_nearby(o,r.level,r.points)
+        for g in pairs(r.hazards) do nearby[o.targets[g]]=nil end
+        local leaving={}
+        local legs=patrol_legs(o,r.level)
+        for i=2,#r.points do
+            local q=r.points[i]
+            if not advance_clear(o,r.level,q,r.from,leaving,nearby) or patrol_hit(o,q,r.level,nearby) or
+               patrol_leg_hit(legs,q) then return false end
+        end
+    end
     return true
 end
-function M.ramp_points(input)
+function M.ramp_points(input,o)
     local p=state.plan
     local r=p and p.rampWalk
-    if r and r.child==p.child and input then
+    if r and r.child==p.child and input and o and not r.lost and
+       o.sessionId==p.sessionId and o.selfGuid==p.selfGuid and o.visitId==p.visitId and o.mapId==p.mapId then
         for g,u in pairs(r.hazards) do input[g]=math.max(input[g] or 0,u.radius) end
     end
 end
@@ -4486,7 +4514,7 @@ function M.ramp_read(plan,o,cur,leg,now)
        cur.goal.z-plan.anchor.z<=T.advance_floor_yards or not near(cur.from,leg.plannedPoints[1],.1) then return end
     local r={from=cur.from,rev=me.positionRevision,team=M.pull_team(o),level=me.level,
         guid=cur.targetGuid,revision=n.positionRevision,goal=cur.goal,hazards={},rays={},at=now}
-    if not M.ramp_valid(plan,o,r,false) then return end
+    if not M.ramp_valid(plan,o,r) then return end
     local list={}
     local path=leg.plannedPoints
     local nearby=advance_nearby(o,me.level,path)
@@ -4522,15 +4550,16 @@ function M.ramp_read(plan,o,cur,leg,now)
             end
         end
         if outside and #r.rays>0 and b.z-r.from.z>T.advance_floor_yards and not advance_blocked(plan,b) then
-            r.through=i
-            if M.ramp_valid(plan,o,r,false) then return r end
+            r.through=i;r.points={}
+            for j=1,i do r.points[j]=path[j] end
+            if M.ramp_valid(plan,o,r) then return r end
             return
         end
     end
 end
 function M.ramp_batch(plan,o,cur,now)
     local r=cur.ramp
-    if not M.ramp_valid(plan,o,r,false) or now<r.at or now-r.at>8000 or cur.sightError or cur.sightUncertain then return end
+    if not M.ramp_valid(plan,o,r) or now<r.at or now-r.at>8000 or cur.sightError or cur.sightUncertain then return end
     if r.sent then
         if not cur.sight or #cur.sight~=r.sent-r.done then return end
         for i,x in ipairs(cur.sight) do
@@ -8196,6 +8225,13 @@ function M.regroup_path(t,o)
 end
 local function plan_advance_watch(plan,obs)
     if not plan or plan.childKind~="advance" or not plan.child or plan.advanceBlocked or type(plan.advanceRoute)~="table" then return end
+    local ramp=plan.rampWalk
+    if ramp and (ramp.child~=plan.child or not M.ramp_valid(plan,obs,ramp) or not ramp.sentTravel and
+       (not number(state.clockMs) or state.clockMs<ramp.at or state.clockMs-ramp.at>8000)) then
+        ramp.lost=true;plan.advanceBlocked={stop="ramp_interrupted"}
+        M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
+        return
+    end
     if not (state.current and state.current.id==plan.child) then return end
     local self=(obs.players or {})[obs.selfGuid]
     local p=position(self,obs.mapId)
@@ -8203,15 +8239,7 @@ local function plan_advance_watch(plan,obs)
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local route=plan.advanceRoute
     local nearby=advance_nearby(obs,level,route)
-    if plan.rampWalk then
-        local r=plan.rampWalk
-        if r.child~=plan.child or not M.ramp_valid(plan,obs,r,true) then
-            plan.advanceBlocked={stop="ramp_interrupted"}
-            M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
-            return
-        end
-        for g in pairs(r.hazards) do nearby[obs.targets[g]]=nil end
-    end
+    if ramp then for g in pairs(ramp.hazards) do nearby[obs.targets[g]]=nil end end
     local at,best=1,nil
     for i,q in ipairs(route) do
         local d=dist3(q,p)
@@ -8691,6 +8719,8 @@ function M.commit(view,chosen)
             view.task.routeGoal={x=chosen.x,y=chosen.y,z=chosen.z}
         end
         if chosen==view.action then
+            local ramp=state.plan and state.plan.rampWalk
+            if ramp and ramp.child==view.task.id and chosen and chosen.capability=="travel_to" then ramp.sentTravel=true end
             local request=instance_entry.commit(view.task,chosen)
             if chosen and chosen.capability=="travel_to" and view.origin then
                 view.task.operation.origin=view.origin

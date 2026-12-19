@@ -1256,10 +1256,15 @@ func TestReachedFallbackDefersWrongFloor(t *testing.T) {
 	}
 }
 func TestCheckedRamp(t *testing.T) {
-	for _, mode := range []string{"blocked", "visible", "moved", "uncertain", "combat", "owner", "missing"} {
+	for _, mode := range []string{"blocked", "bend", "missing pose", "peer", "drift", "intruder", "visible", "moved", "uncertain", "combat", "owner", "missing"} {
 		t.Run(mode, func(t *testing.T) {
-			p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+			module, err := os.ReadFile("../../behaviors/movement-points.lua")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, o := newRangedRoutePolicy(t, "local encounter_movement_points=(function()\n"+string(module)+"\nend)()\n"), leaderPlanObservation()
 			o.HostOwned = proto.Bool(true)
+			o.Interaction = &actionsv1.InteractionObservation{}
 			o.Navigation.MovementPointsSupported = true
 			for _, u := range o.Players {
 				u.X = 125.06666
@@ -1282,8 +1287,63 @@ func TestCheckedRamp(t *testing.T) {
 				if a == nil || a["capability"] != "line_of_sight" {
 					pl := planOf(t, d.Output)
 					to, _ := pl["advanceTo"].(map[string]any)
-					if b == 0 || mode == "blocked" && (to == nil || to["z"].(float64) < 10) || mode != "blocked" && to != nil {
+					accepted := mode == "blocked" || mode == "bend" || mode == "missing pose" || mode == "peer" || mode == "drift"
+					if b == 0 || accepted && (to == nil || to["z"].(float64) < 10) || !accepted && to != nil {
 						t.Fatalf("b=%d phase=%v to=%v", b, pl["phase"], to)
+					}
+					if accepted {
+						switch mode {
+						case "missing pose":
+							o.Players["4"].PositionKnown = false
+						case "peer":
+							o.Players["3"].Present = false
+						case "drift":
+							o.Players["4"].X += 9
+							o.Players["4"].PositionRevision++
+						}
+						for j := 0; j < 6; j++ {
+							d = tick()
+							a, _ = d.Output["action"].(map[string]any)
+							status := rangedStatusReply(o)
+							switch a["capability"] {
+							case "instance_entry_status":
+								rangedReadReceipt(t, p, d, status, behavior.ActionConfirmed)
+							case "acquire_idle_interaction":
+								status["interactionOwner"], status["interactionLeaseRemainingMs"] = "exploration", "30000"
+								o.Interaction.Owner, o.Interaction.Token = "exploration", "ours"
+								rangedReadReceipt(t, p, d, map[string]any{"token": "ours", "state": status}, behavior.ActionConfirmed)
+							case "plan_route_leg":
+								pts, _ := routePoints([3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
+								var path [][3]float32
+								for _, point := range pts {
+									q := point.(map[string]any)
+									path = append(path, [3]float32{float32(q["x"].(float64)), float32(q["y"].(float64)), float32(q["z"].(float64))})
+									if math.Abs(q["y"].(float64)-to["y"].(float64)) < .001 {
+										break
+									}
+								}
+								if mode == "bend" {
+									path[2][0] += .3
+								}
+								rangedReadReceipt(t, p, d, rangedLegReply(o, path), behavior.ActionConfirmed)
+							case "travel_to":
+								if mode != "blocked" {
+									t.Fatal("unexpected movement", mode)
+								}
+								mp := d.Output["movementPoints"].(map[string]any)
+								if mp["creatureClearances"].(map[string]any)[fallbackGUID(fallbackNPC)] != float64(30) {
+									t.Fatal("lost margin")
+								}
+								return
+							default:
+								if mode == "blocked" {
+									t.Fatalf("unexpected step %v %v", j, d.Output["task"])
+								}
+							}
+						}
+						if mode == "blocked" {
+							t.Fatal("no movement")
+						}
 					}
 					return
 				}
@@ -1297,6 +1357,13 @@ func TestCheckedRamp(t *testing.T) {
 				}
 				out := behavior.ActionConfirmed
 				switch mode {
+				case "intruder":
+					addFallbackTarget(o, 99, 0, 1000)
+					u := o.Targets["99"]
+					u.X, u.Y, u.Z = 125, 490, 2
+					u.FactionTemplateHostileToSelf = proto.Bool(true)
+					observeSparseEncounter(t, p, o)
+					delete(o.Targets, "99")
 				case "moved":
 					n.PositionRevision++
 				case "uncertain":

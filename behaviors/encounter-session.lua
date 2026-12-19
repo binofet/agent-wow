@@ -1439,7 +1439,7 @@ local function movement_points(frame)
             if prior_intent and prior_intent.explicitPullForced and guid(prior_intent.explicitPullGuid) then
                 encounter_movement_points.release_pull_pack(input.creatureClearances,current,prior_intent.explicitPullGuid)
             end
-            if transient_tasks and transient_tasks.ramp_points then transient_tasks.ramp_points(input.creatureClearances) end
+            if transient_tasks and transient_tasks.ramp_points then transient_tasks.ramp_points(input.creatureClearances,current) end
         end
         for _,p in ipairs(authored and pulse_points(frame,current) or {}) do
             -- Native ordinary points are level disks. Project the pulse's
