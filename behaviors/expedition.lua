@@ -869,6 +869,8 @@ handlers.travel=function(context,frame)
     local beacon=frame.data.beacon
     local bound=frame.data.mission or frame.data.partyReturn or step or escort or beacon
     local mission=frame.data.mission or frame.climb or step or escort
+    if frame.stage=="start" then frame.shoreSettlement=nil end
+    if not beacon and (frame.shore or frame.shoreSettlement) then mission=mission or {} end
     if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
     if frame.stage=="shore" then return shore_survey(context,frame,ended) end
     if frame.stage=="survey" then return survey_floors(context,frame,ended) end
@@ -1164,7 +1166,7 @@ handlers.travel=function(context,frame)
             if mission and (reply.position or {}).known then frame.releasePose=reply.position end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
-        frame.shore=nil  -- Next leg must plan from the new pose to the actual marker.
+        -- Keep the observed stop through settlement, never reuse shore choices.
         if beacon then return finish_interrupted_trip(context,ended or "leader_report_leg_finished") end
         if ended then return finish_interrupted_trip(context,ended) end
         if frame.recheckMeeting then
@@ -1175,6 +1177,7 @@ handlers.travel=function(context,frame)
         if frame.waitDeparture then return wait_for_member(context,frame) end
         frame.legs=number(frame.legs)+1
         frame.stage="settled"
+        frame.shoreSettlement=frame.shore~=nil or nil;frame.shore=nil
     end
     if frame.stage=="settled" then
         local p=position(context)
