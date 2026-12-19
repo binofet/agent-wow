@@ -1669,7 +1669,7 @@ local function supply_turnin(state, log, booked, hunt, cooling)
         local key = tostring(id)
         local quest, pin = log[key], (memory.poi or {})[key] or {}
         local goal = pin.turnin
-        local ready = quest and quest.complete and not quest.failed and equal(pin.sessionId, state.body.sessionId)
+        local ready = selected(state,id) and quest and quest.complete and not quest.failed and equal(pin.sessionId, state.body.sessionId)
             and ((booked and equal(booked.questId, id))
                  or (not booked and now - number((memory.turninTrips or {})[key]) >= 300))
         local known = ready and goal and pin.state == "located" and goal.objectiveIndex == -1
