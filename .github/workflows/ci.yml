@@ -49,7 +49,6 @@ jobs:
         run: |
           python3 -B dev/test_ci_review.py
           python3 -B dev/test_ci_flakes.py
-          python3 -B -m unittest discover -s dev -p 'test_partyline*.py'
           python3 -B dev/test_buddy.py
           python3 -B dev/test_companion_recovery.py
           python3 -B dev/policy_train/test_rows.py
@@ -163,7 +162,8 @@ jobs:
       - name: Build and test offscreen graphics backend
         if: matrix.partition == 'core'
         run: |
-          sudo apt-get install -y g++ g++-mingw-w64-i686-posix pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev
+          sudo apt-get install -y g++ g++-mingw-w64-i686-posix pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev python3-cairo fonts-dejavu-core
+          /usr/bin/python3 -B -m unittest discover -s dev -p 'test_partyline*.py'
           make -C dev/spectator/gpu BUILD="$RUNNER_TEMP/spectator-gpu" test
           python3 -B dev/test_spectator_gpu_audio.py -v
           python3 -B dev/test_spectator_gpu_recorder.py -v
