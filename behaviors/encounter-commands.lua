@@ -985,6 +985,7 @@ local function body_input(frame,obs,out,other_task,task_active)
                 jump=r.jump==true,landing=r.landing}
 end
 
+local check_patrol_window
 local function on_event(event,current)
     if event.receipt and terminal[event.receipt.outcome] then state.settledAt = state.sequence end
     if event.receipt then
@@ -1207,6 +1208,7 @@ local function on_event(event,current)
     if event.kind == "encounter_observation" then
         state.sequence=event.sequence
         local obs=event.value or {}
+        check_patrol_window(obs)
         if state.leadObjective and state.leadObjective.ended=="pull_refused" and not state.leadObjective.operation then
             continue_refused_pull(state.leadObjective,nil,state.leadObjective.lastReceipt)
         end
@@ -1588,6 +1590,72 @@ local function anchor_absent(obs,def)
         if p and p.present==true and (p.mapKnown~=true or p.mapId==obs.mapId) and away(p) then return m.guid end
     end
 end
+-- A patrol can leave the apex before the next approach step. The script
+-- owns only its exact command, and stops steering once combat takes over.
+local function at_apex(n,def)
+    return n and n.positionKnown and not n.positionInferred and n.mapKnown and n.mapId==def.mapId and
+        type(n.x)=="number" and type(n.y)=="number" and type(n.z)=="number" and
+        math.abs(n.z-def.waitAnchor.z)<= (def.anchorFloorYards or 6) and
+        (n.x-def.apex.x)^2+(n.y-def.apex.y)^2<=def.triggerYards^2
+end
+local function fresh_patrol(n,def)
+    local age=n and tonumber(n.positionAgeMs)
+    return alive(n) and n.positionKnown and not n.positionInferred and n.mapKnown and n.mapId==def.mapId and
+        age and age>=0 and age<=def.maxPositionAgeMs and type(n.x)=="number" and
+        type(n.y)=="number" and type(n.z)=="number"
+end
+local function script_escort(obs,bs,def)
+    -- Only the named companion of this scripted pull. Proximity alone
+    -- never releases another creature, even inside the melee ring.
+    local boss=obs.targets[bs.bossGuid]
+    if not fresh_patrol(boss,def) or not at_apex(boss,def) or boss.protected or not boss.attackable or
+       boss.guid~=bs.bossGuid or not boss.factionTemplateHostileToSelf then return end
+    local match
+    for id,n in pairs(obs.targets) do
+        for _,entry in ipairs(def.escortEntries or {}) do
+            if n.entry==entry and alive(n) then
+                if match or not guid(id) or n.guid~=id or not fresh_patrol(n,def) or n.player or
+                   n.protected or n.engaged or not n.attackable or not n.factionTemplateHostileToSelf or
+                   math.abs(n.z-boss.z)>5 or (n.x-boss.x)^2+(n.y-boss.y)^2>12^2 then return end
+                match=id
+            end
+        end
+    end
+    return match
+end
+local function script_team(obs)
+    local group=(obs.party or {}).group or {}
+    if not obs.hostOwned or not group.known or not group.inGroup or group.leaderGuid~=obs.selfGuid or
+       not guid(group.groupGuid) then return end
+    local ids,seen={},{}
+    for _,m in ipairs(group.members or {}) do
+        local u=(obs.players or {})[m.guid]
+        if not m.online or not guid(m.guid) or seen[m.guid] or not alive(u) or not u.mapKnown or
+           u.mapId~=obs.mapId or not u.positionKnown or u.positionInferred then return end
+        seen[m.guid]=true
+        local i=#ids+1
+        while i>1 and ids[i-1]>m.guid do ids[i]=ids[i-1];i=i-1 end
+        ids[i]=m.guid
+    end
+    if not seen[obs.selfGuid] then return end
+    local key=group.groupGuid
+    for _,id in ipairs(ids) do key=key..":"..id end
+    return key
+end
+check_patrol_window=function(obs)
+    local bs,p=state.bossScript,state.pull
+    if not bs or not bs.active or bs.phase~="pulled" or not p or p.id~=bs.id or
+       p.commandSequence~=bs.commandSequence or p.targetGuid~=bs.bossGuid then return end
+    local def=boss_scripts[bs.script]
+    local boss=(obs.targets or {})[bs.bossGuid]
+    if boss and boss.engaged and boss.entry==def.entry then return end
+    if p.sessionId~=obs.sessionId or p.selfGuid~=obs.selfGuid or p.visitId~=obs.visitId or obs.mapId~=def.mapId or
+       not alive(boss) or boss.entry~=def.entry or not at_apex(boss,def) or boss.protected or not boss.attackable or
+       bs.team and script_team(obs)~=bs.team then
+        retire_pull("patrol_left_window")
+        bs.active,bs.phase=false,"patrol_left_window"
+    end
+end
 local function boss_script_step(obs,in_combat)
     local bs=state.bossScript
     if not bs or bs.active~=true then return end
@@ -1596,15 +1664,21 @@ local function boss_script_step(obs,in_combat)
         bs.active,bs.phase=false,"body_or_visit_changed";return
     end
     if bs.phase=="pulled" then
-        if not state.pull or state.pull.id~=bs.id then
+        local pull=state.pull
+        if not pull or pull.id~=bs.id or pull.commandSequence~=bs.commandSequence or pull.targetGuid~=bs.bossGuid then
             bs.active=false
             bs.phase=state.lastEngage and state.lastEngage.id==bs.id and state.lastEngage.phase or "pull_ended"
+        else
+            check_patrol_window(obs)
         end
         return
     end
     local found
     for id,npc in pairs(obs.targets or {}) do
-        if npc.entry==def.entry and alive(npc) then found=id end
+        if npc.entry==def.entry and alive(npc) then
+            if found then bs.phase="ambiguous_boss";return end
+            found=id
+        end
     end
     local npc=found and obs.targets[found]
     bs.unready=nil
@@ -1622,13 +1696,15 @@ local function boss_script_step(obs,in_combat)
     bs.awayGuid=nil
     local dx,dy=npc.x-def.apex.x,npc.y-def.apex.y
     bs.distanceToApex=math.floor(math.sqrt(dx*dx+dy*dy)+.5)
-    if dx*dx+dy*dy>def.triggerYards*def.triggerYards then bs.phase="waiting_for_patrol_apex";return end
+    if not at_apex(npc,def) then bs.phase="waiting_for_patrol_apex";return end
     local unready=in_combat and {reason="party_in_combat"} or pull_unready(obs)
     if unready then bs.phase,bs.unready="party_not_ready",unready;return end
     retire_pull("superseded")
     state.pull={targetGuid=found,visitId=obs.visitId,pull=true,id=bs.id,commandSequence=bs.commandSequence,
         sessionId=state.session,selfGuid=state.selfGuid}
     bs.phase="pulled"
+    bs.team=script_team(obs)
+    bs.escort=bs.team and script_escort(obs,bs,def)
 end
 local function queue_intent(obs,frame,in_combat)
     refresh(obs)
@@ -1647,6 +1723,16 @@ local function queue_intent(obs,frame,in_combat)
             retire_pull(pull.visitId~=obs.visitId and "body_or_visit_changed" or "complete")
         elseif alive(npc) and npc.mapKnown==true and npc.mapId==obs.mapId then
             local unready=not in_combat and npc.engaged~=true and pull.force~=true and pull_unready(obs)
+            local bs=state.bossScript
+            if bs and bs.active and bs.phase=="pulled" and bs.id==pull.id and bs.commandSequence==pull.commandSequence and
+               bs.bossGuid==pull.targetGuid and not npc.engaged and not unready then
+                local def=boss_scripts[bs.script]
+                if in_combat or not fresh_patrol(npc,def) then unready={reason="stale_patrol"}
+                elseif bs.escort then
+                    if bs.escort==script_escort(obs,bs,def) then out.scriptEscort=bs.escort
+                    else unready={reason="escort_changed"} end
+                end
+            end
             if unready then out.pullHeldForReadiness=unready
             else
                 out.pullGuid=pull.targetGuid
