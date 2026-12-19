@@ -84,6 +84,8 @@ type Options struct {
 	// ObserverLiveCaptureLimits bounds the live capture's segments and total
 	// disk use. Zero values select observercapture's defaults.
 	ObserverLiveCaptureLimits observercapture.LiveLimits
+	// Opt in to new, independently bound recordings across serial self relogs.
+	ObserverLiveCaptureSeries *observercapture.LiveSeries
 }
 type writeRequest struct {
 	ctx            context.Context
@@ -173,7 +175,12 @@ func enter(ctx context.Context, conn *worldconn.Conn, realm Realm, character Cha
 	if err != nil {
 		err = fmt.Errorf("start modules: %w", err)
 	} else if opts.ObserverLiveCapturePath != "" {
+		relog := opts.ObserverLiveCaptureSeries.Started()
 		s.liveCapture, err = s.startLiveCapture(startup, character, opts)
+		if err != nil && relog {
+			s.logger.Warn("skipping live spectator capture on self relog", "error", err)
+			err = nil
+		}
 		if err != nil {
 			err = fmt.Errorf("start live spectator capture: %w", err)
 		}
@@ -225,7 +232,11 @@ func (s *Session) startLiveCapture(ctx context.Context, character Character, opt
 	if json.Unmarshal(body, &identity) != nil || identity.SessionID == "" || identity.CharacterGUID != strconv.FormatUint(character.GUID, 10) {
 		return nil, errors.New("ready session identity does not match the selected character")
 	}
-	return observercapture.CreateLiveWithLimits(opts.ObserverLiveCapturePath, character.GUID, character.Name, identity.SessionID,
+	open := observercapture.CreateLiveWithLimits
+	if series := opts.ObserverLiveCaptureSeries; series != nil {
+		open = series.Open
+	}
+	return open(opts.ObserverLiveCapturePath, character.GUID, character.Name, identity.SessionID,
 		opts.ObserverLiveCaptureSelection, opts.ObserverLiveCaptureLimits)
 }
 
