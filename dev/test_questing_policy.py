@@ -190,6 +190,46 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.count_calls("buddy-actions.acquire_movement"), 0)
             self.assertEqual(sum(name == 'buddy-actions.travel_to' for name, _ in self.rpc.calls), 1)
 
+    def test_meeting_water_requires_independent_short_leg(self):
+        for mode in ('clear','second','all water','wrong visit','visible','moved','edge','lost','other'):
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                self.rpc = Endpoint()
+                self.meeting_party()
+                self.goal['observations']['encounter']['select'].remove('players')
+                rpc = self.rpc
+                runner = self.runner(store)
+                call = rpc.call
+                plans = []
+                def water(method, params, timeout):
+                    if method == 'buddy-actions.plan_route_leg':
+                        plans.append(params)
+                        if mode == 'other': raise host.Error('rpc_result_unconfirmed')
+                        if len(plans) == 1 or mode == 'all water' or (mode == 'second' and len(plans) == 2):
+                            raise host.Error('rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = '
+                                             'no verified recovery leg: navigation water depth exceeds shallow wading limit')
+                    reply = call(method, params, timeout)
+                    if method == 'buddy-actions.ground_layers':
+                        self.assertEqual(len(params['points']), 21)
+                        reply['visitId'] = '6' if mode == 'wrong visit' else rpc.visit_id
+                        if mode == 'visible': rpc.owner_visible = True
+                        if mode == 'moved': rpc.pose['revision'] = '6'
+                    if method == 'buddy-actions.plan_route_leg' and mode == 'edge':
+                        reply['unwalkedEdge'] = dict(skipped=1)
+                    if method == 'buddy-actions.travel_to' and mode == 'lost':
+                        raise host.Error('rpc_result_unconfirmed')
+                    return reply
+                rpc.call = water
+                for _ in range(16): runner.tick()
+                self.assertEqual(self.count_calls('buddy-actions.ground_layers'), int(mode != 'other'))
+                walks = int(mode in ('clear','second','lost'))
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), walks)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(walks and mode!='lost'))
+                if walks:
+                    self.assertAlmostEqual(math.hypot(rpc.pose['x']-10, rpc.pose['y']),50,places=3)
+                    self.assertEqual(len(plans), 3 if mode=='second' else 2)
+                if mode == 'lost': self.assertEqual(len(runner.data['pending']), 1)
+                if mode == 'all water': self.assertEqual(len(plans), 5)
+
     def test_meeting_rechecks_before_walking(self):
         for mode in ('leader visible', 'new visit', 'roster', 'expired', 'new message', 'leader replaced', 'movement',
                      'encounter visible', 'combat', 'bad age'):
@@ -2216,6 +2256,34 @@ class QuestingTests(unittest.TestCase):
             return reply
 
         rpc.call = observe
+
+    def test_priority_uses_verified_dry_leg_then_original_marker(self):
+        self.auto_goal()
+        self.source.write_text(bundle.compose(priority_quest=7))
+        self.rpc.quest['questLog'][0].update(complete=True)
+        self.rpc.poi_blocks = [dict(mapId=0,objectiveIndex=-1,points=[dict(x=140,y=0)])]
+        call = self.rpc.call
+        plans = []
+        def plan(method, params, timeout):
+            if method == 'buddy-actions.plan_route_leg':
+                plans.append(params)
+                if len(plans) == 1:
+                    raise host.Error('rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = '
+                                     'no verified recovery leg: navigation water depth exceeds shallow wading limit')
+            reply = call(method, params, timeout)
+            if method == 'buddy-actions.plan_route_leg':
+                reply['guidanceStatus'] = 'complete_corridor'
+            if method == 'buddy-actions.ground_layers':
+                reply['visitId'] = self.rpc.visit_id
+            return reply
+        self.rpc.call = plan
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.pose['x']==140 and not self.rpc.lease,limit=45)
+            self.assertEqual((plans[0]['x'],plans[-1]['x']), (140,140))
+            self.assertNotEqual(plans[1]['y'],0)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'),2)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'),2)
 
     def test_priority_returns_before_same_quest_party_hunt(self):
         self.distant_turnin()

@@ -803,6 +803,54 @@ local function settle_floor(context,frame)
     clear_plan(frame)
     return tasks.await(context,"replanning_from_observed_ground_step")
 end
+-- The direct corridor crossed deep water. Probe ground on either side
+-- of the bearing, then use the ordinary physical planner for each try.
+local DEEP_WATER="rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = no verified recovery leg: navigation water depth exceeds shallow wading limit"
+local function shore_survey(context,frame,ended)
+    local p,goal=frame.planStart,frame.data
+    local dx,dy=goal.x-number(p.x),goal.y-number(p.y)
+    local d=math.sqrt(dx*dx+dy*dy)
+    if d<4 then travel_blocked(context,"shore_too_close");return end
+    local points={}
+    for _,radius in ipairs({50,25,12}) do
+        for _,deg in ipairs({45,-45,65,-65,25,-25,0}) do
+            local angle=deg*3.141592653589793/180
+            local u,v=math.cos(angle),math.sin(angle)
+            points[#points+1]={x=number(p.x)+radius*(dx*u-dy*v)/d,
+                y=number(p.y)+radius*(dy*u+dx*v)/d,z=number(p.z)}
+        end
+    end
+    local body=context.state.body
+    local reply,out=tasks.call(context,frame,"buddy-actions.ground_layers",
+        {sessionId=body.sessionId,selfGuid=body.selfGuid,mapId=goal.mapId,points=points},"surveying_reunion_ground")
+    if out then return out end
+    if ended then return finish_interrupted_trip(context,ended) end
+    local here=position(context)
+    if not equal(reply.sessionId,body.sessionId) or not equal(reply.selfGuid,body.selfGuid)
+       or not equal(reply.visitId,(goal.beacon or goal.turnin).visitId) or not equal(reply.mapId or 0,goal.mapId)
+       or not same_point(here,p) or not equal(here.revision,p.revision)
+       or #(reply.columns or {})~=#points then travel_blocked(context,"reunion_survey_changed");return end
+    local choices={}
+    for i,col in ipairs(reply.columns) do
+        local q=points[i]
+        if not col.point or distance(col.point,q)>.01 then travel_blocked(context,"reunion_survey_changed");return end
+        local best
+        if (col.error or "")=="" then
+            for _,h in ipairs(col.heights or {}) do
+                if type(h)=="number" and math.abs(h-q.z)<=12 and (not best or math.abs(h-q.z)<math.abs(best-q.z)) then best=h end
+            end
+        end
+        if best then
+            q.mapId,q.z=goal.mapId,best
+            if distance(p,goal)-distance(q,goal)>=4 and #choices<4 then choices[#choices+1]=q end
+        end
+    end
+    if not choices[1] then travel_blocked(context,"no_reunion_ground");return end
+    frame.shore={origin=p,choices=choices,index=1}
+    clear_plan(frame)
+    return tasks.await(context,"checking_reunion_ground")
+end
+
 handlers.travel=function(context,frame)
     if frame.stage=="edge" then
         local out=recover_start(context,frame)
@@ -822,6 +870,7 @@ handlers.travel=function(context,frame)
     local bound=frame.data.mission or frame.data.partyReturn or step or escort or beacon
     local mission=frame.data.mission or frame.climb or step or escort
     if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
+    if frame.stage=="shore" then return shore_survey(context,frame,ended) end
     if frame.stage=="survey" then return survey_floors(context,frame,ended) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
     -- policies sometimes quarantined this pre-custody frame like a write.
@@ -868,7 +917,13 @@ handlers.travel=function(context,frame)
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
             if member_at_giver(context,frame) then return wait_for_member(context,frame) end
             frame.planGoal=(mission and mission.huntStep) or frame.nearPoint or frame.data;frame.planAnchor=nil
-            if frame.climb then
+            if frame.shore then
+                local origin=frame.shore.origin
+                if not same_point(p,origin) or not equal(p.revision,origin.revision) then
+                    travel_blocked(context,"reunion_origin_changed");return
+                end
+                frame.planGoal=frame.shore.choices[frame.shore.index]
+            elseif frame.climb then
                 -- The allowance comes from the original remaining budget.
                 -- Probing a refused route is not proof that we walked.
                 if frame.climb.remaining<=0 then travel_blocked(context,"floor_search_exhausted");return end
@@ -909,6 +964,20 @@ handlers.travel=function(context,frame)
         end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
+            local focus=context.state.priorityQuestId
+            local returning=focus and equal(frame.data.questId,focus) and frame.data.turnin
+                and not frame.data.toward and not frame.climb and not frame.nearPoint
+                and not frame.planAnchor and turnin_current(context,frame)
+            if (beacon or returning) and reply.readError==DEEP_WATER then
+                if not frame.shore then
+                    frame.stage="shore"
+                    return shore_survey(context,frame,ended)
+                elseif frame.shore.choices[frame.shore.index+1] then
+                    frame.shore.index=frame.shore.index+1
+                    clear_plan(frame)
+                    return tasks.await(context,"checking_reunion_ground")
+                end
+            end
             if reply.readError==OFF_GROUND_START and frame.data.supplyScope then
                 local result=recover_start(context,frame)
                 if result then return result end
@@ -947,8 +1016,9 @@ handlers.travel=function(context,frame)
         if not turnin_current(context,frame,reply) or not climb_current(context,frame) then
             travel_blocked(context,"turnin_changed");return
         end
-        if beacon and (reply.unwalkedEdge or reply.guidanceStatus~="complete_corridor"
-           or distance(start,goal)-distance(endpoint,goal)<3) then
+        if (beacon or frame.shore) and (reply.unwalkedEdge or reply.guidanceStatus~="complete_corridor"
+           or distance(start,frame.data)-distance(endpoint,frame.data)<3
+           or frame.shore and (not reply.goalReached or distance(endpoint,goal)>.75 or number(reply.pathLength)>80)) then
             travel_blocked(context,"leader_report_no_route");return
         end
         if mission and mission.huntStep and (reply.unwalkedEdge or not reply.goalReached
@@ -1093,6 +1163,7 @@ handlers.travel=function(context,frame)
             if mission and (reply.position or {}).known then frame.releasePose=reply.position end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
+        frame.shore=nil  -- Next leg must plan from the new pose to the actual marker.
         if beacon then return finish_interrupted_trip(context,ended or "leader_report_leg_finished") end
         if ended then return finish_interrupted_trip(context,ended) end
         if frame.recheckMeeting then
