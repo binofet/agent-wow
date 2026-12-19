@@ -329,6 +329,15 @@ func (e *Encounter) Observe(tick uint64, tMs int64, raw map[string]any) (*Observ
 			if present(p, "selectedTargetGuid") {
 				u.Target = e.lookup(guidOf(p["selectedTargetGuid"]))
 			}
+			if cast := obj(p["casting"]); cast != nil && flag(p, "present") {
+				if spell, ok := num(cast["spellId"]); ok && spell > 0 {
+					u.Casting = &Cast{Spell: uint32(spell), RemainingMs: u32p(cast, "remainingMs", true)}
+					target := guidOf(cast["targetGuid"])
+					if target == self || flag(players[target], "present") || flag(targets[target], "present") {
+						u.Casting.Target = e.lookup(target)
+					}
+				}
+			}
 			u.Auras = auras[guid]
 			if mark, ok := marks[guid]; ok {
 				u.Mark = &mark

@@ -42,22 +42,25 @@ type policyTick struct {
 }
 
 type policyRecording struct {
-	mu        sync.Mutex
-	opts      policyrecord.Options
-	recorder  *policyrecord.Recorder
-	body      string
-	encoder   *policyrecord.Encounter
-	episode   string
-	revision  string
-	tick      uint64
-	startMs   int64
-	issued    map[string]policyrecord.Last // action id -> tick and button
-	last      *policyrecord.Last
-	command   *policyrecord.Order
-	hostCalls []string // methods other callers invoked since the previous row
-	ownFrame  string   // the body's last written movement packet seen
-	ownFacing *float64
-	alive     *bool
+	mu              sync.Mutex
+	opts            policyrecord.Options
+	recorder        *policyrecord.Recorder
+	body            string
+	encoder         *policyrecord.Encounter
+	episode         string
+	revision        string
+	tick            uint64
+	startMs         int64
+	issued          map[string]policyrecord.Last // action id -> tick and button
+	last            *policyrecord.Last
+	command         *policyrecord.Order
+	hostCalls       []string // methods other callers invoked since the previous row
+	ownFrame        string   // the body's last written movement packet seen
+	ownFacing       *float64
+	alive           *bool
+	feed            combatFeed
+	visit, previous uint64
+	previousMs      int64
 	// ownReport reads the body's last written movement packet. It is fixed
 	// for the session and captured once, outside the tick's locks.
 	ownReport func() *modv1.WorldPacket
@@ -190,6 +193,10 @@ func (p *SessionPolicy) startRecording(options *policyrecord.Options) {
 	report := p.manager.session.OwnMovementReport
 	p.manager.mu.Unlock()
 	recording := &policyRecording{opts: opts, recorder: recorder, body: p.body, ownReport: report}
+	recording.feed.self, _ = strconv.ParseUint(p.body, 10, 64)
+	p.manager.mu.Lock()
+	p.manager.combatFeed = &recording.feed
+	p.manager.mu.Unlock()
 	p.recording = recording
 	p.vm.SetIngressObserver(recording.ingress)
 	p.manager.logger.Info("policy record enabled", "root", opts.Root, "body", p.body, "raw", opts.Raw)
@@ -198,7 +205,16 @@ func (p *SessionPolicy) startRecording(options *policyrecord.Options) {
 func (p *SessionPolicy) stopRecording() {
 	if p.recording != nil {
 		p.vm.SetIngressObserver(nil)
-		p.recording.recorder.Close("policy_closed")
+		r := p.recording
+		p.manager.mu.Lock()
+		if p.manager.combatFeed == &r.feed {
+			p.manager.combatFeed = nil
+		}
+		p.manager.mu.Unlock()
+		r.mu.Lock()
+		r.flushCombat(true)
+		r.mu.Unlock()
+		r.recorder.Close("policy_closed")
 	}
 }
 
@@ -266,12 +282,18 @@ func (p *SessionPolicy) beginTick(sessionID string, visit uint64) {
 	if episode == r.episode {
 		return
 	}
+	r.flushCombat(false)
+	r.visit, r.previous, r.previousMs, r.alive = visit, 0, 0, nil
 	unix := time.Now().UnixMilli()
 	r.episode, r.revision, r.encoder = episode, "", policyrecord.NewEncounter(policyrecord.DefaultUnitSlots)
 	r.startMs, r.issued, r.last = clock.MonotonicMs, map[string]policyrecord.Last{}, nil
-	r.recorder.Begin(policyrecord.Header{Episode: episode + "-" + strconv.FormatInt(unix, 10), BodyGUID: p.body, SessionID: sessionID,
+	if !r.recorder.Begin(policyrecord.Header{Episode: episode + "-" + strconv.FormatInt(unix, 10), BodyGUID: p.body, SessionID: sessionID,
 		VisitID: strconv.FormatUint(visit, 10), Game: policyrecord.GameWotLK, TickMs: int(policyObservationInterval / time.Millisecond),
-		StartedUnixMs: unix, Source: "lua:" + status.Revision, Producer: "agent-wow/modrt", UnitSlots: policyrecord.DefaultUnitSlots})
+		StartedUnixMs: unix, Source: "lua:" + status.Revision, Producer: "agent-wow/modrt", UnitSlots: policyrecord.DefaultUnitSlots}) {
+		// A full queue must never append a new visit to the previous episode.
+		// Ingress and decisions stay suspended until Begin succeeds on a later tick.
+		r.episode, r.encoder = "", nil
+	}
 }
 
 // prepareTick builds the tick's canonical observation once, so a network
@@ -308,6 +330,7 @@ func (p *SessionPolicy) prepareTick(tick *policyTick, decision behavior.Decision
 	for _, slot := range slots {
 		r.recorder.Write(slot)
 	}
+	r.flushCombat(false)
 	observation.Last = r.last
 	// The keys held as the tick starts. The keys a decision leads to are the
 	// next row's: act.move.keys of tick t is obs.self.keys of tick t+1.
@@ -393,7 +416,10 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 			r.issued = map[string]policyrecord.Last{row.ActionID: r.issued[row.ActionID]}
 		}
 	}
-	r.recorder.Write(row)
+	row.Interval = r.interval(row.Tick, row.TMs)
+	if r.recorder.Write(row) {
+		r.previous, r.previousMs = row.Tick, row.TMs
+	}
 	if rejection != nil && actionID == "" {
 		outcome := policyrecord.Outcome{T: "outcome", Tick: tick.cycle, ActionID: row.ActionID, Status: "not_sent",
 			Reason: policyrecord.OutcomeReason(rejection), RawOutcome: "rejected_without_receipt", Payload: rejection}
