@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/worldconn"
 )
@@ -95,6 +96,10 @@ func (world *worldWire) writeCapturedFrame(ctx context.Context, op uint16, body 
 		default:
 		}
 	}
+	var blocks []movementinfo.ObjectBlock
+	if world.followNames != nil && (op == opcode.SMSGUpdateObject || op == opcode.SMSGCompressedUpdateObject) {
+		blocks = world.beforeFollowPlayers(op, body)
+	}
 	if err := world.write(op, body); err != nil {
 		return err
 	}
@@ -109,7 +114,7 @@ func (world *worldWire) writeCapturedFrame(ctx context.Context, op uint16, body 
 		case opcode.SMSGGroupList, opcode.SMSGGroupDestroyed:
 			ready = world.observeFollowRoster(op, body)
 		case opcode.SMSGUpdateObject, opcode.SMSGCompressedUpdateObject:
-			ready = world.observeFollowPlayers(op, body)
+			ready = world.afterFollowPlayers(blocks)
 		}
 		for _, guid := range ready {
 			if err := world.followNameQuery(binary.LittleEndian.AppendUint64(nil, guid)); err != nil {

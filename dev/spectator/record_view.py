@@ -91,6 +91,7 @@ parser.add_argument("--detach", action="store_true",
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
 parser.add_argument("--event-feed", action="store_true",
                     help="show the watched Buddy's whispers, system lines, loot rolls, loot and money in the viewer chat frame")
+parser.add_argument("--wsg-roster", type=Path, help="private roster of ten pinned WSG capture headers")
 packet_mode = parser.add_mutually_exclusive_group()
 packet_mode.add_argument("--capture-viewer-wire", type=Path,
                          help="save replayable public synthetic scene frames to a new local NDJSON file")
@@ -173,6 +174,8 @@ if args.sound_volume is not None and args.audio != "game":
     parser.error("--sound-volume requires --audio game")
 if not 1 <= args.startup_wait_scale <= 20:
     parser.error("--startup-wait-scale must be between 1 and 20")
+if args.wsg_roster is not None and (args.observed_packets is None or args.party_chat or args.event_feed):
+    parser.error("--wsg-roster requires --observed-packets without chat or events")
 if args.record_fps == 0:
     parser.error("--record-fps must be positive")
 if not RECORDING and (args.record_fps is not None or args.record_width is not None):
@@ -710,6 +713,8 @@ def observer_command():
         command.append("--event-feed")
     if args.observed_packets is not None:
         command.extend(["--capture", args.observed_packets, "--follow-capture"])
+        if args.wsg_roster is not None:
+            command.extend(["--wsg-roster", args.wsg_roster.absolute()])
         if SESSION != "auto":
             command.extend(["--buddy-session", SESSION])
         if args.party_chat or args.event_feed:
