@@ -5327,6 +5327,105 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: any(m.startswith('BAGS') for m in self.rpc.sent_messages), limit=40)
             self.assertIn('BAGS|0|1', self.rpc.sent_messages)
 
+    def hunt_with_full_member(self, store):
+        self.vendor_goal(free=8)
+        rpc = self.rpc
+        call = rpc.call
+
+        def discover(method, params, timeout=5):
+            result = call(method, params, timeout)
+            if method == 'buddy-inventory.discover':
+                result['nearby'] = []
+                if getattr(rpc, 'shop_open', False) and abs(rpc.pose['x'] + 60) < 3:
+                    result['nearby'] = [dict(creature=dict(guid='5001', entry=152, present=True, alive=True,
+                        positionKnown=True, mapId=0, x=-72, y=0, z=5, npcFlags=0x80))]
+            return result
+        rpc.call = discover
+        runner = self.runner(store)
+        # The leader is staying for a member on the same objective after
+        # finishing it. The seller disappeared from the hour-long list.
+        rpc.pose.update(x=100, y=0, z=5, estimated=False)
+        rpc.quest['questLog'][0] = dict(questId=7, complete=True)
+        rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000,
+            fields=['NEED', '7', '4', '0', '100', '0', '5', '20', '6'])]
+        now = time.time()
+        memory = runner.data['memory'] = dict(stack=[dict(kind='journal_sync', stage='start', data={})],
+            poi={}, haveSent=dict(body='HAVE|7', key='87|5|87|88', at=now), discoveredAt=now-2)
+        memory['poi']['7'] = dict(state='located', sessionId=rpc.sid, at=now-80000,
+                                  turnin=dict(mapId=0, x=-60, y=0, z=5, objectiveIndex=-1))
+        self.until(runner, lambda: rpc.events, limit=10)
+        self.assertEqual(rpc.events[0]['value']['task'], 'lead_objective')
+        self.until(runner, lambda: not runner.data['pending'])
+        memory = runner.data['memory']
+        memory['vendors'] = {}
+        memory['vendorVisits'] = {'5000': dict(status='sold', sold=2, at=now-44000)}
+        memory.setdefault('givers', {})['5000'] = dict(entry=151, mapId=0, x=-77.55, y=0, z=5, seen=now-38000)
+        rpc.party_messages.append(dict(senderGuid='88', sequence='2', ageMs=1000, fields=['BAGS', '0', '3']))
+        return runner
+
+    def test_full_member_reaches_own_handin_then_rediscovers_a_different_seller(self):
+        with host.Store(self.folder / 'resupply') as store:
+            runner = self.hunt_with_full_member(store)
+            self.rpc.shop_open = True
+            self.until(runner, lambda: self.rpc.pose['x'] == -60, limit=20)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=self.rpc.events[0]['value']['id']))
+            self.until(runner, lambda: '5001' in runner.data['memory']['vendors'])
+            self.assertNotIn('5000', runner.data['memory']['vendors'])
+            self.assertEqual([p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.travel_to'], [-60])
+            self.assertEqual(self.count_calls('buddy-inventory.sell'), 0)
+            self.assertFalse(self.rpc.lease)
+
+    def test_full_member_requires_real_handin_and_usable_sale_history(self):
+        for case in ('no_sale', 'offline', 'declined', 'room', 'wrong_map', 'wrong_session', 'far', 'recent'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.rpc = Endpoint()
+                runner = self.hunt_with_full_member(store)
+                mem = runner.data['memory']
+                report = self.rpc.party_messages[-1]
+                if case == 'no_sale': mem['vendorVisits']['5000']['sold'] = 0
+                if case == 'offline': self.rpc.member_offline = True
+                if case == 'declined': report['fields'].extend(['OTHER', '5000'])
+                if case == 'room': report['fields'][1] = '1'
+                if case == 'wrong_map': mem['givers']['5000']['mapId'] = 1
+                if case == 'wrong_session': mem['poi']['7']['sessionId'] = 'old'
+                if case == 'far': mem['givers']['5000']['x'] = -180
+                if case == 'recent': mem['turninTrips'] = {'7': time.time() - 10}
+                for _ in range(3): runner.tick()
+                self.assertEqual(len(self.rpc.events), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+
+    def test_full_member_rechecks_marker_and_owner_before_walking(self):
+        for case in ('visit', 'withdrawn', 'changed', 'roster', 'unknown'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.rpc = Endpoint()
+                runner = self.hunt_with_full_member(store)
+                self.until(runner, lambda: self.rpc.lease)
+                if case == 'visit': self.rpc.visit_id = '6'
+                if case == 'withdrawn': self.rpc.quest['questLog'][0] = {}
+                if case == 'changed': runner.data['memory']['poi']['7']['turnin']['x'] += 3
+                if case == 'roster': self.rpc.extra_members = ['89']
+                if case == 'unknown':
+                    call = self.rpc.call
+                    def lost(method, params, timeout=5):
+                        if method == 'buddy-actions.travel_to':
+                            self.rpc.calls.append((method, params))
+                            raise host.Error('rpc_result_unconfirmed')
+                        return call(method, params, timeout)
+                    self.rpc.call = lost
+                    runner.tick()
+                    pending = copy.deepcopy(runner.data['pending'])
+                    self.assertTrue(pending)
+                    self.rpc.visit_id = '6'
+                    runner = self.runner(store)
+                    for _ in range(3): runner.tick()
+                    self.assertEqual(pending, runner.data['pending'])
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                    self.assertTrue(self.rpc.lease)
+                else:
+                    self.until(runner, lambda: not self.rpc.lease, limit=4)
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                    self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+
     def test_auto_leader_takes_the_party_to_a_vendor_when_a_member_is_short_of_room(self):
         # Live 15 Dec (K25): full backpacks refused quest 18's reward. The
         # leader walks the party to a vendor together; members sell there.

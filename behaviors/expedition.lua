@@ -457,7 +457,8 @@ local function turnin_current(context,frame,plan,beforePlan)
         return giver_at(context.state,frame.data.giverGuid,frame.data)
     end
     -- A member reports a place to visit. Only our own trip requires our quest.
-    if binding.member then return not frame.turninWithdrawn end
+    if frame.turninWithdrawn then return false end
+    if binding.member then return true end
     local _,log=journal(context)
     local own=log and log[tostring(frame.data.questId)]
     return own and own.complete and not own.failed
