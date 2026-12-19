@@ -978,6 +978,7 @@ handlers.travel=function(context,frame)
                     return tasks.await(context,"checking_reunion_ground")
                 end
             end
+            if frame.shore then travel_blocked(context,"shore_plan_refused");return end
             if reply.readError==OFF_GROUND_START and frame.data.supplyScope then
                 local result=recover_start(context,frame)
                 if result then return result end
@@ -1102,7 +1103,7 @@ handlers.travel=function(context,frame)
         elseif not frame.waiting and browse_leader_left(context) then
             frame.blocked="leader_moved_on";frame.stage="release"
         elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
-           or ((bound or frame.climb) and (not same_point(position(context),frame.planStart)
+           or ((bound or frame.climb or frame.shore) and (not same_point(position(context),frame.planStart)
                or not equal(position(context).revision,frame.planStart.revision)))
            or not turnin_current(context,frame) or not climb_current(context,frame)
            or (step and (not frame.localScope or frame.localScope~=climb_scope(context,frame)))) then

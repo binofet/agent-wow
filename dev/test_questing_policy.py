@@ -2258,6 +2258,12 @@ class QuestingTests(unittest.TestCase):
         rpc.call = observe
 
     def test_priority_uses_verified_dry_leg_then_original_marker(self):
+        self.dry_leg(False)
+
+    def test_priority_changed_revision_releases_before_detour(self):
+        self.dry_leg(True)
+
+    def dry_leg(self, changed):
         self.auto_goal()
         self.source.write_text(bundle.compose(priority_quest=7))
         self.rpc.quest['questLog'][0].update(complete=True)
@@ -2273,12 +2279,18 @@ class QuestingTests(unittest.TestCase):
             reply = call(method, params, timeout)
             if method == 'buddy-actions.plan_route_leg':
                 reply['guidanceStatus'] = 'complete_corridor'
+            if changed and method == 'buddy-actions.acquire_interaction':
+                self.rpc.pose['revision'] = '6'
             if method == 'buddy-actions.ground_layers':
                 reply['visitId'] = self.rpc.visit_id
             return reply
         self.rpc.call = plan
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
+            if changed:
+                self.until(runner, lambda: self.count_calls('buddy-actions.release_interaction'),limit=32)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'),0)
+                return
             self.until(runner, lambda: self.rpc.pose['x']==140 and not self.rpc.lease,limit=45)
             self.assertEqual((plans[0]['x'],plans[-1]['x']), (140,140))
             self.assertNotEqual(plans[1]['y'],0)
