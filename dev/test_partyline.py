@@ -121,7 +121,99 @@ class Sender(unittest.TestCase):
         sender.broadcast(self.key, SLATE, None, w, self.log, connect=fail)
         self.assertEqual(fail.call_count, 2)
         self.assertEqual(w.remaining, 5)
+        self.assertEqual(w.attempted, 2 * 65536)
         self.assertTrue(w.ended)
+
+    def test_only_explicit_ongoing_youtube_can_omit_both_limits(self):
+        for until, allowance, mode in (
+                (None, None, False), (None, 10, False), (0, 1, False),
+                (10, None, False), (10, 0, False), (float("inf"), 1, False),
+                (None, 10, True), (10, None, True), (10, 10, True), (None, None, 1)):
+            with self.subTest(until=until, allowance=allowance, mode=mode), self.assertRaises(ValueError):
+                sender.Window(until, allowance, lambda: True, wall=self.t, youtube_ongoing=mode)
+        with self.assertRaises(ValueError):
+            sender.Window(None, None, None, youtube_ongoing=True)
+        w = self.t.window(seconds=5, allowance=10)
+        w.check(10)
+        with self.assertRaises(sender.Ended):
+            w.check(1)
+        self.assertEqual((w.attempted, w.remaining), (10, 0))
+
+    def test_ongoing_meter_has_no_sentinel_and_latches_revocation(self):
+        guard = Mock(return_value=True)
+        w = sender.Window(None, None, guard, clock=self.t, wall=self.t, youtube_ongoing=True)
+        self.assertEqual((w.remaining, w.until, w.deadline), (None, None, None))
+        self.t.now = 10**9
+        w.check(2**65)
+        self.assertFalse(w.charge(900, current=lambda: False))
+        w.check(17)
+        guard.return_value = 1  # Only explicit True gives permission.
+        with self.assertRaises(sender.Ended):
+            w.check(100)
+        guard.return_value = True
+        with self.assertRaises(sender.Ended):
+            w.check()
+        self.assertEqual(w.attempted, 2**65+17)
+
+    def test_ongoing_failed_connect_and_failed_packet_count_once_each(self):
+        attempts = []
+        guard = Mock(return_value=True)
+        w = sender.Window(None, None, guard, clock=self.t, wall=self.t,
+                          sleep=self.t.sleep, youtube_ongoing=True)
+        sink = Mock()
+
+        def put(data, *, begin):
+            self.assertTrue(begin())
+            attempts.append(len(data))
+            if len(attempts) == 2:
+                guard.return_value = False
+                raise BrokenPipeError
+            return True
+
+        sink.put.side_effect = put
+        connect = Mock(side_effect=[TimeoutError, sink])
+        sender.broadcast(self.key, SLATE, None, w, self.log, connect=connect)
+        self.assertEqual(connect.call_count, 2)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(w.attempted, 2*65536 + sum(attempts))
+        self.assertFalse(any(self.key))
+        sink.close.assert_called_once()
+
+    def test_ongoing_flv_rollover_keeps_the_session_meter(self):
+        w = sender.Window(None, None, lambda: self.t() < 7, clock=self.t, wall=self.t,
+                          sleep=self.t.sleep, youtube_ongoing=True)
+        sink = memory_sink()
+        with patch.object(sender, "_FLV_CLOCK_MS", 6296):
+            sender.broadcast(self.key, SLATE, None, w, self.log, connect=sink)
+        self.assertEqual(sink.call_count, 2)
+        self.assertEqual(sink.return_value.close.call_count, 2)
+        attempted = [c.args[0] for c in sink.write.call_args_list]
+        self.assertEqual(attempted.count(self.splicer.header), 2)
+        self.assertEqual(w.attempted, 2*65536 + sum(map(len, attempted)))
+
+    def test_ongoing_source_expiry_cuts_video_and_mutes_held_audio(self):
+        def wall():
+            return self.t() + (1 if self.t() >= 4 else 0)
+
+        w = sender.Window(None, None, lambda: self.t() < 6, clock=self.t, wall=wall,
+                          sleep=self.t.sleep, youtube_ongoing=True)
+        feed = sender.Feed(self.splicer, self.t, wall)
+        for n, oldest in enumerate((-67, -65), 1):
+            feed.offer(sender.Verified(n, oldest+2, PROGRAM, oldest), feed.epoch)
+        self.assertTrue(feed.ready())
+        sink = memory_sink()
+        with patch.object(sender, "Feed", return_value=feed):
+            sender.broadcast(self.key, SLATE, None, w, self.log, connect=sink)
+        sent = b"".join(c.args[0] for c in sink.write.call_args_list)
+        rows = list(mux.tags(sent))[2:]
+        self.assertEqual([e[1:] for e in self.events if e[1] in ("standby", "program")],
+                         [("standby", 0), ("program", 1), ("standby", 2)])
+        self.assertEqual(tuple(v for k, t, v in rows if k == mux.VIDEO and t >= 4000),
+                         self.splicer.loop[1].video)
+        self.assertEqual([a for k, _, a in rows if k == mux.AUDIO], [self.splicer.silence]*94 +
+                         list(self.splicer.program(PROGRAM).audio[:-2]) + [self.splicer.silence]*96)
+        self.assertEqual(w.attempted, 65536 + len(sent))
+        self.assertFalse(feed.ready())
 
     def test_failure_of_meter_is_terminal(self):
         w = self.t.window(guard=Mock(side_effect=OSError))

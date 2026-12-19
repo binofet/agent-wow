@@ -9,6 +9,8 @@ import time
 from .link import Link
 from .mux import BLOCK_MS, Block, Splicer
 
+_FLV_CLOCK_MS = 1 << 32
+
 
 def boot():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -19,26 +21,36 @@ class Ended(Exception):
 
 
 class Window:
-    def __init__(self, until, allowance, permitted, *, clock=boot, wall=time.time, sleep=time.sleep):
-        if (not math.isfinite(until) or until <= wall() or type(allowance) is not int
-                or allowance <= 0 or not callable(permitted)):
+    def __init__(self, until, allowance, permitted, *, youtube_ongoing=False,
+                 clock=boot, wall=time.time, sleep=time.sleep):
+        if not callable(permitted) or type(youtube_ongoing) is not bool:
+            raise ValueError("invalid broadcast authority")
+        if youtube_ongoing:
+            if until is not None or allowance is not None:
+                raise ValueError("unexpected limits for ongoing YouTube session")
+        elif (type(until) not in (int, float) or not math.isfinite(until) or until <= wall()
+              or type(allowance) is not int or allowance <= 0):
             raise ValueError("invalid broadcast window")
         self.clock, self.wall, self.sleep = clock, wall, sleep
-        self.deadline = clock() + (until-wall())
+        self.deadline = None if youtube_ongoing else clock() + (until-wall())
         self.until, self.remaining, self.permitted = until, allowance, permitted
+        self.attempted = 0
         self.ended = False
 
     def check(self, cost=0):
         self.charge(cost)
 
     def _check_time(self):
-        if self.ended or self.wall() >= self.until or self.clock() >= self.deadline:
+        if self.ended or (self.until is not None and
+                          (self.wall() >= self.until or self.clock() >= self.deadline)):
             raise Ended
 
     def charge(self, cost, *, current=None):
         try:
             self._check_time()
-            if not 0 <= cost <= self.remaining or self.permitted() is not True:
+            if (type(cost) is not int or cost < 0
+                    or (self.remaining is not None and cost > self.remaining)
+                    or self.permitted() is not True):
                 raise Ended
             # Either the owner check or the feed lock can block. Neither
             # can extend the window, even for a standby replacement.
@@ -50,7 +62,9 @@ class Window:
         if not ready:
             return False
         # Charge attempted bytes even if the following socket operation fails.
-        self.remaining -= cost
+        self.attempted += cost
+        if self.remaining is not None:
+            self.remaining -= cost
         return True
 
     def wait(self, target):
@@ -124,13 +138,21 @@ class Feed:
         selected = self.select()
         return selected.block if selected else None
 
+    def _current(self):
+        now, wall = self.clock(), self.wall()
+        return all(0 <= now-when <= 5 and item.current(wall)
+                   for when, item, _ in self.pending)
+
+    def ready(self):
+        """Check both verified GOPs without consuming either for the prompt."""
+        with self.lock:
+            return len(self.pending) >= 2 and self._current()
+
     def select(self):
         with self.lock:
-            now, wall = self.clock(), self.wall()
             while self.pending:
                 # A stale second block cannot prime the first one either.
-                if not all(0 <= now-when <= 5 and item.current(wall)
-                           for when, item, _ in self.pending):
+                if not self._current():
                     self.primed = False
                     self.pending.popleft()
                     continue
@@ -192,7 +214,8 @@ class Feed:
             retry = min(4., retry*2)
 
 
-def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lambda: False):
+def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lambda: False,
+              acquire=None):
     """Own exactly one in-memory session key. Reader never sees it.
 
     reader() returns an iterator of Verified, after all existing source, privacy,
@@ -204,11 +227,17 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         except Exception:
             pass  # An unavailable status display cannot stop media.
 
+    def validate():
+        if not isinstance(secret, bytearray) or not re.fullmatch(rb"[A-Za-z0-9_-]{12,128}", secret):
+            raise ValueError("invalid terminal input")
+
     stop = threading.Event()
     thread = None
     try:
-        if not isinstance(secret, bytearray) or not re.fullmatch(rb"[A-Za-z0-9_-]{12,128}", secret):
-            raise ValueError("invalid terminal input")
+        if acquire is None:
+            validate()
+        elif secret is not None or not callable(reader):
+            raise ValueError("expected a release reader and no initial key")
         mux = Splicer(standby)
         window.check()
         feed = Feed(mux, window.clock, window.wall)
@@ -225,6 +254,11 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         if reader is not None:
             thread = threading.Thread(target=feed.pump, args=(reader, stop, report), daemon=True)
             thread.start()
+        if acquire is not None:
+            # Use the same verified, expiring mailbox before and after entry.
+            # Never probe and reopen the reader to replay the preview.
+            secret = acquire(feed.ready)
+            validate()
         delay = 0.
         while True:
             window.check(65536)  # reserve handshake traffic on every new connection
@@ -262,6 +296,11 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     return True
 
                 while True:
+                    # FLV timestamps are relative to one connection. Finish
+                    # the last whole GOP that fits, then use the normal fresh
+                    # connection path without resetting the session meter.
+                    if window.until is None and (position + 1)*BLOCK_MS > _FLV_CLOCK_MS:
+                        break
                     window.wait(start + position*BLOCK_MS/1000)
                     selected = None if on_hold() or position == 0 else feed.select()
                     if selected and previous != "program":
@@ -286,6 +325,8 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             window.wait(window.clock()+delay)
             delay = min(5., max(.5, delay*2))
     except Ended:
+        if acquire is not None and secret is None:
+            raise
         report("broadcast ended")
     finally:
         stop.set()

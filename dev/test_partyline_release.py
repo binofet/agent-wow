@@ -1,16 +1,27 @@
 """Exercise the input adapter, process isolation, and one-shot terminal handoff."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import fcntl
+from functools import partial
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
+import pty
+import runpy
+import select
+import signal
+import sys
 import tempfile
+import termios
+import threading
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from partyline import release, sender, terminal
-from test_partyline import SLATE, PROGRAM
+from partyline import link, mux, release, sender, terminal, youtube
+from test_partyline import Clock, memory_sink, SLATE, PROGRAM
 
 
 PREFIX = "/live/runs/test/generations/mock/views/program/"
@@ -164,6 +175,212 @@ class Terminal(unittest.TestCase):
         with self.assertRaises(sender.Ended):
             self.launch()
         terminal.read_key.assert_not_called()
+
+
+class YouTube(unittest.TestCase):
+    """Run the entry point on a private PTY. No real controls, keys or transport."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.owner = self.home/".config"/"partyline"
+        self.owner.mkdir(parents=True, mode=0o700)
+        self.root = self.home/"publisher"
+        self.session = self.root/"youtube-synthetic"
+        self.root.mkdir(mode=0o700)
+        self.session.mkdir(mode=0o700)
+        self.approval = self.owner/"youtube.json"
+        self.marker = self.session/"sender.started"
+        self.stop = self.home/"operator-stop"
+        self.clock = Clock()
+        self.clock.now = 200
+        self.output = io.StringIO()
+        self.sink = memory_sink()
+        self.master, self.slave = pty.openpty()
+        self.addCleanup(os.close, self.master)
+        self.addCleanup(os.close, self.slave)
+        self.settings = termios.tcgetattr(self.slave)
+        self.tty = Mock(side_effect=lambda *a, **k: os.fdopen(os.dup(self.slave), "r+b", 0))
+        self.key = b"offline_synthetic_entry"
+        self.ready = threading.Event()
+        self.prompt = b""
+        self.write(self.session/"standby.flv", SLATE)
+        # Pin a disposable adapter with two real, end-stamped pipe records.
+        records = bytearray()
+        for n in (1, 2):
+            start = 160 + 2*n
+            data = release._OLDEST.pack(start) + PROGRAM
+            records += release._RECORD.pack(n, start+2, len(PROGRAM) | release._HAS_OLDEST,
+                                            hashlib.sha256(data).digest()) + data
+        source = ("import sys, time\ndef stream():\n    sys.stdout.buffer.write("
+                  + repr(bytes(records)) + ")\n    sys.stdout.buffer.flush()\n    time.sleep(10)\n")
+        self.write(self.session/"reader.py", source.encode())
+        self.grant = dict(action="partyline-youtube-ongoing-v1", root=str(self.root),
+                          session=self.session.name, start_before=205, stops=[str(self.stop)],
+                          reader_sha256=hashlib.sha256(source.encode()).hexdigest())
+        self.authorize()
+        offer = sender.Feed.offer
+
+        def observe(feed, item, epoch):
+            offer(feed, item, epoch)
+            if feed.ready():
+                self.ready.set()
+
+        def advance(delta):
+            self.assertTrue(self.ready.wait(4), "synthetic reader did not prime")
+            self.clock.sleep(delta)
+
+        for change in (
+                patch.object(youtube.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))),
+                patch.object(mux, "STANDBY_SHA", hashlib.sha256(SLATE).hexdigest()),
+                patch.object(terminal, "open", self.tty, create=True),
+                patch.object(terminal, "secure_process"),
+                patch.object(terminal, "Window", partial(sender.Window, clock=self.clock,
+                                                         wall=self.clock, sleep=advance)),
+                patch.object(sender.Feed, "offer", observe),
+                patch.object(link.Link, "__init__", side_effect=AssertionError("real output forbidden")),
+                patch.object(terminal, "broadcast", partial(sender.broadcast, connect=self.sink))):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def write(self, path, data):
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+    def authorize(self, **changes):
+        self.write(self.approval, json.dumps({**self.grant, **changes}).encode())
+
+    def invoke(self, *args):
+        with patch.object(sys, "argv", [youtube.__file__, *args]), \
+                redirect_stdout(self.output), redirect_stderr(self.output):
+            return youtube.main()
+
+    def enter(self, action=None):
+        def supply(rx, tx, errors, timeout):
+            self.assertTrue(self.marker.is_file())
+            self.assertFalse(termios.tcgetattr(self.slave)[3] & (termios.ECHO | termios.ECHONL))
+            self.assertTrue(select.select([self.master], [], [], 1)[0])
+            self.prompt += os.read(self.master, 2048)
+            if action:
+                action()
+                return [], [], []
+            os.write(self.master, self.key + b"\n")
+            return select.select(rx, tx, errors, timeout)
+
+        with patch.object(terminal, "select", SimpleNamespace(select=supply)), \
+                patch.object(sys, "argv", [youtube.__file__]), redirect_stdout(self.output), \
+                redirect_stderr(self.output), self.assertRaises(SystemExit) as result:
+            runpy.run_path(youtube.__file__, run_name="__main__")
+        self.assertIn(b"hidden", self.prompt)
+        self.assertEqual(termios.tcgetattr(self.slave), self.settings)
+        self.assertFalse(select.select([self.master], [], [], 0)[0], "unexpected terminal echo")
+        self.assertNotIn(self.key, self.output.getvalue().encode())
+        self.assertFalse(any(self.key in p.read_bytes() for p in self.home.rglob("*") if p.is_file()))
+        return result.exception.code
+
+    def test_no_arguments_or_prompt_without_current_private_authority(self):
+        self.assertEqual(self.invoke("unexpected"), 2)
+        self.approval.unlink()
+        self.assertEqual(self.invoke(), 1)
+        for changes in (dict(start_before=200), dict(start_before=True), dict(action="legacy"),
+                        dict(stops=["relative"]), dict(reader_sha256="0"*64),
+                        dict(session="../old"), dict(allowance=None)):
+            with self.subTest(changes=changes):
+                self.authorize(**changes)
+                self.assertEqual(self.invoke(), 1)
+        self.authorize()
+        self.approval.chmod(0o644)
+        self.assertEqual(self.invoke(), 1)
+        self.authorize()
+        for control in (self.root/"STOP", self.session/"STOP", self.stop, self.root/"STANDBY"):
+            control.touch()
+            self.assertEqual(self.invoke(), 1)
+            control.unlink()
+        with self.root_lock():
+            self.assertEqual(self.invoke(), 1)
+        self.write(self.session/"standby.flv", b"unapproved")
+        self.assertEqual(self.invoke(), 1)
+        self.assertFalse(self.marker.exists())
+        self.tty.assert_not_called()
+        self.sink.assert_not_called()
+
+    @contextmanager
+    def root_lock(self):
+        fd = os.open(self.root, os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+    def test_no_prompt_without_two_current_blocks(self):
+        self.ready.set()
+        with patch.object(sender.Feed, "pump", return_value=None):
+            self.assertEqual(self.invoke(), 1)
+        self.assertGreaterEqual(self.clock(), self.grant["start_before"])
+        self.tty.assert_not_called()
+        self.sink.assert_not_called()
+        self.assertFalse(self.marker.exists())
+
+    def test_hidden_cancellation_spends_one_prompt(self):
+        self.assertEqual(self.enter(lambda: signal.raise_signal(signal.SIGINT)), 1)
+        self.assertEqual(self.invoke(), 1)
+        self.tty.assert_called_once()
+        self.sink.assert_not_called()
+
+    def test_invalid_entry_discloses_nothing_and_cannot_be_retried(self):
+        self.key = b"invalid input"
+        self.assertEqual(self.enter(), 1)
+        self.assertEqual(self.invoke(), 1)
+        self.tty.assert_called_once()
+        self.sink.assert_not_called()
+
+    def test_expired_start_grant_while_typing(self):
+        self.assertEqual(self.enter(lambda: self.clock.sleep(5)), 1)
+        self.sink.assert_not_called()
+
+    def test_grant_replacement_while_typing(self):
+        def replace():
+            replacement = self.owner/"replacement"
+            self.write(replacement, self.approval.read_bytes())
+            replacement.replace(self.approval)
+
+        self.assertEqual(self.enter(replace), 1)
+        self.sink.assert_not_called()
+
+    def test_input_expiry_while_typing(self):
+        self.authorize(start_before=220)
+        self.assertEqual(self.enter(lambda: self.clock.sleep(6)), 1)
+        self.sink.assert_not_called()
+
+    def test_operator_stop_prevents_the_very_next_write(self):
+        self.sink.write.side_effect = lambda data: self.stop.touch()
+        self.assertEqual(self.enter(), 0)
+        self.sink.write.assert_called_once()
+        self.sink.return_value.close.assert_called_once()
+        self.stop.unlink()
+        self.assertEqual(self.invoke(), 1)
+        self.tty.assert_called_once()
+        self.sink.assert_called_once()
+
+    def test_no_echo_no_repeat_and_revocation_after_start_by_time(self):
+        def stop_after_write(data):
+            if self.clock() > 206:
+                self.approval.unlink()
+
+        self.sink.write.side_effect = stop_after_write
+        self.assertEqual(self.enter(), 0)
+        self.assertGreater(self.clock(), 206)
+        self.assertFalse(self.approval.exists())
+        self.sink.assert_called_once()
+        self.sink.return_value.close.assert_called_once()
+        self.assertFalse(any(self.sink.call_args.args[0]))
+        expected = 65536 + sum(len(c.args[0]) for c in self.sink.write.call_args_list)
+        self.assertIn(str(expected), self.output.getvalue())
+        self.authorize(start_before=220)
+        self.assertEqual(self.invoke(), 1)
+        self.tty.assert_called_once()
+        self.sink.assert_called_once()
 
 
 if __name__ == "__main__":
