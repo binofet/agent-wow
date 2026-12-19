@@ -985,6 +985,10 @@ local function body_input(frame,obs,out,other_task,task_active)
                 jump=r.jump==true,landing=r.landing}
 end
 
+local function script_owns_pull(bs,p)
+    return bs and p and bs.id==p.id and bs.visitId==p.visitId and bs.bossGuid==p.targetGuid and
+        bs.commandSequence~=nil and bs.commandSequence==p.commandSequence
+end
 local check_patrol_window
 local function on_event(event,current)
     if event.receipt and terminal[event.receipt.outcome] then state.settledAt = state.sequence end
@@ -1327,9 +1331,10 @@ local function on_event(event,current)
             local bs=state.bossScript
             if bs and bs.id==id and bs.active then
                 bs.active,bs.phase=false,"cancelled"
-                if state.pull and state.pull.id==id then retire_pull("canceled") end
+                if script_owns_pull(bs,state.pull) then retire_pull("canceled") end
             end
         elseif id and boss_scripts[value.script] and guid(state.visitId) then
+            if script_owns_pull(state.bossScript,state.pull) then retire_pull("superseded") end
             state.bossScript={id=id,script=value.script,visitId=state.visitId,commandSequence=event.sequence,active=true,phase="waiting_for_boss_observation"}
         elseif not (state.bossScript and state.bossScript.active) then
             state.bossScript={id=id or "invalid",active=false,phase="invalid_boss_script"}
@@ -1644,10 +1649,19 @@ local function script_team(obs)
 end
 check_patrol_window=function(obs)
     local bs,p=state.bossScript,state.pull
-    if not bs or not bs.active or bs.phase~="pulled" or not p or p.id~=bs.id or
-       p.commandSequence~=bs.commandSequence or p.targetGuid~=bs.bossGuid then return end
+    if not bs or not bs.active or bs.phase~="pulled" or not script_owns_pull(bs,p) then return end
     local def=boss_scripts[bs.script]
     local boss=(obs.targets or {})[bs.bossGuid]
+    if not def then return end
+    local duplicate=false
+    for id,n in pairs(obs.targets or {}) do
+        if id~=bs.bossGuid and n.entry==def.entry and alive(n) then duplicate=true;break end
+    end
+    if duplicate then
+        retire_pull("ambiguous_boss")
+        bs.active,bs.phase=false,"ambiguous_boss"
+        return
+    end
     if boss and boss.engaged and boss.entry==def.entry then return end
     if p.sessionId~=obs.sessionId or p.selfGuid~=obs.selfGuid or p.visitId~=obs.visitId or obs.mapId~=def.mapId or
        not alive(boss) or boss.entry~=def.entry or not at_apex(boss,def) or boss.protected or not boss.attackable or
@@ -1665,7 +1679,7 @@ local function boss_script_step(obs,in_combat)
     end
     if bs.phase=="pulled" then
         local pull=state.pull
-        if not pull or pull.id~=bs.id or pull.commandSequence~=bs.commandSequence or pull.targetGuid~=bs.bossGuid then
+        if not script_owns_pull(bs,pull) then
             bs.active=false
             bs.phase=state.lastEngage and state.lastEngage.id==bs.id and state.lastEngage.phase or "pull_ended"
         else
@@ -1724,8 +1738,7 @@ local function queue_intent(obs,frame,in_combat)
         elseif alive(npc) and npc.mapKnown==true and npc.mapId==obs.mapId then
             local unready=not in_combat and npc.engaged~=true and pull.force~=true and pull_unready(obs)
             local bs=state.bossScript
-            if bs and bs.active and bs.phase=="pulled" and bs.id==pull.id and bs.commandSequence==pull.commandSequence and
-               bs.bossGuid==pull.targetGuid and not npc.engaged and not unready then
+            if bs and bs.active and bs.phase=="pulled" and script_owns_pull(bs,pull) and not npc.engaged and not unready then
                 local def=boss_scripts[bs.script]
                 if in_combat or not fresh_patrol(npc,def) then unready={reason="stale_patrol"}
                 elseif bs.escort then

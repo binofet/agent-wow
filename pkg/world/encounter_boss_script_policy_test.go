@@ -66,7 +66,7 @@ func TestBossScriptPullsIllyannaOnlyAtTheApexWithAReadyParty(t *testing.T) {
 }
 
 func TestRavenoakEscort(t *testing.T) {
-	for _, mode := range []string{"paired", "outside", "stale", "escort stale", "different", "protected", "far", "neighbor"} {
+	for _, mode := range []string{"paired", "replace", "replaceSame", "otherBoss", "batchExit", "outside", "stale", "escort stale", "different", "protected", "far", "neighbor"} {
 		t.Run(mode, func(t *testing.T) {
 			module, err := os.ReadFile("../../behaviors/movement-points.lua")
 			if err != nil {
@@ -105,6 +105,21 @@ func TestRavenoakEscort(t *testing.T) {
 			}
 			tick()
 			switch mode {
+			case "replace", "replaceSame":
+				id := "new"
+				if mode == "replaceSame" {
+					id = "window"
+				}
+				if _, err := p.host.Enqueue(behavior.Event{Kind: "command", Value: map[string]any{"task": "boss_script", "id": id, "script": "dmw_illyanna"}}); err != nil {
+					t.Fatal(err)
+				}
+				boss.X = 65
+			case "otherBoss":
+				add(fallbackNPC+3, 11488, 79)
+			case "batchExit":
+				boss.X = 65
+				observeSparseEncounter(t, p, o)
+				boss.X = 85
 			case "outside":
 				boss.X = 65
 			case "stale":
@@ -122,7 +137,7 @@ func TestRavenoakEscort(t *testing.T) {
 			}
 			out := tick()
 			a, _ := out["action"].(map[string]any)
-			if mode == "outside" || mode == "stale" {
+			if mode == "replace" || mode == "replaceSame" || mode == "batchExit" || mode == "otherBoss" || mode == "outside" || mode == "stale" {
 				if a["targetGuid"] == fallbackGUID(fallbackNPC) {
 					t.Fatal("chase", a)
 				}
