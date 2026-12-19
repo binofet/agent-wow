@@ -687,7 +687,44 @@ local function floor_peer(context,p)
     end
     if peer then return {x=number(peer.x),y=number(peer.y),z=number(peer.z)} end
 end
+-- The start can be on a ledge where the native hop hits a ceiling.
+-- Sample a single short stride around the *observed* body. A floor column
+-- only ranks bearings. The existing grounded press still has to establish
+-- physical support at every sample and keep creature clearances.
+local function edge_columns(p)
+    local points={}
+    for i=0,31 do
+        local angle=i*3.141592653589793/16
+        points[#points+1]={x=number(p.x)+1.4*math.cos(angle),y=number(p.y)+1.4*math.sin(angle),z=number(p.z)}
+    end
+    return points
+end
+local function edge_choice(context,p,reply)
+    local body=context.state.body
+    if not equal(reply.sessionId,body.sessionId) or not equal(reply.selfGuid,body.selfGuid)
+       or not equal(reply.visitId,(context.observations.encounter or {}).visitId)
+       or not equal(reply.mapId or 0,p.mapId or 0) or #(reply.columns or {})~=32 then return end
+    local best,offset
+    for i,q in ipairs(edge_columns(p)) do
+        local col=reply.columns[i]
+        if not col or not col.point or distance(q,col.point)>.01 or (col.error or "")~="" then return end
+        for _,h in ipairs(col.heights or {}) do
+            if type(h)~="number" or not (math.abs(h)<100000) then return end
+            local delta=math.abs(h-q.z)
+            if h>=q.z-3 and h<=q.z+1 and (not best or delta<offset) then
+                best,offset={x=q.x,y=q.y,z=h},delta
+            end
+        end
+    end
+    return true,best
+end
 local function recover_start(context,frame)
+    local survey
+    if frame.stage=="edge" then
+        local reply,out=tasks.call(context,frame,"buddy-actions.ground_layers")
+        if out then return out end
+        survey=reply
+    end
     local p=position(context)
     local output=floor_policy(context)
     local a=context.observations.actions or {}
@@ -708,11 +745,33 @@ local function recover_start(context,frame)
        or not equal(miss.generation,context.observations.policy.generation) then return end
     local toward=floor_peer(context,p)
     if not toward then return end
+    if not survey then
+        if frame.stage=="edge" then return end
+        local body=context.state.body
+        frame.stage="edge"
+        local _,wait=tasks.call(context,frame,"buddy-actions.ground_layers",
+            {sessionId=body.sessionId,selfGuid=body.selfGuid,mapId=p.mapId or 0,points=edge_columns(p)},"measuring_return_footing")
+        return wait
+    end
+    local verified,edge=edge_choice(context,p,survey)
+    if not verified or frame.data.ownSupply and not edge then return end
+    local single
+    if edge then
+        local w=(context.observations.world or {}).self or {}
+        local group=context.observations.party.group
+        local body=context.state.body
+        if not equal(w.guid,body.selfGuid) or not equal(group.leaderGuid,body.selfGuid)
+           or not w.positionKnown or w.positionInferred or number(w.positionRevision)<=0
+           or not w.mapKnown or not equal(w.mapId or 0,p.mapId or 0) or distance(w,p)>.01 then return end
+        single={sessionId=body.sessionId,selfGuid=body.selfGuid,visitId=context.observations.encounter.visitId,
+                mapId=p.mapId or 0,groupGuid=group.groupGuid,leaderGuid=group.leaderGuid,
+                x=p.x,y=p.y,z=p.z,positionRevision=w.positionRevision}
+    end
     local id="return-floor-"..tostring(context.memory.serial+1)
-    frame.floorCommand={id=id,at=now}
+    frame.floorCommand={id=id,at=now,edge=edge}
     frame.stage="regain"
     local _,wait=tasks.call(context,frame,"session.send_event",
-        {kind="command",value={id=id,task="regain_floor",offmesh=true,toward=toward}},"requesting_ground_recovery")
+        {kind="command",value={id=id,task="regain_floor",offmesh=not edge or nil,toward=edge or toward,singleStep=single}},"requesting_ground_recovery")
     return wait
 end
 local function settle_floor(context,frame)
@@ -734,15 +793,95 @@ local function settle_floor(context,frame)
         return tasks.await(context,"waiting_for_ground_recovery")
     end
     local p,prior=position(context),frame.originMiss.pose
-    if result.reason~="offmesh_step_observed" or number(result.steps)~=1 or not quiet(context,false)
+    if result.reason~=(cmd.edge and "arrived" or "offmesh_step_observed") or number(result.steps)~=1 or not quiet(context,false)
        or not geometry(p,frame.data.mapId) or number(p.revision)<=number(prior.revision)
-       or distance(p,prior)<.5 or distance(p,prior)>9 then
+       or distance(p,prior)<.5 or distance(p,prior)>9 or cmd.edge and
+       (number(p.z)<number(prior.z)-3 or number(p.z)>number(prior.z)+1
+        or math.abs(number(p.z)-cmd.edge.z)>.5 or (number(p.x)-cmd.edge.x)^2+(number(p.y)-cmd.edge.y)^2>.25) then
         travel_blocked(context,"floor_step_unconfirmed");return
     end
     clear_plan(frame)
     return tasks.await(context,"replanning_from_observed_ground_step")
 end
+-- The direct corridor crossed deep water. Probe ground on either side
+-- of the bearing, then use the ordinary physical planner for each try.
+local DEEP_WATER="rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = no verified recovery leg: navigation water depth exceeds shallow wading limit"
+local function focused_return(context,frame)
+    local focus=context.state.priorityQuestId
+    return focus and equal(frame.data.questId,focus) and frame.data.turnin
+        and not frame.data.toward and not frame.climb and not frame.nearPoint and not frame.planAnchor
+end
+-- The leader may already have handed in the quest. The parent keeps
+-- checking the outstanding member report through planning and dispatch.
+local function focused_hunt(context,frame)
+    local stack=context.memory.stack
+    local parent=stack[#stack-1]
+    local m=frame.data.mission
+    return m and not m.bearing and not m.huntStep and not m.reentry and not frame.planAnchor
+        and not frame.nearPoint and not frame.climb and not frame.data.toward
+        and context.state.priorityQuestId and equal(frame.data.questId,context.state.priorityQuestId)
+        and parent and parent.kind=="quest_objective" and parent.data.source=="party_need"
+end
+local function shore_survey(context,frame,ended)
+    local p,goal=frame.planStart,frame.data
+    local dx,dy=goal.x-number(p.x),goal.y-number(p.y)
+    local d=math.sqrt(dx*dx+dy*dy)
+    if d<4 then travel_blocked(context,"shore_too_close");return end
+    local points={}
+    -- Try both sides of a blocked step, then a shorter pair. The same
+    -- progress filter and four-plan limit apply even on a nearby return.
+    local radii=frame.riseProbe and {25,12,9,6} or {50,25,12}
+    local angles={45,45,40,20}
+    if frame.riseProbe and focused_hunt(context,frame) then
+        radii,angles={6,9},{-20,-40}
+    end
+    for i,radius in ipairs(radii) do
+        local pair=frame.riseProbe and {angles[i],-angles[i]} or {45,-45,65,-65,25,-25,0}
+        for _,deg in ipairs(pair) do
+            local angle=deg*3.141592653589793/180
+            local u,v=math.cos(angle),math.sin(angle)
+            points[#points+1]={x=number(p.x)+radius*(dx*u-dy*v)/d,
+                y=number(p.y)+radius*(dy*u+dx*v)/d,z=number(p.z)}
+        end
+    end
+    local body=context.state.body
+    local reply,out=tasks.call(context,frame,"buddy-actions.ground_layers",
+        {sessionId=body.sessionId,selfGuid=body.selfGuid,mapId=goal.mapId,points=points},"surveying_reunion_ground")
+    if out then return out end
+    if ended then return finish_interrupted_trip(context,ended) end
+    local here=position(context)
+    if not equal(reply.sessionId,body.sessionId) or not equal(reply.selfGuid,body.selfGuid)
+       or not equal(reply.visitId,(goal.beacon or goal.turnin or goal.mission).visitId) or not equal(reply.mapId or 0,goal.mapId)
+       or not same_point(here,p) or not equal(here.revision,p.revision)
+       or #(reply.columns or {})~=#points then travel_blocked(context,"reunion_survey_changed");return end
+    local choices={}
+    for i,col in ipairs(reply.columns) do
+        local q=points[i]
+        if not col.point or distance(col.point,q)>.01 then travel_blocked(context,"reunion_survey_changed");return end
+        local best
+        if (col.error or "")=="" then
+            for _,h in ipairs(col.heights or {}) do
+                if type(h)=="number" and math.abs(h-q.z)<=12 and (not best or math.abs(h-q.z)<math.abs(best-q.z)) then best=h end
+            end
+        end
+        if best then
+            q.mapId,q.z=goal.mapId,best
+            if distance(p,goal)-distance(q,goal)>=4 and #choices<4 then choices[#choices+1]=q end
+        end
+    end
+    if not choices[1] then travel_blocked(context,"no_reunion_ground");return end
+    frame.shore={origin=p,choices=choices,index=1}
+    frame.riseProbe=nil
+    clear_plan(frame)
+    return tasks.await(context,"checking_reunion_ground")
+end
+
 handlers.travel=function(context,frame)
+    if frame.stage=="edge" then
+        local out=recover_start(context,frame)
+        if out then return out end
+        travel_blocked(context,"return_footing_changed");return
+    end
     if frame.stage=="regain" then return settle_floor(context,frame) end
     local a=context.observations.actions or {}
     local meeting=optional_return and optional_return(context,frame,quiet(context,false))
@@ -752,9 +891,13 @@ handlers.travel=function(context,frame)
     local ended=frame.regroupEnd or frame.objectiveEnd
     local step=frame.data.memberStep
     local escort=frame.data.memberGiver
-    local bound=frame.data.mission or frame.data.partyReturn or step or escort
+    local beacon=frame.data.beacon
+    local bound=frame.data.mission or frame.data.partyReturn or step or escort or beacon
     local mission=frame.data.mission or frame.climb or step or escort
+    if frame.stage=="start" then frame.shoreSettlement=nil end
+    if not beacon and (frame.shore or frame.shoreSettlement) then mission=mission or {} end
     if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
+    if frame.stage=="shore" then return shore_survey(context,frame,ended) end
     if frame.stage=="survey" then return survey_floors(context,frame,ended) end
     -- A descriptor-proven failed read cannot have issued gameplay. Legacy
     -- policies sometimes quarantined this pre-custody frame like a write.
@@ -801,7 +944,13 @@ handlers.travel=function(context,frame)
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
             if member_at_giver(context,frame) then return wait_for_member(context,frame) end
             frame.planGoal=(mission and mission.huntStep) or frame.nearPoint or frame.data;frame.planAnchor=nil
-            if frame.climb then
+            if frame.shore then
+                local origin=frame.shore.origin
+                if not same_point(p,origin) or not equal(p.revision,origin.revision) then
+                    travel_blocked(context,"reunion_origin_changed");return
+                end
+                frame.planGoal=frame.shore.choices[frame.shore.index]
+            elseif frame.climb then
                 -- The allowance comes from the original remaining budget.
                 -- Probing a refused route is not proof that we walked.
                 if frame.climb.remaining<=0 then travel_blocked(context,"floor_search_exhausted");return end
@@ -842,6 +991,18 @@ handlers.travel=function(context,frame)
         end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
+            local returning=focused_return(context,frame) and turnin_current(context,frame)
+            if (beacon or returning) and reply.readError==DEEP_WATER then
+                if not frame.shore then
+                    frame.stage="shore"
+                    return shore_survey(context,frame,ended)
+                elseif frame.shore.choices[frame.shore.index+1] then
+                    frame.shore.index=frame.shore.index+1
+                    clear_plan(frame)
+                    return tasks.await(context,"checking_reunion_ground")
+                end
+            end
+            if frame.shore then travel_blocked(context,"shore_plan_refused");return end
             if reply.readError==OFF_GROUND_START and frame.data.supplyScope then
                 local result=recover_start(context,frame)
                 if result then return result end
@@ -853,7 +1014,7 @@ handlers.travel=function(context,frame)
                 end
                 travel_blocked(context,"travel_route_plan_unavailable");return
             end
-            if step or escort then travel_blocked(context,"member_step_no_route");return end
+            if step or escort or beacon then travel_blocked(context,"member_step_no_route");return end
             if mission and mission.huntStep then travel_blocked(context,"hunt_return_no_route");return end
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
                 frame.nearTried=number(frame.nearTried)+1
@@ -879,6 +1040,27 @@ handlers.travel=function(context,frame)
         end
         if not turnin_current(context,frame,reply) or not climb_current(context,frame) then
             travel_blocked(context,"turnin_changed");return
+        end
+        -- A verified zero-length rise is a failed plan, never a walk.
+        -- Keep the local stair handler for a witnessed higher floor.
+        if (focused_return(context,frame) or focused_hunt(context,frame)) and reply.unwalkedEdge
+           and (frame.shore or not frame.floorScope or not blocked_rise(reply,start)) then
+            if blocked_rise(reply,start) and quiet(context,false) and number(start.revision)>0 then
+                if not frame.shore then
+                    frame.stage,frame.riseProbe="shore",true
+                    return shore_survey(context,frame,ended)
+                elseif frame.shore.choices[frame.shore.index+1] then
+                    frame.shore.index=frame.shore.index+1
+                    clear_plan(frame)
+                    return tasks.await(context,"checking_reunion_ground")
+                end
+            end
+            travel_blocked(context,"turnin_step_refused");return
+        end
+        if (beacon or frame.shore) and (reply.unwalkedEdge or reply.guidanceStatus~="complete_corridor"
+           or distance(start,frame.data)-distance(endpoint,frame.data)<3
+           or frame.shore and (not reply.goalReached or distance(endpoint,goal)>.75 or number(reply.pathLength)>80)) then
+            travel_blocked(context,"leader_report_no_route");return
         end
         if mission and mission.huntStep and (reply.unwalkedEdge or not reply.goalReached
            or reply.guidanceStatus~="complete_corridor" or number(reply.pathLength)>32
@@ -945,7 +1127,7 @@ handlers.travel=function(context,frame)
         local reply,out=tasks.call(context,frame,"buddy-actions.acquire_interaction",
             {owner="exploration",leaseMs=30000},"acquiring_travel_custody")
         if out then return out end
-        if (step or escort) and (type(reply.token)~="string" or reply.token=="") then
+        if (step or escort or beacon) and (type(reply.token)~="string" or reply.token=="") then
             travel_blocked(context,"member_step_no_custody");return
         end
         if mission and mission.reentry and reply.callRejected then
@@ -961,7 +1143,7 @@ handlers.travel=function(context,frame)
         elseif not frame.waiting and browse_leader_left(context) then
             frame.blocked="leader_moved_on";frame.stage="release"
         elseif not frame.waiting and (not quiet(context,true) or a.interactionOwner~="exploration"
-           or ((bound or frame.climb) and (not same_point(position(context),frame.planStart)
+           or ((bound or frame.climb or frame.shore) and (not same_point(position(context),frame.planStart)
                or not equal(position(context).revision,frame.planStart.revision)))
            or not turnin_current(context,frame) or not climb_current(context,frame)
            or (step and (not frame.localScope or frame.localScope~=climb_scope(context,frame)))) then
@@ -1022,6 +1204,8 @@ handlers.travel=function(context,frame)
             if mission and (reply.position or {}).known then frame.releasePose=reply.position end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
+        -- Keep the observed stop through settlement, never reuse shore choices.
+        if beacon then return finish_interrupted_trip(context,ended or "leader_report_leg_finished") end
         if ended then return finish_interrupted_trip(context,ended) end
         if frame.recheckMeeting then
             frame.recheckMeeting=nil
@@ -1031,6 +1215,7 @@ handlers.travel=function(context,frame)
         if frame.waitDeparture then return wait_for_member(context,frame) end
         frame.legs=number(frame.legs)+1
         frame.stage="settled"
+        frame.shoreSettlement=frame.shore~=nil or nil;frame.shore=nil
     end
     if frame.stage=="settled" then
         local p=position(context)
@@ -1788,7 +1973,8 @@ local function next_auto_task(context,log)
         local own=log[tostring(data.questId)]
         local wanted=entry.kind=="hand_in" and own and own.complete and not own.failed
             or entry.kind=="followup" and not own and not rewarded(context,data.questId) and log_count(log)<25
-        if wanted and not deferred(context,entry.kind,data.questId)
+        if wanted and (not context.state.priorityQuestId or entry.kind=="hand_in" and equal(data.questId,context.state.priorityQuestId))
+           and not deferred(context,entry.kind,data.questId)
            and (not entry.list or entry.list.scope==inquiry_scope(context.state))
            and giver_near(context,data.npcEntry,(entry.list or {}).key) then return i end
     end
@@ -1853,20 +2039,56 @@ local function formation_step(context,q,near,missed,p,d)
 end
 local function next_browse(context,q,log)
     local p,yards=position(context),near_limit(context)
+    -- A turn-in POI only ranks nearby candidates. The normal discovery,
+    -- offer and own-log checks still identify the actual giver and reward.
+    local priority=context.state.priorityQuestId
+    local marker
+    if priority then
+        local key=tostring(priority)
+        local own=log[key]
+        local pin=(context.memory.poi or {})[key] or {}
+        marker=pin.turnin
+        local age=number(context.state.now)-number(context.memory.discoveredAt)
+        if not own or not own.complete or own.failed or deferred(context,"hand_in",priority)
+           or not p or not current_discovery(context.state) or age<0 or age>=10
+           or pin.state~="located" or not equal(pin.sessionId,context.state.body.sessionId)
+           or not marker or marker.objectiveIndex~=-1 or not equal(marker.mapId,p.mapId or 0)
+           or type(marker.x)~="number" or type(marker.y)~="number" or type(marker.z)~="number" then return end
+    end
     local best,bestDistance,ready,proof
     for _,near in ipairs(q.nearby or {}) do
         local npc=near.creature or {}
         if p and near.distanceKnown then
             local d=distance(p,npc)
             local usable=near.canInteract==true and d<=4
-            if d<=yards and (not best or usable and not ready or usable==ready and d<bestDistance) then
+            -- A map marker gives X/Y. Its projected Z can be the ceiling
+            -- above a closer giver. Keep the full local distance checks.
+            local rank=marker and ((number(npc.x)-marker.x)^2+(number(npc.y)-marker.y)^2) or d
+            if d<=yards and (not marker or distance(marker,npc)<=16 and equal(npc.mapId or 0,marker.mapId))
+               and (not best or rank<bestDistance and (marker or usable==ready)
+                    or usable and not ready and (not marker or rank==bestDistance)) then
                 local due,missed=browse_due(context.state,tostring(npc.guid),log,usable or (d>4 and d<=20))
-                if missed and not usable then
+                if priority and not due and not missed then
+                    -- A prior list is still marked read when a later walk
+                    -- fails. Allow one fresh inquiry after that cooldown,
+                    -- never a replay of a turn-in or claim.
+                    local failed=(context.memory.deferredQuests or {})["hand_in:"..tostring(priority)]
+                    local seen,cooling=browse_status(context.state,tostring(npc.guid))
+                    local data=failed and failed.data
+                    if seen and not cooling and not seen.missed and data and failed.taskKind=="hand_in"
+                       and failed.reason=="travel_route_plan_binding_invalid"
+                       and equal(data.questId,priority) and equal(data.npcEntry,npc.entry)
+                       and distance(data,npc)<=0.5 and equal(data.mapId or 0,npc.mapId or 0)
+                       and number(seen.at)<number(failed.retryAfter) and number(context.state.now)>=number(failed.retryAfter)
+                       and not giver_marks_allowed(context) then due=true end
+                end
+                if missed and priority and not equal(missed.questId,priority) then due=false end
+                if due and missed and not usable then
                     missed=formation_step(context,q,near,missed,p,d)
                     due=missed~=nil
                 end
                 if due and giver(context,npc.entry)==near then
-                    best,bestDistance,ready,proof=npc,d,usable,missed
+                    best,bestDistance,ready,proof=npc,rank,usable,missed
                 end
             end
         end
@@ -1948,6 +2170,7 @@ handlers.browse=function(context,frame)
     end
     if frame.stage~="read" then return tasks.await(context,"browse_stage_unknown") end
     local key=tostring(frame.guid)
+    local priority=context.state.priorityQuestId
     local recheck=frame.data.localOffer
     if recheck then
         -- The old UI may still be visible. Only a newer answer can count.
@@ -1965,7 +2188,7 @@ handlers.browse=function(context,frame)
         -- proves completion. Hand_in still obtains its normal bound receipt.
         local panel=q.turnInOffer or {}
         local own=log[tostring(frame.panelQuest)]
-        if own and own.complete and not own.failed and equal(panel.npcGuid,frame.guid)
+        if (not priority or equal(priority,panel.questId)) and own and own.complete and not own.failed and equal(panel.npcGuid,frame.guid)
            and (not recheck or equal(panel.questId,recheck.questId))
            and equal(panel.questId,frame.panelQuest) and equal(panel.revision,frame.panelRevision)
            and number(panel.revision)>0 and number(panel.expiresInMs)>0 and panel.canComplete and not panel.rewardRequested
@@ -1989,7 +2212,7 @@ handlers.browse=function(context,frame)
         local id=number(quest.questId)
         local own=log[tostring(id)]
         -- This one local inquiry can only recover the missing hand-in.
-        if id>0 and own and own.complete and not own.failed and not quest.available
+        if id>0 and (not priority or equal(priority,id)) and own and own.complete and not own.failed and not quest.available
            and (not recheck or equal(id,recheck.questId) and number(quest.icon)==4) then
             local proof
             if number(quest.icon)==4 and frame.offerScope then
@@ -1997,7 +2220,7 @@ handlers.browse=function(context,frame)
             end
             todo[#todo+1]={kind="hand_in",list=proof,data={questId=id,npcEntry=row.npcEntry,
                 localOffer=recheck,mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
-        elseif not recheck and id>0 and quest.available and not own and not quest.acceptRequested then
+        elseif not priority and not recheck and id>0 and quest.available and not own and not quest.acceptRequested then
             local list=contains(preferred,id) and party or other
             list[#list+1]={kind="followup",data={questId=id,npcEntry=row.npcEntry,mapId=row.mapId,x=row.x,y=row.y,z=row.z}}
         end
@@ -2114,6 +2337,8 @@ handlers.journal_sync=function(context,frame)
     local params=context.state.goal.params
     local cooldown=params.blockedChildCooldownSeconds or 60
     assert(type(cooldown)=="number" and cooldown>=5 and cooldown<=300,"bounded blocked-child cooldown required")
+    local focus=context.state.priorityQuestId
+    local finishedChild=frame.child~=nil
     local offered=frame.child and (frame.child.status=="browsed" or frame.child.status=="giver_turn_in_observed")
     if frame.child then
         local child=frame.child;frame.child=nil
@@ -2144,7 +2369,7 @@ handlers.journal_sync=function(context,frame)
             -- do their own pickups and hand-ins before the leader moves on.
             context.memory.partyPauseUntil=number(context.state.now)+pause
         end
-        if child.status=="reward_confirmed" and number(child.data.followupQuestId)>0
+        if not focus and child.status=="reward_confirmed" and number(child.data.followupQuestId)>0
            and contains(params.targetQuestIds,child.data.followupQuestId)
            and not rewarded(context,child.data.followupQuestId) then
             local row=child.data
@@ -2254,7 +2479,7 @@ handlers.journal_sync=function(context,frame)
     for _,priority in ipairs({true,false}) do
         for _,row in ipairs(params.handIns or {}) do
             local own=log[tostring(row.questId)]
-            if own and own.complete and not own.failed then
+            if (not focus or equal(focus,row.questId)) and own and own.complete and not own.failed then
                 if deferred(context,"hand_in",row.questId) then cooling=true
                 elseif contains(params.initialHandInQuestIds,row.questId)==priority and giver_near(context,row.npcEntry) then
                     tasks.push(context,"hand_in",row);return
@@ -2265,13 +2490,13 @@ handlers.journal_sync=function(context,frame)
     -- A blocked pre-accept followup stays eligible after its cooldown. An
     -- acceptance already dispatched never reaches this queue without proof.
     for _,row in pairs(context.memory.deferredQuests or {}) do
-        if row.taskKind=="followup" and contains(params.targetQuestIds,row.data.questId) and not log[tostring(row.data.questId)]
+        if not focus and row.taskKind=="followup" and contains(params.targetQuestIds,row.data.questId) and not log[tostring(row.data.questId)]
            and not rewarded(context,row.data.questId) then
             if deferred(context,"followup",row.data.questId) then cooling=true
             else tasks.push(context,"followup",row.data);return end
         end
     end
-    local pickups=params.pickups or {}
+    local pickups=not focus and params.pickups or {}
     assert(type(pickups)=="table" and #pickups<=64,"bounded configured pickups required")
     for _,row in ipairs(pickups) do
         assert(type(row)=="table" and type(row.questId)=="number" and row.questId>0 and row.questId%1==0
@@ -2310,6 +2535,19 @@ handlers.journal_sync=function(context,frame)
         end
         return tasks.await(context,"waiting_for_member_turnin")
     end
+    -- The composed scheduler runs only on a bare root. Give it the next
+    -- tick after a child result before leaving an earned return for camp.
+    if finishedChild and optional_return and auto_mode(context) and (params.rendezvous or {}).known
+       and turnin_binding(context.state) then
+        for id,own in pairs(log) do
+            local pin=(context.memory.poi or {})[tostring(id)]
+            if own.complete and not own.failed and pin and equal(pin.sessionId,context.state.body.sessionId)
+               and (pin.turninHint or pin.turnin) then
+                return tasks.await(context,"rechecking_completed_turnin")
+            end
+        end
+    end
+    if focus then return tasks.await(context,"waiting_for_priority_quest") end
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
@@ -2736,7 +2974,9 @@ local function hold_movement(state,out)
     local top=stack[#stack]
     -- A leader returning to its active hunt has no follower drift to hold.
     -- Taking a hold would mask its own idle report as waiting_for_body.
-    local reentry=top and top.kind=="travel" and (top.data.mission or {}).reentry
+    -- An out-of-sight member yields to normal following on reacquisition.
+    -- A hold would invalidate the next idle check before its first leg.
+    local reentry=top and top.kind=="travel" and (top.data.beacon or (top.data.mission or {}).reentry)
     local busy=#stack>1 and HOLD_KINDS[top.kind]==true and not reentry and not out.done
     local context={state=state,memory=memory,observations=state.observations or {}}
     local renew=not ours or number(owner.remainingMs)<HOLD_RENEW_MS
