@@ -53,9 +53,11 @@ func newThermapluggPolicyFixture(t *testing.T) *thermapluggPolicyFixture {
 		t.Fatal("pure Thermaplugg callback attempted a scoped physical packet")
 		return nil
 	}
-	// Semantic assertions use the complete accepted source at100ms. Default
-	// value/node limits remain; native selector tests own the stock5ms proof.
-	host, err := m.StartPolicyWithOptions(context.Background(), string(bundle), behavior.SessionOptions{ExecutionLimit: 100 * time.Millisecond})
+	// Keep the default value and node limits. Native selector tests cover
+	// the stock deadline separately.
+	// This fixture checks selector semantics and reload identity. The race
+	// build initializes a fresh full bundle for each published revision.
+	host, err := m.StartPolicyWithOptions(context.Background(), string(bundle), behavior.SessionOptions{ExecutionLimit: 500 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
