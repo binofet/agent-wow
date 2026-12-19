@@ -102,11 +102,11 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
     paths = (root / "STOP", run_dir / "STOP", *(Path(p) for p in stops))
     cancelled = threading.Event()
 
-    def authorized():
-        if (cancelled.is_set() or not _clear(paths)
+    def local_clear():
+        if (cancelled.is_set()
                 or not os.path.samestat(original[0], _directory(root))
                 or not os.path.samestat(original[1], _directory(run_dir))
-                or permitted() is not True):
+                or not _clear(paths) or cancelled.is_set()):
             return False
         # The first connection reserve commits the start. Validate its
         # deadline through that charge, never again on a running session.
@@ -117,7 +117,7 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
     def hold():
         return not _clear((root / "STANDBY", run_dir / "STANDBY"))
 
-    window = Window(until, allowance, authorized, youtube_ongoing=ongoing)
+    window = Window(until, allowance, permitted, local_clear=local_clear, youtube_ongoing=ongoing)
     if ongoing:
         start_deadline = window.clock() + (start_before - window.wall())
     Splicer(standby)  # Refuse an unusable emergency loop before asking for any key.

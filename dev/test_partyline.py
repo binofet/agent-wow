@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from partyline import link, mux, release, sender, terminal
+from partyline import link, mux, release, sender, terminal, worker
 from test_partyline_mux import clip
 
 SLATE = clip(160, 375)
@@ -23,7 +23,7 @@ def secret():
 def memory_sink():
     sink = Mock()
 
-    def put(payload, *, begin):
+    def put(payload, *, begin, resume=None):
         if not begin():
             return False
         sink.write(payload)
@@ -77,7 +77,7 @@ class Sender(unittest.TestCase):
                 self.number = len(connections)
                 connections.append(self)
 
-            def put(self, payload, *, begin):
+            def put(self, payload, *, begin, resume=None):
                 if not begin():
                     return False
                 if self.number == 0 and clock() >= 44:
@@ -342,6 +342,29 @@ class Sender(unittest.TestCase):
         self.assertEqual([row[1:] for row in self.events if row[1] in ("program", "standby")],
                          [("standby", 0), ("program", 1), ("standby", 3)])
 
+    def test_uninterrupted_cut_is_one_worker_attempt_with_three_original_tags(self):
+        self.offer(1)
+        self.offer(2)
+        sink = memory_sink()
+        window = self.t.window(6)
+        initial = window.remaining
+        with patch.object(sender, "Feed", return_value=self.feed):
+            sender.broadcast(self.key, SLATE, None, window, self.log, connect=sink)
+        frames = [c.args[0] for c in sink.write.call_args_list]
+        groups = [worker.packets(data) for data in frames]
+        program = self.splicer.program(PROGRAM)
+        first, second = [[raw for _, raw in self.splicer.packets(program, n)] for n in (1, 2)]
+        slate = [raw for _, raw in self.splicer.packets(self.splicer.loop[0], 0)]
+        self.assertEqual([p for group in groups for p in group],
+                         [self.splicer.header] + slate + first + second[:-2])
+        self.assertEqual([group for group in groups if len(group) > 1],
+                         [(first[-2], first[-1], second[0])])
+        self.assertEqual(initial - window.remaining, 65536 + sum(map(len, frames)))
+        joined = first[-2] + first[-1] + second[0]
+        for invalid in (joined[:-1], joined + b"!", first[-2]+first[-1], first[-1]+second[0]):
+            with self.assertRaises(ValueError):
+                worker.packets(invalid)
+
     def test_oldest_frame_expires_in_queue_before_first_program_cut(self):
         for age in (68, 69):
             with self.subTest(age=age):
@@ -421,7 +444,7 @@ class Sender(unittest.TestCase):
                     b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos)))
 
     def test_expiry_during_first_packet_checks_charges_only_slate(self):
-        for stall in (1, 2):  # First packet wait, then its final permission check.
+        for stall in (1, 2, 3):  # First packet wait and both sides of the standby read.
             with self.subTest(stall=stall):
                 clock = Clock()
                 feed = sender.Feed(self.splicer, clock, clock)
@@ -481,6 +504,145 @@ class Sender(unittest.TestCase):
         self.assertIsNone(self.feed.take())
         self.offer(5)
         self.assertIsNotNone(self.feed.take())
+
+    def test_stop_during_final_standby_read_preempts_picture_and_held_audio(self):
+        for control in ("shared", "session", "independent"):
+            for cut in (1, 2):
+                with self.subTest(control=control, cut=cut), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    session = root / "one"
+                    session.mkdir()
+                    stops = {"shared": root / "STOP", "session": session / "STOP",
+                             "independent": root / "revoked"}
+                    clock = Clock()
+                    feed = sender.Feed(self.splicer, clock, clock)
+                    for n in (1, 2, 3):
+                        feed.offer(sender.Verified(n, -40 + 2*n, PROGRAM), feed.epoch)
+
+                    def hold():
+                        # STOP appears after the worker is writable, while the
+                        # independent STANDBY read still reports a clear path.
+                        if feed.last_selected == cut:
+                            clock.sleep(.25)
+                            stops[control].touch()
+                        return not terminal._clear((root / "STANDBY", session / "STANDBY"))
+
+                    sink = memory_sink()
+                    window = clock.window(6, guard=lambda: terminal._clear(stops.values()))
+                    initial = window.remaining
+                    with patch.object(sender, "Feed", return_value=feed):
+                        sender.broadcast(secret(), SLATE, None, window, self.log,
+                                         connect=sink, hold=hold)
+                    self.assertTrue(stops[control].exists())
+                    self.assertTrue(window.ended)
+                    sink.assert_called_once()
+                    expected = [self.splicer.header]
+                    expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[0], 0))
+                    if cut == 2:
+                        first = self.splicer.program(PROGRAM)
+                        expected.extend(b for _, b in list(self.splicer.packets(first, 1))[:-2])
+                    self.assertEqual(len(sink.write.call_args_list), len(expected))
+                    self.assertEqual([c.args[0] for c in sink.write.call_args_list], expected)
+                    self.assertEqual(initial - window.remaining, 65536 + sum(map(len, expected)))
+                    stops[control].unlink()
+                    with self.assertRaises(sender.Ended):
+                        window.check()
+
+    def test_cutover_rechecks_the_picture_held_audio_and_both_controls(self):
+        # Each case goes through Link's real writable wait. Only its socket
+        # and the clocks are simulated. Keep the bytes and the charge total.
+        for cause in ("withdraw", "hold", "unreadable", "expiry", "stale tail", "tail expires",
+                      "permission hold", "permission error", "permission stop", "permission stall"):
+            with self.subTest(cause=cause):
+                clock = Clock()
+                feed = sender.Feed(self.splicer, clock, clock)
+                wire = bytearray()
+                waiting = checks = 0
+                stopped = held = False
+                final = cause.startswith("permission")
+                cut = 1 if final else 2
+                first = {"stale tail": -67.75, "tail expires": -65.75}.get(cause, -40)
+                for n, start in enumerate((first, first+2.5), 1):
+                    feed.offer(sender.Verified(n, start+2, PROGRAM, start), feed.epoch)
+
+                def hold():
+                    nonlocal stopped
+                    if not final and clock() == 4 and feed.high == 2 and first == -40:
+                        # A fast return after withdrawal has two muted packets
+                        # before the first picture of the new selection.
+                        feed.withdraw()
+                        for n in (4, 5):
+                            start = (-65.75 if cause == "expiry" else -35) + (n-4)*2
+                            feed.offer(sender.Verified(n, start+2, PROGRAM, start), feed.epoch)
+                    if cause == "permission stop" and checks == 2:
+                        stopped = True
+                    if held and cause in ("unreadable", "permission error"):
+                        raise OSError
+                    return held
+
+                def permitted():
+                    nonlocal checks, held
+                    if final and waiting == 1:
+                        checks += 1
+                        if ((checks == 2 and cause in ("permission hold", "permission error"))
+                                or (checks == 3 and cause == "permission stall")):
+                            clock.sleep(.25)
+                            held = True
+                    return not stopped
+
+                def ready(rx, tx, *_):
+                    nonlocal waiting, held
+                    if tx and clock() >= cut*2:
+                        waiting += 1
+                        if cause == "stale tail" and waiting == 1:
+                            clock.sleep(.5)  # A ended 70.25 s ago. B started 69.75 s ago.
+                        if cause == "tail expires" and waiting == 1:
+                            clock.sleep(.25)  # A reaches 70 s in the worker wait.
+                        if waiting == 3:
+                            if cause == "withdraw":
+                                feed.withdraw()
+                            elif cause == "expiry":
+                                clock.sleep(.25)
+                            elif cause in ("hold", "unreadable"):
+                                held = True
+                    return rx, tx, []
+
+                def write(data):
+                    wire.extend(data)
+                    return len(data)
+
+                def connect(key, check):
+                    worker = object.__new__(link.Link)
+                    worker.proc, worker.check, worker.sock = None, check, Mock()
+                    worker.sock.send.side_effect = write
+                    worker.sock.recv.return_value = b"."
+                    return worker
+
+                window = clock.window(2*cut+2, guard=permitted)
+                initial = window.remaining
+                with patch.object(sender, "Feed", return_value=feed), \
+                        patch.object(link, "select", SimpleNamespace(select=ready)):
+                    sender.broadcast(secret(), SLATE, None, window, self.log,
+                                     connect=connect, hold=hold)
+                expected = [self.splicer.header]
+                expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[0], 0))
+                program = self.splicer.program(PROGRAM)
+                if cut == 2:
+                    prior = list(self.splicer.packets(program, 1))
+                    expected.extend(b for _, b in prior[:-2])
+                    expected.extend(mux.packet(mux.AUDIO, t, self.splicer.silence)
+                                    for t, _ in prior[-2:])
+                if cause in ("stale tail", "tail expires"):
+                    expected.extend(b for _, b in list(self.splicer.packets(program, 2))[:-2])
+                elif cause == "permission stop":
+                    self.assertTrue(stopped)
+                else:
+                    expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[1], cut))
+                    self.assertFalse(feed.primed)
+                if cause in ("hold", "unreadable", "permission hold", "permission error", "permission stall"):
+                    self.assertFalse(feed.pending)
+                self.assertEqual(initial - window.remaining, 65536 + sum(map(len, expected)))
+                self.assertEqual(bytes(wire), b"".join(len(b).to_bytes(4, "big")+b for b in expected))
 
     def test_worker_can_stall_or_lose_input_before_first_write(self):
         # Exercise the real worker framing and readiness loop, without a
@@ -564,6 +726,163 @@ class Sender(unittest.TestCase):
                 self.assertEqual(window.remaining, len(packet))
                 self.assertEqual(worker.sock.send.call_count, 2 if partial else 1)
                 worker.sock.recv.assert_not_called()
+
+    def test_incomplete_cut_is_aborted_before_any_worker_output(self):
+        for cut in (1, 2):
+            for cause in ("withdraw", "hold", "unreadable", "expired", "stop", "valid"):
+                with self.subTest(cut=cut, cause=cause):
+                    clock = Clock()
+                    feed = sender.Feed(self.splicer, clock, clock)
+                    # On a continuous cut only the previous source expires.
+                    for n in (1, 2, 3):
+                        oldest = (cut*2 - 69.75 if cause == "expired" else -40) + 2*(n-1)
+                        feed.offer(sender.Verified(n, oldest+2, PROGRAM, oldest), feed.epoch)
+                    wire = bytearray()
+                    partial = interrupted = False
+                    connections = []
+
+                    def write(data):
+                        nonlocal partial
+                        if feed.last_selected == cut and not partial:
+                            partial = True
+                            data = data[:7]  # Worker has a length and part of one tag.
+                        wire.extend(data)
+                        return len(data)
+
+                    def writable(rx, tx, *_):
+                        nonlocal interrupted
+                        if tx and partial and not interrupted:
+                            interrupted = True
+                            clock.sleep(.3)
+                            if cause == "withdraw":
+                                feed.withdraw()
+                        return rx, tx, []
+
+                    def hold():
+                        if interrupted and cause == "unreadable":
+                            raise OSError
+                        return interrupted and cause == "hold"
+
+                    def connect(key, check):
+                        obj = object.__new__(link.Link)
+                        obj.check, obj.proc, obj.sock = check, None, Mock()
+                        obj.sock.send.side_effect = write
+                        obj.sock.recv.return_value = b"."
+                        connections.append(obj)
+                        return obj
+
+                    # End this fixture once the failed connection is closed.
+                    def log(event, *args):
+                        if event == "transport lost":
+                            clock.now = 10
+
+                    window = clock.window(2*cut+2, guard=lambda: not (interrupted and cause == "stop"))
+                    initial = window.remaining
+                    with patch.object(sender, "Feed", return_value=feed), \
+                            patch.object(link, "select", SimpleNamespace(select=writable)):
+                        sender.broadcast(secret(), SLATE, None, window, log, connect=connect, hold=hold)
+                    self.assertTrue(interrupted)
+                    self.assertEqual(len(connections), 1)
+                    connections[0].sock.close.assert_called_once()
+                    expected = [self.splicer.header]
+                    expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[0], 0))
+                    program = self.splicer.program(PROGRAM)
+                    shot = [b for _, b in self.splicer.packets(program, cut)]
+                    boundary = shot[0]
+                    if cut == 2:
+                        first = [b for _, b in self.splicer.packets(program, 1)]
+                        expected.extend(first[:-2])
+                        boundary = first[-2] + first[-1] + boundary
+                    prefix = b"".join(len(b).to_bytes(4, "big")+b for b in expected)
+                    frame = len(boundary).to_bytes(4, "big")+boundary
+                    cost = sum(map(len, expected)) + len(boundary)
+                    if cause == "valid":
+                        prefix += frame + b"".join(len(b).to_bytes(4, "big")+b for b in shot[1:-2])
+                        cost += sum(map(len, shot[1:-2]))
+                    else:
+                        prefix += frame[:7]
+                    self.assertEqual(bytes(wire), prefix)
+                    self.assertEqual(initial - window.remaining, 65536 + cost)
+
+    def test_local_controls_after_owner_callback_and_during_standby_scan(self):
+        for cut in (1, 2):
+            for cause in ("owner stop", "owner hold", "slow scan", "unreadable", "last scan",
+                          "slow selection", "selection stop", "selection hold"):
+                with self.subTest(cut=cut, cause=cause), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    session = root / "one"
+                    session.mkdir(mode=0o700)
+                    clock = Clock()
+                    feed = sender.Feed(self.splicer, clock, clock)
+                    for n in (1, 2, 3):
+                        feed.offer(sender.Verified(n, -40+2*n, PROGRAM), feed.epoch)
+                    sink = memory_sink()
+                    scans = 0
+                    triggered = False
+                    stat = Path.lstat
+                    current = feed.still_current
+
+                    def lookup(path):
+                        nonlocal scans, triggered
+                        if feed.last_selected == cut and path == session/"STANDBY":
+                            scans += 1
+                            if scans == 2 and cause in ("slow scan", "unreadable"):
+                                triggered = True
+                                clock.sleep(.25)
+                                if cause == "slow scan":
+                                    (root/"STANDBY").touch()
+                            if scans == 3 and cause == "last scan":
+                                triggered = True
+                                clock.sleep(.05)
+                        if triggered and cause == "unreadable" and path == root/"STANDBY":
+                            raise PermissionError
+                        return stat(path)
+
+                    def permitted():
+                        nonlocal triggered
+                        if scans == 2 and not triggered and cause.startswith("owner"):
+                            triggered = True
+                            clock.sleep(.04)
+                            (root/("STOP" if cause == "owner stop" else "STANDBY")).touch()
+                        return True
+
+                    def selected(item, **kwargs):
+                        nonlocal triggered
+                        if scans >= 2 and not triggered and cause == "slow selection":
+                            triggered = True
+                            clock.sleep(.06)
+                        if scans >= 2 and not triggered and cause.startswith("selection"):
+                            triggered = True
+                            clock.sleep(.04)
+                            (session/("STOP" if cause.endswith("stop") else "STANDBY")).touch()
+                        return current(item, **kwargs)
+
+                    def simulate(*args, **kwargs):
+                        sender.broadcast(*args, **kwargs, connect=sink)
+
+                    def window(until, allowance, guard, **kwargs):
+                        return sender.Window(until, allowance, guard, clock=clock, wall=clock,
+                                             sleep=clock.sleep, **kwargs)
+
+                    with patch.object(sender, "Feed", return_value=feed), \
+                            patch.object(feed, "still_current", selected), patch.object(Path, "lstat", lookup), \
+                            patch.object(terminal, "secure_process"), patch.object(terminal, "open", create=True), \
+                            patch.object(terminal, "read_key", return_value=secret()), \
+                            patch.object(terminal, "Window", window), patch.object(terminal, "broadcast", simulate):
+                        cost = terminal.run(root, "one", 2*cut+2, 5_000_000, permitted, SLATE, None, self.log)
+                    self.assertTrue(triggered)
+                    expected = [self.splicer.header]
+                    expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[0], 0))
+                    if cut == 2:
+                        first = list(self.splicer.packets(self.splicer.program(PROGRAM), 1))
+                        expected.extend(b for _, b in first[:-2])
+                        if not cause.endswith("stop"):
+                            expected.extend(mux.packet(mux.AUDIO, t, self.splicer.silence) for t, _ in first[-2:])
+                    if not cause.endswith("stop"):
+                        expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[1], cut))
+                        self.assertFalse(feed.pending)
+                    self.assertEqual([c.args[0] for c in sink.write.call_args_list], expected)
+                    self.assertEqual(cost, 65536 + sum(map(len, expected)))
 
     def test_rejects_early_stale_or_corrupted(self):
         for age in (-1, 29.99, 70, float("nan")):

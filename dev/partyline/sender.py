@@ -7,7 +7,7 @@ import threading
 import time
 
 from .link import Link
-from .mux import BLOCK_MS, Block, Splicer
+from .mux import BLOCK_MS, FRAME_MS, Block, Splicer
 
 _FLV_CLOCK_MS = 1 << 32
 
@@ -21,7 +21,7 @@ class Ended(Exception):
 
 
 class Window:
-    def __init__(self, until, allowance, permitted, *, youtube_ongoing=False,
+    def __init__(self, until, allowance, permitted, *, local_clear=lambda: True, youtube_ongoing=False,
                  clock=boot, wall=time.time, sleep=time.sleep):
         if not callable(permitted) or type(youtube_ongoing) is not bool:
             raise ValueError("invalid broadcast authority")
@@ -35,6 +35,7 @@ class Window:
         self.deadline = None if youtube_ongoing else clock() + (until-wall())
         self.until, self.remaining, self.permitted = until, allowance, permitted
         self.attempted = 0
+        self.local_clear = local_clear
         self.ended = False
 
     def check(self, cost=0):
@@ -45,13 +46,20 @@ class Window:
                           (self.wall() >= self.until or self.clock() >= self.deadline)):
             raise Ended
 
+    def _check_local(self):
+        if self.ended or self.local_clear() is not True:
+            raise Ended
+        self._check_time()
+
     def charge(self, cost, *, current=None):
         try:
-            self._check_time()
+            self._check_local()
             if (type(cost) is not int or cost < 0
                     or (self.remaining is not None and cost > self.remaining)
                     or self.permitted() is not True):
                 raise Ended
+            # A local STOP can arrive inside the independent owner check.
+            self._check_local()
             # Either the owner check or the feed lock can block. Neither
             # can extend the window, even for a standby replacement.
             ready = current is None or current()
@@ -171,16 +179,21 @@ class Feed:
             self.primed = False
             return None
 
-    def still_current(self, selected):
-        # Mode reporting runs outside the lock and can stall or span a
-        # withdrawal. Recheck the selected media before committing any bytes.
-        with self.lock:
+    def still_current(self, selected, *, wait=True):
+        # No control I/O under the producer lock. Once we have our final
+        # local sample, contention must invalidate it, never delay its use.
+        if not self.lock.acquire(blocking=wait):
+            self.withdraw()
+            return False
+        try:
             if (self.primed and selected.epoch == self.epoch
                     and 0 <= self.clock() - selected.when <= 5
                     and selected.item.current(self.wall())):
                 return True
             self.primed = False
             return False
+        finally:
+            self.lock.release()
 
     def pump(self, reader, stop, event):
         retry = .4
@@ -271,29 +284,70 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                 start = window.clock()
                 position, slate, previous = 0, 0, None
                 tail = []  # Never carry unsent audio across connections.
+                tail_source = None
+
+                def send(ms, raw, selected=None, prior=None):
+                    target = start+ms/1000
+                    window.wait(target)
+                    if window.clock()-target > 2:
+                        raise TimeoutError("connection fell behind")
+
+                    if selected is None:
+                        return link.put(raw, begin=lambda: window.charge(len(raw)))
+
+                    def authorize(cost):
+                        # Time the entire scan, including the first path in
+                        # each control set and the wait for the feed lock.
+                        sampled = window.clock()
+                        window.check()
+                        if on_hold():
+                            return False
+
+                        def ready():
+                            if on_hold():
+                                return False
+                            window.check()
+                            # Sample local controls after the owner callback
+                            # and any wait on the producer. STOP wins.
+                            current = feed.still_current(selected)
+                            held = on_hold()
+                            window._check_local()
+                            valid = (current and not held and feed.still_current(selected, wait=False)
+                                     and (prior is None or prior.current(window.wall())))
+                            if window.clock() >= sampled + FRAME_MS/1000:
+                                feed.withdraw()
+                                return False
+                            return valid
+
+                        return window.charge(cost, current=ready)
+
+                    return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 
                 def emit(block, selected=None):
-                    nonlocal tail
-
-                    def ready():
-                        # A hold can arrive during reporting or the worker
-                        # wait. Read it outside the lock, before checking age.
-                        return not on_hold() and feed.still_current(selected)
-
-                    packets, next_tail = mux.playout(
-                        block, position, tail, continuous=bool(selected and selected.continuous))
-                    # Commit a whole GOP on its first packet, including any
-                    # held audio. A failed check still owns the original tail.
-                    current = ready if selected else None
-                    for ms, raw in packets:
-                        target = start+ms/1000
-                        window.wait(target)
-                        if window.clock()-target > 2:
-                            raise TimeoutError("connection fell behind")
-                        if not link.put(raw, begin=lambda: window.charge(len(raw), current=current)):
+                    nonlocal tail, tail_source
+                    # Prepare the safe prefix first. A continuous, still-current
+                    # tail can replace it only in the same worker write as the
+                    # first picture. No wait can separate those decisions.
+                    packets, next_tail = mux.playout(block, position, tail, continuous=False)
+                    prefix = len(tail)
+                    ms, picture = packets[prefix]
+                    committed = False
+                    if prefix and selected and selected.continuous and tail_source.current(window.wall()):
+                        joined = b"".join(raw for _, raw in tail) + picture
+                        if len(joined) <= 1 << 20:  # Respect the worker's existing limit.
+                            committed = send(ms, joined, selected, tail_source)
+                    if not committed:
+                        if selected and not feed.still_current(selected):
                             return False
-                        current = None
+                        for t, silence in packets[:prefix]:
+                            send(t, silence)
+                        tail = []  # Never replay the prefix on a late fallback.
+                        if not send(ms, picture, selected):
+                            return False
+                    for t, raw in packets[prefix+1:]:
+                        send(t, raw)
                     tail = next_tail
+                    tail_source = selected.item if selected else None
                     return True
 
                 while True:
