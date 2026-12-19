@@ -329,7 +329,7 @@ class Sender(unittest.TestCase):
                     b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos)))
 
     def test_expiry_during_first_packet_checks_charges_only_slate(self):
-        for stall in (1, 2):  # First packet wait, then its final permission check.
+        for stall in (1, 2, 3):  # First packet wait and both sides of the standby read.
             with self.subTest(stall=stall):
                 clock = Clock()
                 feed = sender.Feed(self.splicer, clock, clock)
@@ -389,6 +389,49 @@ class Sender(unittest.TestCase):
         self.assertIsNone(self.feed.take())
         self.offer(5)
         self.assertIsNotNone(self.feed.take())
+
+    def test_stop_during_final_standby_read_preempts_picture_and_held_audio(self):
+        for control in ("shared", "session", "independent"):
+            for cut in (1, 2):
+                with self.subTest(control=control, cut=cut), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    session = root / "one"
+                    session.mkdir()
+                    stops = {"shared": root / "STOP", "session": session / "STOP",
+                             "independent": root / "revoked"}
+                    clock = Clock()
+                    feed = sender.Feed(self.splicer, clock, clock)
+                    for n in (1, 2, 3):
+                        feed.offer(sender.Verified(n, -40 + 2*n, PROGRAM), feed.epoch)
+
+                    def hold():
+                        # STOP appears after the worker is writable, while the
+                        # independent STANDBY read still reports a clear path.
+                        if feed.last_selected == cut:
+                            clock.sleep(.25)
+                            stops[control].touch()
+                        return not terminal._clear((root / "STANDBY", session / "STANDBY"))
+
+                    sink = memory_sink()
+                    window = clock.window(6, guard=lambda: terminal._clear(stops.values()))
+                    initial = window.remaining
+                    with patch.object(sender, "Feed", return_value=feed):
+                        sender.broadcast(secret(), SLATE, None, window, self.log,
+                                         connect=sink, hold=hold)
+                    self.assertTrue(stops[control].exists())
+                    self.assertTrue(window.ended)
+                    sink.assert_called_once()
+                    expected = [self.splicer.header]
+                    expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[0], 0))
+                    if cut == 2:
+                        first = self.splicer.program(PROGRAM)
+                        expected.extend(b for _, b in list(self.splicer.packets(first, 1))[:-2])
+                    self.assertEqual(len(sink.write.call_args_list), len(expected))
+                    self.assertEqual([c.args[0] for c in sink.write.call_args_list], expected)
+                    self.assertEqual(initial - window.remaining, 65536 + sum(map(len, expected)))
+                    stops[control].unlink()
+                    with self.assertRaises(sender.Ended):
+                        window.check()
 
     def test_worker_can_stall_or_lose_input_before_first_write(self):
         # Exercise the real worker framing and readiness loop, without a

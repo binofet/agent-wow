@@ -240,24 +240,31 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                 def emit(block, selected=None):
                     nonlocal tail
 
-                    def ready():
-                        # A hold can arrive during reporting or the worker
-                        # wait. Read it outside the lock, before checking age.
-                        return not on_hold() and feed.still_current(selected)
+                    def begin():
+                        if first and selected is not None:
+                            # A hold can arrive during the worker wait or
+                            # permission check. STOP can in turn arrive while
+                            # reading the hold. Check ownership on both sides
+                            # and validate the shot after the last callback.
+                            window.check()
+                            if on_hold():
+                                return False
+                            return window.charge(len(raw), current=lambda: feed.still_current(selected))
+                        return window.charge(len(raw))
 
                     packets, next_tail = mux.playout(
                         block, position, tail, continuous=bool(selected and selected.continuous))
                     # Commit a whole GOP on its first packet, including any
                     # held audio. A failed check still owns the original tail.
-                    current = ready if selected else None
+                    first = True
                     for ms, raw in packets:
                         target = start+ms/1000
                         window.wait(target)
                         if window.clock()-target > 2:
                             raise TimeoutError("connection fell behind")
-                        if not link.put(raw, begin=lambda: window.charge(len(raw), current=current)):
+                        if not link.put(raw, begin=begin):
                             return False
-                        current = None
+                        first = False
                     tail = next_tail
                     return True
 
