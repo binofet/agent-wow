@@ -322,6 +322,48 @@ class YouTube(unittest.TestCase):
         self.sink.assert_not_called()
         self.assertFalse(self.marker.exists())
 
+    def assert_no_late_prompt(self):
+        # Abort on unexpected input wait so a regression cannot hang the test.
+        with patch.object(terminal, "select", SimpleNamespace(select=Mock(side_effect=EOFError))):
+            self.assertEqual(self.invoke(), 1)
+        self.assertTrue(self.marker.is_file())
+        self.assertFalse(select.select([self.master], [], [], 0)[0], "prompt was displayed")
+        self.assertEqual(termios.tcgetattr(self.slave), self.settings)
+        self.sink.assert_not_called()
+
+    def interrupt_standby_check(self, action):
+        clear = terminal._clear
+        interrupt = Mock(side_effect=action)
+
+        def checking(paths):
+            result = clear(paths)
+            if self.marker.exists() and paths[0].name == "STANDBY" and not interrupt.called:
+                interrupt()
+            return result
+
+        with patch.object(terminal, "_clear", checking):
+            self.assert_no_late_prompt()
+        interrupt.assert_called_once()
+
+    def test_stop_during_final_standby_read_suppresses_prompt(self):
+        self.interrupt_standby_check(self.stop.touch)
+
+    def test_revocation_during_final_standby_read_suppresses_prompt(self):
+        self.interrupt_standby_check(self.approval.unlink)
+
+    def test_start_expires_during_final_program_check(self):
+        ready = sender.Feed.ready
+
+        def slow_check(feed):
+            result = ready(feed)
+            if self.marker.exists():
+                self.clock.now = self.grant["start_before"]
+            return result
+
+        with patch.object(sender.Feed, "ready", slow_check):
+            self.assert_no_late_prompt()
+        self.assertEqual(self.clock(), self.grant["start_before"])
+
     def test_hidden_cancellation_spends_one_prompt(self):
         self.assertEqual(self.enter(lambda: signal.raise_signal(signal.SIGINT)), 1)
         self.assertEqual(self.invoke(), 1)

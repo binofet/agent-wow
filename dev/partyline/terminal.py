@@ -123,18 +123,24 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
         finally:
             os.close(parent)
 
-    def check_start():
+    def check_start(ready=None):
         window.check()
-        if hold() or window.wall() >= start_before or window.clock() >= start_deadline:
+        if hold():
+            raise Ended
+        # STOP or revocation can arrive during the standby read. Check
+        # authority again before testing the feed, then sample both clocks
+        # after the feed lock so a wait cannot extend the entry window.
+        window.check()
+        if ready is not None and not ready():
+            raise Ended
+        if window.wall() >= start_before or window.clock() >= start_deadline:
             raise Ended
 
     def acquire(ready):
         nonlocal secret
 
         def check_prompt():
-            check_start()
-            if not ready():
-                raise Ended
+            check_start(ready)
 
         while not ready():
             check_start()
