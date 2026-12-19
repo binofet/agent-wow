@@ -5492,6 +5492,19 @@ function M.rejected_origin(plan,q)
         if near(p,q,.0001) then return true end
     end
 end
+function M.reject_origin(plan,from)
+    if M.rejected_origin(plan,from) then return end
+    plan.rejectedOrigins=plan.rejectedOrigins or {}
+    local list=plan.rejectedOrigins
+    list[#list+1]={x=from.x,y=from.y,z=from.z}
+    if #list>M.plan_tuning.max_known_anchors then
+        -- remember_anchor keeps the original start across all rolls.
+        -- Preserve its rejection too, even when it was not the first.
+        local drop=near(list[1],(plan.anchors or {})[1],.0001) and 2 or 1
+        for i=drop+1,#list do list[i-1]=list[i] end
+        list[#list]=nil
+    end
+end
 function M.origin_landing(plan,o,seq)
     local a=plan.originAwait
     local p=M.origin_sample(plan,o,seq)
@@ -5500,13 +5513,7 @@ function M.origin_landing(plan,o,seq)
     if not newer_revision(seq,a.first.sequence) then return end
     -- Replace only the failed local anchor. No frontier credit, timer
     -- reset or route authority. The next route is planned afresh.
-    plan.rejectedOrigins=plan.rejectedOrigins or {}
-    local list=plan.rejectedOrigins
-    list[#list+1]={x=a.from.x,y=a.from.y,z=a.from.z}
-    if #list>M.plan_tuning.max_known_anchors then
-        for i=2,#list do list[i-1]=list[i] end
-        list[#list]=nil
-    end
+    M.reject_origin(plan,a.from)
     plan.anchor={x=p.x,y=p.y,z=p.z}
     if M.rejected_origin(plan,plan.prevAnchor) then plan.prevAnchor=nil end
     M.reset_cap(plan)

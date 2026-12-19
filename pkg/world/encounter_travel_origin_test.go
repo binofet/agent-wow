@@ -47,6 +47,11 @@ func travelOriginRun(t *testing.T, mode string) {
 		}
 		src = strings.Replace(src, hook, `if patrol_safe_anchor(plan,o,60) or not advance_blocked(plan,a.from) or
            advance_blocked(plan,p) then error("reselected the rejected origin or blocked new ground") end
+        local limit=M.plan_tuning.max_known_anchors
+        for i=1,limit do M.reject_origin(plan,{x=p.x+i,y=p.y,z=p.z}) end
+        if #plan.rejectedOrigins~=limit or patrol_safe_anchor(plan,o,60) or
+           not advance_blocked(plan,a.from) or not advance_blocked(plan,{x=p.x+limit,y=p.y,z=p.z}) or
+           advance_blocked(plan,{x=p.x+1,y=p.y,z=p.z}) then error("rejection history rolled incorrectly") end
         `+hook, 1)
 	}
 	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
