@@ -18,8 +18,7 @@ from .sender import Verified, boot
 # release verifier supplies the capture clock, never the download clock.
 _RECORD = struct.Struct("!QdI32s")
 _MAX = 3 << 20
-# Size bit outside the admitted range. Older readers fail closed, while
-# current readers also accept the original fixed-duration operator records.
+# Size bit outside the admitted range. Older readers fail closed.
 _HAS_OLDEST = 1 << 31
 _OLDEST = struct.Struct("!d")
 
@@ -87,9 +86,12 @@ def _read(fd, size, deadline, cancelled):
 
 class Reader:
     """A blocked site, decoder, or camera check can only cost the picture."""
-    def __init__(self, adapter, digest):
+    def __init__(self, adapter, digest, *, legacy_end_stamped=False):
         self.adapter = Path(adapter).resolve(strict=True)
         self.digest = digest
+        # The former ledger adapter stamped the first frame. Only a pinned
+        # operator adapter known to stamp the END can use the old layout.
+        self.legacy_end_stamped = legacy_end_stamped is True
         self.cancelled = threading.Event()
 
     def cancel(self):
@@ -109,6 +111,7 @@ class Reader:
                 header = _read(fd, _RECORD.size, deadline, self.cancelled)
                 sequence, captured, size, digest = _RECORD.unpack(header)
                 extra = _OLDEST.size if size & _HAS_OLDEST else 0
+                require(extra or self.legacy_end_stamped)
                 size &= ~_HAS_OLDEST
                 require(0 < size <= _MAX)
                 data = _read(fd, size + extra, deadline, self.cancelled)

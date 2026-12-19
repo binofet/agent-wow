@@ -7,7 +7,7 @@ import threading
 import time
 
 from .link import Link
-from .mux import BLOCK_MS, Splicer
+from .mux import BLOCK_MS, Block, Splicer
 
 
 def boot():
@@ -62,6 +62,15 @@ class Verified:
         return 30 <= now - self.captured <= now - start < 70
 
 
+@dataclass(frozen=True)
+class Selection:
+    when: float
+    item: Verified
+    block: Block
+    epoch: int
+    continuous: bool
+
+
 class Feed:
     """Mailbox for the already verified delayed release reader. Never block output."""
     def __init__(self, splicer, clock=boot, wall=time.time):
@@ -71,6 +80,7 @@ class Feed:
         self.high = -1
         self.epoch = 0
         self.primed = False
+        self.last_selected = -1
 
     def withdraw(self, rejected=None):
         with self.lock:
@@ -97,6 +107,10 @@ class Feed:
             self.pending.append((self.clock(), item, block))
 
     def take(self):
+        selected = self.select()
+        return selected.block if selected else None
+
+    def select(self):
         with self.lock:
             now, wall = self.clock(), self.wall()
             while self.pending:
@@ -109,11 +123,27 @@ class Feed:
                 # Two consecutive independently decodable GOPs before resuming.
                 if not self.primed and len(self.pending) < 2:
                     return None
+                when, item, block = self.pending.popleft()
+                # A fast recovery can prime two new blocks before the next
+                # cut. A queue overrun can also skip a block without a gap
+                # in the received sequence. Neither continues the old audio.
+                continuous = self.primed and item.sequence == self.last_selected + 1
+                self.last_selected = item.sequence
                 self.primed = True
-                _, _, block = self.pending.popleft()
-                return block
+                return Selection(when, item, block, self.epoch, continuous)
             self.primed = False
             return None
+
+    def still_current(self, selected):
+        # Mode reporting runs outside the lock and can stall or span a
+        # withdrawal. Recheck the selected media before committing any bytes.
+        with self.lock:
+            if (self.primed and selected.epoch == self.epoch
+                    and 0 <= self.clock() - selected.when <= 5
+                    and selected.item.current(self.wall())):
+                return True
+            self.primed = False
+            return False
 
     def pump(self, reader, stop, event):
         retry = .4
@@ -191,15 +221,21 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                         paused = True
                     if paused:
                         feed.withdraw()
-                    block = None if paused or position == 0 else feed.take()
-                    mode = "standby" if block is None else "program"
-                    if block is None:
+                    selected = None if paused or position == 0 else feed.select()
+                    if selected and previous != "program":
+                        report("program", position)
+                        previous = "program"
+                    if selected and feed.still_current(selected):
+                        block = selected.block
+                        continuous = selected.continuous
+                    else:
                         block = mux.loop[slate % len(mux.loop)]
                         slate += 1
-                    if mode != previous:
-                        report(mode, position)
-                        previous = mode
-                    packets, tail = mux.playout(block, position, tail)
+                        continuous = False
+                        if previous != "standby":
+                            report("standby", position)
+                            previous = "standby"
+                    packets, tail = mux.playout(block, position, tail, continuous=continuous)
                     for ms, raw in packets:
                         target = start+ms/1000
                         window.wait(target)

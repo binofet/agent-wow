@@ -239,6 +239,58 @@ class Sender(unittest.TestCase):
                     feed.offer(sender.Verified(n, clock()-36 + (n-3)*2, PROGRAM), feed.epoch)
                     self.assertEqual(feed.take() is not None, n == 4)
 
+    def test_fast_return_does_not_restore_held_audio_across_a_break(self):
+        for failure in ("withdraw", "gap", "overrun"):
+            with self.subTest(failure=failure):
+                clock = Clock()
+                feed = sender.Feed(self.splicer, clock, clock)
+
+                def offer(seq):
+                    feed.offer(sender.Verified(seq, clock()-35, PROGRAM), feed.epoch)
+
+                offer(1)
+                offer(2)
+                sink = Mock()
+
+                def change():
+                    # The second cut already has two fresh blocks. No full
+                    # slate separates the previous and current picture.
+                    if clock() == 4:
+                        if failure == "withdraw":
+                            feed.withdraw()
+                        if failure == "overrun":
+                            offer(3)
+                        offer(4)
+                        offer(5)
+                    return False
+
+                with patch.object(sender, "Feed", return_value=feed):
+                    sender.broadcast(secret(), SLATE, None, clock.window(6),
+                                     self.log, connect=sink, hold=change)
+                raw = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+                audio = {t: b for k, t, b in mux.tags(raw) if k == mux.AUDIO}
+                for t in (3968, 3989):
+                    self.assertEqual(audio[t], self.splicer.silence)
+                self.assertEqual(audio[4011], self.splicer.program(PROGRAM).audio[0])
+
+    def test_expiry_during_mode_callback_replaces_both_tracks(self):
+        for delay in (.25, .5):
+            with self.subTest(delay=delay):
+                clock = Clock()
+                feed = sender.Feed(self.splicer, clock, clock)
+                for n in (1, 2):
+                    oldest = -67.75 + (n-1)*2
+                    feed.offer(sender.Verified(n, oldest+2, PROGRAM, oldest), feed.epoch)
+                sink = Mock()
+                def slow(mode, *args):
+                    if mode == "program":
+                        clock.sleep(delay)
+                with patch.object(sender, "Feed", return_value=feed):
+                    sender.broadcast(secret(), SLATE, None, clock.window(4), slow, connect=sink)
+                raw = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+                self.assertEqual(raw, self.splicer.header + b"".join(
+                    b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos)))
+
     def test_rejects_early_stale_or_corrupted(self):
         for age in (-1, 29.99, 70, float("nan")):
             with self.assertRaises(ValueError):

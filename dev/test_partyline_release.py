@@ -35,12 +35,12 @@ class Release(unittest.TestCase):
             release.forward(self.source, PREFIX, {"camera-a"}, lambda: (self.hashes, {2: self.rows}),
                             lambda: permitted, "/dev/null", pipe=self.pipe)
 
-    def read_record(self, payload):
+    def read_record(self, payload, **options):
         with tempfile.TemporaryDirectory() as tmp:
             adapter = Path(tmp)/"adapter.py"
             adapter.write_text("import sys\ndef stream():\n    sys.stdout.buffer.write("
                                + repr(payload) + ")\n")
-            reader = release.Reader(adapter, hashlib.sha256(adapter.read_bytes()).hexdigest())
+            reader = release.Reader(adapter, hashlib.sha256(adapter.read_bytes()).hexdigest(), **options)
             data = reader()
             item = next(data)
             with self.assertRaises(EOFError):
@@ -64,9 +64,14 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.read_record(bytes(changed))
 
-    def test_legacy_end_stamp_ages_the_whole_block(self):
+    def test_legacy_record_requires_known_end_stamped_adapter(self):
+        # The former forward() put the FIRST cut in this exact layout.
+        # At +30.25s the final frame is still too young, even if primed.
+        self.stamp = time.time() - 30.25
         record = release._RECORD.pack(2, self.stamp, len(PROGRAM), hashlib.sha256(PROGRAM).digest())
-        item = self.read_record(record + PROGRAM)
+        with self.assertRaises(ValueError):
+            self.read_record(record + PROGRAM)
+        item = self.read_record(record + PROGRAM, legacy_end_stamped=True)
         self.assertEqual(item, sender.Verified(2, self.stamp, PROGRAM))
         self.assertTrue(item.current(self.stamp+67.99))
         self.assertFalse(item.current(self.stamp+68))
