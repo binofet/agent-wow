@@ -1284,28 +1284,27 @@ func TestCheckedRamp(t *testing.T) {
 			tick := func() behavior.Decision { return p.decide(observeSparseEncounter(t, p, o)) }
 			tick()
 			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "rise", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 5})
-			d := readAdvanceRoute(t, p, o, tick(), false, [3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
+			d := readAdvanceRoute(t, p, o, tick(), false, [3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 484.26664, -3.03}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
 			selected := d.Output["action"].(map[string]any)
 			if selected["capability"] != "plan_route_leg" {
 				t.Fatal("missing destination route")
 			}
-			{
-				to := selected
-				pts, _ := routePoints([3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
-				var path [][3]float32
-				for _, point := range pts {
-					q := point.(map[string]any)
-					path = append(path, [3]float32{float32(q["x"].(float64)), float32(q["y"].(float64)), float32(q["z"].(float64))})
-					if math.Abs(q["y"].(float64)-to["y"].(float64)) < .001 {
-						break
-					}
+			// An ordinary walkable approach can dip before gaining the upper floor.
+			to := selected
+			pts, _ := routePoints([3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 484.26664, -3.03}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
+			var path [][3]float32
+			for _, point := range pts {
+				q := point.(map[string]any)
+				path = append(path, [3]float32{float32(q["x"].(float64)), float32(q["y"].(float64)), float32(q["z"].(float64))})
+				if math.Abs(q["y"].(float64)-to["y"].(float64)) < .001 {
+					break
 				}
-
-				reply := rangedLegReply(o, path)
-				reply["start"].(map[string]any)["revision"] = "77"
-				rangedReadReceipt(t, p, d, reply, behavior.ActionConfirmed)
-				d = tick()
 			}
+
+			reply := rangedLegReply(o, path)
+			reply["start"].(map[string]any)["revision"] = "77"
+			rangedReadReceipt(t, p, d, reply, behavior.ActionConfirmed)
+			d = tick()
 			for b := 0; b < 15; b++ {
 				a, _ := d.Output["action"].(map[string]any)
 				if a == nil || a["capability"] != "line_of_sight" {
@@ -1337,15 +1336,7 @@ func TestCheckedRamp(t *testing.T) {
 								o.Interaction.Owner, o.Interaction.Token = "exploration", "ours"
 								rangedReadReceipt(t, p, d, map[string]any{"token": "ours", "state": status}, behavior.ActionConfirmed)
 							case "plan_route_leg":
-								pts, _ := routePoints([3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
-								var path [][3]float32
-								for _, point := range pts {
-									q := point.(map[string]any)
-									path = append(path, [3]float32{float32(q["x"].(float64)), float32(q["y"].(float64)), float32(q["z"].(float64))})
-									if math.Abs(q["y"].(float64)-to["y"].(float64)) < .001 {
-										break
-									}
-								}
+								path := append([][3]float32(nil), path...)
 								if mode == "bend" {
 									path[2][0] += .3
 								}
