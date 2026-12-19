@@ -1135,3 +1135,65 @@ func TestPoseLadderLegacyCapExpires(t *testing.T) {
 		t.Fatalf("legacy cap must hold and then expire: deferrals=%v relogs=%v", run.deferrals, run.relogs)
 	}
 }
+
+func TestSingleMeasuredStride(t *testing.T) {
+	for _, mode := range []string{"land", "unchanged", "new_owner", "new_pose", "unknown", "combat", "same_write", "lost_host"} {
+		t.Run(mode, func(t *testing.T) {
+			p, o := regainFloorPolicy(t)
+			o.HostOwned, o.HostRequested = proto.Bool(true), proto.Bool(true)
+			o.Navigation.Independent = true
+			self := o.Players["4"]
+			self.CombatKnown = true
+			o.Targets = nil
+			self.WrittenPositionRevision = 10
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"id": "step-once", "task": "regain_floor",
+				"toward":     map[string]any{"x": float64(self.X) + 1.4, "y": float64(self.Y), "z": float64(self.Z)},
+				"singleStep": map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": float64(o.GetMapId()), "leaderGuid": "4", "groupGuid": fmt.Sprint(o.Party.Group.GroupGuid), "positionRevision": "11", "x": float64(self.X), "y": float64(self.Y), "z": float64(self.Z)}})
+			want := 1
+			switch mode {
+			case "new_owner":
+				o.Party.Group.LeaderGuid = 3
+				want = 0
+			case "new_pose":
+				self.PositionRevision++
+				want = 0
+			case "combat":
+				self.InCombat = true
+				want = 0
+			case "lost_host":
+				o.HostOwned = proto.Bool(false)
+				want = 0
+			}
+			presses := 0
+			arrived := false
+			for i := 0; i < 25; i++ {
+				d := p.decide(observeSparseEncounter(t, p, o))
+				if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" {
+					presses++
+					if presses > want || a["jump"] != false || a["respectCreatureClearances"] != true {
+						t.Fatalf("unexpected stride %+v request=%v task=%v", a, d.Output["actionRequestId"], taskStatus(t, d.Output))
+					}
+					if mode == "unknown" {
+						settleRangedBody(t, p, d, behavior.ActionUnknown)
+					} else {
+						settleRangedBodyPhase(t, p, d, "body_input_written")
+					}
+					if mode == "land" || mode == "same_write" {
+						self.X += 1.4
+						self.PositionEstimated = true
+						if mode == "land" {
+							self.WrittenPositionRevision++
+						}
+					}
+				}
+				if task := taskStatus(t, d.Output); task != nil && task["reason"] == "arrived" {
+					arrived = true
+				}
+			}
+			if presses != want || arrived != (mode == "land") {
+				t.Fatalf("steps %d arrival %t", presses, arrived)
+			}
+		})
+	}
+}
