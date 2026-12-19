@@ -409,8 +409,8 @@ class YouTube(unittest.TestCase):
 
     def test_startup_rechecks_controls_and_pair_after_each_wait(self):
         for stage in ("prompt", "after-entry", "reserve"):
-            for wait in ("feed", "grant", "initial-grant"):
-                for change in ("standby", "stop", "withdraw", "reprime", "expire", "revoke"):
+            for wait in ("feed", "grant", "initial-grant", "standby-scan", "stop-scan", "final-grant"):
+                for change in ("standby", "stop", "pulse", "withdraw", "reprime", "expire", "revoke"):
                     with self.subTest(stage=stage, wait=wait, change=change):
                         self.check_start_interruption(stage, wait, change)
 
@@ -431,7 +431,7 @@ class YouTube(unittest.TestCase):
         self.sink.write.side_effect = lambda data: self.stop.touch()
         standby = self.root/"STANDBY"
         charge, ready, stat = sender.Window.charge, sender.Feed.ready, Path.lstat
-        reserving = sampled = False
+        reserving = sampled = checked_hold = checked_grant = False
 
         def pump(feed, *args):
             self.feed = feed
@@ -458,6 +458,10 @@ class YouTube(unittest.TestCase):
                 standby.touch()
             elif change == "stop":
                 self.stop.touch()
+            elif change == "pulse":
+                time.sleep(.01)  # Give the directory a distinct filesystem timestamp.
+                standby.touch()
+                standby.unlink()
             elif change in ("withdraw", "reprime"):
                 self.feed.withdraw()
                 if change == "reprime":
@@ -480,9 +484,23 @@ class YouTube(unittest.TestCase):
             return result
 
         def lookup(path):
-            if (path == self.approval and at_stage() and not trigger.called
-                    and wait == ("grant" if sampled else "initial-grant")):
-                trigger()
+            nonlocal checked_hold, checked_grant
+            if not trigger.called and at_stage():
+                if path == self.approval:
+                    checked_grant = checked_hold
+                    grant = "initial-grant"
+                    if sampled:
+                        grant = "final-grant" if checked_hold else "grant"
+                    if wait == grant:
+                        trigger()
+                elif sampled and path == session/"STANDBY":
+                    checked_hold = True
+                    if wait == "standby-scan":
+                        self.clock.sleep(.04)
+                        trigger()
+                elif checked_grant and path == session/"STOP" and wait == "stop-scan":
+                    self.clock.sleep(.04)
+                    trigger()
             return stat(path)
 
         try:

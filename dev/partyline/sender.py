@@ -306,7 +306,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         if reader is not None:
             thread = threading.Thread(target=feed.pump, args=(reader, stop, report), daemon=True)
             thread.start()
-        first_reserve = None
+        reserve = window.check
         if acquire is not None:
             # Use the same verified, expiring mailbox before and after entry.
             # Never probe and reopen the reader to replay the preview.
@@ -318,31 +318,32 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
 
             start_epoch = feed.epoch
 
-            def start_current():
-                # Recheck permission after the feed wait, then the controls
-                # and pair after the grant read. Never block on the producer
-                # after that scan or let a fast recovery hide a withdrawal.
-                if hold() is not False or not feed.ready():
-                    return False
-                window.check()
-                if hold() is not False:
-                    return False
-                window._check_local()
-                return feed.ready(wait=False) and feed.epoch == start_epoch
+            def check_start(cost=0):
+                # Include the first permission read in the control scan. A
+                # brief standby there can be gone by the time we get the feed.
+                version = window.control_version()
 
-            def check_prompt():
-                window.check(current=start_current)
+                def current():
+                    # Recheck permission after the feed wait. Never block
+                    # on the producer again after the final grant read.
+                    if hold() is not False or not feed.ready():
+                        return False
+                    if not window.cut_clear(hold, window.clock(), version):
+                        return False
+                    return feed.ready(wait=False) and feed.epoch == start_epoch
 
-            check_prompt()
-            secret = acquire(check_prompt)
+                window.check(cost, current=current)
+
+            check_start()
+            secret = acquire(check_start)
             validate()
-            first_reserve = start_current
+            reserve = check_start
         delay = 0.
         while True:
             # Only the first reserve commits startup. A running session can
             # reconnect in silent standby and must keep its existing meter.
-            window.check(65536, current=first_reserve)
-            first_reserve = None
+            reserve(65536)
+            reserve = window.check
             link = None
             try:
                 link = connect(secret, window.check)
