@@ -1570,9 +1570,9 @@ end
 -- The unengaged enemy or patrol path whose reach covers q, and which kind.
 local function prox_reach(obs,q,level)
     for g,npc in pairs(obs.targets or {}) do
-        -- A player has no creature aggro radius. In WSG this 24-yard
-        -- retreat would supersede even urgent heals before we can space.
-        if prox_unengaged(g,npc) and not (npc.player and encounter_kite and encounter_kite.enabled(obs,intent)) then
+        -- WSG opponents have no creature aggro radius. Even without a
+        -- selected target, they must not force a retreat before melee.
+        if prox_unengaged(g,npc) and not (obs.mapId==489 and npc.player==true) then
             local p=prox_pose(npc)
             if p then
                 local r=prox_aggro(npc,level);local dz=math.abs(p.z-q.z)
@@ -2089,7 +2089,8 @@ local function decide_core(frame)
     end
     patrol_response(frame,current,out)
     proximity_guard(frame,current,out)
-    if encounter_kite and intent.wsgKite==true and movement and current and current.sessionId==frame.session_id and
+    if encounter_kite and movement and current and current.sessionId==frame.session_id and
+       (state.kite or encounter_kite.enabled(current,intent)) and
        frame.input.kind=="encounter" and frame.input.observationSequence==state.sequence and current_visit(current) and
        state.settledAt~=state.sequence then
         local busy=not encounter_kite.clear(observation) or task_support_action or prior_requested_spell or out.actionRequestId or out.portalCatchup or out.followFormation or
@@ -2097,6 +2098,19 @@ local function decide_core(frame)
             prior_intent and prior_intent.objectivePull or (out.consumable or {}).hold or
             spell_invocation and spell_invocation.pending()
         encounter_kite.decide(frame,current,state,out,intent,busy,classes,movement,damage_spell,proposal)
+    end
+    -- Apply only to this tank's actual scripted approach step. Neither
+    -- advisory updates nor other actions inherit an exception.
+    local escort=prior_intent and prior_intent.scriptEscort
+    if escort and out.action and out.action.capability=="approach_target" and
+       out.action.targetGuid==prior_intent.explicitPullGuid and current and current.hostOwned and
+       out.movementPoints and out.movementPoints.creatureClearances then
+        local boss=out.action.targetGuid
+        local function controlled(id)
+            if state.controls[id] or (current.controlObserved or {})[id] and current.controlObserved[id].active then return true end
+            for _,aura in ipairs(current.protectedAuras or {}) do if aura.targetGuid==id then return true end end
+        end
+        if not controlled(escort) and not controlled(boss) then out.movementPoints.creatureClearances[escort]=nil end
     end
     if shot_proposal and shot_proposal.action==out.action then state.pulseShot={key=shot_proposal.key,target=shot_proposal.target} end
     if commands and commands.ranged_finish then commands.ranged_finish(out.action) end

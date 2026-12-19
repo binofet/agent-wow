@@ -179,7 +179,9 @@ function M.choose(obs,frame,following)
                 if retry and not retry.at then retry.at=now+M.tuning.retry_ms end
                 local mana_ok=not effect(s,29,3) or p and p.powerKnown==true and p.powerType==0
                 local reserve=wet and 0 or (self.maxPower or 0)*(target==obs.selfGuid and self_reserve or reserve_fraction)
-                if (self.power or 0)>=(s.cost or 0)+reserve and
+                -- In Warsong, spend Unending Breath only on a swimmer.
+                if (obs.mapId~=489 or s.familyId~=5697 or p and p.swimming==true) and
+                   (self.power or 0)>=(s.cost or 0)+reserve and
                    p and not (state.refusedTargets and state.refusedTargets[target]) and
                    (target==obs.selfGuid or s.targetRule=='ally') and mana_ok and follow_range_ok(following,self,target==obs.selfGuid,p,s) and
                    (not retry or now>=retry.at) and not observed_buff(obs,target,s,class_buffs) then

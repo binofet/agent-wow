@@ -130,7 +130,10 @@ class Kite(unittest.TestCase):
         if not engage:
             first.pop("command")
         rows = [first, *later]
-        value = self.bridge.evaluate(self.source, dict(intent=dict(wsgKite=enabled, role=role), rows=rows))
+        intent = dict(role=role)
+        if enabled is not None:
+            intent['wsgKite'] = enabled
+        value = self.bridge.evaluate(self.source, dict(intent=intent, rows=rows))
         return value['results']
 
     def step(self, decision, phase='escape'):
@@ -187,6 +190,76 @@ class Kite(unittest.TestCase):
         _, _, c = self.play(o, *rows)
         self.assertEqual(c['action']['capability'], 'offense')
         self.assertNotEqual(c['action']['spellId'], 837)
+
+    def test_nova_then_escape_during_gcd_and_quick_bolt_after_turn(self):
+        o = observation()
+        o['spells']['122'] = dict(spell(122, 0, 21), capability='generic', maxRange=0)
+        o['spells']['116'] = dict(spell(116, 1500, 20), capability='generic', rank=1)
+        o['spells']['837']['rank'] = 3
+        o['spells']['3140'] = spell(133, 3000, 400)
+        n = copy.deepcopy(o)
+        n['players']['4']['gcdRemainingMs'] = 1250
+        n['hostilePlayers']['9']['meleeHitSelfAgeMs'] = '250'
+        gap, turn = after_step(o)
+        gap['obs']['players']['4']['gcdRemainingMs'] = 600
+        gap['receipt'] = receipt(True, '5')
+        face = dict(obs=copy.deepcopy(gap['obs']), now=1650, reload=True)
+        face['obs']['players']['4']['gcdRemainingMs'] = 0
+        turn['receipt']['payload']['policy_request_id'] = 'kite-face:11'
+        turn['now'] = 1950
+        a, b, c, d, e = self.play(o, dict(obs=n, now=350, reload=True), gap, face, turn)
+        self.assertEqual(a['kite']['phase'], 'frost_nova')
+        self.assertEqual((a['action']['capability'], a['action']['spellId']), ('cast_spell', 122))
+        self.assertNotIn('targetGuid', a['action'])
+        self.assertNotIn('targets', a['action'])
+        self.step(b)
+        self.assertNotIn('action', c)
+        self.assertEqual(d['kite']['phase'], 'turn_after_gap')
+        self.assertEqual(e['kite']['phase'], 'cast_after_turn')
+        self.assertEqual(e['action']['spellId'], 116)
+        self.assertEqual(e['action']['targets'], dict(mask=2, objectGuid='9'))
+
+    def test_nova_requires_fresh_pressure_and_does_not_loop(self):
+        o = observation()
+        o['spells']['122'] = dict(spell(122, 0, 21), capability='generic', maxRange=0)
+        held = pending(61, 'cast_spell')
+        held['action']['spellId'] = 122
+        held['action'].pop('targetGuid')
+        _, b = self.play(o, dict(obs=o, now=300, reload=True, pending=[held]))
+        self.assertEqual(b['retainedUnknownActions'], [held])
+        self.step(b)
+        for changes in (dict(ready=False), dict(known=False), dict(available=False),
+                        dict(metadataKnown=False), dict(cost='301'), dict(cooldownRemainingMs=1)):
+            x = copy.deepcopy(o)
+            x['spells']['122'].update(changes)
+            self.step(self.play(x)[0])
+        x = copy.deepcopy(o)
+        x['hostilePlayers']['9']['positionAgeMs'] = '2000'
+        self.no_step(self.play(x)[0])
+        self.no_step(self.play(o, enabled=False)[0])
+        x = copy.deepcopy(o)
+        x['protectedAuras'] = [dict(targetGuid='11')]
+        self.step(self.play(x)[0])
+        o['hostilePlayers']['9'].pop('meleeHitSelfAgeMs')
+        self.no_step(self.play(o)[0])
+
+    def test_quick_slow_before_melee_requires_current_hostile_aim_and_los(self):
+        o = observation()
+        o['hostilePlayers']['9'].update(x=1062, selectedTargetGuid='4')
+        o['hostilePlayers']['9'].pop('meleeHitSelfAgeMs')
+        o['spells']['116'] = dict(spell(116, 1500, 20), capability='generic')
+        a, = self.play(o)
+        self.assertEqual(a['kite']['phase'], 'frostbolt')
+        self.assertEqual(a['action']['targets'], dict(mask=2, objectGuid='9'))
+        self.assertEqual(a['action']['spellId'], 116)
+        self.no_step(self.play(o, enabled=False)[0])
+        for field, change in [('foe', dict(positionInferred=True)), ('foe', dict(selectedTargetGuid='7')),
+                              ('caster', dict(orientation=math.pi)), ('caster', dict(moving=True)),
+                              ('view', dict(visitId='2')), ('view', dict(ready=False)),
+                              ('view', dict(requireLos=False)), ('view', dict(targetGuid='7'))]:
+            x = copy.deepcopy(o)
+            dict(foe=x['hostilePlayers']['9'], caster=x['players']['4'], view=x['targetMovement'])[field].update(change)
+            self.no_step(self.play(x)[0])
 
     def test_tunnel_pressure_with_partial_creature_set_and_no_selection(self):
         # Rounded relative positions from two 100 ms frames. Only one fresh
@@ -368,6 +441,47 @@ class Kite(unittest.TestCase):
         self.no_step(a)
         self.assertEqual(a['retainedUnknownActions'], held)
         self.no_step(self.play(o, pending=[pending(77, 'move_body', 'pending')])[0])
+
+    def test_wsg_melee_does_not_flee_its_opponent_as_an_unpulled_creature(self):
+        # Dec 19. Both opponents chose 2.5 s retreats at 3.3 yd, then
+        # chased each other again. Neither had a selected-target witness.
+        o = observation()
+        o.update(meleeKnown=True, spells={})
+        me, foe = o['players']['4'], o['hostilePlayers']['9']
+        me.update(classId=1, levelKnown=True, level=19, power=0, powerType=1)
+        foe.pop('meleeHitSelfAgeMs')
+        foe.update(classId=11, levelKnown=True, level=19, x=me['x'] + 3.3)
+        o['targetMovement']['rangeYards'] = 3.5
+        far = copy.deepcopy(o)
+        far.pop('targetMovement')
+        far['hostilePlayers']['9']['x'] = me['x'] + 15
+        for sample, expected in ((far, 'approach_target'), (o, 'melee_start')):
+            result, = self.play(sample, enabled=False)
+            self.assertEqual(result['action']['capability'], expected)
+            self.assertEqual(result['action']['targetGuid'], '9')
+            self.assertNotIn('kite', result)
+
+        # An actual untouched creature still matters even in the same fight.
+        o['targets']['101'] = dict(foe, guid='101', entry=999, x=me['x'] + 16, inCombat=False,
+                                  factionTemplateKnown=True, factionTemplateHostileToSelf=True, attackable=True)
+        result, = self.play(o, enabled=False)
+        self.assertEqual(result['action']['capability'], 'move_body')
+        self.assertEqual(result['proximity']['sourceGuid'], '101')
+
+    def test_ordinary_damage_profile_kites_only_independent_wsg_mages(self):
+        o = observation()
+        self.step(self.play(o, enabled=None)[0])
+        o['spells']['122'] = dict(spell(122, 0, 21), capability='generic', maxRange=0)
+        a, = self.play(o, enabled=None)
+        self.assertEqual(a['kite']['phase'], 'frost_nova')
+        self.no_step(self.play(o, enabled=False)[0])
+        o['navigation']['independent'] = False
+        self.no_step(self.play(o, enabled=None)[0])
+        self.no_step(self.play(observation(True), role='healer', enabled=None)[0])
+        for cls in (1, 4, 5, 9):
+            x = observation()
+            x['players']['4']['classId'] = cls
+            self.assertEqual(self.play(x, enabled=None), self.play(x, enabled=False))
 
     def test_non_opted_or_outside_wsg_unchanged(self):
         for h in (True, False):
