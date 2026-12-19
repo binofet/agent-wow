@@ -1634,7 +1634,7 @@ end
 -- short-lived vendor list has expired, prefer a real, ready hand-in
 -- near a giver where we attempted sales. Only travel to the
 -- journal marker. The ordinary inventory discovery must find a shop.
-local function supply_turnin(state, log, booked, hunt)
+local function supply_turnin(state, log, booked, hunt, cooling)
     local memory, now, p = state.memory, number(state.now), own_pose(state)
     if not log or state.goal.params.vendorTrips ~= true or memory.vendorSale or memory.vendorTrip or not p
        or (not booked and now - number(memory.supplyTurninAt) < VENDOR_TRIP_RETRY_SECONDS) then return end
@@ -1668,7 +1668,7 @@ local function supply_turnin(state, log, booked, hunt)
                 return t
             elseif not goal and hint and (pin.state == "located" or pin.state == "distant")
                and type(hint.x) == "number" and type(hint.y) == "number"
-               and number(pin.retryAfter) <= now and equal(hint.mapId,p.mapId or 0)
+               and (number(pin.retryAfter) <= now or cooling and number(pin.retryAfter)-now <= 15) and equal(hint.mapId,p.mapId or 0)
                and yards_xy(p,hint) > TURNIN_DIRECT then
                 t.bearing = {mapId=hint.mapId,x=hint.x,y=hint.y}
                 return t
@@ -2308,10 +2308,14 @@ function policy.decide(state)
             memory.vendorsScannedAt = state.now
             stack[2] = {kind="vendor_scan", data={sell=false}, stage="start"}
         elseif row then
-            local supply = auto and role == "leader" and supply_turnin(state, log, nil, row)
+            local supply = auto and role == "leader" and supply_turnin(state, log, nil, row, true)
             if supply and expedition.local_inquiry(state,log) then supply = nil end
             if supply and supply.bearing then
-                stack[2] = {kind="approach_turnin", data=supply, stage="start"}
+                -- Do not reopen the opposite hunt while an earned return
+                -- for the same objective is waiting on its short retry.
+                if number(memory.poi[tostring(supply.questId)].retryAfter) <= number(state.now) then
+                    stack[2] = {kind="approach_turnin", data=supply, stage="start"}
+                end
             elseif supply then
                 memory.supplyTurninAt = state.now
                 memory.turninTrips = memory.turninTrips or {}

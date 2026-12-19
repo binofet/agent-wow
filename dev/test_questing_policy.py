@@ -5592,6 +5592,27 @@ class QuestingTests(unittest.TestCase):
         self.rpc.call = ground
         return runner
 
+    def test_full_leader_keeps_partial_return_during_brief_backoff(self):
+        with host.Store(self.folder / 'return') as store:
+            r=self.full_leader_hint(store)
+            call=self.rpc.call
+            def stop(method, params, timeout=5):
+                result=call(method, params, timeout)
+                if method=='buddy-actions.travel_to':
+                    self.rpc.pose.update(x=25)
+                    result.update(reason='exploration_movement_prewrite_refused',position=copy.deepcopy(self.rpc.pose))
+                return result
+            self.rpc.call=stop
+            self.until(r,lambda:r.data['phase']=='travel_arrival_not_confirmed',limit=26)
+            self.rpc.call=call
+            attempts=self.count_calls('buddy-actions.travel_to')
+            for _ in range(8): r.tick()
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'),attempts)
+            self.assertEqual(len(self.rpc.events),2)
+            r.data['memory']['poi']['7']['retryAfter']=time.time()-1
+            self.until(r,lambda:self.count_calls('buddy-actions.travel_to')==attempts+1)
+            self.assertLess(self.rpc.pose['x'],25)
+
     def test_full_leader_resolves_distant_handin(self):
         with host.Store(self.folder / 'hint') as store:
             runner = self.full_leader_hint(store)
