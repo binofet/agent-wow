@@ -308,6 +308,32 @@ class Sender(unittest.TestCase):
                     with self.assertRaises(sender.Ended):
                         w.check()
 
+    def test_stop_or_revocation_inside_last_local_check_prevents_plain_packet(self):
+        for control in ("STOP", "revoked"):
+            with self.subTest(control=control), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                checks = 0
+
+                def local_clear():
+                    nonlocal checks
+                    checks += 1
+                    if not terminal._clear((root/"STOP",)):
+                        return False
+                    if checks == 2:
+                        (root/control).touch()
+                        self.t.sleep(.04)
+                    return terminal._clear((root/"session-STOP",))
+
+                window = self.t.window(guard=lambda: terminal._clear((root/"revoked",)))
+                window.local_clear = local_clear
+                before = window.remaining
+                with self.assertRaises(sender.Ended):
+                    window.charge(86)
+                self.assertEqual(window.remaining, before)
+                (root/control).unlink()
+                with self.assertRaises(sender.Ended):
+                    window.check()
+
     def test_telemetry_failure_does_not_break_output(self):
         connected = memory_sink()
         sender.broadcast(self.key, SLATE, None, self.t.window(2),
@@ -790,7 +816,8 @@ class Sender(unittest.TestCase):
 
     def test_incomplete_cut_is_aborted_before_any_worker_output(self):
         for cut in (1, 2):
-            for cause in ("withdraw", "hold", "unreadable", "expired", "stop", "valid"):
+            for cause in ("withdraw", "hold", "unreadable", "expired", "stop", "valid",
+                          "late hold", "late stop", "late revoke", "selection revoke"):
                 with self.subTest(cut=cut, cause=cause):
                     clock = Clock()
                     feed = sender.Feed(self.splicer, clock, clock)
@@ -799,7 +826,8 @@ class Sender(unittest.TestCase):
                         oldest = (cut*2 - 69.75 if cause == "expired" else -40) + 2*(n-1)
                         feed.offer(sender.Verified(n, oldest+2, PROGRAM, oldest), feed.epoch)
                     wire = bytearray()
-                    partial = interrupted = False
+                    partial = interrupted = changed = False
+                    scans = 0
                     connections = []
 
                     def write(data):
@@ -820,9 +848,28 @@ class Sender(unittest.TestCase):
                         return rx, tx, []
 
                     def hold():
+                        nonlocal scans, changed
+                        if interrupted:
+                            scans += 1
+                            if scans == 3 and cause.startswith("late"):
+                                clock.sleep(.04)
+                                changed = True
+                                return False  # The first path already returned absent.
                         if interrupted and cause == "unreadable":
                             raise OSError
-                        return interrupted and cause == "hold"
+                        return (interrupted and cause == "hold") or (changed and cause == "late hold")
+
+                    current = feed.still_current
+
+                    def selected(item, *, wait=True):
+                        nonlocal changed
+                        if interrupted and wait and cause == "selection revoke":
+                            clock.sleep(.04)
+                            changed = True
+                        return current(item, wait=wait)
+
+                    def permitted():
+                        return not ((interrupted and cause == "stop") or (changed and cause.endswith("revoke")))
 
                     def connect(key, check):
                         obj = object.__new__(link.Link)
@@ -837,12 +884,16 @@ class Sender(unittest.TestCase):
                         if event == "transport lost":
                             clock.now = 10
 
-                    window = clock.window(2*cut+2, guard=lambda: not (interrupted and cause == "stop"))
+                    window = clock.window(2*cut+2, guard=permitted)
+                    window.local_clear = lambda: not (changed and cause == "late stop")
                     initial = window.remaining
                     with patch.object(sender, "Feed", return_value=feed), \
+                            patch.object(feed, "still_current", selected), \
                             patch.object(link, "select", SimpleNamespace(select=writable)):
                         sender.broadcast(secret(), SLATE, None, window, log, connect=connect, hold=hold)
                     self.assertTrue(interrupted)
+                    if cause.startswith("late") or cause == "selection revoke":
+                        self.assertTrue(changed)
                     self.assertEqual(len(connections), 1)
                     connections[0].sock.close.assert_called_once()
                     expected = [self.splicer.header]
@@ -868,7 +919,10 @@ class Sender(unittest.TestCase):
     def test_local_controls_after_owner_callback_and_during_standby_scan(self):
         for cut in (1, 2):
             for cause in ("owner stop", "owner hold", "slow scan", "unreadable", "last scan",
-                          "slow selection", "selection stop", "selection hold"):
+                          "slow selection", "selection stop", "selection hold", "selection revoke", "selection pulse",
+                          "standby scan hold", "standby scan unreadable", "standby scan revoke",
+                          "stop scan hold", "stop scan unreadable", "stop scan stop", "stop scan revoke",
+                          "stop scan pulse", "repeated stall"):
                 with self.subTest(cut=cut, cause=cause), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp).resolve()
                     session = root / "one"
@@ -883,6 +937,13 @@ class Sender(unittest.TestCase):
                     stat = Path.lstat
                     current = feed.still_current
 
+                    def pulse():
+                        # Transient changes invalidate the sample even
+                        # without advancing the simulated media clock.
+                        time.sleep(.01)  # Separate filesystem timestamps.
+                        (root/"STANDBY").touch()
+                        (root/"STANDBY").unlink()
+
                     def lookup(path):
                         nonlocal scans, triggered
                         if feed.last_selected == cut and path == session/"STANDBY":
@@ -895,7 +956,24 @@ class Sender(unittest.TestCase):
                             if scans == 3 and cause == "last scan":
                                 triggered = True
                                 clock.sleep(.05)
-                        if triggered and cause == "unreadable" and path == root/"STANDBY":
+                        # Shared controls have already been read. The last
+                        # session lookup can block for less than one frame.
+                        if scans >= 3 and not triggered and (
+                                (path == session/"STANDBY" and cause.startswith("standby scan"))
+                                or (path == session/"STOP" and cause.startswith("stop scan"))):
+                            triggered = True
+                            if cause == "stop scan pulse":
+                                pulse()
+                            else:
+                                clock.sleep(.04)
+                            if cause.endswith("hold"):
+                                (root/"STANDBY").touch()
+                            if cause.endswith("stop"):
+                                (root/"STOP").touch()
+                        if scans in (3, 4) and path == session/"STANDBY" and cause == "repeated stall":
+                            triggered = True
+                            clock.sleep(.005)
+                        if triggered and cause.endswith("unreadable") and path == root/"STANDBY":
                             raise PermissionError
                         return stat(path)
 
@@ -905,7 +983,7 @@ class Sender(unittest.TestCase):
                             triggered = True
                             clock.sleep(.04)
                             (root/("STOP" if cause == "owner stop" else "STANDBY")).touch()
-                        return True
+                        return not (triggered and cause.endswith("revoke"))
 
                     def selected(item, **kwargs):
                         nonlocal triggered
@@ -914,8 +992,12 @@ class Sender(unittest.TestCase):
                             clock.sleep(.06)
                         if scans >= 2 and not triggered and cause.startswith("selection"):
                             triggered = True
-                            clock.sleep(.04)
-                            (session/("STOP" if cause.endswith("stop") else "STANDBY")).touch()
+                            if cause == "selection pulse":
+                                pulse()
+                            else:
+                                clock.sleep(.04)
+                                if not cause.endswith("revoke"):
+                                    (session/("STOP" if cause.endswith("stop") else "STANDBY")).touch()
                         return current(item, **kwargs)
 
                     def simulate(*args, **kwargs):
@@ -934,12 +1016,13 @@ class Sender(unittest.TestCase):
                     self.assertTrue(triggered)
                     expected = [self.splicer.header]
                     expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[0], 0))
+                    ended = cause.endswith(("stop", "revoke"))
                     if cut == 2:
                         first = list(self.splicer.packets(self.splicer.program(PROGRAM), 1))
                         expected.extend(b for _, b in first[:-2])
-                        if not cause.endswith("stop"):
+                        if not ended:
                             expected.extend(mux.packet(mux.AUDIO, t, self.splicer.silence) for t, _ in first[-2:])
-                    if not cause.endswith("stop"):
+                    if not ended:
                         expected.extend(b for _, b in self.splicer.packets(self.splicer.loop[1], cut))
                         self.assertFalse(feed.pending)
                     self.assertEqual([c.args[0] for c in sink.write.call_args_list], expected)
