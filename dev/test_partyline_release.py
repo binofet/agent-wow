@@ -355,8 +355,8 @@ class YouTube(unittest.TestCase):
     def test_start_expires_during_final_program_check(self):
         ready = sender.Feed.ready
 
-        def slow_check(feed):
-            result = ready(feed)
+        def slow_check(feed, **options):
+            result = ready(feed, **options)
             if self.marker.exists():
                 self.clock.now = self.grant["start_before"]
             return result
@@ -368,8 +368,8 @@ class YouTube(unittest.TestCase):
     def test_revocation_during_final_program_check_suppresses_prompt(self):
         ready = sender.Feed.ready
 
-        def revoke(feed):
-            result = ready(feed)
+        def revoke(feed, **options):
+            result = ready(feed, **options)
             if self.marker.exists():
                 self.approval.unlink(missing_ok=True)
             return result
@@ -381,8 +381,8 @@ class YouTube(unittest.TestCase):
     def test_start_expires_after_entry_while_checking_feed(self):
         ready = sender.Feed.ready
 
-        def delay(feed):
-            result = ready(feed)
+        def delay(feed, **options):
+            result = ready(feed, **options)
             if self.prompt and termios.tcgetattr(self.slave) == self.settings:
                 self.clock.now = self.grant["start_before"]
             return result
@@ -405,6 +405,106 @@ class YouTube(unittest.TestCase):
         with patch.object(sender.Window, "charge", delay):
             self.assertEqual(self.enter(), 1)
         self.assertEqual(self.clock(), self.grant["start_before"])
+        self.sink.assert_not_called()
+
+    def test_startup_rechecks_controls_and_pair_after_each_wait(self):
+        for stage in ("prompt", "after-entry", "reserve"):
+            for wait in ("feed", "grant", "initial-grant"):
+                for change in ("standby", "stop", "withdraw", "reprime", "expire", "revoke"):
+                    with self.subTest(stage=stage, wait=wait, change=change):
+                        self.check_start_interruption(stage, wait, change)
+
+    def check_start_interruption(self, stage, wait, change):
+        # Each attempt gets a fresh grant and marker. Keep the start deadline
+        # open even when the first of the two verified blocks ages out.
+        session = self.root / f"youtube-{stage}-{wait}-{change}"
+        session.mkdir(mode=0o700)
+        self.marker = session / "sender.started"
+        self.write(session/"reader.py", (self.session/"reader.py").read_bytes())
+        self.write(session/"standby.flv", SLATE)
+        self.authorize(session=session.name, start_before=220)
+        self.clock.now = 200
+        self.ready.clear()
+        self.prompt = b""
+        self.sink.reset_mock()
+        self.tty.reset_mock()
+        self.sink.write.side_effect = lambda data: self.stop.touch()
+        standby = self.root/"STANDBY"
+        charge, ready, stat = sender.Window.charge, sender.Feed.ready, Path.lstat
+        reserving = sampled = False
+
+        def pump(feed, *args):
+            self.feed = feed
+            feed.offer(sender.Verified(1, 164, PROGRAM), feed.epoch)
+            self.clock.now = 202
+            feed.offer(sender.Verified(2, 166, PROGRAM), feed.epoch)
+
+        def meter(window, cost, **options):
+            nonlocal reserving
+            self.window = window
+            if cost == 65536:
+                reserving = True
+            return charge(window, cost, **options)
+
+        def at_stage():
+            if stage == "reserve":
+                return reserving
+            if stage == "prompt":
+                return self.marker.exists() and not self.prompt
+            return self.prompt and termios.tcgetattr(self.slave) == self.settings and not reserving
+
+        def interrupt():
+            if change == "standby":
+                standby.touch()
+            elif change == "stop":
+                self.stop.touch()
+            elif change in ("withdraw", "reprime"):
+                self.feed.withdraw()
+                if change == "reprime":
+                    self.feed.offer(sender.Verified(3, 168, PROGRAM), self.feed.epoch)
+                    self.feed.offer(sender.Verified(4, 170, PROGRAM), self.feed.epoch)
+            elif change == "expire":
+                self.clock.now = 205.2
+            else:
+                self.approval.unlink()
+
+        trigger = Mock(side_effect=interrupt)
+
+        def sample(feed, **options):
+            nonlocal sampled
+            result = ready(feed, **options)
+            if at_stage() and not trigger.called:
+                sampled = True
+                if wait == "feed":
+                    trigger()
+            return result
+
+        def lookup(path):
+            if (path == self.approval and at_stage() and not trigger.called
+                    and wait == ("grant" if sampled else "initial-grant")):
+                trigger()
+            return stat(path)
+
+        try:
+            with patch.object(sender.Feed, "pump", pump), patch.object(sender.Feed, "ready", sample), \
+                    patch.object(sender.Window, "charge", meter), patch.object(Path, "lstat", lookup):
+                if stage == "prompt":
+                    self.assert_no_late_prompt()
+                else:
+                    self.assertEqual(self.enter(), 1)
+            trigger.assert_called_once()
+            self.assertEqual(self.window.attempted, 0)
+            self.sink.assert_not_called()
+            self.sink.write.assert_not_called()
+        finally:
+            termios.tcflush(self.slave, termios.TCIOFLUSH)
+            while select.select([self.master], [], [], 0)[0]:
+                os.read(self.master, 2048)
+            self.stop.unlink(missing_ok=True)
+            standby.unlink(missing_ok=True)
+        self.authorize(session=session.name, start_before=220)
+        self.assertEqual(self.invoke(), 1)
+        self.tty.assert_called_once()
         self.sink.assert_not_called()
 
     def test_entry_survives_expired_prefix_with_a_fresh_pair(self):

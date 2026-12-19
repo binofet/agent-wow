@@ -191,6 +191,67 @@ class Sender(unittest.TestCase):
         self.assertEqual(attempted.count(self.splicer.header), 2)
         self.assertEqual(w.attempted, 2*65536 + sum(map(len, attempted)))
 
+    def test_prompt_and_first_reserve_refuse_a_busy_final_feed_lock(self):
+        for reserve in (False, True):
+            with self.subTest(reserve=reserve):
+                feed = sender.Feed(self.splicer, self.t, self.t)
+                for n in (1, 2):
+                    feed.offer(sender.Verified(n, -35, PROGRAM), feed.epoch)
+                sink = memory_sink()
+                window = sender.Window(None, None, lambda: not sink.called, clock=self.t, wall=self.t,
+                                       sleep=self.t.sleep, youtube_ongoing=True)
+                acquired = False
+                lock = feed.lock
+
+                def acquire(check):
+                    nonlocal acquired
+                    check()
+                    acquired = True
+                    return secret()
+
+                def attempt(*, blocking):
+                    # Contention only on the final, nonblocking sample.
+                    if not blocking and acquired == reserve:
+                        return False
+                    return lock.acquire(blocking=blocking)
+
+                with patch.object(sender, "Feed", return_value=feed), patch.object(feed, "pump"), \
+                        patch.object(feed, "lock", wraps=lock) as guard, self.assertRaises(sender.Ended):
+                    guard.acquire.side_effect = attempt
+                    sender.broadcast(None, SLATE, Mock(), window, self.log, connect=sink, acquire=acquire)
+                self.assertEqual(acquired, reserve)
+                self.assertTrue(window.ended)
+                self.assertEqual(window.attempted, 0)
+                sink.assert_not_called()
+                sink.write.assert_not_called()
+
+    def test_ongoing_reconnect_in_standby_keeps_meter_and_needs_fresh_pair(self):
+        self.offer(1)
+        self.offer(2)
+        sink = memory_sink()
+        window = sender.Window(None, None, lambda: self.t() < 5, clock=self.t, wall=self.t,
+                               sleep=self.t.sleep, youtube_ongoing=True)
+
+        def write(data):
+            if sink.call_count == 1:
+                raise ConnectionResetError
+            if self.t() >= 2 and self.feed.high == 2:
+                self.offer(3)
+                self.offer(4)
+
+        sink.write.side_effect = write
+        acquire = Mock(return_value=self.key)
+        with patch.object(sender, "Feed", return_value=self.feed), patch.object(self.feed, "pump"):
+            sender.broadcast(None, SLATE, Mock(), window, self.log, connect=sink,
+                             hold=lambda: sink.called and self.t() < 2, acquire=acquire)
+        acquire.assert_called_once()
+        self.assertEqual(sink.call_count, 2)
+        self.assertEqual([e[1:] for e in self.events if e[1] in ("standby", "program")],
+                         [("standby", 0), ("program", 2)])
+        self.assertEqual(self.feed.last_selected, 3)
+        self.assertEqual(window.attempted, 2*65536 + sum(len(c.args[0]) for c in sink.write.call_args_list))
+        self.assertFalse(any(self.key))
+
     def test_ongoing_source_expiry_cuts_video_and_mutes_held_audio(self):
         def wall():
             return self.t() + (1 if self.t() >= 4 else 0)

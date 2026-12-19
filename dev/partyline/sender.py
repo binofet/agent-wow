@@ -38,8 +38,12 @@ class Window:
         self.local_clear = local_clear
         self.ended = False
 
-    def check(self, cost=0):
-        self.charge(cost)
+    def check(self, cost=0, *, current=None):
+        # Unlike a reversible program cut, a failed start cannot fall back
+        # to slate or try a second time.
+        if not self.charge(cost, current=current):
+            self.ended = True
+            raise Ended
 
     def _check_time(self):
         if self.ended or (self.until is not None and
@@ -155,11 +159,15 @@ class Feed:
             self.primed = False
             self.pending.popleft()
 
-    def ready(self):
+    def ready(self, *, wait=True):
         """Check both verified GOPs without consuming either for the prompt."""
-        with self.lock:
+        if not self.lock.acquire(blocking=wait):
+            return False
+        try:
             self._trim_expired()
             return len(self.pending) >= 2
+        finally:
+            self.lock.release()
 
     def select(self):
         with self.lock:
@@ -268,14 +276,43 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         if reader is not None:
             thread = threading.Thread(target=feed.pump, args=(reader, stop, report), daemon=True)
             thread.start()
+        first_reserve = None
         if acquire is not None:
             # Use the same verified, expiring mailbox before and after entry.
             # Never probe and reopen the reader to replay the preview.
-            secret = acquire(feed.ready)
+            while not feed.ready():
+                window.check()
+                if hold() is not False:
+                    raise Ended
+                window.sleep(.1)
+
+            start_epoch = feed.epoch
+
+            def start_current():
+                # Recheck permission after the feed wait, then the controls
+                # and pair after the grant read. Never block on the producer
+                # after that scan or let a fast recovery hide a withdrawal.
+                if hold() is not False or not feed.ready():
+                    return False
+                window.check()
+                if hold() is not False:
+                    return False
+                window._check_local()
+                return feed.ready(wait=False) and feed.epoch == start_epoch
+
+            def check_prompt():
+                window.check(current=start_current)
+
+            check_prompt()
+            secret = acquire(check_prompt)
             validate()
+            first_reserve = start_current
         delay = 0.
         while True:
-            window.check(65536)  # reserve handshake traffic on every new connection
+            # Only the first reserve commits startup. A running session can
+            # reconnect in silent standby and must keep its existing meter.
+            window.check(65536, current=first_reserve)
+            first_reserve = None
             link = None
             try:
                 link = connect(secret, window.check)

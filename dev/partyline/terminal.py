@@ -138,24 +138,8 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
         finally:
             os.close(parent)
 
-    def check_start(ready=None):
-        window.check()
-        if hold() or (ready is not None and not ready()):
-            raise Ended
-        # A standby read or the feed lock can span a stop, grant
-        # revocation or start deadline. Revalidate after both waits.
-        window.check()
-
-    def acquire(ready):
+    def acquire(check_prompt):
         nonlocal secret
-
-        def check_prompt():
-            check_start(ready)
-
-        while not ready():
-            check_start()
-            window.sleep(.1)
-        check_prompt()
         # Spend this grant before showing a prompt, even on cancellation.
         with open("/dev/tty", "r+b", buffering=0) as terminal:
             claim()
@@ -171,7 +155,8 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
         if os.path.lexists(used):
             raise FileExistsError("broadcast session already used")
         if ongoing:
-            check_start()
+            if hold():
+                raise Ended
             broadcast(None, standby, reader, window, event, hold=hold, acquire=acquire)
         else:
             with open("/dev/tty", "r+b", buffering=0) as terminal:
