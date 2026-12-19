@@ -16,10 +16,11 @@ import (
 // only one another. The leader's roster says online, never who died.
 func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"home", "home absent patient", "home combat", "home leader moved", "home missing", "home held", "release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order", "leader restored", "mismatched guid", "contradicted life", "dead with HP", "bad epoch", "bad visit", "bad responder visit", "lost fight", "unsent order", "held order", "fight before reports", "revival before reports", "new casualty", "fighting beside patient"} {
+	for _, mode := range []string{"gather", "gather moving", "gather inferred peer", "gather written", "gather estimated", "gather wrong member", "gather held", "gather fight", "gather removed", "gather two missing", "gather stale", "gather seen", "gather other class", "gather old visit", "gather dead", "home", "home absent patient", "home combat", "home leader moved", "home missing", "home held", "release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order", "leader restored", "mismatched guid", "contradicted life", "dead with HP", "bad epoch", "bad visit", "bad responder visit", "lost fight", "unsent order", "held order", "fight before reports", "revival before reports", "new casualty", "fighting beside patient"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
-			home := strings.HasPrefix(mode, "home")
+			gather := strings.HasPrefix(mode, "gather")
+			home := strings.HasPrefix(mode, "home") || gather
 			type actor struct {
 				p *fallbackPolicyTest
 				o *actionsv1.EncounterObservationResponse
@@ -61,9 +62,35 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 					o.Players["3"].Alive, o.Players["3"].Health = proto.Bool(true), 2000
 					for g, player := range o.Players {
 						other := g == "5" || g == "6"
+						if gather {
+							other = g == "3"
+							player.Present = (id == 3) == other
+							if other {
+								player.X = 350
+							}
+							continue
+						}
 						player.Present = (id == 5 || id == 6) == other
 						if other {
 							player.X = 350
+						}
+					}
+				}
+				if gather {
+					if id == 4 {
+						// A survivor after a normal relog has no death epoch.
+						o.Recovery.DeathEpoch, o.Recovery.AliveObserved = 0, false
+					}
+					if mode == "gather two missing" && id == 4 {
+						o.Players["5"].Present = false
+					}
+					if mode == "gather other class" && id == 3 {
+						o.Players["3"].ClassId = 9
+					}
+					if mode == "gather written" || mode == "gather estimated" {
+						o.Players["4"].PositionEstimated = true
+						if mode == "gather written" {
+							o.Players["4"].WrittenPositionRevision = 550
 						}
 					}
 				}
@@ -95,9 +122,11 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 			}
 			goal := snapshot.Checkpoint["data"].(map[string]any)["goalIntent"].(map[string]any)["goal"].(map[string]any)
 			run := goal["instance"].(map[string]any)
-			run["regroup"], run["regroupSince"], run["phase"], run["returns"] = true, float64(-65000), "regroup_stalled", float64(1)
-			if home {
-				run["order"] = map[string]any{"patient": "3", "attempts": float64(1), "id": "previous", "outcome": "held"}
+			if !gather {
+				run["regroup"], run["regroupSince"], run["phase"], run["returns"] = true, float64(-65000), "regroup_stalled", float64(1)
+				if home {
+					run["order"] = map[string]any{"patient": "3", "attempts": float64(1), "id": "previous", "outcome": "held"}
+				}
 			}
 			restored, err := behavior.NewSessionWithOptions(ctx, fallbackSession, src, behavior.SessionOptions{ExecutionLimit: time.Second, Restore: &behavior.SessionRestore{Checkpoint: snapshot.Checkpoint, FromSessionID: fallbackSession}})
 			if err != nil {
@@ -117,7 +146,19 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 				}
 				return
 			}
-			request := send(l, tick(l), outcome, 1)
+			first := tick(l)
+			if gather {
+				for i := 0; i < 4 && first.Output["action"] == nil; i++ {
+					first = tick(l)
+				}
+				if mode == "gather two missing" || mode == "gather estimated" {
+					if first.Output["action"] != nil {
+						t.Fatal("unsupported question", first.Output["action"])
+					}
+					return
+				}
+			}
+			request := send(l, first, outcome, 1)
 			if !strings.HasPrefix(request.Body, "regroup_check|") {
 				t.Fatal(request)
 			}
@@ -140,7 +181,7 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 				}
 				member.o.Party.Messages = []*actionsv1.PartyAddonMessage{request}
 				outcome = behavior.ActionSettledUnverified
-				if id == 3 && mode == "unknown reply" {
+				if id == 3 && (mode == "unknown reply" || mode == "gather held") {
 					outcome = behavior.ActionUnknown
 				}
 				d := tick(member)
@@ -213,6 +254,51 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 				l.o.Players["3"].Health = 12
 			}
 			if home {
+				if gather {
+					switch mode {
+					case "gather inferred peer":
+						l.o.Players["6"].PositionInferred = true
+					case "gather moving":
+						l.o.Players["4"].Moving = true
+					case "gather fight":
+						l.o.Players["7"].InCombat = true
+					case "gather removed":
+						l.o.Party.Group.Members = l.o.Party.Group.Members[:4]
+					case "gather seen":
+						l.o.Players["3"].Present = true
+					case "gather stale":
+						l.o.Party.Messages[0].AgeMs = 12000
+					case "gather dead":
+						l.o.Party.Messages[0].Body = strings.TrimSuffix(l.o.Party.Messages[0].Body, "|0") + "|1"
+					}
+					d := tick(l)
+					if mode != "gather" && mode != "gather written" && mode != "gather held" && mode != "gather old visit" && mode != "gather wrong member" {
+						if a, _ := d.Output["action"].(map[string]any); a["capability"] == "send_party_message" && strings.HasPrefix(a["body"].(string), "regroup_") {
+							t.Fatal("stale", a)
+						}
+						return
+					}
+					msg := send(l, d, behavior.ActionSettledUnverified, 21)
+					if !strings.HasPrefix(msg.Body, "regroup_healer|") || !strings.HasSuffix(msg.Body, "|3|10|10|10|3|3") {
+						t.Fatal(msg.Body)
+					}
+					if mode == "gather wrong member" {
+						msg.Body = strings.Replace(msg.Body, "|3|10|10|10|3|3", "|5|10|10|10|3|3", 1)
+					}
+					if mode == "gather old visit" {
+						msg.Body = strings.TrimSuffix(msg.Body, "|3") + "|2"
+					}
+					for id, actor := range survivors {
+						actor.o.Party.Messages = []*actionsv1.PartyAddonMessage{msg}
+						n := tick(actor)
+						a, _ := n.Output["action"].(map[string]any)
+						want := id == 3 && (mode == "gather" || mode == "gather written")
+						if (a["capability"] == "instance_entry_status") != want {
+							t.Fatal("wrong recipient", id, a, n.Output["task"])
+						}
+					}
+					return
+				}
 				if mode == "home combat" {
 					l.o.Players["7"].InCombat = true
 				}
