@@ -1570,9 +1570,9 @@ end
 -- The unengaged enemy or patrol path whose reach covers q, and which kind.
 local function prox_reach(obs,q,level)
     for g,npc in pairs(obs.targets or {}) do
-        -- A player has no creature aggro radius. In WSG this 24-yard
-        -- retreat would supersede even urgent heals before we can space.
-        if prox_unengaged(g,npc) and not (npc.player and encounter_kite and encounter_kite.enabled(obs,intent)) then
+        -- WSG opponents have no creature aggro radius. Even without a
+        -- selected target, they must not force a retreat before melee.
+        if prox_unengaged(g,npc) and not (obs.mapId==489 and npc.player==true) then
             local p=prox_pose(npc)
             if p then
                 local r=prox_aggro(npc,level);local dz=math.abs(p.z-q.z)
