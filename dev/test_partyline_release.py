@@ -409,8 +409,10 @@ class YouTube(unittest.TestCase):
 
     def test_startup_rechecks_controls_and_pair_after_each_wait(self):
         for stage in ("prompt", "after-entry", "reserve"):
-            for wait in ("feed", "grant", "initial-grant", "standby-scan", "stop-scan", "final-grant"):
-                for change in ("standby", "stop", "pulse", "withdraw", "reprime", "expire", "revoke"):
+            for wait in ("initial-grant", "feed", "grant", "standby-scan", "operator-stop",
+                         "final-grant", "stop-scan", "last-operator-stop"):
+                for change in ("standby", "stop", "pulse", "withdraw", "reprime", "expire",
+                               "revoke", "replace"):
                     with self.subTest(stage=stage, wait=wait, change=change):
                         self.check_start_interruption(stage, wait, change)
 
@@ -469,6 +471,8 @@ class YouTube(unittest.TestCase):
                     self.feed.offer(sender.Verified(4, 170, PROGRAM), self.feed.epoch)
             elif change == "expire":
                 self.clock.now = 205.2
+            elif change == "replace":
+                self.replace_grant()
             else:
                 self.approval.unlink()
 
@@ -501,6 +505,11 @@ class YouTube(unittest.TestCase):
                 elif checked_grant and path == session/"STOP" and wait == "stop-scan":
                     self.clock.sleep(.04)
                     trigger()
+                elif checked_hold and path == self.stop:
+                    # No clock advance. A change in the last lookup still
+                    # invalidates startup even within one timestamp tick.
+                    if wait == ("last-operator-stop" if checked_grant else "operator-stop"):
+                        trigger()
             return stat(path)
 
         try:
@@ -564,13 +573,13 @@ class YouTube(unittest.TestCase):
         self.assertEqual(self.enter(lambda: self.clock.sleep(5)), 1)
         self.sink.assert_not_called()
 
-    def test_grant_replacement_while_typing(self):
-        def replace():
-            replacement = self.owner/"replacement"
-            self.write(replacement, self.approval.read_bytes())
-            replacement.replace(self.approval)
+    def replace_grant(self):
+        replacement = self.owner/"replacement"
+        self.write(replacement, self.approval.read_bytes())
+        replacement.replace(self.approval)
 
-        self.assertEqual(self.enter(replace), 1)
+    def test_grant_replacement_while_typing(self):
+        self.assertEqual(self.enter(self.replace_grant), 1)
         self.sink.assert_not_called()
 
     def test_input_expiry_while_typing(self):

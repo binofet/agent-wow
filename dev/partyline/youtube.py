@@ -6,6 +6,7 @@ release adapter and all additional stop paths. Removing or replacing that
 grant revokes the session. Its start_before is a Unix start-by time, never
 a broadcast deadline. This command cannot issue or refresh a grant.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -28,13 +29,19 @@ def _identity(info):
     return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def _read(path, limit):
+@contextmanager
+def _pinned(path, limit):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
         stamp = _identity(os.fstat(f.fileno()))
         data = f.read(limit + 1)
         if len(data) > limit or _identity(path.lstat()) != stamp:
             raise ValueError("invalid or changed input")
-        return stamp, data
+        yield f.fileno(), stamp, data
+
+
+def _read(path, limit):
+    with _pinned(path, limit) as (_, _, data):
+        return data
 
 
 def _grant(pairs):
@@ -56,24 +63,30 @@ def launch():
     owner = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".config" / "partyline"
     directory = terminal._directory(owner)
     path = owner / "youtube.json"
-    stamp, data = _read(path, 16384)
-    grant = json.loads(data, object_pairs_hook=_grant)
+    with _pinned(path, 16384) as (fd, stamp, data):
+        grant = json.loads(data, object_pairs_hook=_grant)
 
-    def permitted():
-        return (os.path.samestat(directory, terminal._directory(owner))
-                and _identity(path.lstat()) == stamp)
+        def permitted():
+            return (os.path.samestat(directory, terminal._directory(owner))
+                    and _identity(path.lstat()) == stamp)
 
-    root, session = Path(grant["root"]), grant["session"]
-    terminal._directory(root)
-    terminal._directory(root / session)
-    adapter = root / session / "reader.py"
-    digest = grant["reader_sha256"]
-    if hashlib.sha256(_read(adapter, 1 << 20)[1]).hexdigest() != digest:
-        raise ValueError("release adapter changed")
-    reader = release.Reader(adapter, digest, legacy_end_stamped=False)
-    standby = _read(root / session / "standby.flv", 3 << 20)[1]
-    return terminal.run_youtube(root, session, grant["start_before"], permitted, standby,
-                                reader, lambda *args: None, stops=grant["stops"])
+        def grant_current():
+            # Unlink or replacement invalidates the original descriptor even
+            # if it happened in the last STOP lookup, after permitted().
+            return _identity(os.fstat(fd)) == stamp
+
+        root, session = Path(grant["root"]), grant["session"]
+        terminal._directory(root)
+        terminal._directory(root / session)
+        adapter = root / session / "reader.py"
+        digest = grant["reader_sha256"]
+        if hashlib.sha256(_read(adapter, 1 << 20)).hexdigest() != digest:
+            raise ValueError("release adapter changed")
+        reader = release.Reader(adapter, digest, legacy_end_stamped=False)
+        standby = _read(root / session / "standby.flv", 3 << 20)
+        return terminal.run_youtube(root, session, grant["start_before"], permitted, standby,
+                                    reader, lambda *args: None, grant_current=grant_current,
+                                    stops=grant["stops"])
 
 
 def main():

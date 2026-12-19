@@ -82,16 +82,17 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *, s
     return _run(root, session, until, allowance, permitted, standby, reader, event, stops)
 
 
-def run_youtube(root, session, start_before, permitted, standby, reader, event, *, stops=()):
+def run_youtube(root, session, start_before, permitted, standby, reader, event, *,
+                grant_current, stops=()):
     """One ongoing show. Only permission to START expires at start_before."""
-    if type(start_before) is not int or not callable(reader):
+    if type(start_before) is not int or not callable(reader) or not callable(grant_current):
         raise ValueError("missing start permission or release reader")
     return _run(root, session, None, None, permitted, standby, reader, event, stops,
-                start_before=start_before)
+                start_before=start_before, grant_current=grant_current)
 
 
 def _run(root, session, until, allowance, permitted, standby, reader, event, stops, *,
-         start_before=None):
+         start_before=None, grant_current=None):
     secure_process()
     ongoing = start_before is not None
     root = Path(root)
@@ -120,7 +121,10 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
     def control_version():
         # A marker can appear and disappear between two path lookups.
         # Sample the containing directories, without opening any files.
-        return root.lstat().st_ctime_ns, run_dir.lstat().st_ctime_ns
+        version = root.lstat().st_ctime_ns, run_dir.lstat().st_ctime_ns
+        if ongoing and not window.attempted and grant_current() is not True:
+            raise Ended
+        return version
 
     window = Window(until, allowance, permitted, local_clear=local_clear,
                     control_version=control_version, youtube_ongoing=ongoing)
