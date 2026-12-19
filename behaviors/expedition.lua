@@ -270,6 +270,20 @@ local function giver_at(state,key,point)
        and equal((obs.encounter or {}).mapId,point.mapId or 0)
        and equal(near.creature.mapId or 0,point.mapId or 0) and distance(near.creature,point)==0
 end
+local leader_near, inquiry_scope
+-- A scoped inquiry still belongs to the original arrival while its own
+-- completed quest, marker and party are unchanged.
+local function marker_current(context,proof)
+    local visit=context.memory.turninVisit
+    local age=number(context.state.now)-number(proof.arrived)
+    local _,log=journal(context)
+    local key=tostring(proof.questId)
+    local own=log and log[key]
+    local marker=((context.memory.poi or {})[key] or {}).turnin
+    return visit and visit.inquiry and visit.at==proof.arrived and age>=0 and age<75
+       and proof.scope==inquiry_scope(context.state) and own and own.complete and not own.failed
+       and marker and equal(marker.mapId or 0,proof.marker.mapId or 0) and distance(marker,proof.marker)==0
+end
 -- Recheck trip ownership before planning, on the plan response and
 -- after acquisition. Never interrupt settlement of an already-sent call.
 local function turnin_current(context,frame,plan)
@@ -281,6 +295,7 @@ local function turnin_current(context,frame,plan)
        or (plan and not equal(plan.visitId,binding.visitId))
        or (frame.token and not same_point(position(context),frame.planStart)) then return false end
     if frame.data.giverTrip then
+        if frame.data.arrival and not marker_current(context,frame.data.arrival) then return false end
         -- The final confirmed step may outlive the old Nearby list. Reaching
         -- the requested floor permits a fresh discovery, never another step.
         local p=position(context)
@@ -305,7 +320,6 @@ local function travel_arrived(context,frame)
     end
     tasks.pop(context,{status="arrived"})
 end
-local leader_near, inquiry_scope
 -- Only an optional giver browse yields its trip when the leader moves on.
 -- A hand-in or pickup that was already started still owns its own outcome.
 local function browse_leader_left(context)
@@ -1110,6 +1124,7 @@ local function inquiry_current(context,proof,near)
     local p=position(context)
     return proof.scope==inquiry_scope(context.state) and leader_near(context)
        and near and near.canInteract and near.distanceKnown and equal(near.creature.guid,proof.key)
+       and (not proof.marker or marker_current(context,proof) and distance(near.creature,proof.npc)==0)
        and p and equal(p.mapId or 0,near.creature.mapId or 0) and distance(p,near.creature)<=4
 end
 local function locate(context,frame)
@@ -1133,6 +1148,26 @@ local function locate(context,frame)
     end
     local near=giver(context,frame.data.npcEntry)
     local p=position(context)
+    local proof=frame.data.localOffer
+    if proof and proof.marker and frame.kind=="browse" and not frame.discoveryAt then
+        local to=proof.npc
+        if not marker_current(context,proof) or not p or not equal(p.mapId or 0,to.mapId) then
+            return nil,defer_child(context,frame,"marker_changed")
+        end
+        if distance(p,to)>4 then
+            if frame.approached or not giver_at(context.state,proof.key,to) then
+                return nil,defer_child(context,frame,"marker_giver_changed")
+            end
+            frame.approached=true
+            tasks.push(context,"travel",{mapId=to.mapId,x=to.x,y=to.y,z=to.z,entry=to.entry,giverGuid=proof.key,
+                giverTrip=proof.marker.turnin,arrival=proof})
+            return nil,nil
+        end
+        -- The previous discovery may predate the walk. Require a new
+        -- reply for this exact NPC, even when it was already in reach.
+        local _,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_actual_giver")
+        if out then return nil,out end
+    end
     if frame.data.localOffer and not inquiry_current(context,frame.data.localOffer,near) then
         return nil,defer_child(context,frame,"local_offer_changed")
     end
@@ -1495,14 +1530,21 @@ local function next_browse(context,q,log)
 end
 -- A fresh, usable giver takes precedence over another marker trip.
 -- Browse still discovers the exact body again and reads its actual offer.
-local function local_inquiry(state,log)
+local function local_inquiry(state,log,visit)
     local age=number(state.now)-number(state.memory.discoveredAt)
     if age<0 or age>=10 or not current_discovery(state) or not turnin_binding(state) then return false end
     local context={state=state,memory=state.memory,observations=state.observations or {}}
     local q=journal(context)
     if not q or q.actionInFlight or not auto_mode(context) or not quiet(context,false) then return false end
-    local _,ready=next_browse(context,q,log)
-    return ready
+    local best,ready,missed=next_browse(context,q,log)
+    if not visit or not best or missed then return ready end
+    local scope=inquiry_scope(state)
+    if not scope or not giver_at(state,best.guid,best) then return ready end
+    local npc={entry=best.entry,mapId=best.mapId or 0,x=best.x,y=best.y,z=best.z}
+    local proof={key=tostring(best.guid),scope=scope,questId=visit.point.questId,
+        npc=npc,marker=visit.point,arrived=visit.at}
+    return ready,{kind="browse",stage="start",data={guid=best.guid,npcEntry=best.entry,
+        mapId=npc.mapId,x=best.x,y=best.y,z=best.z,localOffer=proof}}
 end
 -- Leave other givers eligible while this one cools. Drop expired failures
 -- even if the party never returns to that giver.
@@ -1510,7 +1552,7 @@ local BROWSE_RETRY_SECONDS=30
 local function schedule_browse_retry(context,frame)
     local memory,now=context.memory,context.state.now
     local key=tostring(frame.guid or frame.data.guid)
-    if memory.browsed then memory.browsed[key]=nil end
+    if memory.browsed and not frame.data.localOffer then memory.browsed[key]=nil end
     local retries=memory.browseRetryAfter or {}
     for guid,untilAt in pairs(retries) do if now>=untilAt then retries[guid]=nil end end
     retries[key]=now+BROWSE_RETRY_SECONDS
@@ -1548,7 +1590,8 @@ handlers.browse=function(context,frame)
         local near,out=locate(context,frame)
         if out or not near then
             if not out then return end
-            if not frame.data.localOffer and context.memory.stack[#context.memory.stack]~=frame then schedule_browse_retry(context,frame) end
+            if (not frame.data.localOffer or frame.data.localOffer.marker)
+               and context.memory.stack[#context.memory.stack]~=frame then schedule_browse_retry(context,frame) end
             return out
         end
         frame.stage="offer"
@@ -1572,7 +1615,7 @@ handlers.browse=function(context,frame)
     local offer=q.offer or {}
     if not equal(offer.npcGuid,frame.guid) or number(offer.revision)<=0 or number(offer.expiresInMs)<=0
        or not equal(offer.revision,frame.offerRevision) then
-        if not recheck then schedule_browse_retry(context,frame) end
+        if not recheck or recheck.marker then schedule_browse_retry(context,frame) end
         -- Hello can open a single turn-in panel directly. Only the own log
         -- proves completion. Hand_in still obtains its normal bound receipt.
         local panel=q.turnInOffer or {}
@@ -1621,10 +1664,16 @@ handlers.browse=function(context,frame)
     end
     context.memory.autoTodo=context.memory.autoTodo or {}
     for _,entry in ipairs(todo) do context.memory.autoTodo[#context.memory.autoTodo+1]=entry end
-    if context.memory.browseRetryAfter then context.memory.browseRetryAfter[key]=nil end
-    context.memory.browsed=context.memory.browsed or {}
-    context.memory.browsed[key]={revision=q.questLogRevision,offerRevision=offer.revision,rechecked=recheck and true or nil,
-        level=self_level(context),complete=complete_key(log),at=context.state.now}
+    if recheck and recheck.marker then
+        -- This inquiry only considered the completed quest. Leave unrelated
+        -- offers eligible for a later normal browse after the cooldown.
+        schedule_browse_retry(context,frame)
+    else
+        if context.memory.browseRetryAfter then context.memory.browseRetryAfter[key]=nil end
+        context.memory.browsed=context.memory.browsed or {}
+        context.memory.browsed[key]={revision=q.questLogRevision,offerRevision=offer.revision,rechecked=recheck and true or nil,
+            level=self_level(context),complete=complete_key(log),at=context.state.now}
+    end
     tasks.pop(context,{status="browsed",taskKind="browse",data=frame.data})
     return tasks.await(context,"giver_quest_list_read")
 end
