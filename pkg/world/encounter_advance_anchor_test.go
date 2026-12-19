@@ -737,6 +737,10 @@ func anchorBackRun(t *testing.T, edit func(string) string, fight bool) map[strin
 
 func anchorBackRunP(t *testing.T, edit func(string) string, fight bool) (map[string]any, *fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
 	t.Helper()
+	return anchorBackWithBudget(t, edit, fight, 0)
+}
+func anchorBackWithBudget(t *testing.T, edit func(string) string, fight bool, budget int) (map[string]any, *fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+	t.Helper()
 	host, err := behavior.NewSession(context.Background(), fallbackSession, edit(rangedRouteSource(t, "")))
 	if err != nil {
 		t.Fatal(err)
@@ -762,7 +766,7 @@ func anchorBackRunP(t *testing.T, edit func(string) string, fight bool) (map[str
 	npc.X, npc.Y = 165, 10 // 45 yd out: no shot from the anchor itself
 	npc.PositionRevision++
 	p.decide(observeSparseEncounter(t, p, o)) // witness the new stopped spot
-	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "second", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "second", "maxAdvances": budget, "spellId": 3018, "settleMs": 0, "markIcon": 0})
 	pl := anchorBackLoop(t, p, o, 30)
 	return pl, p, o
 }
@@ -1113,5 +1117,137 @@ func TestLeaderPlanAdvanceStopsBeforeAnExcludedEnemy(t *testing.T) {
 	to, _ := plan["advanceTo"].(map[string]any)
 	if to == nil || to["x"].(float64) != 10 || to["y"].(float64) > 47 {
 		t.Fatalf("want the advance to stop before the excluded enemy's range: %+v", plan)
+	}
+}
+
+// The morning party gave up a lower landing, then selected a different
+// upstairs enemy. Its fresh leg ran back into the abandoned pocket. The
+// last unblocked waypoint just outside the pocket is no new destination.
+func TestAbandonedFloorReturn(t *testing.T) {
+	for _, mode := range []string{"repeat", "refresh", "combat", "climb", "other_endpoint", "fresh", "reached", "closer", "reload"} {
+		t.Run(mode, func(t *testing.T) {
+			src := rangedRouteSource(t, "")
+			// Seed the completed retreat only. The target, both reads, clipping,
+			// and candidate selection go through the ordinary encounter policy.
+			hook := "local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints,cur.otherFloor)"
+			inject := "if not plan.anchorBack then plan.anchorBack=true;plan.blockedAnchors={{x=112.31674,y=472.66745,z=-4.39927}};plan.returnPocket={from=plan.blockedAnchors[1],back=plan.anchor,skips={}} end\n        "
+			src = strings.Replace(src, hook, inject+hook, 1)
+			host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(host.Close)
+			p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+			for _, u := range o.Players {
+				u.X = 22.4
+				u.Y = 388.61
+				u.Z = -3.604
+				u.PositionRevision++
+				u.CombatKnown = true
+			}
+			n := o.Targets[fallbackGUID(fallbackNPC)]
+			n.X, n.Y, n.Z, n.PositionRevision = -79.4082, 437.517, 28.6859, 2
+			n.PositionAgeMs = proto.Uint64(36933)
+			if mode == "repeat" || mode == "reload" {
+				other := proto.Clone(n).(*actionsv1.EncounterCreature)
+				other.Guid++
+				other.X -= 2
+				o.Targets[fallbackGUID(other.Guid)] = other
+			}
+			if mode == "fresh" {
+				n.PositionAgeMs = proto.Uint64(50)
+			}
+			if mode == "closer" {
+				n.X = 160
+			}
+			tick := func() behavior.Decision { return p.decide(observeSparseEncounter(t, p, o)) }
+			tick()
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "retry", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 5})
+			a, b, c := [3]float64{22.4, 388.61, -3.604}, [3]float64{40, 456, -4}, [3]float64{113.289, 473.556, -4.399}
+			if mode == "climb" {
+				b[2] = 7
+			}
+			if mode == "other_endpoint" {
+				c[0] += 10
+			}
+			pl := settleAdvanceRouteLeg(t, p, o, tick(), mode == "reached", a, b, c)
+			if mode == "climb" || mode == "other_endpoint" || mode == "fresh" || mode == "closer" || mode == "reached" {
+				if pl["advanceTo"] == nil {
+					t.Fatalf("unexpected skip %v", pl["phase"])
+				}
+				return
+			}
+			if pl["advanceTo"] != nil || pl["phase"] != "abandoned_floor_return" {
+				t.Fatalf("unexpected walk %v %v", pl["advanceTo"], pl["phase"])
+			}
+			if mode == "reload" {
+				if _, err := p.host.Reload(context.Background(), src+"\n--reload", p.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "refresh" {
+				n.PositionRevision++
+			}
+			if mode == "combat" {
+				o.Players["3"].InCombat = true
+				observeSparseEncounter(t, p, o)
+				o.Players["3"].InCombat = false
+			}
+			d := tick()
+			if mode == "repeat" || mode == "reload" {
+				if got := planOf(t, d.Output)["targetGuid"]; got != fallbackGUID(n.Guid+1) {
+					t.Fatalf("wanted the adjacent candidate, got %v", got)
+				}
+				after := settleAdvanceRouteLeg(t, p, o, d, true, a, [3]float64{20, 396, 3}, [3]float64{20, 405, 8})
+				if after["advanceTo"] == nil {
+					t.Fatalf("changed route withheld %v", after["phase"])
+				}
+				return
+			}
+			if mode == "refresh" || mode == "combat" {
+				if planOf(t, d.Output)["stage"] != "advance_status" {
+					t.Fatalf("fresh route not considered %v", planOf(t, d.Output))
+				}
+			}
+		})
+	}
+}
+
+// Seed earlier exploration only. Let an actual rejected pull choose the
+// fallback, observe the group there, and verify the next route decision.
+func TestReachedFallbackDefersWrongFloor(t *testing.T) {
+	pl, p, o := anchorBackWithBudget(t, seedExplored("{x=10,y=10,z=10}", "{x=0,y=10,z=10}"), false, 5)
+	wantAnchorBack(t, pl, "reached", 10)
+	for _, u := range o.Players {
+		u.X = 10
+		u.PositionRevision++
+		u.CombatKnown = true
+	}
+	n := o.Targets[fallbackGUID(fallbackNPC)]
+	n.Guid++
+	n.X, n.Y, n.Z, n.PositionRevision = -80, 60, 42, 7
+	n.PositionAgeMs = proto.Uint64(37000)
+	o.Targets = map[string]*actionsv1.EncounterCreature{fallbackGUID(n.Guid): n}
+	tick := func() behavior.Decision { return p.decide(observeSparseEncounter(t, p, o)) }
+	d := tick()
+	for i := 0; i < 8; i++ {
+		a, _ := d.Output["action"].(map[string]any)
+		if a != nil && a["capability"] == "instance_entry_status" {
+			break
+		}
+		if a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		d = tick()
+	}
+	pl = settleAdvanceRouteLeg(t, p, o, d, false, [3]float64{10, 10, 10}, [3]float64{121, 10, 10})
+	if pl["phase"] != "abandoned_floor_return" || pl["advanceTo"] != nil {
+		t.Fatalf("returned: %v", pl["phase"])
+	}
+	n.PositionAgeMs = proto.Uint64(1)
+	observeSparseEncounter(t, p, o)
+	n.PositionAgeMs = proto.Uint64(38000)
+	if planOf(t, tick().Output)["stage"] != "advance_status" {
+		t.Fatal("batched new sighting did not reopen route")
 	}
 }
