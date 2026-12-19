@@ -65,14 +65,17 @@ class Feed:
         self.epoch = 0
         self.primed = False
 
-    def withdraw(self):
+    def withdraw(self, rejected=None):
         with self.lock:
+            if type(rejected) is int:
+                self.high = max(self.high, rejected)
             self.epoch += 1
             self.pending.clear()
             self.primed = False
 
     def offer(self, item, epoch):
-        if (type(item.sequence) is not int or item.sequence < 0
+        # Encoder priming can put an extra AAC packet in segment zero.
+        if (type(item.sequence) is not int or item.sequence <= 0
                 or not 30 <= self.wall() - item.captured < 70):
             raise ValueError("invalid release position")
         block = self.splicer.program(item.flv)
@@ -108,6 +111,7 @@ class Feed:
         retry = .4
         while not stop.is_set():
             epoch = self.epoch
+            failure = None
             try:
                 for item in reader():
                     if stop.is_set():
@@ -115,12 +119,23 @@ class Feed:
                     if self.epoch != epoch:
                         epoch = self.epoch
                         continue
-                    self.offer(item, epoch)
+                    try:
+                        self.offer(item, epoch)
+                    except ValueError as exc:
+                        # Skip a rejected fragment in this reader. Reopening
+                        # the same playlist at a bad startup GOP can loop.
+                        self.withdraw(item.sequence)
+                        epoch = self.epoch
+                        event("input unavailable", type(exc).__name__)
+                        continue
                     retry = .4
             except Exception as exc:
-                event("input unavailable", type(exc).__name__)
+                failure = type(exc).__name__
             finally:
+                # Cut the queued picture and sound before telemetry can block.
                 self.withdraw()
+            if failure:
+                event("input unavailable", failure)
             stop.wait(retry)
             retry = min(4., retry*2)
 
@@ -159,6 +174,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                 report("transport opened")
                 start = window.clock()
                 position, slate, previous = 0, 0, None
+                tail = []  # Never carry unsent audio across connections.
                 while True:
                     window.wait(start + position*BLOCK_MS/1000)
                     try:
@@ -175,7 +191,8 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if mode != previous:
                         report(mode, position)
                         previous = mode
-                    for ms, raw in mux.packets(block, position):
+                    packets, tail = mux.playout(block, position, tail)
+                    for ms, raw in packets:
                         target = start+ms/1000
                         window.wait(target)
                         if window.clock()-target > 2:

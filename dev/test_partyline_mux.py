@@ -192,6 +192,26 @@ class Splice(unittest.TestCase):
                 expected = list(block.audio[:need]) + [audio(374)] * max(0, need-count)
                 self.assertEqual(sounds, expected)
 
+    def test_unplanned_cuts_silence_decoder_overlap_in_all_four_phases(self):
+        for count in (93, 94):
+            block = self.splice.program(clip(samples=count))
+            for pos in range(4):
+                with self.subTest(count=count, position=pos):
+                    first, tail = self.splice.playout(block, pos, [])
+                    self.assertEqual(len(tail), 2)
+                    self.assertGreater(tail[0][0], first[-1][0])
+                    self.assertLessEqual(2000*(pos+1)-tail[0][0], 43)
+                    # Healthy picture has no periodic mute or packet loss.
+                    following, last = self.splice.playout(block, pos+1, tail)
+                    self.assertEqual(first + following + last,
+                                     list(self.splice.packets(block, pos)) +
+                                     list(self.splice.packets(block, pos+1)))
+                    slate = self.splice.loop[0]
+                    fallback, last = self.splice.playout(slate, pos+1, tail)
+                    self.assertEqual(last, [])
+                    self.assertEqual(fallback[:2], [(ms, tag(8, ms, audio(374))) for ms, _ in tail])
+                    self.assertEqual(fallback[2:], list(self.splice.packets(slate, pos+1)))
+
     def test_hours_of_switching_preserve_absolute_sample_clock(self):
         # Inspect successive groups of four GOPs at several absolute offsets.
         # The 8,388/8,389 pair straddles FLV's 24-bit timestamp extension.

@@ -160,6 +160,60 @@ class Sender(unittest.TestCase):
         self.assertFalse(any(row[1] == "program" for row in self.events))
         self.assertFalse(self.feed.pending)
 
+    def test_startup_rejection_and_timeout_do_not_replay_or_end_the_feed(self):
+        stop = threading.Event()
+        attempts = []
+        observations = []
+
+        def current(n):
+            return sender.Verified(n, self.t()-35, PROGRAM)
+
+        def reader():
+            attempts.append(self.t())
+            if len(attempts) == 1:
+                yield current(0)
+                yield current(1)
+                observations.append(self.feed.take())
+                yield current(2)
+                observations.append(self.feed.take())
+                raise TimeoutError("private verifier failure")
+            yield current(2)  # queued before timeout, never eligible again
+            yield current(3)
+            observations.append(self.feed.take())
+            yield current(4)
+            observations.append(self.feed.take())
+            stop.set()
+
+        def event(*args):
+            # A slow status display may run across the next cut.
+            self.log(*args)
+            observations.append(self.feed.take())
+
+        with patch.object(stop, "wait", side_effect=self.t.sleep):
+            self.feed.pump(reader, stop, event)
+        self.assertEqual(attempts, [0, .4])
+        self.assertEqual(self.events, [(0, "input unavailable", "ValueError"),
+                                       (0, "input unavailable", "TimeoutError")])
+        block = self.splicer.program(PROGRAM)
+        self.assertEqual(observations, [None, None, block, None, None, block])
+
+    def test_program_tail_replaced_only_at_unplanned_cut(self):
+        for i in (1, 2):
+            self.offer(i)
+        sink = Mock()
+        with patch.object(sender, "Feed", return_value=self.feed):
+            sender.broadcast(self.key, SLATE, None, self.t.window(8), self.log, connect=sink)
+        data = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+        rows = list(mux.tags(data))[2:]
+        self.assertEqual([ms for k, ms, _ in rows if k == mux.VIDEO], list(range(0, 8000, 50)))
+        audio = [(ms, raw) for k, ms, raw in rows if k == mux.AUDIO]
+        self.assertEqual([ms for ms, _ in audio], [mux.audio_ms(i) for i in range(375)])
+        program = list(self.splicer.program(PROGRAM).audio)
+        self.assertEqual([raw for _, raw in audio], [self.splicer.silence]*94 +
+                         program + program[:-2] + [self.splicer.silence]*95)
+        self.assertEqual([row[1:] for row in self.events if row[1] in ("program", "standby")],
+                         [("standby", 0), ("program", 1), ("standby", 3)])
+
     def test_rejects_early_stale_or_corrupted(self):
         for age in (-1, 29.99, 70, float("nan")):
             with self.assertRaises(ValueError):

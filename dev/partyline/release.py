@@ -1,6 +1,7 @@
 """Read one authorized, delayed public program in a replaceable input process."""
 
 import hashlib
+import math
 import os
 from pathlib import Path
 import select
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 
-from .mux import remux, require
+from .mux import FRAME_MS, FRAMES, remux, require
 from .sender import Verified, boot
 
 # This pipe goes only from the approved reader to the local sender. The
@@ -42,14 +43,21 @@ def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
             require(keys and all(k in cameras for k in keys))
             require(hashes[hashlib.sha256(media).hexdigest()] == index)
             rows = cuts[index]
-            require(rows[0]["frame"] == index * 40 and [r["chosen"] for r in rows] == keys)
+            first = index * FRAMES
+            require(rows[0]["frame"] == first and [r["chosen"] for r in rows] == keys)
             require(all(r["testSignal"] is None and r["generation"] == released.mix["generation"]
                         and r["bindings"] == released.mix["bindings"] for r in rows))
-            captured = rows[0]["time"]
+            # The first cut is the START of a two-second GOP. Delay even
+            # the last frame, including any lag visible in later cut rows.
+            require(all(type(r["frame"]) is int and first <= r["frame"] < first + FRAMES
+                        and math.isfinite(r["time"]) for r in rows))
+            captured = max(r["time"] + (first + FRAMES - r["frame"]) * FRAME_MS / 1000
+                           for r in rows)
             flv = remux(ffmpeg, init, media)
             require(0 < len(flv) <= _MAX)
             require(confirm() is True and released.folder == prefix)
-            require(30 <= time.time() - captured < 70)
+            now = time.time()
+            require(30 <= now - captured and all(now - r["time"] < 70 for r in rows))
             pipe.write(_RECORD.pack(index, captured, len(flv), hashlib.sha256(flv).digest()))
             pipe.write(flv)
             pipe.flush()

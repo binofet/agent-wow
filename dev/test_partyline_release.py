@@ -44,10 +44,21 @@ class Release(unittest.TestCase):
                                + repr(self.pipe.getvalue()) + ")\n")
             reader = release.Reader(adapter, hashlib.sha256(adapter.read_bytes()).hexdigest())
             data = reader()
-            self.assertEqual(next(data), sender.Verified(2, self.stamp, PROGRAM))
+            self.assertEqual(next(data), sender.Verified(2, self.stamp+2, PROGRAM))
             with self.assertRaises(EOFError):
                 next(data)
             reader.cancel()
+
+    def test_delay_starts_at_gop_end_and_covers_late_cuts(self):
+        for now, extra, accepted in ((31.99, 0, False), (32, 0, True),
+                                     (32, .25, False), (32.25, .25, True)):
+            with self.subTest(now=now, extra=extra):
+                self.setUp()
+                self.rows[1]["time"] += extra
+                with patch.object(release.time, "time", return_value=self.stamp + now):
+                    with self.assertRaises(EOFError if accepted else ValueError):
+                        self.run_once()
+                self.assertEqual(bool(self.pipe.getvalue()), accepted)
 
     def test_withholds_unapproved_data(self):
         for issue in ("test", "stale", "bindings", "generation", "hash", "folder", "init",
