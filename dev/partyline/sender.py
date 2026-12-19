@@ -29,6 +29,9 @@ class Window:
         self.ended = False
 
     def check(self, cost=0):
+        self.charge(cost)
+
+    def charge(self, cost, *, current=None):
         try:
             if (self.ended or self.wall() >= self.until or self.clock() >= self.deadline
                     or not 0 <= cost <= self.remaining or self.permitted() is not True):
@@ -36,8 +39,13 @@ class Window:
         except Exception:
             self.ended = True
             raise Ended from None
+        # A permission check can block. If the shot expired in the meantime,
+        # nothing was attempted. Charge the replacement through the same checks.
+        if current is not None and not current():
+            return False
         # Charge attempted bytes even if the following socket operation fails.
         self.remaining -= cost
+        return True
 
     def wait(self, target):
         while True:
@@ -213,6 +221,26 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                 start = window.clock()
                 position, slate, previous = 0, 0, None
                 tail = []  # Never carry unsent audio across connections.
+
+                def emit(block, selected=None):
+                    nonlocal tail
+                    packets, next_tail = mux.playout(
+                        block, position, tail, continuous=bool(selected and selected.continuous))
+                    # Commit a whole GOP on its first packet, including any
+                    # held audio. A failed check still owns the original tail.
+                    current = (lambda: feed.still_current(selected)) if selected else None
+                    for ms, raw in packets:
+                        target = start+ms/1000
+                        window.wait(target)
+                        if window.clock()-target > 2:
+                            raise TimeoutError("connection fell behind")
+                        if not window.charge(len(raw), current=current):
+                            return False
+                        current = None
+                        link.put(raw)
+                    tail = next_tail
+                    return True
+
                 while True:
                     window.wait(start + position*BLOCK_MS/1000)
                     try:
@@ -225,24 +253,13 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if selected and previous != "program":
                         report("program", position)
                         previous = "program"
-                    if selected and feed.still_current(selected):
-                        block = selected.block
-                        continuous = selected.continuous
-                    else:
+                    if not (selected and feed.still_current(selected) and emit(selected.block, selected)):
                         block = mux.loop[slate % len(mux.loop)]
                         slate += 1
-                        continuous = False
                         if previous != "standby":
                             report("standby", position)
                             previous = "standby"
-                    packets, tail = mux.playout(block, position, tail, continuous=continuous)
-                    for ms, raw in packets:
-                        target = start+ms/1000
-                        window.wait(target)
-                        if window.clock()-target > 2:
-                            raise TimeoutError("connection fell behind")
-                        window.check(len(raw))
-                        link.put(raw)
+                        emit(block)
                     position += 1
                     if position >= 5:
                         delay = 0.

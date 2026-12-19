@@ -291,6 +291,34 @@ class Sender(unittest.TestCase):
                 self.assertEqual(raw, self.splicer.header + b"".join(
                     b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos)))
 
+    def test_expiry_during_first_packet_checks_charges_only_slate(self):
+        for stall in (1, 2):  # First packet wait, then its final permission check.
+            with self.subTest(stall=stall):
+                clock = Clock()
+                feed = sender.Feed(self.splicer, clock, clock)
+                for n in (1, 2):
+                    oldest = -67.75 + (n-1)*2
+                    feed.offer(sender.Verified(n, oldest+2, PROGRAM, oldest), feed.epoch)
+                checks = []
+
+                def permitted():
+                    if feed.primed:
+                        checks.append(clock())
+                        if len(checks) == stall:
+                            clock.sleep(.25)
+                    return True
+
+                sink = Mock()
+                window = clock.window(4, guard=permitted)
+                initial = window.remaining
+                with patch.object(sender, "Feed", return_value=feed):
+                    sender.broadcast(secret(), SLATE, None, window, self.log, connect=sink)
+                self.assertGreaterEqual(len(checks), stall)
+                raw = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+                self.assertEqual(raw, self.splicer.header + b"".join(
+                    b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos)))
+                self.assertEqual(initial - window.remaining, 65536 + len(raw))
+
     def test_rejects_early_stale_or_corrupted(self):
         for age in (-1, 29.99, 70, float("nan")):
             with self.assertRaises(ValueError):
