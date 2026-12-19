@@ -59,6 +59,27 @@ local function row(key, player, side, obs)
     out.factionTemplateHostileToSelf, out.factionTemplateFriendlyToSelf = true, false
     out.factionTemplateKnown = true
     out.player = true
+    -- Unlike creature rows, enemy player rows omit our periodic families.
+    -- Use only this warlock's exact debuffs on this observed opponent.
+    local me=(obs.players or {})[obs.selfGuid]
+    if obs.mapId==489 and me and me.classKnown and me.classId==9 and obs.spellbookKnown and
+       out.guid==key and out.mapKnown and out.mapId==489 and out.ownDamageFamilies==nil then
+        local families={}
+        for _,set in ipairs((obs.support or {}).playerAuras or {}) do
+            if set.targetGuid==key and set.complete==true then
+                for _,a in ipairs(set.auras or {}) do
+                    local spell=(obs.spells or {})[tostring(a.spellId)]
+                    if a.casterGuid==obs.selfGuid and a.negative==true and
+                       (not a.durationKnown or (a.remainingMs or 0)>0) and
+                       spell and spell.known and spell.metadataKnown and (spell.familyId or 0)>0 and
+                       #(spell.periodicDamage or {})>0 then
+                        families[#families+1]=spell.familyId
+                    end
+                end
+            end
+        end
+        if #families>0 then out.ownDamageFamilies=families end
+    end
     -- Go's own fact wins once it reports one for a player row.
     if type(player.meleeReady) ~= "boolean" then out.meleeReady = melee_ready(obs, player) end
     local victim = guid(player.selectedTargetGuid)
