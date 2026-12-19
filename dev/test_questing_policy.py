@@ -5382,7 +5382,7 @@ class QuestingTests(unittest.TestCase):
                 cols = [dict(point=q,heights=[]) for q in params['points']]
                 if getattr(rpc, 'edge', False):
                     cols[0]['heights'] = [5+2.95]
-                    cols[8]['heights'] = [5-.48, 12]
+                    cols[8]['heights'] = [5-getattr(rpc,'drop',.48), 12]
                     cols[19]['heights'] = [1]
                 if getattr(rpc, 'broken', False):
                     cols[24]['error'] = 'partial query'
@@ -5404,6 +5404,27 @@ class QuestingTests(unittest.TestCase):
         rpc.call = call
         self.until(r, lambda: r.data['phase']=='confirming_refused_start')
         return r
+
+    def test_return_footing_downhill(self):
+        for case,drop,actual in [('observed',2.48757,2.791),('deep',3.01,3.01),('wrong',2.48757,1.9),('rise',-1.01,0),('over',2.9,3.01)]:
+            with self.subTest(case=case),host.Store(self.folder/case) as store:
+                self.rpc=Endpoint()
+                r=self.missed_start(store,own=True)
+                self.rpc.edge=True
+                self.rpc.drop=drop
+                self.until(r,lambda:r.data['phase']=='measuring_return_footing')
+                r.tick()
+                if case in ('deep','rise'):
+                    self.assertEqual(len(self.rpc.events),2)
+                    continue
+                event=self.rpc.events[-1]['value']
+                self.assertNotIn('offmesh',event)
+                self.assertAlmostEqual(event['toward']['z'],5-drop)
+                self.rpc.phase=dict(id=event['id'],kind='regain_floor',phase='complete',steps=1,reason='arrived')
+                self.rpc.pose.update(y=1.39,z=5-actual,revision='99')
+                r.tick()
+                self.assertEqual(r.data['phase'],'replanning_from_observed_ground_step' if case=='observed' else 'floor_step_unconfirmed')
+                self.assertEqual(len(self.rpc.events),3)
 
     def test_return_footing_own_distant(self):
         for case in ('step','no_floor','moved_hint','lost_scope','withdraw_seller'):

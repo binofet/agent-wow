@@ -711,7 +711,7 @@ local function edge_choice(context,p,reply)
         for _,h in ipairs(col.heights or {}) do
             if type(h)~="number" or not (math.abs(h)<100000) then return end
             local delta=math.abs(h-q.z)
-            if delta<=1 and (not best or delta<offset) then
+            if h>=q.z-3 and h<=q.z+1 and (not best or delta<offset) then
                 best,offset={x=q.x,y=q.y,z=h},delta
             end
         end
@@ -796,7 +796,8 @@ local function settle_floor(context,frame)
     if result.reason~=(cmd.edge and "arrived" or "offmesh_step_observed") or number(result.steps)~=1 or not quiet(context,false)
        or not geometry(p,frame.data.mapId) or number(p.revision)<=number(prior.revision)
        or distance(p,prior)<.5 or distance(p,prior)>9 or cmd.edge and
-       (math.abs(number(p.z)-number(prior.z))>1 or (number(p.x)-cmd.edge.x)^2+(number(p.y)-cmd.edge.y)^2>.25) then
+       (number(p.z)<number(prior.z)-3 or number(p.z)>number(prior.z)+1
+        or math.abs(number(p.z)-cmd.edge.z)>.5 or (number(p.x)-cmd.edge.x)^2+(number(p.y)-cmd.edge.y)^2>.25) then
         travel_blocked(context,"floor_step_unconfirmed");return
     end
     clear_plan(frame)
