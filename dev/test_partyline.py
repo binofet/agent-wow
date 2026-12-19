@@ -290,8 +290,9 @@ class Sender(unittest.TestCase):
 
                 def change():
                     # The second cut already has two fresh blocks. No full
-                    # slate separates the previous and current picture.
-                    if clock() == 4:
+                    # slate separates the previous and current picture. Inject
+                    # this change once even if the hold is sampled again.
+                    if clock() == 4 and feed.high == 2:
                         if failure == "withdraw":
                             feed.withdraw()
                         if failure == "overrun":
@@ -355,10 +356,45 @@ class Sender(unittest.TestCase):
                     b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos)))
                 self.assertEqual(initial - window.remaining, 65536 + len(raw))
 
+    def test_late_hold_mutes_the_previous_tail_and_requires_a_new_pair(self):
+        for seq in (1, 2, 3):
+            self.offer(seq)
+
+        def hold():
+            # Standby starts after selection but before the first held
+            # packet, and ends before the next cut.
+            return self.feed.last_selected == 2 and self.t() < 5
+
+        sink = memory_sink()
+        window = self.t.window(6)
+        initial = window.remaining
+        with patch.object(sender, "Feed", return_value=self.feed):
+            sender.broadcast(self.key, SLATE, None, window, self.log,
+                             connect=sink, hold=hold)
+        raw = b"".join(c.args[0] for c in sink.write.call_args_list)
+        self.assertEqual(self.feed.last_selected, 2)
+        self.assertEqual(initial - window.remaining, 65536 + len(raw))
+        rows = list(mux.tags(raw))[2:]
+        audio = [b for k, _, b in rows if k == mux.AUDIO]
+        self.assertEqual(audio, [self.splicer.silence]*94 +
+                         list(self.splicer.program(PROGRAM).audio[:-2]) +
+                         [self.splicer.silence]*96)
+        self.assertEqual(tuple(b for k, t, b in rows if k == mux.VIDEO and t >= 4000),
+                         self.splicer.loop[1].video)
+        self.assertFalse(self.feed.pending)
+        self.assertFalse(self.feed.primed)
+        self.assertFalse(hold())
+        self.offer(3)  # Queued before the hold, never eligible again.
+        self.offer(4)
+        self.assertIsNone(self.feed.take())
+        self.offer(5)
+        self.assertIsNotNone(self.feed.take())
+
     def test_worker_can_stall_or_lose_input_before_first_write(self):
         # Exercise the real worker framing and readiness loop, without a
         # process or socket. A plain in-memory sink skips this last wait.
-        for case in ("expiry", "withdrawal", "deadline", "short write"):
+        for case in ("expiry", "withdrawal", "deadline", "short write",
+                     "hold", "hold error", "slow hold"):
             with self.subTest(case=case):
                 clock = Clock()
                 feed = sender.Feed(self.splicer, clock, clock)
@@ -374,9 +410,16 @@ class Sender(unittest.TestCase):
                         stalled = True
                         if case == "withdrawal":
                             feed.withdraw()
-                        elif case != "short write":
+                        elif case in ("expiry", "deadline"):
                             clock.sleep(.25)
                     return rx, tx, []
+
+                def hold():
+                    if stalled and case == "hold error":
+                        raise OSError("unavailable standby control")
+                    if stalled and case == "slow hold":
+                        clock.sleep(.25)  # Expire during the last control read.
+                    return stalled and case == "hold"
 
                 def write(data):
                     if case == "short write":
@@ -397,8 +440,12 @@ class Sender(unittest.TestCase):
                 initial = window.remaining
                 with patch.object(sender, "Feed", return_value=feed), \
                         patch.object(link, "select", SimpleNamespace(select=ready)):
-                    sender.broadcast(secret(), SLATE, None, window, self.log, connect=connect)
+                    sender.broadcast(secret(), SLATE, None, window, self.log,
+                                     connect=connect, hold=hold)
                 self.assertTrue(stalled)
+                if case in ("hold", "hold error"):
+                    self.assertFalse(feed.pending)
+                    self.assertFalse(feed.primed)
                 blocks = self.splicer.loop
                 expected = [self.splicer.header]
                 expected.extend(b for _, b in self.splicer.packets(blocks[0], 0))

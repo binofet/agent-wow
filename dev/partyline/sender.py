@@ -212,6 +212,16 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         mux = Splicer(standby)
         window.check()
         feed = Feed(mux, window.clock, window.wall)
+
+        def on_hold():
+            try:
+                if hold() is False:
+                    return False
+            except Exception:
+                pass  # An unreadable standby control must also cut both tracks.
+            feed.withdraw()
+            return True
+
         if reader is not None:
             thread = threading.Thread(target=feed.pump, args=(reader, stop, report), daemon=True)
             thread.start()
@@ -229,11 +239,17 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
 
                 def emit(block, selected=None):
                     nonlocal tail
+
+                    def ready():
+                        # A hold can arrive during reporting or the worker
+                        # wait. Read it outside the lock, before checking age.
+                        return not on_hold() and feed.still_current(selected)
+
                     packets, next_tail = mux.playout(
                         block, position, tail, continuous=bool(selected and selected.continuous))
                     # Commit a whole GOP on its first packet, including any
                     # held audio. A failed check still owns the original tail.
-                    current = (lambda: feed.still_current(selected)) if selected else None
+                    current = ready if selected else None
                     for ms, raw in packets:
                         target = start+ms/1000
                         window.wait(target)
@@ -247,13 +263,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
 
                 while True:
                     window.wait(start + position*BLOCK_MS/1000)
-                    try:
-                        paused = hold() is not False
-                    except Exception:
-                        paused = True
-                    if paused:
-                        feed.withdraw()
-                    selected = None if paused or position == 0 else feed.select()
+                    selected = None if on_hold() or position == 0 else feed.select()
                     if selected and previous != "program":
                         report("program", position)
                         previous = "program"
