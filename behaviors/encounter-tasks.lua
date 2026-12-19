@@ -769,6 +769,18 @@ local function party_signal(o,clock)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
         end
+    elseif f[1]=="regroup_home" then
+        if state.current or state.next or state.plan or state.clearResume or not state.observed.anchor or
+           not encounter_death_recovery or not encounter_death_recovery.home_invitation then return end
+        local h=encounter_death_recovery.home_invitation(o,pick,(clock or {}).monotonicMs)
+        if h then
+            local t=instance_entry.request({id=sid,task="go_to",mapId=o.mapId,
+                x=tonumber(f[6]),y=tonumber(f[7]),z=tonumber(f[8]),arrivalDistance=3},state.observed)
+            if t and not state.retired[sid] then
+                t.regroupLeg=h
+                state.next=t
+            end
+        end
     elseif f[1]=="regroup_check" and #f==4 then
         if not busy and not state.plan and not state.clearResume and encounter_death_recovery and encounter_death_recovery.regroup_question then
             encounter_death_recovery.regroup_question(o,pick,(clock or {}).monotonicMs)
@@ -1577,6 +1589,10 @@ function M.on_event(event,poseOwner)
         patrol_observe(o)
         explore_observe(o)
         rez_signal(o)
+        local leg=state.current or state.next
+        if leg and leg.regroupLeg and not M.regroup_step(leg,o,(event.clock or {}).monotonicMs) then
+            finish(leg,"canceled")
+        end
         local signal=party_signal(o,event.clock)
         if signal then M.on_event({kind="command",value=signal}) end
         local sg=state.signalGoto
@@ -2648,6 +2664,12 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
         end
         if task.holdId and task.arrivalPending and not task.token and not task.lastLease and
            ((task.actions or {}).interactionOwner or "")~="" then finish(task,"arrival_hold_interaction_occupied") end
+        if task.regroupLeg and not task.finishing then
+            local h=task.regroupLeg
+            if in_combat or not M.regroup_step(task,obs,(frame.clock or {}).monotonicMs) or
+               not h.sent and not task.operation and (#frame.pending~=0 or frame.pending_active~="0" or frame.pending_truncated) or
+               task.route and not h.sent and not M.regroup_path(task,obs) then finish(task,"canceled") end
+        end
         local view=instance_entry and instance_entry.step(task,obs,frame,sequence,in_combat,can_act)
         if not view then return {status={phase="instance_entry_handler_unavailable"},hold=true,task=task} end
         if view.done then
@@ -2656,7 +2678,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
             -- the navmesh (after a chase, on a lip). Once per go_to: survey
             -- the floor; if that moves the body onto it, send the same
             -- destination again. A body already on the floor is not retried.
-            if task.kind=="go_to" and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg" and
+            if task.kind=="go_to" and not task.regroupLeg and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg" and
                not task.floorRetry and not task.holdId and not state.next and #task.id<=70 and
                not plan_owns_child(task.id) then
                 local g=task.routeGoal
@@ -2668,7 +2690,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
             end
             -- A retry refused again, or a leg that ended: go_to_leg keeps the
             -- body walking toward the same destination.
-            if task.kind=="go_to" and not task.holdId and not state.next and not plan_owns_child(task.id) and
+            if task.kind=="go_to" and not task.regroupLeg and not task.holdId and not state.next and not plan_owns_child(task.id) and
                (task.legGoal or task.floorRetry and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg") then
                 if go_to_leg(task,obs,view.status) then return step(obs,frame,sequence,targets,in_combat,can_act,pause_rally) end
             end
@@ -7359,6 +7381,79 @@ end
 -- Grommash's review of 868: a 100 yd advance runs ~14 s. Each observation
 -- re-checks the route still ahead of the body against observed creatures'
 -- aggro and patrol zones; a newly blocked point cancels the walk where it is.
+-- Admit only one verified leg of a current party invitation. This order
+-- names the leader's witnessed anchor, never the member's actual location.
+function M.regroup_anchor(o,seq)
+    local p=(state.observed or {}).anchor
+    if p and p.sequence==seq and p.positionSource=="received" and
+       not state.current and not state.next and not state.plan and not party_fighting(o) then return p end
+end
+function M.regroup_step(t,o,now)
+    local h=t.regroupLeg
+    local g=(o.party or {}).group or {}
+    local nav=o.navigation or {}
+    local r=o.recovery or {}
+    local lease=o.interaction or {}
+    local foreign=lease.active or (lease.owner or "")~="" or (lease.token or "")~=""
+    local own=lease.owner=="exploration" and t.token and t.token==lease.token
+    -- Status can precede the acquisition reply. Never act on an old
+    -- token after another interaction has taken the movement lease.
+    local acquiring=t.operation and t.operation.capability=="acquire_idle_interaction" and lease.owner=="exploration"
+    if not own and not acquiring and (foreign or not h.sent and t.route) then return end
+    local me=(o.players or {})[o.selfGuid]
+    if o.sessionId~=t.sessionId or o.selfGuid~=t.selfGuid or o.visitId~=t.visitId or o.mapId~=t.mapId or
+       not g.known or not g.inGroup or g.groupGuid~=h.group or g.leaderGuid~=h.leader or
+       o.hostRequested~=true or o.hostOwned~=true or nav.independent~=false or nav.ownerGuid~=h.leader or
+       nav.followRevision~=h.followRevision or nav.motionUnconfirmed or (nav.movementOwner or {}).active or
+       not r.enabled or r.active or r.deathEpoch~=h.epoch or r.motionPending or r.resurrectionOffer or
+       r.ghostObserved and not r.aliveObserved or
+       not number(now) or now<h.observedAt or not h.sent and now>h.expires or
+       not alive(me) or not position(me,o.mapId) or me.positionInferred or not me.movementKnown or
+       not me.combatKnown or party_fighting(o) or
+       (o.players[h.leader] or {}).present or (nav.followOwner or {}).present then return end
+    local seen={}
+    for _,m in ipairs(g.members or {}) do
+        if seen[m.guid] or not m.online or not h.members[m.guid] then return end
+        seen[m.guid]=true
+        local p=o.players[m.guid]
+        if p and p.present then
+            local class=encounter_classes and encounter_classes.for_player(p)
+            if not alive(p) or not p.mapKnown or p.mapId~=o.mapId or p.guid~=m.guid or not p.healthKnown or
+               not number(p.health) or p.health<=0 or not p.combatKnown or p.inCombat or not class or
+               m.guid==h.patient and not class.can_resurrect or
+               h.classes[m.guid] and h.classes[m.guid]~=class.id then return end
+            h.classes[m.guid]=class.id
+        end
+    end
+    for id in pairs(h.members) do if not seen[id] then return end end
+    return true
+end
+function M.regroup_path(t,o)
+    local r=t.route
+    if not r or r.guidanceStatus~="complete_corridor" or r.unwalkedEdge or
+       dist3(r.start,t.routeGoal)<=dist3(r.endpoint,t.routeGoal)+1 then return end
+    local me=o.players[o.selfGuid]
+    local level=me.levelKnown and number(me.level) and me.level or 1
+    local pts=r.plannedPoints
+    if not pts or #pts<2 or #pts>256 then return end
+    local nearby=advance_nearby(o,level,pts)
+    local legs=patrol_legs(o,level)
+    -- Travel runs asynchronously. Limit exposure to a short checked prefix
+    -- even if the party disappears just after dispatch. Still reject a
+    -- known obstruction anywhere on the planned corridor.
+    local walked=dist3(pts[1],r.start)
+    local stop
+    for i=2,#pts do
+        walked=walked+dist3(pts[i],pts[i-1])
+        if walked<=32 and dist3(pts[i],t.routeGoal)+1<dist3(r.start,t.routeGoal) then stop=i end
+        local p=pts[i]
+        if not advance_clear(o,level,p,nil,nil,nearby) or patrol_hit(o,p,level,nearby) or
+           patrol_leg_hit(legs,p) then return end
+    end
+    if not stop then return end
+    t.regroupLeg.stopIndex=stop
+    return true
+end
 local function plan_advance_watch(plan,obs)
     if not plan or plan.childKind~="advance" or not plan.child or plan.advanceBlocked or type(plan.advanceRoute)~="table" then return end
     if not (state.current and state.current.id==plan.child) then return end
@@ -7673,6 +7768,12 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,goal)
     if guid(obs.visitId) and number(obs.mapId) and state.bossTries then boss_tries(obs) end
     plan_child_watchdog(plan_top(state.plan),frame,obs)
     plan_advance_watch(plan_top(state.plan),obs)
+    local leg=state.current
+    if leg and leg.regroupLeg and leg.regroupLeg.sent and leg.route and not leg.finishing then
+        local prefix={}
+        for i=1,leg.regroupLeg.stopIndex do prefix[i]=leg.route.plannedPoints[i] end
+        plan_advance_watch({childKind="advance",child=leg.id,advanceRoute=prefix,history={}},obs)
+    end
     plan_child_defend(plan_top(state.plan),obs)
     patrol_evade(obs,frame,in_combat,can_act)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)
@@ -7797,6 +7898,14 @@ function M.commit(view,chosen)
     if view and view.task and destination_task(view.task.kind) and instance_entry then
         -- Defense may win the scheduler while this task retains travel
         -- uncertainty. Its separate press is not the destination's operation.
+        if chosen and chosen==view.action and view.task.regroupLeg and chosen.capability=="travel_to" then
+            if encounter_movement and encounter_movement.retire_regroup_sighting then
+                encounter_movement.retire_regroup_sighting(view.task)
+            end
+            view.task.regroupLeg.sent=true
+            view.task.arrivalDistance=chosen.arrivalDistance
+            view.task.routeGoal={x=chosen.x,y=chosen.y,z=chosen.z}
+        end
         if chosen==view.action then return instance_entry.commit(view.task,chosen) end
         return
     end

@@ -88,6 +88,15 @@ function M.follow_goal(obs)
     goal.navigationPhase=nav.phase
     return goal
 end
+-- A freshly authorized leg supersedes only the absent leader's old
+-- destination. The follow goal stays active for the next actual sighting.
+function M.retire_regroup_sighting(task)
+    local last=follow_goal and follow_goal.lastSeen
+    if last and follow_goal.selfGuid==task.selfGuid and follow_goal.targetGuid==task.regroupLeg.leader and
+       last.sessionId==task.sessionId and last.visitId==task.visitId and last.mapId==task.mapId then
+        follow_goal.lastSeen=nil
+    end
+end
 follow_requested=function(nav,obs)
     local goal=M.follow_goal(obs)
     if nav.independent==true then return false end

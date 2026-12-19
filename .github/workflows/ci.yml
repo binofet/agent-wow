@@ -233,7 +233,13 @@ jobs:
             exit 1
           fi
           printf 'Testing %s packages in %s\n' "${#packages[@]}" "$NATIVE_PARTITION"
-          go test -race -count=1 -timeout=20m "${packages[@]}"
+          # The World package can exceed 20 minutes under -race on shared runners.
+          # Leave room for Go to print diagnostics before the 30 minute job limit.
+          test_timeout=20m
+          if [ "$NATIVE_PARTITION" = world ]; then
+            test_timeout=25m
+          fi
+          go test -race -count=1 -timeout="$test_timeout" "${packages[@]}"
 
       - name: Build
         if: matrix.partition == 'rest'
