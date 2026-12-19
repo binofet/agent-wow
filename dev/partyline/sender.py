@@ -9,6 +9,8 @@ import time
 from .link import Link
 from .mux import BLOCK_MS, FRAME_MS, Block, Splicer
 
+_TAG_TICK = .001  # FLV timestamps advance in milliseconds.
+
 
 def boot():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -20,7 +22,7 @@ class Ended(Exception):
 
 class Window:
     def __init__(self, until, allowance, permitted, *, local_clear=lambda: True,
-                 clock=boot, wall=time.time, sleep=time.sleep):
+                 control_version=lambda: None, clock=boot, wall=time.time, sleep=time.sleep):
         if (not math.isfinite(until) or until <= wall() or type(allowance) is not int
                 or allowance <= 0 or not callable(permitted)):
             raise ValueError("invalid broadcast window")
@@ -28,6 +30,7 @@ class Window:
         self.deadline = clock() + (until-wall())
         self.until, self.remaining, self.permitted = until, allowance, permitted
         self.local_clear = local_clear
+        self.control_version = control_version
         self.ended = False
 
     def check(self, cost=0):
@@ -42,13 +45,41 @@ class Window:
             raise Ended
         self._check_time()
 
+    def cut_clear(self, hold, sampled, version):
+        # Check both sides of the standby read after waiting for the feed.
+        # Reject a change even if the marker is already gone. A delayed
+        # scan also gets one fresh sample for unreadable paths and controls
+        # outside the two directories. Neither sample attempts a write.
+        for _ in range(2):
+            start = self.clock()
+            self.check()
+            held = hold()
+            self.check()
+            if version != self.control_version():
+                self.check()  # Latch a STOP that raced the final lookup.
+                return False
+            now = self.clock()
+            if held or now >= sampled + FRAME_MS/1000:
+                return False
+            if now < start + _TAG_TICK:
+                return True
+        return False
+
     def charge(self, cost, *, current=None):
         try:
             self._check_local()
-            if not 0 <= cost <= self.remaining or self.permitted() is not True:
+            if not 0 <= cost <= self.remaining:
                 raise Ended
-            # A local STOP can arrive inside the independent owner check.
-            self._check_local()
+            # STOP can arrive during the owner check. Conversely, a slow
+            # local lookup can miss a revocation or an earlier STOP path.
+            # Cover plain packets and continuations as well as new shots.
+            for _ in range(2):
+                if self.permitted() is not True:
+                    raise Ended
+                start = self.clock()
+                self._check_local()
+                if self.clock() < start + _TAG_TICK:
+                    break
             # Either the owner check or the feed lock can block. Neither
             # can extend the window, even for a standby replacement.
             ready = current is None or current()
@@ -270,15 +301,17 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                             return False
 
                         def ready():
+                            version = window.control_version()
                             if on_hold():
                                 return False
                             window.check()
-                            # Sample local controls after the owner callback
-                            # and any wait on the producer. STOP wins.
+                            # Wait for the producer before the final scan.
+                            # Never block on the producer after that scan.
                             current = feed.still_current(selected)
-                            held = on_hold()
-                            window._check_local()
-                            valid = (current and not held and feed.still_current(selected, wait=False)
+                            if not window.cut_clear(on_hold, sampled, version):
+                                feed.withdraw()
+                                return False
+                            valid = (current and feed.still_current(selected, wait=False)
                                      and (prior is None or prior.current(window.wall())))
                             if window.clock() >= sampled + FRAME_MS/1000:
                                 feed.withdraw()

@@ -86,7 +86,13 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *, s
     def hold():
         return not _clear((root / "STANDBY", run_dir / "STANDBY"))
 
-    window = Window(until, allowance, permitted, local_clear=local_clear)
+    def control_version():
+        # A marker can appear and disappear between two path lookups.
+        # Sample the containing directories, without opening any files.
+        return root.lstat().st_ctime_ns, run_dir.lstat().st_ctime_ns
+
+    window = Window(until, allowance, permitted, local_clear=local_clear,
+                    control_version=control_version)
     Splicer(standby)  # Refuse an unusable emergency loop before asking for any key.
     handlers = {}
     locked = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
