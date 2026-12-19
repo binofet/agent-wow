@@ -2047,11 +2047,27 @@ local function next_browse(context,q,log)
         if p and near.distanceKnown then
             local d=distance(p,npc)
             local usable=near.canInteract==true and d<=4
-            local rank=marker and distance(marker,npc) or d
-            if d<=yards and (not marker or rank<=16 and equal(npc.mapId or 0,marker.mapId))
+            -- A map marker gives X/Y. Its projected Z can be the ceiling
+            -- above a closer giver. Keep the full local distance checks.
+            local rank=marker and ((number(npc.x)-marker.x)^2+(number(npc.y)-marker.y)^2) or d
+            if d<=yards and (not marker or distance(marker,npc)<=16 and equal(npc.mapId or 0,marker.mapId))
                and (not best or rank<bestDistance and (marker or usable==ready)
                     or usable and not ready and (not marker or rank==bestDistance)) then
                 local due,missed=browse_due(context.state,tostring(npc.guid),log,usable or (d>4 and d<=20))
+                if priority and not due and not missed then
+                    -- A prior list is still marked read when a later walk
+                    -- fails. Allow one fresh inquiry after that cooldown,
+                    -- never a replay of a turn-in or claim.
+                    local failed=(context.memory.deferredQuests or {})["hand_in:"..tostring(priority)]
+                    local seen,cooling=browse_status(context.state,tostring(npc.guid))
+                    local data=failed and failed.data
+                    if seen and not cooling and not seen.missed and data and failed.taskKind=="hand_in"
+                       and failed.reason=="travel_route_plan_binding_invalid"
+                       and equal(data.questId,priority) and equal(data.npcEntry,npc.entry)
+                       and distance(data,npc)<=0.5 and equal(data.mapId or 0,npc.mapId or 0)
+                       and number(seen.at)<number(failed.retryAfter) and number(context.state.now)>=number(failed.retryAfter)
+                       and not giver_marks_allowed(context) then due=true end
+                end
                 if missed and priority and not equal(missed.questId,priority) then due=false end
                 if due and missed and not usable then
                     missed=formation_step(context,q,near,missed,p,d)

@@ -56,6 +56,18 @@ class FocusTests(unittest.TestCase):
             self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 1)
             self.assertEqual(self.count_calls('buddy-quests.accept'), 0)
 
+    def test_revisit_after_refused_walk_uses_new_offer(self):
+        with fixture.host.Store(self.folder/'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: runner.data['memory'].get('autoTodo'), limit=32)
+            memory = runner.data['memory']
+            row = memory.pop('autoTodo')[0]
+            memory['deferredQuests'] = {'hand_in:701':dict(taskKind='hand_in', data=row['data'],
+                reason='travel_route_plan_binding_invalid', retryAfter=runner.data['updatedAt'], attempts=1)}
+            self.until(runner, lambda: self.count_calls('buddy-quests.claim_reward'), limit=32)
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 2)
+            self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 1)
+
     def test_missing_priority_skips_queue_pickups_and_camp(self):
         self.rpc.quest['questLog'][0] = {}
         self.goal['params'].update(targetQuestIds=[702], pickups=[dict(questId=702, npcEntry=1234)],
