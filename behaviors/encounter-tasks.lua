@@ -3618,16 +3618,24 @@ function M.cap_observe(plan,obs)
     local c=plan.capWalk or plan.capped
     local targets=obs.targets or {}
     local n=targets[c.guid]
-    local q=n and position(n,obs.mapId)
-    if party_fighting(obs) or q and (n.positionRevision~=c.revision or not near(q,c.goal,.1)) then
+    local age=n and tonumber(n.positionAgeMs)
+    if party_fighting(obs) or n and (not alive(n) or n.positionRevision~=c.revision or
+       not near(position(n,obs.mapId),c.goal,.1) or c.age and (not age or age<c.age)) then
         M.reset_cap(plan)
         return
     end
+    -- Check every observation, including those between decisions. The
+    -- elapsed age belongs to the latest sample of each original sighting.
+    if age then c.age=age end
     for g,old in pairs(c.stale or {}) do
         local other=targets[g]
-        if other and not M.same_old_cap(old,other,obs.mapId) then
-            c.stale[g]=nil
-            if plan.frontierSkipped[g]=="repeated_capped_advance" then plan.frontierSkipped[g]=nil end
+        if other then
+            if M.same_old_cap(old,other,obs.mapId) then
+                old.age=tonumber(other.positionAgeMs)
+            else
+                c.stale[g]=nil
+                if plan.frontierSkipped[g]=="repeated_capped_advance" then plan.frontierSkipped[g]=nil end
+            end
         end
     end
 end
@@ -4158,21 +4166,30 @@ end
 -- A new sighting, another advance or actual combat starts fresh.
 -- West R3: the very next enemy had a different final destination but
 -- walked back to within half a yard of the same spot. Compare only the
--- checked part we would actually walk. Resample by distance so that a
--- different density of navmesh vertices does not disguise the same path.
+-- checked part we would actually walk. Store distance along the prefix
+-- at each validated vertex (at most 256), independent of vertex density.
 function M.cap_trace(points,to)
     local trace={}
     local length=0
-    for i=2,to.index do
-        local p,q=points[i-1],points[i]
-        local step=dist3(p,q)
-        while step>0 and #trace<19 and (#trace+1)*to.walked/20<=length+step do
-            local u=((#trace+1)*to.walked/20-length)/step
-            trace[#trace+1]={x=p.x+(q.x-p.x)*u,y=p.y+(q.y-p.y)*u,z=p.z+(q.z-p.z)*u}
-        end
-        length=length+step
+    for i=1,to.index do
+        local q=points[i]
+        if i>1 then length=length+dist3(points[i-1],q) end
+        trace[i]={x=q.x,y=q.y,z=q.z,s=length/to.walked}
     end
     return trace
+end
+-- Check all vertices in both directions. Between successive vertices
+-- the difference is linear, so its maximum distance is at an endpoint.
+-- Fixed samples can miss a short bend on the other side of an obstacle.
+function M.cap_vertices(a,b)
+    local j=2
+    for _,p in ipairs(a) do
+        while j<#b and b[j].s<p.s do j=j+1 end
+        local q,r=b[j-1],b[j]
+        local u=r.s>q.s and (p.s-q.s)/(r.s-q.s) or 0
+        if not near(p,{x=q.x+(r.x-q.x)*u,y=q.y+(r.y-q.y)*u,z=q.z+(r.z-q.z)*u},1) then return false end
+    end
+    return true
 end
 function M.same_old_cap(old,n,map)
     return old and alive(n) and n.positionRevision==old.revision and
@@ -4180,9 +4197,9 @@ function M.same_old_cap(old,n,map)
 end
 function M.same_cap_walk(prev,plan,obs,cur,leg,n,trace,to)
     if not prev or not prev.returned or not near(prev.from,plan.anchor,1) or not near(prev.to,to,1) or
-       not number(prev.walked) or not prev.trace or #trace~=19 or #prev.trace~=#trace or
-       math.abs(to.walked-prev.walked)>1 then return false end
-    for i,p in ipairs(trace) do if not near(p,prev.trace[i],1) then return false end end
+       not number(prev.walked) or math.abs(to.walked-prev.walked)>1 or
+       not prev.trace or #prev.trace<2 or not number(prev.trace[1].s) then return false end
+    if not M.cap_vertices(trace,prev.trace) or not M.cap_vertices(prev.trace,trace) then return false end
     if prev.guid==cur.targetGuid then
         return prev.revision==n.positionRevision and near(prev.goal,cur.goal,.1) and
             near(prev.endpoint,leg.endpoint,1) and math.abs(prev.length-leg.pathLength)<=1
@@ -4215,7 +4232,8 @@ function M.repeated_cap(plan,obs,cur,leg,to,stop)
         end
     end
     plan.capWalk={from=plan.anchor,to=to,guid=cur.targetGuid,revision=n.positionRevision,goal=cur.goal,
-        endpoint=leg.endpoint,length=leg.pathLength,walked=to.walked,trace=trace,stale=stale,twice=again or nil}
+        endpoint=leg.endpoint,length=leg.pathLength,walked=to.walked,trace=trace,
+        age=tonumber(n.positionAgeMs),stale=stale,twice=again or nil}
 end
 
 -- A failed climb can send the next attempt back to the original anchor.
