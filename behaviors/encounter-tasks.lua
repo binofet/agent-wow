@@ -7882,7 +7882,8 @@ function M.regroup_anchor(o,seq,goal)
     for _,m in ipairs(o.party.group.members or {}) do
         if m.guid~=who then
             local peer=o.players[m.guid]
-            if not alive(peer) or not near(position(peer,o.mapId),plan.anchor,M.plan_tuning.gather_yards) then return end
+            if not alive(peer) or peer.positionInferred or
+               not near(position(peer,o.mapId),plan.anchor,M.plan_tuning.gather_yards) then return end
         end
     end
     return p,who,plan.id

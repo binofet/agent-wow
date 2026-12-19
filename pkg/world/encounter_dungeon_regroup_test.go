@@ -16,7 +16,7 @@ import (
 // only one another. The leader's roster says online, never who died.
 func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 	src := dungeonSource(t)
-	for _, mode := range []string{"gather", "gather moving", "gather written", "gather estimated", "gather wrong member", "gather held", "gather fight", "gather removed", "gather two missing", "gather stale", "gather seen", "gather other class", "gather old visit", "gather dead", "home", "home absent patient", "home combat", "home leader moved", "home missing", "home held", "release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order", "leader restored", "mismatched guid", "contradicted life", "dead with HP", "bad epoch", "bad visit", "bad responder visit", "lost fight", "unsent order", "held order", "fight before reports", "revival before reports", "new casualty", "fighting beside patient"} {
+	for _, mode := range []string{"gather", "gather moving", "gather inferred peer", "gather written", "gather estimated", "gather wrong member", "gather held", "gather fight", "gather removed", "gather two missing", "gather stale", "gather seen", "gather other class", "gather old visit", "gather dead", "home", "home absent patient", "home combat", "home leader moved", "home missing", "home held", "release", "missing", "foreign", "live rescuer", "expired", "other map", "old ticket", "lost leader", "unknown request", "unknown reply", "old visit", "new death", "pending offer", "no owner", "cancel", "independent", "not requested", "recovery off", "released", "follower changed", "earlier order", "owner restored", "unverified motion", "short order", "leader restored", "mismatched guid", "contradicted life", "dead with HP", "bad epoch", "bad visit", "bad responder visit", "lost fight", "unsent order", "held order", "fight before reports", "revival before reports", "new casualty", "fighting beside patient"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			gather := strings.HasPrefix(mode, "gather")
@@ -256,6 +256,8 @@ func TestDungeonRegroupFromSeparateSightings(t *testing.T) {
 			if home {
 				if gather {
 					switch mode {
+					case "gather inferred peer":
+						l.o.Players["6"].PositionInferred = true
 					case "gather moving":
 						l.o.Players["4"].Moving = true
 					case "gather fight":
