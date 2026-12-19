@@ -264,3 +264,97 @@ func TestWSGWithdrawsBeforeSendingAnObjectUpdate(t *testing.T) {
 func (w *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
 	return w.afterFollowPlayers(w.beforeFollowPlayers(op, body))
 }
+
+// Stock can ask during catch-up, before a particular player's pinned
+// session began, then retain "Unknown" across transfers without asking again.
+// Inspect the actual wire after the CREATE, without issuing a new query.
+func TestWSGFirstVisibleOpponentPerVisit(t *testing.T) {
+	for _, kind := range []string{"late", "no-query", "pending", "pending-twice", "already-recorded", "same-side", "wrong-identity", "withdrawn", "not-wsg"} {
+		t.Run(kind, func(t *testing.T) {
+			f, path, _ := wsgFixture(t)
+			if err := f.loadWSG(path); err != nil {
+				t.Fatal(err)
+			}
+			l, r := net.Pipe()
+			defer l.Close()
+			defer r.Close()
+			w := &worldWire{Conn: l, followNames: &followRosterNames{self: f.character, wsg: f.wsg}}
+			cli := worldconn.New(r)
+			id := uint64(7)
+			if kind == "same-side" {
+				id = 2
+			}
+			peer := f.wsg.roster[id].character
+			u := liveSceneUnit{character: peer, player: true, scale: 1}
+			if kind == "wrong-identity" {
+				u.character.Class = 3
+			}
+			query := binary.LittleEndian.AppendUint64(nil, id)
+			arrival := capturePacket{Opcode: opcode.SMSGNewWorld, Payload: liveWorldPosition(ViewPose{MapID: 489})}
+			if kind == "not-wsg" {
+				arrival.Payload = liveWorldPosition(ViewPose{MapID: 429})
+			}
+			if kind == "late" {
+				w.wsgPacket(arrival, f.startedAt.Add(-time.Second))
+				if err := w.followNameQuery(query); err != nil {
+					t.Fatal(err)
+				}
+				if got := w.observeFollowPlayers(opcode.SMSGUpdateObject, u.create(0)); len(got) != 0 {
+					t.Fatal("admitted prior session")
+				}
+			}
+			w.wsgPacket(arrival, f.startedAt)
+			if kind == "already-recorded" {
+				recorded := peer
+				recorded.Name = "Recorded"
+				w.rememberFollowName(viewerNameResponse(recorded))
+			}
+			if kind == "pending" || kind == "pending-twice" {
+				if err := w.followNameQuery(query); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := u.create(0)
+			if kind == "pending-twice" {
+				body = append(body, u.create(0)[4:]...)
+				binary.LittleEndian.PutUint32(body, 2)
+			}
+			if kind == "withdrawn" {
+				binary.LittleEndian.PutUint32(body, 2)
+				body = append(body, 4, 1, 0, 0, 0)
+				body = append(body, packedGUID(id)...)
+			}
+			send := func(want bool) {
+				t.Helper()
+				done := make(chan error, 1)
+				go func() { done <- w.writeCapturedFrame(context.Background(), opcode.SMSGUpdateObject, body) }()
+				_ = r.SetReadDeadline(time.Now().Add(time.Second))
+				op, got, err := cli.ReadPacket()
+				if err != nil || op != opcode.SMSGUpdateObject || !bytes.Equal(got, body) {
+					t.Fatal("lost original CREATE", err)
+				}
+				if want {
+					op, got, err = cli.ReadPacket()
+					if err != nil || op != opcode.SMSGNameQueryResponse || !bytes.Equal(got, viewerNameResponse(peer)) {
+						t.Fatal("missing verified opposing name after CREATE", err)
+					}
+				}
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("unexpected extra response")
+				}
+			}
+			want := kind == "late" || kind == "no-query" || kind == "pending" || kind == "pending-twice"
+			send(want)
+			send(false)
+			w.wsgPacket(capturePacket{Opcode: opcode.SMSGTransferPending}, f.startedAt)
+			send(false)
+			w.wsgPacket(arrival, f.startedAt.Add(time.Minute))
+			send(want)
+		})
+	}
+}

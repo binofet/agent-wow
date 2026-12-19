@@ -191,11 +191,10 @@ func (world *worldWire) afterFollowPlayers(blocks []movementinfo.ObjectBlock) []
 		if _, waiting := names.pending[block.GUID]; waiting {
 			_, member := names.members[block.GUID]
 			_, chatSender := world.liveNames[block.GUID]
-			_, wsg := names.wsg.player(block.GUID)
-			if member || wsg || !names.seen && chatSender {
+			if member || !names.seen && chatSender {
 				ready = append(ready, block.GUID)
 			}
 		}
 	}
-	return ready
+	return world.primeWSGOpponents(blocks, ready)
 }

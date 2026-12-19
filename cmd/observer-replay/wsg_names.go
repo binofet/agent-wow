@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ type wsgPlayer struct {
 type wsgNames struct {
 	roster  map[uint64]wsgPlayer
 	visible map[uint64]bool
+	primed  map[uint64]bool
 	inMatch bool
 	at      time.Time
 }
@@ -65,6 +67,16 @@ func (s wsgSource) read() (followHeader, error) {
 	return h, nil
 }
 
+func wsgFaction(race byte) int {
+	switch race {
+	case 1, 3, 4, 7, 11:
+		return 1
+	case 2, 5, 6, 8, 10:
+		return 2
+	}
+	return 0
+}
+
 func (f *followCapture) loadWSG(path string) error {
 	file, err := wsgFile(path)
 	if err != nil {
@@ -90,11 +102,10 @@ func (f *followCapture) loadWSG(path string) error {
 		if !validViewerCharacter(player) || player.Class > 11 || player.Class == 10 || names[strings.ToLower(c.Name)] || sessions[h.SessionID] || roster[c.GUID].character.GUID != 0 {
 			return errWSGRoster
 		}
-		switch player.Race {
-		case 1, 3, 4, 7, 11:
+		switch wsgFaction(player.Race) {
+		case 1:
 			alliance++
-		case 2, 5, 6, 8, 10:
-		default:
+		case 0:
 			return errWSGRoster
 		}
 		if c.GUID == f.character.GUID {
@@ -106,7 +117,7 @@ func (f *followCapture) loadWSG(path string) error {
 	if !self || alliance != 5 {
 		return errWSGRoster
 	}
-	f.wsg = &wsgNames{roster: roster, visible: make(map[uint64]bool)}
+	f.wsg = &wsgNames{roster: roster, visible: make(map[uint64]bool), primed: make(map[uint64]bool)}
 	return nil
 }
 
@@ -121,6 +132,7 @@ func (world *worldWire) wsgPacket(p capturePacket, at time.Time) {
 	switch p.Opcode {
 	case opcode.SMSGTransferPending, opcode.SMSGNewWorld, opcode.SMSGLoginVerifyWorld:
 		clear(w.visible)
+		clear(w.primed)
 		clear(n.pending)
 		w.inMatch = p.Opcode != opcode.SMSGTransferPending && len(p.Payload) == 20 && binary.LittleEndian.Uint32(p.Payload) == 489
 	case opcode.SMSGDestroyObject:
@@ -167,4 +179,45 @@ func (names *followRosterNames) withdrawWSG(block movementinfo.ObjectBlock) {
 			delete(names.wsg.visible, block.GUID)
 		}
 	}
+}
+
+// A viewer may still be waiting for a name it queried during catch-up,
+// before the approved opposing session began. Do not carry a lookup or
+// authority across transfers. Instead, on the first independently proven
+// CREATE in this visit, supply its local name even without a second query.
+// The caller holds namesMu and has applied every block in the update.
+func (world *worldWire) primeWSGOpponents(blocks []movementinfo.ObjectBlock, ready []uint64) []uint64 {
+	n := world.followNames
+	w := n.wsg
+	if w == nil || !w.inMatch {
+		return ready
+	}
+	for _, block := range blocks {
+		id := block.GUID
+		if block.ObjectType != 4 {
+			continue
+		}
+		player, visible := w.player(id)
+		if !visible || slices.Contains(ready, id) {
+			continue
+		}
+		_, member := n.members[id]
+		opponent := !member && wsgFaction(player.Race) != wsgFaction(n.self.Race)
+		if _, pending := n.pending[id]; pending {
+			ready = append(ready, id)
+			if opponent {
+				w.primed[id] = true
+			}
+			continue
+		}
+		if !opponent || w.primed[id] {
+			continue
+		}
+		w.primed[id] = true
+		_, reply, _ := world.recorded.lookup(opcode.CMSGNameQuery, binary.LittleEndian.AppendUint64(nil, id))
+		if !positiveNameReply(id, reply) {
+			ready = append(ready, id)
+		}
+	}
+	return ready
 }
