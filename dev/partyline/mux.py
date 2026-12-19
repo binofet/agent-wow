@@ -1,0 +1,145 @@
+"""Splice already encoded, independently decodable 2 s GOPs on one FLV clock."""
+
+from dataclasses import dataclass
+import hashlib
+import subprocess
+
+HEADER = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
+FRAME_MS = 50
+FRAMES = 40
+BLOCK_MS = FRAMES * FRAME_MS
+VIDEO, AUDIO = 9, 8
+STANDBY_SHA = "c4c2fa16c042d768e390470673452d7635011b376da13897e7a635151abe3e00"
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid Party Line fragment")
+
+
+def packet(kind, ms, data):
+    require(0 < len(data) <= 1048561 and 0 <= ms < 2**32)
+    stamp = ms.to_bytes(4, "big")
+    return (bytes([kind]) + len(data).to_bytes(3, "big") + stamp[1:] + stamp[:1]
+            + b"\0\0\0" + data + (len(data) + 11).to_bytes(4, "big"))
+
+
+def tags(raw):
+    require(raw.startswith(HEADER))
+    pos = len(HEADER)
+    while pos < len(raw):
+        head = raw[pos:pos+11]
+        require(len(head) == 11 and head[0] in (VIDEO, AUDIO, 18) and not any(head[8:]))
+        n = int.from_bytes(head[1:4], "big")
+        pos += 11
+        require(0 < n <= 1048561 and pos+n+4 <= len(raw))
+        require(int.from_bytes(raw[pos+n:pos+n+4], "big") == n+11)
+        ms = int.from_bytes(head[4:7], "big") + (head[7] << 24)
+        yield head[0], ms, raw[pos:pos+n]
+        pos += n+4
+
+
+def idr(video):
+    # AVC lengthSizeMinusOne == 3 in the approved sequence header.
+    pos = 5
+    picture = None
+    while pos < len(video):
+        n = int.from_bytes(video[pos:pos+4], "big")
+        pos += 4
+        require(n > 0 and pos+n <= len(video))
+        kind = video[pos] & 31
+        require(not video[pos] & 128 and kind in (1, 5, 6, 7, 8, 9, 12))
+        if kind in (1, 5):
+            require(n >= 2 and picture in (None, kind))
+            picture = kind
+        pos += n
+    require(picture is not None)
+    return picture == 5
+
+
+def parse(raw, blocks):
+    require(len(raw) <= 3 << 20)
+    config, videos, audio = {}, [], []
+    origin = {}
+    for kind, ms, body in tags(raw):
+        if kind == 18:
+            continue  # Discard metadata, including clip duration, title and encoder.
+        require(len(body) >= 3)
+        if kind == VIDEO:
+            require(len(body) >= 5 and body[0] in (0x17, 0x27) and not any(body[2:5]))
+            if body[1] == 2:
+                require(len(body) == 5 and body[0] == 0x17)
+                continue  # Do not send the end-of-sequence marker between clips.
+        else:
+            require(body[0] >> 4 == 10)
+        if body[1] == 0:
+            require(kind not in config and ms == 0)
+            config[kind] = body
+            continue
+        require(body[1] == 1 and kind in config)
+        first = origin.setdefault(kind, ms)
+        require(0 <= first < 50)
+        if kind == VIDEO:
+            require(len(body) > 5 and abs(ms-first-len(videos)*FRAME_MS) <= 1)
+            key = idr(body)
+            require(key == (body[0] == 0x17))
+            if len(videos) % FRAMES == 0:
+                require(key)
+            videos.append(body)
+        else:
+            require(abs(ms-first-audio_ms(len(audio))) <= 1)
+            audio.append(body)
+    require(len(videos) == FRAMES*blocks and len(audio) in (375*blocks//4, (375*blocks+3)//4))
+    return config, videos, audio
+
+
+def audio_ms(index):
+    # 1024 samples, 48 kHz. Round the absolute sample position; never sum
+    # rounded per-packet durations or reset the fractional part on a cut.
+    return (index * 1024 + 24) // 48
+
+
+@dataclass(frozen=True)
+class Block:
+    video: tuple
+    audio: tuple
+
+
+class Splicer:
+    def __init__(self, standby):
+        require(hashlib.sha256(standby).hexdigest() == STANDBY_SHA)
+        self.config, v, a = parse(standby, 4)
+        self.header = HEADER + b"".join(packet(k, 0, self.config[k]) for k in (VIDEO, AUDIO))
+        self.silence = a[-1]
+        self.loop = tuple(Block(tuple(v[i*40:(i+1)*40]), ())
+                          for i in range(4))
+
+    def program(self, raw):
+        config, video, audio = parse(raw, 1)
+        require(config == self.config)
+        return Block(tuple(video), tuple(audio))
+
+    def packets(self, block, position):
+        """Start each connection at IDR zero, keep the same clock across every cut."""
+        first = position * BLOCK_MS
+        video = ((first+i*FRAME_MS, VIDEO, b) for i, b in enumerate(block.video))
+        # 93.75 AAC frames per GOP. Align to the outgoing stream phase. At
+        # most one extra packet is omitted or filled with encoded silence.
+        lo = (position * 375 + 3) // 4
+        hi = ((position+1) * 375 + 3) // 4
+        audio = ((audio_ms(i), AUDIO, block.audio[i-lo] if i-lo < len(block.audio)
+                  else self.silence) for i in range(lo, hi))
+        for ms, k, body in sorted((*video, *audio), key=lambda tag: tag[0]):
+            yield ms, packet(k, ms, body)
+
+
+def remux(ffmpeg, init, media):
+    """Call from the isolated input path only. No network, decoding or re-encoding."""
+    require(0 < len(init) <= 1 << 20 and 0 < len(media) <= 1450000)
+    return subprocess.run([
+        str(ffmpeg), "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
+        "-f", "mov", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0", "-map_metadata",
+        "-1", "-c", "copy", "-avoid_negative_ts", "make_zero", "-f", "flv",
+        "-flvflags", "no_duration_filesize", "pipe:1"
+    ], input=init+media, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        check=True, timeout=3, close_fds=True).stdout
