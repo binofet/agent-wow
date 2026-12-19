@@ -1630,6 +1630,53 @@ local function recent_hunt_step(state, frame, p, step)
         and inside(step, frame.data, 5) and within_radius(p, step, 24)
 end
 
+-- When a seller is full and the
+-- short-lived vendor list has expired, prefer a real, ready hand-in
+-- near a giver where we attempted sales. Only travel to the
+-- journal marker. The ordinary inventory discovery must find a shop.
+local function supply_turnin(state, log, booked)
+    local memory, now, p = state.memory, number(state.now), own_pose(state)
+    if not log or state.goal.params.vendorTrips ~= true or memory.vendorSale or memory.vendorTrip or not p
+       or (not booked and now - number(memory.supplyTurninAt) < VENDOR_TRIP_RETRY_SECONDS) then return end
+    local scope = regroup_scope(state)
+    if not scope or not equal(state.observations.encounter.mapId, p.mapId or 0) then return end
+    for _,v in pairs(memory.vendors or {}) do
+        if equal(v.mapId, p.mapId or 0) then return end
+    end
+    local requests = bag_requests(state)
+    local bags = memory.bagState or {}
+    local own = bags.pressure and bags.free == 0 and number(bags.sales) > 0
+        and now >= number(bags.at) and now-number(bags.at) <= 60
+    for _,id in ipairs(M.log_ids(state.observations)) do
+        local key = tostring(id)
+        local quest, pin = log[key], (memory.poi or {})[key] or {}
+        local goal = pin.turnin
+        if quest and quest.complete and not quest.failed and pin.state == "located"
+           and equal(pin.sessionId, state.body.sessionId) and goal and goal.objectiveIndex == -1
+           and equal(goal.mapId, p.mapId or 0) and expedition.distance(p, goal) > 3
+           and ((booked and equal(booked.questId, id))
+                or (not booked and now - number((memory.turninTrips or {})[key]) >= 300)) then
+            for guid,visit in pairs(memory.vendorVisits or {}) do
+                local giver = (memory.givers or {})[guid]
+                if giver and (not booked or booked.supplyVendor == guid) and expedition.inventory_guid(guid)
+                   and visit.status == "sold" and number(visit.sold) > 0
+                   and not expedition.vendor_cooling(visit, now) and equal(giver.mapId, goal.mapId)
+                   and expedition.distance(giver, goal) <= 35 then
+                    local urgent = own
+                    for _,r in ipairs(requests) do
+                        if r.fields[2] == "0" and not unavailable_here(r.fields,guid)
+                           and expedition.turnin_binding(state, r.sender) then urgent = true end
+                    end
+                    if urgent then
+                        return {questId=id, turnin=expedition.turnin_binding(state), supplyScope=scope, supplyVendor=guid,
+                            mapId=goal.mapId,x=goal.x,y=goal.y,z=goal.z}
+                    end
+                end
+            end
+        end
+    end
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
@@ -1640,7 +1687,7 @@ function M.quest_objective(context, frame)
     -- items) ends the lead without cooling the quest; the trip comes next.
     if not done and not frame.canceled and M.role(state) == "leader" and (state.goal.params or {}).autoQuests == true then
         local trip = M.party_vendor_trip(state)
-        if trip and (trip.travel or trip.wait) then frame.yieldTrip = true end
+        if trip or supply_turnin(state, log) then frame.yieldTrip = true end
     end
     if frame.yieldTrip then done = true end
     local child = frame.child; frame.child = nil
@@ -2094,6 +2141,19 @@ local function update_turnin_trip(state)
     local binding = trip and not trip.toward and trip.turnin
     local visit = memory.turninVisit
     if not binding and not visit then return end
+    if binding and trip.supplyScope then
+        -- Recheck the reason for interrupting a hunt through acquisition.
+        -- Once underway this is an ordinary owned hand-in, even if a
+        -- seller subsequently clears space or a bag report ages out.
+        local departing = number(frame.legs) == 0 and (frame.stage == "start" or frame.stage == "acquire")
+        local pin = (memory.poi or {})[tostring(trip.questId)] or {}
+        if trip.supplyScope ~= regroup_scope(state) or not equal(pin.sessionId,state.body.sessionId)
+           or pin.state ~= "located" or not pin.turnin or pin.turnin.objectiveIndex ~= -1
+           or not same_destination(pin.turnin, trip)
+           or (departing and not supply_turnin(state,quest_log(state.observations),trip)) then
+            frame.turninWithdrawn = true
+        end
+    end
     if visit then
         local previous = visit.point.turnin
         local current = expedition.turnin_binding(state)
@@ -2123,7 +2183,7 @@ local function update_turnin_trip(state)
     if not log then return end
     local row = M.next_objective(state)
     if M.role(state) == "leader" then row = party_first(state, row, M.next_party_need(state)) end
-    if expedition.has_auto_work(state, log) or (row and inside(own_pose(state), row, 0)) then
+    if expedition.has_auto_work(state, log) or (row and not trip.supplyScope and inside(own_pose(state), row, 0)) then
         -- Between legs there is no movement reservation to abandon.
         stack[2] = nil
     end
@@ -2199,9 +2259,22 @@ function policy.decide(state)
         elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
         elseif trip and trip.travel then stack[2] = {kind="travel", data=trip.travel, stage="start"}
         elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={sellOwn=trip.sellOwn == true}, stage="start"}
+        elseif row and auto and role == "leader" and memory.turninVisit and memory.turninVisit.point.supplyScope
+           and not memory.turninVisit.scan and memory.turninVisit.point.supplyScope == regroup_scope(state) then
+            memory.turninVisit.scan = true
+            memory.vendorsScannedAt = state.now
+            stack[2] = {kind="vendor_scan", data={sell=false}, stage="start"}
         elseif row then
-            stack[2] = (auto and role == "leader" and own_arrival_inquiry(state, log, row))
-                or {kind="quest_objective", data=row, stage="start"}
+            local supply = auto and role == "leader" and supply_turnin(state, log)
+            if supply and not expedition.local_inquiry(state,log) then
+                memory.supplyTurninAt = state.now
+                memory.turninTrips = memory.turninTrips or {}
+                memory.turninTrips[tostring(supply.questId)] = state.now
+                stack[2] = {kind="travel", data=supply, stage="start"}
+            else
+                stack[2] = (auto and role == "leader" and own_arrival_inquiry(state, log, row))
+                    or {kind="quest_objective", data=row, stage="start"}
+            end
         elseif idle and auto and role ~= "member" and not trip and not expedition.local_inquiry(state, log) then
             -- Only the final trip starts the five-minute turn-in cooldown.
             -- Expedition reads the actual giver and hands the quest in.
