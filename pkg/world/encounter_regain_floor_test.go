@@ -1137,7 +1137,7 @@ func TestPoseLadderLegacyCapExpires(t *testing.T) {
 }
 
 func TestSingleMeasuredStride(t *testing.T) {
-	for _, mode := range []string{"land", "unchanged", "new_owner", "new_pose", "unknown", "combat", "same_write", "lost_host"} {
+	for _, mode := range []string{"land", "unchanged", "new_owner", "new_pose", "unknown", "combat", "same_write", "lost_host", "slope", "different_floor", "drop", "rise"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := regainFloorPolicy(t)
 			o.HostOwned, o.HostRequested = proto.Bool(true), proto.Bool(true)
@@ -1147,11 +1147,14 @@ func TestSingleMeasuredStride(t *testing.T) {
 			o.Targets = nil
 			self.WrittenPositionRevision = 10
 			p.decide(observeSparseEncounter(t, p, o))
+			delta := map[string]float64{"slope": -2.488, "different_floor": -2.488, "drop": -3.01, "rise": 1.01}[mode]
 			waitTaskCommand(t, p, map[string]any{"id": "step-once", "task": "regain_floor",
-				"toward":     map[string]any{"x": float64(self.X) + 1.4, "y": float64(self.Y), "z": float64(self.Z)},
+				"toward":     map[string]any{"x": float64(self.X) + 1.4, "y": float64(self.Y), "z": float64(self.Z) + delta},
 				"singleStep": map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": float64(o.GetMapId()), "leaderGuid": "4", "groupGuid": fmt.Sprint(o.Party.Group.GroupGuid), "positionRevision": "11", "x": float64(self.X), "y": float64(self.Y), "z": float64(self.Z)}})
 			want := 1
 			switch mode {
+			case "drop", "rise":
+				want = 0
 			case "new_owner":
 				o.Party.Group.LeaderGuid = 3
 				want = 0
@@ -1171,13 +1174,22 @@ func TestSingleMeasuredStride(t *testing.T) {
 				d := p.decide(observeSparseEncounter(t, p, o))
 				if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" {
 					presses++
-					if presses > want || a["jump"] != false || a["respectCreatureClearances"] != true {
+					duration, ok := a["durationMs"].(float64)
+					if !ok || duration <= 0 || duration > 200 || d.Output["actionRequestId"] != "floor:step-once:1" || presses > want || a["jump"] != false || a["respectCreatureClearances"] != true {
 						t.Fatalf("unexpected stride %+v request=%v task=%v", a, d.Output["actionRequestId"], taskStatus(t, d.Output))
 					}
 					if mode == "unknown" {
 						settleRangedBody(t, p, d, behavior.ActionUnknown)
 					} else {
 						settleRangedBodyPhase(t, p, d, "body_input_written")
+					}
+					if mode == "slope" || mode == "different_floor" {
+						self.X += 1.4
+						self.PositionEstimated = true
+						self.WrittenPositionRevision++
+						if mode == "slope" {
+							self.Z -= 2.791
+						}
 					}
 					if mode == "land" || mode == "same_write" {
 						self.X += 1.4
@@ -1191,7 +1203,7 @@ func TestSingleMeasuredStride(t *testing.T) {
 					arrived = true
 				}
 			}
-			if presses != want || arrived != (mode == "land") {
+			if presses != want || arrived != (mode == "land" || mode == "slope") {
 				t.Fatalf("steps %d arrival %t", presses, arrived)
 			}
 		})

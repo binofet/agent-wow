@@ -243,7 +243,7 @@ local function request(v)
                not id(b.sessionId) or not guid(b.selfGuid) or not guid(b.visitId) or not number(b.mapId) or
                not guid(b.groupGuid) or b.leaderGuid~=b.selfGuid or not guid(b.positionRevision) or
                not number(b.x) or not number(b.y) or not number(b.z) or not number(state.clockMs) or
-               not number(w.x) or not number(w.y) or not number(w.z) or math.abs(w.z-b.z)>1 or
+               not number(w.x) or not number(w.y) or not number(w.z) or w.z-b.z>1 or b.z-w.z>3 or
                math.abs(math.sqrt((w.x-b.x)^2+(w.y-b.y)^2)-1.4)>.03 then return end
             return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,singleStep=b,
                     stepAt=state.clockMs,floorTarget={x=w.x,y=w.y,z=w.z}}
@@ -2489,7 +2489,9 @@ local function floor_step(task,obs,sequence,can_act)
                (self.positionEstimated and guid(self.writtenPositionRevision) and
                 (not op.clientRevision or newer_revision(self.writtenPositionRevision,op.clientRevision)) or
                 not self.positionEstimated and guid(self.positionRevision) and newer_revision(self.positionRevision,b.positionRevision)) and
-               (q.x-b.x)^2+(q.y-b.y)^2>=.25 and (q.x-w.x)^2+(q.y-w.y)^2<=.25 and math.abs(q.z-b.z)<=1 then
+               (q.x-b.x)^2+(q.y-b.y)^2>=.25 and (q.x-w.x)^2+(q.y-w.y)^2<=.25 and
+               ((math.abs(q.z-b.z)<=1 and b.z-w.z<=1) or
+                (b.z-w.z>1 and b.z-q.z<=3 and math.abs(q.z-w.z)<=.5)) then
                 task.floorSteps=1
                 finish(task,"arrived")
             elseif state.clockMs-task.stepAt>=5000 then finish(task,"floor_step_evidence_missing")
@@ -2647,7 +2649,7 @@ local function floor_step(task,obs,sequence,can_act)
         -- The straight walk's height check is per step: a step down or up a
         -- short rise is the server's to resolve, so the goal height is the
         -- body's own, nudged toward the point by at most a yard.
-        if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
+        if task.toward or task.singleStep then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
         -- A body stuck "moving" on stale flags may step: that step clears them.
         if task.offmesh then
             -- DMW 17 Dec 01:52-02:03: from a body off the ground mesh every
