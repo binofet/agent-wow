@@ -97,11 +97,11 @@ func illyannaClear(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterObser
 	o.MapId = proto.Uint32(429)
 	for _, pl := range o.Players {
 		pl.MapId = proto.Uint32(429)
-		pl.X, pl.Y, pl.Z = 90, 500, 28.6
+		pl.X, pl.Y, pl.Z = 96, 520, 28.6
 	}
 	boss := o.Targets[fallbackGUID(fallbackNPC)]
 	boss.MapId, boss.Entry = proto.Uint32(429), 11488
-	boss.X, boss.Y, boss.Z = 80, 530, 28.6
+	boss.X, boss.Y, boss.Z = 66, 530, 28.6
 	p.decide(observeSparseEncounter(t, p, o)) // own stopped anchor witness
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0})
 	out := p.decide(observeSparseEncounter(t, p, o)).Output

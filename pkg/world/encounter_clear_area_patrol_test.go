@@ -177,7 +177,7 @@ func TestClearAreaStartsAPatrollingBossStepFirst(t *testing.T) {
 	o.MapId = proto.Uint32(429)
 	for _, pl := range o.Players {
 		pl.MapId = proto.Uint32(429)
-		pl.X, pl.Y, pl.Z = 90, 500, 28.6
+		pl.X, pl.Y, pl.Z = 96, 520, 28.6
 	}
 	trash := o.Targets[fallbackGUID(fallbackNPC)]
 	trash.MapId = proto.Uint32(429)
