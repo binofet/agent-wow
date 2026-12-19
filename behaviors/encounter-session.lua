@@ -927,7 +927,8 @@ local function decide_encounter(frame)
             -- (DMW 16 Dec 11:33, the healer walked into the packs).
             -- The hold's anchor once captured; until then, where the body holds.
             local held = task_view and type(task_view.status)=="table" and task_view.status
-            local hold = held and held.kind=="wait_for_pull" and
+            -- A popped task leaves its final status visible across decisions and reloads.
+            local hold = held and held.kind=="wait_for_pull" and held.phase~="complete" and
                 (type(held.anchor)=="table" and held.anchor or players[obs.selfGuid])
             local patient = hold and needs_position and players[support.targetGuid]
             local rank = patient and (obs.spells or {})[tostring(support.spellId)]
