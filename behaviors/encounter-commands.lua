@@ -839,17 +839,25 @@ local function objective_status(frame,obs,out,busy,directive)
         if busy or out.focusGuid or out.action or (out.consumable or {}).hold or out.portalCatchup then reason="waiting_for_current_work"
         else
             local preferred=out.patrolPlan and out.patrolPlan.priorityApplied and out.patrolPlan.targetGuid
+            local pick
             for _,row in ipairs(out.queue or {}) do
                 local id=row.targetGuid
                 local npc=(obs.targets or {})[id]
                 if (not preferred or id==preferred) and not row.protected and not route_excluded(o,id) and
                    not pick_cooling(o,id,frame) and available_guardian(o,id,npc) and
                    (not o.pullSpellId or ranged_objective_lane(o,obs,id)) then
-                    if o.unavailableUntil then o.unavailableUntil[id]=nil end
-                    o.selected,o.selectedAt=id,state.sequence;break
+                    -- A refusal can expire before the queue gets a full
+                    -- turn. Prefer untried melee candidates in queue order,
+                    -- then the oldest expired refusal, keeping ties in order.
+                    local expiry=o.unroutable and o.unroutable[id]
+                    if preferred or o.pullSpellId or not expiry then pick=id;break end
+                    if not pick or expiry<o.unroutable[pick] then pick=id end
                 end
             end
-            if not o.selected then
+            if pick then
+                if o.unavailableUntil then o.unavailableUntil[pick]=nil end
+                o.selected,o.selectedAt=pick,state.sequence
+            else
                 reason=preferred and "waiting_for_patrol_lane" or o.pullSpellId and "waiting_for_ranged_lane" or "waiting_for_authorized_guardians"
                 local observed,remaining=0,0
                 for id in pairs(o.observed) do

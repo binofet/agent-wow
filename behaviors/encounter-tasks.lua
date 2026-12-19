@@ -769,6 +769,18 @@ local function party_signal(o,clock)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
         end
+    elseif f[1]=="regroup_home" then
+        if state.current or state.next or state.plan or state.clearResume or not state.observed.anchor or
+           not encounter_death_recovery or not encounter_death_recovery.home_invitation then return end
+        local h=encounter_death_recovery.home_invitation(o,pick,(clock or {}).monotonicMs)
+        if h then
+            local t=instance_entry.request({id=sid,task="go_to",mapId=o.mapId,
+                x=tonumber(f[6]),y=tonumber(f[7]),z=tonumber(f[8]),arrivalDistance=3},state.observed)
+            if t and not state.retired[sid] then
+                t.regroupLeg=h
+                state.next=t
+            end
+        end
     elseif f[1]=="regroup_check" and #f==4 then
         if not busy and not state.plan and not state.clearResume and encounter_death_recovery and encounter_death_recovery.regroup_question then
             encounter_death_recovery.regroup_question(o,pick,(clock or {}).monotonicMs)
@@ -1446,6 +1458,17 @@ function M.task_request(v)
     return next_task
 end
 function M.on_event(event,poseOwner)
+    -- A newer selected stack can restore the same active clear's shot.
+    -- This consumes a scoped observation, never a proposed equipment swap.
+    if event.kind=="inventory_observation" and type(event.value)=="table" then
+        local p,v=state.plan,event.value
+        if p and p.kind=="clear_area" and v.sessionId==p.sessionId and v.selfGuid==p.selfGuid and
+           v.worldVisitRevision==p.visitId and v.ammoKnown==true and guid(v.ammoRevision) and
+           (not p.ammoRevision or newer_revision(v.ammoRevision,p.ammoRevision)) then
+            if p.ammoRevision and uint32(v.ammoEntry) then p.noAmmoAt=nil end
+            p.ammoRevision=v.ammoRevision
+        end
+    end
     -- Only the two internal pose requests pass this exact Lua table.
     -- An owner-issued regain_floor (even with the same ID) supersedes.
     if poseOwner and poseOwner==state.clearResume then poseOwner.pose=event.value.id
@@ -1470,6 +1493,9 @@ function M.on_event(event,poseOwner)
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
+        if state.plan and state.plan.sub and state.plan.sub.pullTeam then M.observe_fallback(state.plan.sub,o) end
+        if state.plan then M.watch_origin(state.plan,state.current or state.next,o) end
+        if state.plan and (state.plan.capWalk or state.plan.capped) then M.cap_observe(state.plan,o) end
         -- Off this map, Joel's idle clock ends: a new copy starts its own
         -- (Grommash, review of 953; the 17:48 fresh instance).
         if type(state.idle)=="table" and number(o.mapId) and state.idle.mapId~=o.mapId then state.idle=nil end
@@ -1577,6 +1603,10 @@ function M.on_event(event,poseOwner)
         patrol_observe(o)
         explore_observe(o)
         rez_signal(o)
+        local leg=state.current or state.next
+        if leg and leg.regroupLeg and not M.regroup_step(leg,o,(event.clock or {}).monotonicMs) then
+            finish(leg,"canceled")
+        end
         local signal=party_signal(o,event.clock)
         if signal then M.on_event({kind="command",value=signal}) end
         local sg=state.signalGoto
@@ -1604,13 +1634,22 @@ function M.on_event(event,poseOwner)
         finish(task,arrival_slot_problem(task,event.value))
     end
     if task and task.kind=="use_owned_key" then key_event(task,event) end
+    if state.plan and state.plan.originAwait and event.receipt then M.origin_outcome(state.plan,event) end
     if task and task.kind=="regain_floor" then floor_event(task,event) end
     if task and task.kind=="heal_reach" then heal_reach_event(task,event) end
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
+    if task and task.kind=="go_to" and state.plan and event.receipt then
+        M.origin_receipt(state.plan,task,event.receipt)
+    end
     if task and destination_task(task.kind) and instance_entry then instance_entry.on_event(task,event) end
     if task and task.kind=="ranged_pull" then ranged_read_event(task,event) end
     local receipt=event.receipt
-    if receipt and state.plan then plan_receipt(event) end
+    if receipt and state.plan then
+        plan_receipt(event)
+        if task and task.kind=="ranged_pull" and task.childQueued and not task.ammoRefusal then
+            M.shot_result(state.plan,task,event)
+        end
+    end
     if task and task.kind=="ranged_pull" and task.returnPending and receipt then
         local p=receipt.payload or {};local op=task.returnPending
         if p.policy_request_id==op.id and p.capability=="move_body" and
@@ -2432,6 +2471,14 @@ local function floor_step(task,obs,sequence,can_act)
     end
     if task.floorStage=="observe" then
         local op=task.floorStepFrom
+        if task.originGuard then
+            local plan=state.plan
+            if plan and plan.originAwait and plan.originAwait.id==task.id and M.origin_landing(plan,obs,sequence) then
+                task.floorSteps=1;task.floorStepFrom=nil
+                finish(task,"offmesh_step_observed")
+            else view.status=status(task,"waiting_for_travel_origin_landing") end
+            return view
+        end
         local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and guid(op.clientRevision) and
             newer_revision(self.writtenPositionRevision,op.clientRevision)
         local received=self.positionEstimated~=true and guid(op.positionRevision) and newer_revision(self.positionRevision,op.positionRevision)
@@ -2555,6 +2602,10 @@ local function floor_step(task,obs,sequence,can_act)
             -- jump; no clearance route) was accepted and put the body back
             -- on the mesh.
             -- A queued child can outlive the observation that chose it.
+            if task.originGuard and (not state.plan or state.plan.child~=task.id or
+                not M.same_origin(task.originGuard,M.origin_pose(state.plan,obs,task))) then
+                finish(task,"travel_origin_changed");return view
+            end
             if party_down_or_fighting(obs) or not offmesh_clear(obs,p,task.floorTarget) then
                 finish(task,"offmesh_path_unsafe");return view
             end
@@ -2648,6 +2699,12 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
         end
         if task.holdId and task.arrivalPending and not task.token and not task.lastLease and
            ((task.actions or {}).interactionOwner or "")~="" then finish(task,"arrival_hold_interaction_occupied") end
+        if task.regroupLeg and not task.finishing then
+            local h=task.regroupLeg
+            if in_combat or not M.regroup_step(task,obs,(frame.clock or {}).monotonicMs) or
+               not h.sent and not task.operation and (#frame.pending~=0 or frame.pending_active~="0" or frame.pending_truncated) or
+               task.route and not h.sent and not M.regroup_path(task,obs) then finish(task,"canceled") end
+        end
         local view=instance_entry and instance_entry.step(task,obs,frame,sequence,in_combat,can_act)
         if not view then return {status={phase="instance_entry_handler_unavailable"},hold=true,task=task} end
         if view.done then
@@ -2656,7 +2713,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
             -- the navmesh (after a chase, on a lip). Once per go_to: survey
             -- the floor; if that moves the body onto it, send the same
             -- destination again. A body already on the floor is not retried.
-            if task.kind=="go_to" and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg" and
+            if task.kind=="go_to" and not task.regroupLeg and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg" and
                not task.floorRetry and not task.holdId and not state.next and #task.id<=70 and
                not plan_owns_child(task.id) then
                 local g=task.routeGoal
@@ -2668,7 +2725,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
             end
             -- A retry refused again, or a leg that ended: go_to_leg keeps the
             -- body walking toward the same destination.
-            if task.kind=="go_to" and not task.holdId and not state.next and not plan_owns_child(task.id) and
+            if task.kind=="go_to" and not task.regroupLeg and not task.holdId and not state.next and not plan_owns_child(task.id) and
                (task.legGoal or task.floorRetry and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg") then
                 if go_to_leg(task,obs,view.status) then return step(obs,frame,sequence,targets,in_combat,can_act,pause_rally) end
             end
@@ -3192,7 +3249,7 @@ M.plan_tuning={
     boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
     boss_stop_yards=5,
     boss_step_attempts=2,
-    refused_shot_limit=2,
+    refused_shot_limit=2,ammo_recheck_ms=120000,
     -- DMW 16 Dec 20:57-21:07: ten minutes with no fight in the courtyard,
     -- every target skipped for want of a floor firing point; those reasons
     -- body pull too, guarded by body_pull_unsafe (pack size, party reach).
@@ -3422,6 +3479,28 @@ local function plan_note(plan,entry)
         plan.history=kept
     end
 end
+-- Wrath NO_AMMO (75) describes this shot, not its geometry. The spell
+-- module has already correlated the receipt with the exact issued request.
+-- Start the bound here, before a walk home or an intervening resupply.
+function M.shot_result(plan,task,event)
+    local now=(event.clock or {}).monotonicMs
+    if plan.kind~="clear_area" or plan.child~=task.id or not number(now) or
+       task.spellId~=plan.spellId or task.targetGuid~=(plan.current or {}).targetGuid or
+       task.sessionId~=plan.sessionId or task.selfGuid~=plan.selfGuid or task.visitId~=plan.visitId or
+       event.receipt.outcome~="failed" or (event.receipt.payload or {}).server_failure~=75 then return end
+    local cast=spell_request.request_status(task.childId)
+    local r=cast and cast.receipt
+    if r and cast.id=="ranged:"..task.id and cast.spellId==plan.spellId and
+       r.actionId==event.receipt.action_id and r.targetGuid==task.targetGuid and
+       r.outcome=="failed" and r.phase=="server_rejected_no_replay" and r.serverFailure==75 and
+       r.transportWritten==true and r.transportOutcomeUnknown==false and
+       r.correlationAmbiguous==false and r.serverCastGo==false and r.effectObserved==false then
+        task.ammoRefusal=true
+        plan.noAmmoAt=now
+        plan_note(plan,{event="pull_ammunition_unavailable",targetGuid=task.targetGuid,
+            spellId=task.spellId,actionId=r.actionId,serverFailure=75})
+    end
+end
 -- The innermost active plan: a clear_area's boss step runs as its sub plan.
 local function plan_top(plan)
     while plan and plan.sub do plan=plan.sub end
@@ -3519,7 +3598,7 @@ function owner_end_chain(reason,cancel_children)
         -- for a previously announced pull may leave the ending run.
         if group then p.pendingSignal=nil;p.abortGroup=group end
         if p.current and p.current.announced and p.current.pullId then
-            p.pendingSignal={capability="send_party_message",fields={body="abort|"..p.current.pullId}}
+            p.pendingSignal={capability="send_party_message",fields={body="abort|"..p.current.pullId},pullTeam=p.current.pullTeam}
         end
         if cancel_children and p.child then M.on_event({kind="command",value={task="cancel_task",id=p.child}}) end
         boss_step_release(p)
@@ -3542,6 +3621,41 @@ local function party_fighting(obs)
         if q and q.present==true and q.combatKnown==true and q.inCombat==true then return true end
     end
 end
+-- Invalidate even on an observation batched between decisions. Only this
+-- skip has a sighting scope. An unrelated refusal keeps its own lifetime.
+function M.reset_cap(plan)
+    local c=plan.capped
+    if c and plan.frontierSkipped[c.guid]=="repeated_capped_advance" then plan.frontierSkipped[c.guid]=nil end
+    for g in pairs(c and c.stale or {}) do
+        if plan.frontierSkipped[g]=="repeated_capped_advance" then plan.frontierSkipped[g]=nil end
+    end
+    plan.capped=nil;plan.capWalk=nil
+end
+function M.cap_observe(plan,obs)
+    local c=plan.capWalk or plan.capped
+    local targets=obs.targets or {}
+    local n=targets[c.guid]
+    local age=n and tonumber(n.positionAgeMs)
+    if party_fighting(obs) or n and (not alive(n) or n.positionRevision~=c.revision or
+       not near(position(n,obs.mapId),c.goal,.1) or c.age and (not age or age<c.age)) then
+        M.reset_cap(plan)
+        return
+    end
+    -- Check every observation, including those between decisions. The
+    -- elapsed age belongs to the latest sample of each original sighting.
+    if age then c.age=age end
+    for g,old in pairs(c.stale or {}) do
+        local other=targets[g]
+        if other then
+            if M.same_old_cap(old,other,obs.mapId) then
+                old.age=tonumber(other.positionAgeMs)
+            else
+                c.stale[g]=nil
+                if plan.frontierSkipped[g]=="repeated_capped_advance" then plan.frontierSkipped[g]=nil end
+            end
+        end
+    end
+end
 -- Joel, 15 Dec: "As soon as combat ends you start a timer. If it hits 60
 -- seconds and you aren't attacking the next thing, you fucked up." One idle
 -- clock for the whole plan (Grommash, review of 870): started at plan start
@@ -3556,6 +3670,7 @@ local function plan_idle_clock(obs,frame,in_combat)
     local now=frame.clock and frame.clock.monotonicMs
     if not number(now) then return end
     if in_combat or party_fighting(obs) then
+        if plan then M.reset_cap(plan) end
         state.idle=nil
         if state.explored then state.explored.floorMisses=0 end
         if plan then plan.idleSince=nil;plan.floorDetours=nil end
@@ -3609,6 +3724,34 @@ local function plan_unready(plan,obs)
     end
     local who=ambush_unready(obs)
     if who then return who,"not_rested" end
+end
+-- The early fallback must still be for the party that held this pull.
+function M.pull_team(obs)
+    local g=(obs.party or {}).group or {}
+    if g.known~=true or g.inGroup~=true or g.leaderGuid~=obs.selfGuid or not guid(g.groupGuid) then return end
+    local ids,seen={},{}
+    for _,m in ipairs(g.members or {}) do
+        if not guid(m.guid) or seen[m.guid] then return end
+        seen[m.guid]=true
+        local i=#ids+1
+        while i>1 and ids[i-1]>m.guid do ids[i]=ids[i-1];i=i-1 end
+        ids[i]=m.guid
+    end
+    if not seen[obs.selfGuid] then return end
+    local key=g.groupGuid
+    for _,g in ipairs(ids) do key=key..":"..g end
+    return key
+end
+function M.fallback_ready(plan,obs,deployed)
+    if party_fighting(obs) or ambush_unready(obs) then return false end
+    for _,m in ipairs(obs.party.group.members or {}) do
+        local q=(obs.players or {})[m.guid]
+        if m.online~=true or not alive(q) or q.mapKnown~=true or q.mapId~=obs.mapId or
+           q.healthKnown==true and q.health==0 then return false end
+        if not (deployed and m.guid==obs.selfGuid) and
+           not near(position(q,obs.mapId),plan.anchor,M.plan_tuning.gather_yards) then return false end
+    end
+    return true
 end
 local function shot_range(plan,obs,npc)
     local self=(obs.players or {})[obs.selfGuid] or {}
@@ -3844,7 +3987,7 @@ local function patrol_safe_anchor(plan,obs,level)
     for _,h in ipairs(plan.history or {}) do if h.event=="anchor_advanced" and type(h.from)=="table" then known[#known+1]=h.from end end
     local best,bestd
     for _,q in ipairs(known) do
-        local blocked=flat(q,plan.anchor)<T.home_yards
+        local blocked=flat(q,plan.anchor)<T.home_yards or M.rejected_origin(plan,q)
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         if not blocked and number(q.x) and number(q.y) and number(q.z) and not patrol_hit(obs,q,level) then
             local d=dist3(q,plan.anchor)
@@ -4027,11 +4170,88 @@ local function advance_clear(obs,level,q,start,leaving,nearby)
     return true
 end
 local function advance_blocked(plan,q)
+    if M.rejected_origin(plan,q) then return true end
     local yards=M.plan_tuning.blocked_anchor_yards
     for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<yards then return true end end
     for _,b in ipairs(state.blockedAnchors or {}) do
         if b.mapId==plan.mapId and flat(b,q)<yards and map_block_live(b) then return true end
     end
+end
+
+-- West R3 alternated a capped same-floor walk with a missed climb.
+-- The two different targets reset consecutive floor misses on every lap.
+-- Require two returns, the same capped landing and unchanged target proof.
+-- A new sighting, another advance or actual combat starts fresh.
+-- West R3: the very next enemy had a different final destination but
+-- walked back to within half a yard of the same spot. Compare only the
+-- checked part we would actually walk. Store distance along the prefix
+-- at each validated vertex (at most 256), independent of vertex density.
+function M.cap_trace(points,to)
+    local trace={}
+    local length=0
+    for i=1,to.index do
+        local q=points[i]
+        if i>1 then length=length+dist3(points[i-1],q) end
+        trace[i]={x=q.x,y=q.y,z=q.z,s=length/to.walked}
+    end
+    return trace
+end
+-- Check all vertices in both directions. Between successive vertices
+-- the difference is linear, so its maximum distance is at an endpoint.
+-- Fixed samples can miss a short bend on the other side of an obstacle.
+function M.cap_vertices(a,b)
+    local j=2
+    for _,p in ipairs(a) do
+        while j<#b and b[j].s<p.s do j=j+1 end
+        local q,r=b[j-1],b[j]
+        local u=r.s>q.s and (p.s-q.s)/(r.s-q.s) or 0
+        if not near(p,{x=q.x+(r.x-q.x)*u,y=q.y+(r.y-q.y)*u,z=q.z+(r.z-q.z)*u},1) then return false end
+    end
+    return true
+end
+function M.same_old_cap(old,n,map)
+    return old and alive(n) and n.positionRevision==old.revision and
+        (tonumber(n.positionAgeMs) or -1)>=old.age and near(position(n,map),old,.1)
+end
+function M.same_cap_walk(prev,plan,obs,cur,leg,n,trace,to)
+    if not prev or not prev.returned or not near(prev.from,plan.anchor,1) or not near(prev.to,to,1) or
+       not number(prev.walked) or math.abs(to.walked-prev.walked)>1 or
+       not prev.trace or #prev.trace<2 or not number(prev.trace[1].s) then return false end
+    if not M.cap_vertices(trace,prev.trace) or not M.cap_vertices(prev.trace,trace) then return false end
+    if prev.guid==cur.targetGuid then
+        return prev.revision==n.positionRevision and near(prev.goal,cur.goal,.1) and
+            near(prev.endpoint,leg.endpoint,1) and math.abs(prev.length-leg.pathLength)<=1
+    end
+    -- Each target gets a fresh route. A different destination beyond the
+    -- cap matters only on a later leg. Require both old sightings first.
+    local seen=prev.stale or {}
+    if not M.same_old_cap(seen[prev.guid],obs.targets[prev.guid],obs.mapId) then return false end
+    return M.same_old_cap(seen[cur.targetGuid],n,obs.mapId)
+end
+function M.repeated_cap(plan,obs,cur,leg,to,stop)
+    plan.capWalk=nil
+    if stop~="advance_yards" or cur.otherFloor or cur.explore or plan.targetGuid or
+       math.abs(to.z-plan.anchor.z)>M.plan_tuning.advance_floor_yards then return end
+    local n=(obs.targets or {})[cur.targetGuid]
+    if not alive(n) or not guid(n.positionRevision) or not near(position(n,obs.mapId),cur.goal,.1) then return end
+    local prev=plan.capped
+    local trace=M.cap_trace(leg.plannedPoints,to)
+    local again=M.same_cap_walk(prev,plan,obs,cur,leg,n,trace,to)
+    if again and prev.twice then return true end
+    local stale=again and prev.stale or {}
+    if not again then
+        for g,other in pairs(obs.targets or {}) do
+            local age=tonumber(other.positionAgeMs)
+            local q=age and age>=M.plan_tuning.idle_budget_ms and alive(other) and
+                guid(other.positionRevision) and position(other,obs.mapId)
+            if q and math.abs(q.z-plan.anchor.z)<=M.plan_tuning.advance_floor_yards then
+                q.age=age;q.revision=other.positionRevision;stale[g]=q
+            end
+        end
+    end
+    plan.capWalk={from=plan.anchor,to=to,guid=cur.targetGuid,revision=n.positionRevision,goal=cur.goal,
+        endpoint=leg.endpoint,length=leg.pathLength,walked=to.walked,trace=trace,
+        age=tonumber(n.positionAgeMs),stale=stale,twice=again or nil}
 end
 
 -- A failed climb can send the next attempt back to the original anchor.
@@ -4504,6 +4724,18 @@ local function body_pull_unsafe(plan,obs,g,npc)
         end
     end
 end
+-- The early body pull keeps the original party hold. Authority and target
+-- evidence can change during a read, before an admitted child presses travel.
+function M.observe_fallback(plan,obs)
+    if plan.stage=="end" or plan.interrupted or plan.current and plan.current.fought then return end
+    local g=plan.bossGuid
+    local n=(obs.targets or {})[g]
+    local deployed=plan.stage=="boss_fight"
+    if deployed and (party_fighting(obs) or n and n.engaged==true) then return end
+    if plan.pullTeam~=M.pull_team(obs) or not M.fallback_ready(plan,obs,deployed) or
+       not alive(n) or n.attackable~=true or n.protected==true or n.factionTemplateHostileToSelf~=true or
+       npc_entry(n)~=plan.entry or body_pull_unsafe(plan,obs,g,n) then plan.interrupted=true end
+end
 -- A pack fault: a pack no pull the party has can take. Published for a
 -- recovery host or a person (state.packFault) and noted in the plan.
 local function pack_fault(plan,obs,g,size,reason)
@@ -4762,6 +4994,10 @@ local function release_due(plan,obs,now)
 end
 local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
+    local cur=plan.current
+    if cur and cur.pullTeam and cur.pullId and fields.body=="abort|"..cur.pullId then
+        plan.pendingSignal.pullTeam=cur.pullTeam
+    end
     for k,v in pairs(extra or {}) do plan.pendingSignal[k]=v end
 end
 -- A reload between proposing an advance read and reserving it fences
@@ -4792,6 +5028,7 @@ local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_ac
     local sub={id=plan.id.."-b"..plan.serial,kind=bstep.kind,parentId=plan.id,entry=bstep.entry,serial=0,pulls=0,
         attempts={},skipped={},history={},exclude={},sessionId=plan.sessionId,selfGuid=plan.selfGuid,visitId=plan.visitId,
         mapId=plan.mapId,anchor={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z},patrolPassed=plan.patrolPassed}
+    sub.pullTeam=bstep.pullTeam
     if bstep.kind=="boss_script" then sub.script=bstep.script;sub.targetGuid=bstep.targetGuid;sub.stage="script_walk"
     else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait";sub.returnHome=bstep.returnHome;sub.unseenMs=plan.bossUnseenMs
         sub.meet,sub.meetYards,sub.goGetMs=bstep.meet,bstep.meetYards,bstep.goGetMs
@@ -4838,6 +5075,7 @@ local function flank_clear(plan,obs,g,q,level)
         local r=p and floor_radius(p,plan_aggro(other,level)+T.advance_clear_yards,q.z)
         if r and flat(p,q)<r then return false end
     end
+    if M.rejected_origin(plan,q) then return false end
     for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
     return not patrol_hit(obs,q,level)
 end
@@ -5101,6 +5339,188 @@ offmesh_clear=function(obs,p,q)
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     return way_clear(obs,p,{x=p.x+(q.x-p.x)*f,y=p.y+(q.y-p.y)*f,z=p.z},nil,nil,level)
 end
+-- A verified plan_route_leg can cross a short connector onto the mesh.
+-- TravelTo checks its own start. Count only separate, stopped, no-write
+-- replies from this clear's actual advance children, never its route reads
+-- or the individual replans inside the native travel stall ladder.
+function M.origin_pose(plan,o,task,landed)
+    local me=(o.players or {})[o.selfGuid]
+    local nav,ia=o.navigation or {},o.interaction or {}
+    local h=o.selfMovementHealth or {}
+    if h.knockbackUnlanded or h.ownFalling then return end
+    if plan.kind~="clear_area" or plan.ownerEnded or plan.stage=="end" or
+       plan.sessionId~=o.sessionId or plan.selfGuid~=o.selfGuid or plan.visitId~=o.visitId or plan.mapId~=o.mapId or
+       o.hostOwned~=true or o.hostRequested~=true or nav.independent~=true or nav.following==true or
+       (nav.movementOwner or {}).active==true or nav.motionUnconfirmed==true or (o.recovery or {}).active==true or
+       (o.recovery or {}).motionPending==true or not alive(me) or me.movementKnown~=true or me.moving==true or
+       me.combatKnown~=true or me.inCombat==true or not guid(me.positionRevision) or party_fighting(o) then return end
+    if ia.owner and ia.owner~="" and (ia.owner~="exploration" or not task or task.id~=plan.child or
+       not task.token or ia.token~=task.token) then return end
+    local q=landed and position(me,o.mapId) or witnessed_position(me,o.mapId)
+    local team=M.pull_team(o)
+    if not q or not team then return end
+    for _,m in ipairs(o.party.group.members) do
+        local p=o.players[m.guid]
+        if not m.online or not alive(p) or p.healthKnown and p.health==0 or not position(p,o.mapId) or
+           p.combatKnown~=true or p.inCombat==true then return end
+    end
+    q.team,q.revision,q.written=team,me.positionRevision,me.writtenPositionRevision
+    q.owner,q.follow=nav.ownerGuid,nav.followRevision
+    return q
+end
+function M.same_origin(a,b)
+    return a and b and a.revision==b.revision and a.written==b.written and
+        a.owner==b.owner and a.follow==b.follow and a.team==b.team and near(a,b,.0001)
+end
+function M.watch_origin(plan,task,o)
+    local op=task and task.operation
+    local pending=plan.originAwait
+    if pending then
+        local nav,g=o.navigation or {},pending.from
+        local group=(o.party or {}).group or {}
+        -- Never adopt an old landing under another controller, visit or
+        -- membership. Transient combat/lease gaps require fresh evidence.
+        if plan.sessionId~=o.sessionId or plan.selfGuid~=o.selfGuid or plan.visitId~=o.visitId or
+           plan.mapId~=o.mapId or nav.following or nav.independent==false or
+           nav.ownerGuid and g.owner~=nav.ownerGuid or nav.followRevision and g.follow~=nav.followRevision or
+           (nav.movementOwner or {}).active or group.known and M.pull_team(o)~=g.team then pending.replaced=true end
+        if pending.first and not M.same_origin(pending.first,M.origin_sample(plan,o,state.observed.sequence)) then
+            pending.first=nil
+        end
+    end
+    local guard=task and task.originGuard and not task.originIssued
+    if not (plan.originMiss or op and op.origin or guard) then return end
+    local p=M.origin_pose(plan,o,task)
+    if not M.same_origin(p,plan.originMiss) then plan.originMiss=nil end
+    if op and op.origin and not M.same_origin(p,op.origin) then op.origin=nil end
+    if guard and not M.same_origin(p,task.originGuard) then finish(task,"travel_origin_changed") end
+end
+-- Match the emitted, length-bounded diagnostic in full. A failure at the
+-- destination, a creature clearance or an arbitrary suffix is not evidence.
+function M.origin_error(message)
+    local replan="replan(after exploration_navigation_unavailable)=exploration_navigation_unavailable > "
+    return message=="client navmesh planner: find navigation path: start: sample is outside ground polygon; stall_recovery: "..
+        replan..replan..replan.."sidestep_left(after exploration_navigation_unavailable)=exploration_navigation_unavailable > replan(after sidestep)=exp"
+end
+function M.origin_receipt(plan,task,r)
+    local op=task.operation
+    local p=r.payload or {}
+    if not op or op.capability~="travel_to" or p.capability~="travel_to" or
+       plan.childKind~="advance" or plan.child~=task.id then return end
+    local last,x=plan.originMiss,op.origin
+    plan.originMiss=nil
+    if not x or not guid(r.action_id) or r.outcome~="settled_unverified" or p.policy_request_id~=x.request or
+       p.phase~="travel_to_returned" or p.transport_written~=false or p.effect_observed~=false or
+       p.reconciliationRequired or p.transport_outcome_unknown or p.correlation_ambiguous or p.grpc_status or p.error or
+       task.finishing or task.uncertain or plan.advanceBlocked or not op.token or op.token~=task.token or task.leaseVisit~=plan.visitId or
+       op.sessionId~=plan.sessionId or op.selfGuid~=plan.selfGuid or op.visitId~=plan.visitId or op.mapId~=plan.mapId then return end
+    local s=p.result or {}
+    local q=s.position or {}
+    if s.sessionId~=plan.sessionId or s.selfGuid~=plan.selfGuid or s.interactionOwner~="exploration" or
+       s.moving~=false or s.traveling~=false or s.motionUnconfirmed~=false or s.navAvailable~=false or
+       s.reason~="exploration_navigation_unavailable" or not M.origin_error(s.navReason) or
+       q.known~=true or q.mapKnown~=true or q.mapId~=plan.mapId or q.revision~=x.client or q.estimated~=false or
+       not number(q.x) or not number(q.y) or not number(q.z) or not near(q,x,.0001) then return end
+    x.action,x.child=r.action_id,task.id
+    x.twice=M.same_origin(x,last) and last.client==x.client and newer_revision(x.action,last.action) and
+        x.request~=last.request and x.child~=last.child or nil
+    plan.originMiss=x
+end
+-- The clear, not the short-lived ladder child, owns this one input's
+-- receipt. A watchdog or defense may retire the child before its landing.
+function M.origin_outcome(plan,event)
+    local a=plan.originAwait
+    local r=event.receipt
+    local p=r.payload or {}
+    if a.phase or p.policy_request_id~=a.request or p.capability~="move_body" or
+       not guid(r.action_id) or not newer_revision(r.action_id,a.from.action) or
+       a.action and a.action~=r.action_id then return end
+    a.action=r.action_id
+    if p.transport_outcome_unknown or p.correlation_ambiguous or p.reconciliationRequired or p.motion_unconfirmed then return end
+    local bound=p.self_guid==plan.selfGuid and p.visit_id==plan.visitId and p.sequence_id==a.sequence
+    -- Host rejection happens before the body RPC and has no motion
+    -- sequence. Inside the RPC only explicit pre-write refusals qualify.
+    local rpc=p.phase=="admission_rejected" and (p.grpc_status=="FailedPrecondition" or
+        p.grpc_status=="InvalidArgument" or p.grpc_status=="NotFound" or p.grpc_status=="PermissionDenied")
+    local preflight=p.phase=="policy_spell_bridge_unavailable" or p.phase=="missing_action_origin"
+    local refused=not p.grpc_status and (p.phase=="local_physics_refused" or p.phase=="body_scope_not_dispatched")
+    if r.outcome=="not_dispatched" and p.transport_written==false and
+       (p.admissionRejected==true and not p.phase and not p.effect_observed and
+        not p.sequence_id and not p.self_guid and not p.visit_id or
+        bound and p.effect_observed==false and (refused or rpc or preflight)) then
+        if not a.replaced then plan.originAwait=nil end
+    elseif bound and r.outcome=="settled_unverified" and p.transport_written==true and not p.grpc_status and
+           not p.error and (p.phase=="body_input_written" or p.phase=="body_settled_written") then
+        a.phase=p.phase;a.received=event.sequence
+    end
+end
+function M.origin_sample(plan,o,seq)
+    local a=plan.originAwait
+    if a.replaced or not a.phase or not newer_revision(seq,a.received) then return end
+    local me=(o.players or {})[o.selfGuid]
+    local body=(o.navigation or {}).bodyMovement or {}
+    local p=M.origin_pose(plan,o,nil,true)
+    local g=a.from
+    if not p or p.team~=g.team or p.owner~=g.owner or p.follow~=g.follow or me.positionInferred or
+       body.sequenceId~=a.sequence or body.visitId~=plan.visitId or body.phase~=a.phase or
+       body.transportWritten~=true or body.positionEstimated~=true or not number(body.x) or not number(body.y) or
+       not number(body.z) or not near(p,body,.0001) or
+       not (me.positionEstimated and p.revision==g.revision and newer_revision(p.written,g.client) or
+           not me.positionEstimated and newer_revision(p.revision,g.revision)) then return end
+    local T=M.plan_tuning
+    if not near(plan.anchor,g,T.home_yards) or math.abs(p.z-g.z)>T.advance_floor_yards then return end
+    -- Native physics may settle a short vertical gap in place instead
+    -- of jumping. Require actual descent in that distinct outcome.
+    local d=flat(p,g)
+    if a.phase=="body_settled_written" then
+        if d>.01 or p.z>=g.z-.0001 then return end
+    else
+        local f=flat(a.toward,g)
+        if d<=.5 or f<.5 or d>a.limit or
+           math.abs((p.x-g.x)-(a.toward.x-g.x)*d/f)>.05 or
+           math.abs((p.y-g.y)-(a.toward.y-g.y)*d/f)>.05 then return end
+    end
+    local level=me.levelKnown and me.level or 1
+    if not advance_blocked(plan,p) and advance_clear(o,level,p) and way_clear(o,g,p,nil,nil,level) then return p end
+end
+-- The start, previous advances and fight history can all name the
+-- same bad point. Keep that history, but never choose the rejected
+-- pose as a retreat. A five-yard blocked zone would include good ground.
+function M.rejected_origin(plan,q)
+    if not plan.rejectedOrigins or not q then return end
+    for _,p in ipairs(plan.rejectedOrigins) do
+        if near(p,q,.0001) then return true end
+    end
+end
+function M.reject_origin(plan,from)
+    if M.rejected_origin(plan,from) then return end
+    plan.rejectedOrigins=plan.rejectedOrigins or {}
+    local list=plan.rejectedOrigins
+    list[#list+1]={x=from.x,y=from.y,z=from.z}
+    if #list>M.plan_tuning.max_known_anchors then
+        -- remember_anchor keeps the original start across all rolls.
+        -- Preserve its rejection too, even when it was not the first.
+        local drop=near(list[1],(plan.anchors or {})[1],.0001) and 2 or 1
+        for i=drop+1,#list do list[i-1]=list[i] end
+        list[#list]=nil
+    end
+end
+function M.origin_landing(plan,o,seq)
+    local a=plan.originAwait
+    local p=M.origin_sample(plan,o,seq)
+    if not p then a.first=nil;return end
+    if not M.same_origin(a.first,p) then p.sequence=seq;a.first=p;return end
+    if not newer_revision(seq,a.first.sequence) then return end
+    -- Replace only the failed local anchor. No frontier credit, timer
+    -- reset or route authority. The next route is planned afresh.
+    M.reject_origin(plan,a.from)
+    plan.anchor={x=p.x,y=p.y,z=p.z}
+    if M.rejected_origin(plan,plan.prevAnchor) then plan.prevAnchor=nil end
+    M.reset_cap(plan)
+    plan.originAwait=nil
+    return true
+end
+
 -- Khadgar, DMW 17 Dec 01:52-02:03: eleven minutes with no pull. The tank
 -- stood off the ground mesh: every pull's route read, the floor survey and
 -- the ladder's clearance-checked steps were refused ("start: sample is
@@ -5116,10 +5536,13 @@ local function offmesh_step(plan,obs,now)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid];local p=self and position(self,obs.mapId)
     if not p then return end
-    if (plan.offMeshEvidence or 0)<(T.offmesh_evidence or 2) then return end
+    local origin=plan.originMiss
+    if not (origin and origin.twice and near(origin,plan.anchor,T.home_yards) and
+       M.same_origin(origin,M.origin_pose(plan,obs))) then origin=nil end
+    if not origin and (plan.offMeshEvidence or 0)<(T.offmesh_evidence or 2) then return end
     local S=state.offMesh
     if type(S)~="table" or S.visitId~=obs.visitId or flat(S,p)>2 then S={visitId=obs.visitId,x=p.x,y=p.y,n=0};state.offMesh=S end
-    if S.n>=(T.offmesh_steps or 3) then return end
+    if S.n>=(T.offmesh_steps or 3) or origin and S.originUsed then return end
     if number(S.at) and number(now) and now>=S.at and now-S.at<(T.ladder_rung_ms or 15000) then return end
     local best,bd
     for _,m in ipairs(((obs.party or {}).group or {}).members or {}) do
@@ -5135,6 +5558,10 @@ local function offmesh_step(plan,obs,now)
     if not best then return end
     local cmd={task="regain_floor",id=plan.id.."-o"..(plan.serial+1),toward={x=best.x,y=best.y,z=best.z},offmesh=true}
     if not start_ladder_child(plan,cmd,now) then return end
+    if origin then
+        origin.limit=(number(self.groundRunSpeed) and self.groundRunSpeed>0 and self.groundRunSpeed or 7)*1.1+.05
+        state.next.originGuard=origin;plan.originMiss=nil
+    end
     S.n=S.n+1;S.at=now
     -- never_stop's caller reports plan.ladder.rung for a started child.
     plan.ladder={rung="offmesh_step",n=S.n,idleMs=number(now) and number(plan.idleSince) and now-plan.idleSince or nil}
@@ -5199,6 +5626,7 @@ function fallback_anchor(plan,obs,now)
         if plan.anchor and near(q,plan.anchor,T.gather_yards) then return false end
         if number(q.backUsedAt) and number(now) and now>=q.backUsedAt and now-q.backUsedAt<(T.fight_anchor_reuse_ms or 600000) then return false end
         if dead_anchor_at(plan,q,state.clockMs) then return false end
+        if M.rejected_origin(plan,q) then return false end
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
         for _,b in ipairs(state.blockedAnchors or {}) do
             if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards and map_block_live(b) then return false end
@@ -5401,6 +5829,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             local p=position(self,obs.mapId);local to=plan.advanceTo
             local blocked=plan.advanceBlocked
             local hint=plan.floorHint;plan.floorHint=nil
+            local cap,last=plan.capWalk,plan.capped
+            plan.capWalk=nil;plan.capped=nil
             plan.advanceTo=nil;plan.advanceRoute=nil;plan.advanceBlocked=nil
             -- Stopped mid-walk by a newly observed creature or patrol zone on
             -- the remaining route: the point reached was clear on a validated
@@ -5440,6 +5870,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     if plan.advanceToward then frontier[plan.advanceToward]=true end
                     for _,g in ipairs(plan.advanceGroup or {}) do frontier[g]=true end
                 end
+                if not blocked and report.phase=="complete" and report.position and not report.position.inferred and
+                   self.positionInferred~=true and plan.childDefended~=child then
+                    if same and not chained and last and not last.returned and
+                       near(plan.anchor,last.to,1) and near(to,last.from,1) then
+                        last.returned=true;plan.capped=last
+                    else plan.capped=cap end
+                end
                 plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
                 local halt=not blocked and plan.advanceHalt
                 if halt and frontier_blocker(plan,obs,halt) then
@@ -5463,6 +5900,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     if (host_ledger_idle(frame) or frame.onlyExpiredAbilities) and floor_ready(plan,obs,hint) then continuation=hint end
                 end
             else
+                if plan.originMiss and plan.originMiss.child==child and
+                   (blocked or plan.childDefended==child or report.phase~="blocked" or
+                    report.reason~="exploration_navigation_unavailable" or not M.origin_error(report.navReason)) then
+                    plan.originMiss=nil
+                end
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
                 if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
                 for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
@@ -5599,6 +6041,24 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     end
     -- Pending signal presses.
     local ps=plan.pendingSignal
+    if ps and ps.pullTeam and ps.pullTeam~=M.pull_team(obs) then ps=nil;plan.pendingSignal=nil end
+    if plan.pullTeam and plan.pullTeam~=M.pull_team(obs) then
+        plan.pendingSignal=nil
+        boss_step_release(plan,obs)
+        plan_end(plan,"party_changed");return
+    end
+    if plan.pullTeam then M.observe_fallback(plan,obs) end
+    if plan.pullTeam and plan.stage~="end" and plan.interrupted and
+       not (plan.stage=="boss_fight" and (in_combat or party_fighting(obs))) then
+        boss_step_release(plan,obs)
+        plan.pendingSignal=nil
+        if cur and cur.announced and not ps then
+            next_signal(plan,"end","send_party_message",{body="abort|"..cur.pullId},{pullTeam=plan.pullTeam})
+            plan.endReason="body_pull_waits_for_party"
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        else plan_end(plan,"body_pull_waits_for_party") end
+        return wait("body_pull_waits_for_party")
+    end
     if ps and plan.abortGroup then
         local group=(obs.party or {}).group or {}
         if obs.visitId~=plan.visitId or obs.sessionId~=plan.sessionId or obs.mapId~=plan.mapId or
@@ -6018,6 +6478,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         return wait("waiting_for_combat_to_end")
     end
     if state.current or state.next then return wait("waiting_for_owner_task") end
+    -- The child watchdog can release the task slot. It cannot prove that
+    -- an issued jump landed or authorize another walk from its old origin.
+    if plan.originAwait then
+        if plan.originAwait.replaced then plan_end(plan,"superseded_by_owner_task");return end
+        if not M.origin_landing(plan,obs,sequence) then return wait("travel_origin_landing_unverified") end
+        return wait("travel_origin_support_observed")
+    end
     -- DMW 16 Dec 16:33: the tank was revived at the entrance, 500 yd from
     -- the party; neither saw the other, so the plan gathered at the entrance
     -- for ever and no member could follow an unseen leader. A leader that
@@ -6037,6 +6504,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- the rest to the never_stop ladder (nit, review of 952).
             local key=type(ps)=="table" and number(ps.x) and math.floor(ps.x)..":"..math.floor(ps.y) or nil
             if now-plan.unseenSince>=(T.regroup_unseen_ms or 20000) and type(ps)=="table" and ps.mapId==obs.mapId and ps.visitId==obs.visitId and
+               not M.rejected_origin(plan,ps) and
                number(ps.at) and now-ps.at<=(T.regroup_seen_max_ms or 300000) and me and key and plan.regroupKey~=key and
                flat(me,ps)>T.gather_yards and (not number(plan.regroupAt) or now-plan.regroupAt>=(T.regroup_retry_ms or 60000)) and can_act then
                 plan.regroupAt=now;plan.regroupKey=key;plan.serial=plan.serial+1
@@ -6273,7 +6741,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not back and who and why=="away_from_anchor" and (plan.advances or 0)>0 then
             for i=#plan.history,1,-1 do
                 local h=plan.history[i]
-                if h.event=="anchor_advanced" then back=h.from;plan.advancedToward=plan.advancedToward or h.towards;break end
+                if h.event=="anchor_advanced" and not M.rejected_origin(plan,h.from) then back=h.from;plan.advancedToward=plan.advancedToward or h.towards;break end
             end
         end
         if back and number(now) then
@@ -6324,6 +6792,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     local u=position((obs.targets or {})[g],obs.mapId)
                     if u and number(r) and math.abs(u.z-q.z)<=10 and flat(u,q)<r+(T.way_edge_yards or 1.5) then unsafe="inside_clearance";break end
                 end
+                if M.rejected_origin(plan,q) then unsafe="blocked_anchor" end
                 for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then unsafe="blocked_anchor" end end
                 for _,b in ipairs(state.blockedAnchors or {}) do
                     if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards then unsafe="blocked_anchor" end
@@ -6553,7 +7022,9 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
             return wait("flank_skipped")
         end
         plan_note(plan,{event="advance_skipped",towards=plan.advanceToward,reason=reason})
-        if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
+        if plan.advanceToward then
+            plan.frontierSkipped[plan.advanceToward]=reason=="repeated_capped_advance" and reason or true
+        end
         for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
         plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
         return wait(reason)
@@ -6678,6 +7149,12 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
                 walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z},pastUnseenPatrol=true})
         end
         if not to then return advance_skipped("no_clear_route") end
+        if M.repeated_cap(plan,obs,cur,leg,to,stop) then
+            -- Defer only that stale focus, not an untried neighbor. The
+            -- ordinary frontier scan still requires new status and route reads.
+            plan.advanceGroup=nil
+            return advance_skipped("repeated_capped_advance")
+        end
         local through=to.index;to.index=nil
         if repeats_floor_leg(plan,obs,cur,to) and not (stop=="aggro_range" and frontier_blocker(plan,obs,blocker)) then
             local goal=floor_detour(plan,obs)
@@ -6928,6 +7405,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         plan.current=nil;return wait("pack_control_not_observed")
     end
     if plan.stage=="announce" then
+        if plan.kind=="clear_area" then cur.pullTeam=M.pull_team(obs) end
         cur.announced=true
         next_signal(plan,"settle","send_party_message",{body="pull|"..cur.pullId.."|"..cur.targetGuid.."|"..math.floor(plan.responseYards)},
             {announce=true,pullId=cur.pullId})
@@ -6941,14 +7419,31 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
     end
     if plan.stage=="pull" then
         local npc=(obs.targets or {})[cur.targetGuid]
-        if not alive(npc) or npc.attackable~=true then
+        if not alive(npc) or npc.attackable~=true or plan.noAmmoAt and npc.protected==true then
             plan_note(plan,{event="target_gone",targetGuid=cur.targetGuid})
             next_signal(plan,plan.targetGuid and "end" or "gather","send_party_message",{body="abort|"..cur.pullId})
             if plan.targetGuid then plan.endReason="target_gone" end
             plan.current=nil;return wait("target_gone")
         end
+        -- Retain the normal gather, control and hold checks. An unavailable
+        -- shot may use only the ordinary guarded fallback for exhausted points.
+        -- A fresh plan, resupply or finite expiry permits a new intentional shot.
+        if plan.noAmmoAt and (not number(now) or now<plan.noAmmoAt or
+           now-plan.noAmmoAt>=T.ammo_recheck_ms) then plan.noAmmoAt=nil end
+        local noAmmo=plan.kind=="clear_area" and plan.noAmmoAt~=nil
         local point=cur.points[cur.index]
-        if not point and cur.ambush and not plan.targetGuid then
+        if noAmmo then
+            local team=cur.pullTeam
+            if not team or team~=M.pull_team(obs) or in_combat or not M.fallback_ready(plan,obs) then
+                plan.current=nil;plan.stage="gather"
+                if team and team==M.pull_team(obs) and cur.announced then
+                    next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId},{pullTeam=team})
+                end
+                return wait("body_pull_waits_for_party")
+            end
+            point=nil
+        end
+        if not point and not noAmmo and cur.ambush and not plan.targetGuid then
             -- A failed ambush is not a fact about the patrol: the next
             -- attempt pulls it where it stands, or ambushes its next pass when
             -- no firing point reaches it. Up to ambush_retries, then skip.
@@ -6965,7 +7460,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         -- re-plan the firing point from what has been observed since (the
         -- target's wander, wander_extent), once per target; never a body pull
         -- on that pass.
-        if not point and (cur.rangeRefused or 0)>=math.min(T.refused_shot_limit or 2,math.max(1,#(cur.points or {}))) then
+        if not point and not noAmmo and (cur.rangeRefused or 0)>=math.min(T.refused_shot_limit or 2,math.max(1,#(cur.points or {}))) then
             plan.rangeReplans=type(plan.rangeReplans)=="table" and plan.rangeReplans or {}
             if not plan.rangeReplans[cur.targetGuid] then
                 plan.rangeReplans[cur.targetGuid]=true
@@ -6980,7 +7475,8 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
             -- shot reaches gets the body pull (patrol-timed, brought home).
             local bstep=boss_step_for(plan,obs,cur.targetGuid,"no_firing_point_worked")
             if bstep then
-                next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
+                if noAmmo and bstep.returnHome then bstep.pullTeam=cur.pullTeam end
+                next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId},{pullTeam=bstep.pullTeam})
                 plan.current=nil;return push_boss_step(plan,obs,bstep,"no_firing_point_worked",frame,sequence,in_combat,can_act)
             end
             if body_pull_waiting(plan,cur.targetGuid) then
@@ -7359,6 +7855,79 @@ end
 -- Grommash's review of 868: a 100 yd advance runs ~14 s. Each observation
 -- re-checks the route still ahead of the body against observed creatures'
 -- aggro and patrol zones; a newly blocked point cancels the walk where it is.
+-- Admit only one verified leg of a current party invitation. This order
+-- names the leader's witnessed anchor, never the member's actual location.
+function M.regroup_anchor(o,seq)
+    local p=(state.observed or {}).anchor
+    if p and p.sequence==seq and p.positionSource=="received" and
+       not state.current and not state.next and not state.plan and not party_fighting(o) then return p end
+end
+function M.regroup_step(t,o,now)
+    local h=t.regroupLeg
+    local g=(o.party or {}).group or {}
+    local nav=o.navigation or {}
+    local r=o.recovery or {}
+    local lease=o.interaction or {}
+    local foreign=lease.active or (lease.owner or "")~="" or (lease.token or "")~=""
+    local own=lease.owner=="exploration" and t.token and t.token==lease.token
+    -- Status can precede the acquisition reply. Never act on an old
+    -- token after another interaction has taken the movement lease.
+    local acquiring=t.operation and t.operation.capability=="acquire_idle_interaction" and lease.owner=="exploration"
+    if not own and not acquiring and (foreign or not h.sent and t.route) then return end
+    local me=(o.players or {})[o.selfGuid]
+    if o.sessionId~=t.sessionId or o.selfGuid~=t.selfGuid or o.visitId~=t.visitId or o.mapId~=t.mapId or
+       not g.known or not g.inGroup or g.groupGuid~=h.group or g.leaderGuid~=h.leader or
+       o.hostRequested~=true or o.hostOwned~=true or nav.independent~=false or nav.ownerGuid~=h.leader or
+       nav.followRevision~=h.followRevision or nav.motionUnconfirmed or (nav.movementOwner or {}).active or
+       not r.enabled or r.active or r.deathEpoch~=h.epoch or r.motionPending or r.resurrectionOffer or
+       r.ghostObserved and not r.aliveObserved or
+       not number(now) or now<h.observedAt or not h.sent and now>h.expires or
+       not alive(me) or not position(me,o.mapId) or me.positionInferred or not me.movementKnown or
+       not me.combatKnown or party_fighting(o) or
+       (o.players[h.leader] or {}).present or (nav.followOwner or {}).present then return end
+    local seen={}
+    for _,m in ipairs(g.members or {}) do
+        if seen[m.guid] or not m.online or not h.members[m.guid] then return end
+        seen[m.guid]=true
+        local p=o.players[m.guid]
+        if p and p.present then
+            local class=encounter_classes and encounter_classes.for_player(p)
+            if not alive(p) or not p.mapKnown or p.mapId~=o.mapId or p.guid~=m.guid or not p.healthKnown or
+               not number(p.health) or p.health<=0 or not p.combatKnown or p.inCombat or not class or
+               m.guid==h.patient and not class.can_resurrect or
+               h.classes[m.guid] and h.classes[m.guid]~=class.id then return end
+            h.classes[m.guid]=class.id
+        end
+    end
+    for id in pairs(h.members) do if not seen[id] then return end end
+    return true
+end
+function M.regroup_path(t,o)
+    local r=t.route
+    if not r or r.guidanceStatus~="complete_corridor" or r.unwalkedEdge or
+       dist3(r.start,t.routeGoal)<=dist3(r.endpoint,t.routeGoal)+1 then return end
+    local me=o.players[o.selfGuid]
+    local level=me.levelKnown and number(me.level) and me.level or 1
+    local pts=r.plannedPoints
+    if not pts or #pts<2 or #pts>256 then return end
+    local nearby=advance_nearby(o,level,pts)
+    local legs=patrol_legs(o,level)
+    -- Travel runs asynchronously. Limit exposure to a short checked prefix
+    -- even if the party disappears just after dispatch. Still reject a
+    -- known obstruction anywhere on the planned corridor.
+    local walked=dist3(pts[1],r.start)
+    local stop
+    for i=2,#pts do
+        walked=walked+dist3(pts[i],pts[i-1])
+        if walked<=32 and dist3(pts[i],t.routeGoal)+1<dist3(r.start,t.routeGoal) then stop=i end
+        local p=pts[i]
+        if not advance_clear(o,level,p,nil,nil,nearby) or patrol_hit(o,p,level,nearby) or
+           patrol_leg_hit(legs,p) then return end
+    end
+    if not stop then return end
+    t.regroupLeg.stopIndex=stop
+    return true
+end
 local function plan_advance_watch(plan,obs)
     if not plan or plan.childKind~="advance" or not plan.child or plan.advanceBlocked or type(plan.advanceRoute)~="table" then return end
     if not (state.current and state.current.id==plan.child) then return end
@@ -7673,7 +8242,21 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,goal)
     if guid(obs.visitId) and number(obs.mapId) and state.bossTries then boss_tries(obs) end
     plan_child_watchdog(plan_top(state.plan),frame,obs)
     plan_advance_watch(plan_top(state.plan),obs)
+    local leg=state.current
+    if leg and leg.regroupLeg and leg.regroupLeg.sent and leg.route and not leg.finishing then
+        local prefix={}
+        for i=1,leg.regroupLeg.stopIndex do prefix[i]=leg.route.plannedPoints[i] end
+        plan_advance_watch({childKind="advance",child=leg.id,advanceRoute=prefix,history={}},obs)
+    end
     plan_child_defend(plan_top(state.plan),obs)
+    local body=plan_top(state.plan)
+    if body and body.pullTeam and body.interrupted and body.childKind=="boss_walk" and
+       body.child==body.id.."-w"..body.serial and body.childDefended~=body.child and
+       (state.current and state.current.id==body.child or state.next and state.next.id==body.child) then
+        body.childDefended=body.child
+        boss_step_release(body,obs)
+        M.on_event({kind="command",value={task="cancel_task",id=body.child}})
+    end
     patrol_evade(obs,frame,in_combat,can_act)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)
     if recovery then
@@ -7708,6 +8291,18 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,goal)
         view.stationary,view.hold,view.task=true,true,state.current
     end
     if state.current and state.current.kind=="ranged_pull" then view.hold,view.task=true,state.current end
+    if view.action and view.action.capability=="travel_to" and view.task and plan and
+       plan.childKind=="advance" and plan.child==view.task.id and not in_combat and host_ledger_idle(frame) then
+        local t=view.task
+        local start=t.route and t.route.start
+        local q=M.origin_pose(plan,obs,t)
+        if q and start and start.estimated~=true and guid(start.revision) and near(q,start,.0001) and
+           t.token and (obs.interaction or {}).token==t.token and obs.interaction.owner=="exploration" then
+            q.client=start.revision
+            q.request="advance:"..t.id..":"..sequence
+            view.origin=q
+        end
+    end
     return view
 end
 
@@ -7762,6 +8357,12 @@ function M.commit(view,chosen)
         local task=view.task;task.floorSerial=(task.floorSerial or 0)+1
         local op=view.floorOp;op.id="floor:"..task.id..":"..task.floorSerial
         task.floorPending=op
+        if task.originGuard and state.plan then
+            task.originIssued=true
+            state.plan.originAwait={id=task.id,from=task.originGuard,toward=task.floorTarget,
+                request=op.id,sequence=op.sequence,limit=task.originGuard.limit}
+            state.offMesh.originUsed=true
+        end
         return op.id
     end
     if view and view.task and view.task.kind=="heal_reach" and view.healOp and chosen and chosen==view.action then
@@ -7797,7 +8398,22 @@ function M.commit(view,chosen)
     if view and view.task and destination_task(view.task.kind) and instance_entry then
         -- Defense may win the scheduler while this task retains travel
         -- uncertainty. Its separate press is not the destination's operation.
-        if chosen==view.action then return instance_entry.commit(view.task,chosen) end
+        if chosen and chosen==view.action and view.task.regroupLeg and chosen.capability=="travel_to" then
+            if encounter_movement and encounter_movement.retire_regroup_sighting then
+                encounter_movement.retire_regroup_sighting(view.task)
+            end
+            view.task.regroupLeg.sent=true
+            view.task.arrivalDistance=chosen.arrivalDistance
+            view.task.routeGoal={x=chosen.x,y=chosen.y,z=chosen.z}
+        end
+        if chosen==view.action then
+            local request=instance_entry.commit(view.task,chosen)
+            if chosen and chosen.capability=="travel_to" and view.origin then
+                view.task.operation.origin=view.origin
+                return view.origin.request
+            end
+            return request
+        end
         return
     end
     if view and view.task and chosen and chosen.capability=="movement_owner" and chosen.owner=="task:"..view.task.id then

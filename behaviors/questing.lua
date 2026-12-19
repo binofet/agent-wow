@@ -1023,6 +1023,16 @@ local function member_drop_entries(state, id, area)
     return out
 end
 
+local function report_key(state)
+    local group = party_group(state.observations or {})
+    local key = tostring(group.groupGuid) .. "|" .. tostring(group.leaderGuid) .. "|" .. tostring((state.observations.encounter or {}).visitId)
+    for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
+    return key
+end
+local function turnin_message(key, t)
+    return "TURNIN|" .. key .. "|" .. tostring(number(t.mapId)) .. "|" .. fmt(t.x) .. "|" .. fmt(t.y) .. "|" .. fmt(t.z)
+end
+
 -- What this member should tell the party now, if anything: one message.
 function M.member_message(state)
     local memory = state.memory or {}
@@ -1035,9 +1045,7 @@ function M.member_message(state)
     -- A new leader, roster or visit has not heard earlier announcements:
     -- say everything again. (A restarted leader runner still hears the
     -- periodic resend within NEED_TTL_MS.)
-    local group = party_group(state.observations or {})
-    local key = tostring(group.groupGuid) .. "|" .. tostring(group.leaderGuid) .. "|" .. tostring((state.observations.encounter or {}).visitId)
-    for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
+    local key = report_key(state)
     if memory.toldKey ~= key then memory.toldParty, memory.toldKey = {}, key end
     local told = memory.toldParty or {}
     -- First retract announcements that no longer hold.
@@ -1059,9 +1067,7 @@ function M.member_message(state)
         local located = (memory.poi or {})[key] or {}
         if due and own and not own.failed then
             if own.complete and located.turnin then
-                local t = located.turnin
-                return {key=key, kind="TURNIN", body="TURNIN|" .. key .. "|" .. tostring(number(t.mapId)) .. "|" ..
-                        fmt(t.x) .. "|" .. fmt(t.y) .. "|" .. fmt(t.z)}
+                return {key=key, kind="TURNIN", body=turnin_message(key,located.turnin)}
             elseif not own.complete then
                 local o = member_area(state, id)
                 if o and journal_known(state.observations or {}, id) then
@@ -1145,8 +1151,17 @@ function M.tell_party(context, frame)
             tasks.pop(context, {status="party_message_not_possible"})
             return tasks.await(context, "party_message_not_possible")
         end
+        if frame.data.kind=="TURNIN" then
+            local pin=(context.memory.poi or {})[frame.data.key] or {}
+            if pin.state=="located" and pin.turnin and pin.turnin.objectiveIndex==-1
+               and equal(pin.sessionId,state.body.sessionId) and frame.data.body==turnin_message(frame.data.key,pin.turnin) then
+                frame.report={sessionId=state.body.sessionId,selfGuid=state.body.selfGuid,visitId=enc.visitId,
+                    roster=report_key(state),point=pin.turnin,at=state.now,
+                    logRevision=(context.observations.quests or {}).questLogRevision}
+            end
+        end
     end
-    local _, wait = tasks.call(context, frame, "buddy-actions.send_party_message", {sessionId=state.body.sessionId,
+    local reply, wait = tasks.call(context, frame, "buddy-actions.send_party_message", {sessionId=state.body.sessionId,
         selfGuid=state.body.selfGuid, visitId=enc.visitId, expectedGroupGuid=group.groupGuid, body=frame.data.body},
         "telling_party_quest_need")
     if wait then return wait end
@@ -1162,7 +1177,19 @@ function M.tell_party(context, frame)
         return tasks.await(context, "party_told")
     end
     context.memory.toldParty = context.memory.toldParty or {}
-    context.memory.toldParty[frame.data.key] = {kind=frame.data.kind, objectiveIndex=frame.data.objectiveIndex, at=state.now}
+    -- Throttle even a refusal. Only a matching transport write can bind a
+    -- later local approach. This says nothing about delivery to the leader.
+    local row = {kind=frame.data.kind, objectiveIndex=frame.data.objectiveIndex, at=state.now}
+    local report = frame.report
+    local pin=(context.memory.poi or {})[frame.data.key] or {}
+    if report and reply.transportWritten==true and reply.phase=="transport_written"
+       and equal(report.sessionId,reply.sessionId) and equal(report.selfGuid,reply.selfGuid) and equal(report.visitId,reply.visitId)
+       and equal(report.sessionId,state.body.sessionId) and equal(report.selfGuid,state.body.selfGuid)
+       and equal(report.visitId,enc.visitId) and report.roster==report_key(state)
+       and pin.turnin and same_destination(report.point,pin.turnin) then
+        row.writtenStop=report
+    end
+    context.memory.toldParty[frame.data.key] = row
     tasks.pop(context, {status="party_told"})
     return tasks.await(context, "party_told")
 end
@@ -1563,6 +1590,46 @@ local function optional_return(context, frame, stopped)
     return "return"
 end
 
+-- Even an approach in progress can report waiting_for_objective_area.
+-- Only the encounter's stationary notice requests a return to the area.
+local function idle_outside(lead)
+    return lead and lead.phase == "waiting_for_objective_area" and lead.goalStatus == "blocked"
+       and lead.reason == "leader_outside_authorized_objective_area"
+end
+
+local function reentry_free(state)
+    local obs = state.observations
+    local policy = obs.policy or {}
+    -- During policy replacement the last decision can still belong to
+    -- the previous generation, including after a rollback.
+    local decision = policy.latestDecision or {}
+    return (policy.fault or "") == "" and not ((obs.actions or {}).movementOwner or {}).active
+       and (not decision.output or (number(policy.generation)>0 and equal(decision.generation, policy.generation)))
+end
+
+-- A map objective may be on another floor. A recent pose is only a
+-- candidate for a new, short native route into the same hunt.
+local function hunt_party_here(state, frame, p)
+    local data, obs = frame.data, state.observations
+    local pin = (state.memory.poi or {})[tostring(data.questId)] or {}
+    if not frame.leadItem or frame.leadItem ~= area_item(state, data)
+       or not equal(pin.sessionId, state.body.sessionId) or not pin.objective
+       or pin.objective.objectiveIndex ~= data.objectiveIndex or pin.objective.radiusYards ~= data.radiusYards
+       or not same_destination(pin.objective, data) or not reentry_free(state)
+       or not p or not p.known or not p.mapKnown or (obs.actions or {}).motionUnconfirmed then return end
+    local scope, missing = road_party(state, p, regroup_scope(state))
+    local group = party_group(obs.encounter or {})
+    return scope and not missing and scope == frame.leadScope and group.known and group.inGroup
+        and equal(group.groupGuid, party_group(obs).groupGuid) and roster_key(state, group) == roster_key(state)
+end
+
+local function recent_hunt_step(state, frame, p, step)
+    local age = step and number(state.now) - step.at
+    return step and step.lead == frame.leadId and age >= 0 and age <= 20
+        and hunt_party_here(state, frame, p) and number(p.revision) > step.revision
+        and inside(step, frame.data, 5) and within_radius(p, step, 24)
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
@@ -1651,20 +1718,38 @@ function M.quest_objective(context, frame)
     else
         frame.targetGap = nil
     end
-    -- A live lead owns its area and fights; chasing a creature past the edge
-    -- is part of that fight. Walk back in only when no lead is running.
+    -- Pursuit can cross the edge. Keep it with the lead until that lead
+    -- explicitly reports that it has stopped outside its area.
     local live = frame.leadId and not frame.canceled and not (phase and M.ENDED[phase])
-    -- A live lead that reports the leader outside its area is not fighting:
-    -- walk in and keep the same lead.
-    local idleOutside = live and phase == "waiting_for_objective_area"
+    local idleOutside = live and idle_outside(lead) and reentry_free(state) and not inside(p, data, 0)
+    if live and lead and frame.leadItem and not frame.steppedBack and inside(p, data, 5)
+       and number(p.ageMs) <= 5000 and hunt_party_here(state, frame, p) then
+        frame.huntStep = {lead=frame.leadId, at=number(state.now), revision=number(p.revision),
+            known=true, mapKnown=true, mapId=data.mapId, x=number(p.x), y=number(p.y), z=number(p.z)}
+    end
     if (not live or idleOutside) and not inside(p, data, 5) then
         if not live then frame.leadId, frame.canceled = nil, nil end
         local binding = expedition.turnin_binding(state)
         local scope = regroup_scope(state)
-        if not binding or (binding.grouped and not scope) then return defer_objective(context, frame, "objective_changed") end
+        if not binding or (binding.grouped and not scope)
+           or (idleOutside and (not scope or frame.leadScope ~= scope)) then
+            return defer_objective(context, frame, "objective_changed")
+        end
+        -- The last idle report may predate a new chase or fight. Let the
+        -- lead settle before spending its one return or judging it lost.
+        if idleOutside and not expedition.idle_for_route(context, data.mapId) then
+            return tasks.await(context, "leading_objective:" .. phase)
+        end
+        local step
+        if idleOutside and frame.leadItem then
+            if frame.steppedBack or not recent_hunt_step(state, frame, p, frame.huntStep) then
+                return defer_objective(context, frame, "hunt_return_unavailable")
+            end
+            frame.steppedBack, step = true, frame.huntStep
+        end
         tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId,
             mission=scope and {scope=scope, visitId=binding.visitId, sessionId=state.body.sessionId,
-                item=area_item(state,data)} or nil})
+                item=area_item(state,data), reentry=idleOutside and frame.leadId or nil, huntStep=step} or nil})
         return
     end
     local enc = context.observations.encounter or {}
@@ -1749,7 +1834,8 @@ function M.quest_objective(context, frame)
     -- retired lead ids: the wall-clock second keeps a new lead's id new.
     frame.leadId = "quest:" .. tostring(data.questId) .. ":" .. tostring(context.memory.serial) .. ":"
         .. tostring(math.floor(number(state.now)))
-    frame.sentAt, frame.canceled = number(state.now), nil
+    frame.sentAt, frame.canceled, frame.leadScope = number(state.now), nil, regroup_scope(state)
+    frame.leadItem, frame.huntStep, frame.steppedBack = area_item(state,data), nil, nil
     local _, wait = tasks.call(context, frame, "session.send_event", {kind="command", value={
         task="lead_objective", id=frame.leadId, sessionId=state.body.sessionId, selfGuid=state.body.selfGuid,
         visitId=enc.visitId, mapId=enc.mapId, groupGuid=group.groupGuid,
@@ -1805,6 +1891,28 @@ local function waiting_for_member_turnin(state)
         end
     end
     return false
+end
+
+-- One post-arrival inquiry can precede another distant hunt. A marker
+-- alone never proves that the nearby giver actually has the hand-in.
+local function own_arrival_inquiry(state, log, row)
+    local visit = state.memory.turninVisit
+    local trip = visit and visit.point
+    local binding = trip and trip.turnin
+    local own = binding and log[tostring(trip.questId)]
+    if not own or not own.complete or own.failed or binding.member or visit.inquiry
+       or not visit.afterTravel or not visit.pose or not visit.pose.known or not visit.pose.mapKnown
+       or not equal(visit.pose.mapId or 0, trip.mapId or 0) or number(visit.pose.revision) <= 0 then return end
+    local age = number(state.now) - number(visit.at)
+    local p = own_pose(state)
+    if age < 0 or age >= 75 or number(state.memory.discoveredAt) < number(visit.at)
+       or not same_party_visit(expedition.turnin_binding(state), binding)
+       or not p or number(p.revision) < number(visit.pose.revision) or not equal(p.mapId or 0, trip.mapId or 0)
+       or not within_radius(p, visit.pose, equal(p.revision, visit.pose.revision) and 0 or 3)
+       or inside(p, row, 0) then return end
+    local _, browse = expedition.local_inquiry(state, log, visit)
+    if browse then visit.inquiry = true end
+    return browse
 end
 
 local function remember_party_trip(memory, report, binding, at)
@@ -2032,9 +2140,26 @@ function policy.decide(state)
     local current = memory.stack and memory.stack[#memory.stack]
     -- Keep the terminal reason through release, even if walking or following
     -- resumes before the next sighting. A pending call retains its own frame.
-    if current and current.kind == "travel" and current.data.mission and #(state.pending or {}) == 0
-       and not mission_current(state, memory.stack[#memory.stack-1], current.data) then
-        current.objectiveEnd = "objective_changed"
+    if current and current.kind == "travel" and current.data.mission and #(state.pending or {}) == 0 then
+        local parent, id = memory.stack[#memory.stack-1], current.data.mission.reentry
+        if not mission_current(state, parent, current.data) then
+            current.objectiveEnd = "objective_changed"
+        elseif id and (current.stage == "start" or current.stage == "acquire") then
+            local phase, lead = lead_phase(state.observations, id)
+            local actions = state.observations.actions or {}
+            -- Receiving our own lease can mask the idle notice. Even then the
+            -- same lead, original pose and all travel guards must still hold.
+            local acquiring = current.stage == "acquire" and current.waiting and
+                current.waiting.method == "buddy-actions.acquire_interaction" and
+                actions.interactionOwner == "exploration" and phase == "waiting_for_body"
+            local step = current.data.mission.huntStep
+            if id ~= parent.leadId or parent.canceled or not reentry_free(state)
+               or (step and not recent_hunt_step(state, parent, actions.position, step))
+               or inside(actions.position, parent.data, 0)
+               or not (idle_outside(lead) or acquiring) then
+                current.objectiveEnd = "returning_to_lead"
+            end
+        end
     end
     if current and current.kind == "travel" and current.data.regroupScope and #(state.pending or {}) == 0 then
         if current.data.regroupScope ~= regroup_scope(state) then current.regroupEnd = "regroup_changed"
@@ -2074,7 +2199,9 @@ function policy.decide(state)
         elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
         elseif trip and trip.travel then stack[2] = {kind="travel", data=trip.travel, stage="start"}
         elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={sellOwn=trip.sellOwn == true}, stage="start"}
-        elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
+        elseif row then
+            stack[2] = (auto and role == "leader" and own_arrival_inquiry(state, log, row))
+                or {kind="quest_objective", data=row, stage="start"}
         elseif idle and auto and role ~= "member" and not trip and not expedition.local_inquiry(state, log) then
             -- Only the final trip starts the five-minute turn-in cooldown.
             -- Expedition reads the actual giver and hands the quest in.
