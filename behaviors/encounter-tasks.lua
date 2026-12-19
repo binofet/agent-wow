@@ -1495,6 +1495,11 @@ function M.on_event(event,poseOwner)
         state.observed.anchor=witness_anchor(o,event.sequence)
         if state.plan and state.plan.sub and state.plan.sub.pullTeam then M.observe_fallback(state.plan.sub,o) end
         if state.plan then M.watch_origin(state.plan,state.current or state.next,o) end
+        if state.plan then
+            local p=state.plan
+            local r=p.rampWalk or (p.current or {}).ramp
+            if r and not M.ramp_valid(p,o,r) then r.lost=true end
+        end
         if state.plan and state.plan.returnPocket then M.observe_return(state.plan,o) end
         if state.plan and (state.plan.capWalk or state.plan.capped) then M.cap_observe(state.plan,o) end
         if state.plan then M.watch_turn(state.plan,o) end
@@ -2706,6 +2711,17 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,res
             if in_combat or not M.regroup_step(task,obs,(frame.clock or {}).monotonicMs) or
                not h.sent and not task.operation and (#frame.pending~=0 or frame.pending_active~="0" or frame.pending_truncated) or
                task.route and not h.sent and not M.regroup_path(task,obs) then finish(task,"canceled") end
+        end
+        local ramp=state.plan and state.plan.rampWalk
+        if ramp and ramp.child==task.id and not task.finishing and not task.operation and not task.uncertain and task.stage=="travel" then
+            local route=task.route
+            local points=route and route.plannedPoints
+            local ok=not ramp.sentTravel and not ramp.lost and points and route.goalReached==true and
+                not route.unwalkedEdge and #points==#ramp.points and near(route.endpoint,ramp.points[#points],.001)
+            if ok then
+                for i,p in ipairs(points) do if not near(p,ramp.points[i],.001) then ok=false;break end end
+            end
+            if not ok then finish(task,"canceled") end
         end
         local view=instance_entry and instance_entry.step(task,obs,frame,sequence,in_combat,can_act)
         if not view then return {status={phase="instance_entry_handler_unavailable"},hold=true,task=task} end
@@ -4442,12 +4458,147 @@ end
 -- DMW 16 Dec 02:03-02:10 and 02:56-03:05, the ramp lay ~150 yd along the
 -- route, every 100 yd advance ended on the same floor (floorNotReached), and
 -- the plan cycled between same-floor anchors with no pull.
-local function advance_along_route(plan,obs,points,otherFloor)
+-- A lower ramp can pass under an occupied ledge. Check the same eye
+-- rays as GroundClearance before allowing a single upward prefix. The
+-- actuator independently checks its actual path with the full radii.
+function M.ramp_valid(plan,o,r)
+    local walking=r.sentTravel
+    if r.lost or o.sessionId~=plan.sessionId or o.selfGuid~=plan.selfGuid or o.mapId~=plan.mapId or o.visitId~=plan.visitId or
+       not r.team or M.pull_team(o)~=r.team or party_fighting(o) or o.hostOwned~=true then return false end
+    local nav=o.navigation or {}
+    if not nav.creatureClearancesSupported or not nav.movementPointsSupported or nav.motionUnconfirmed then return false end
+    local me=o.players[o.selfGuid]
+    if not alive(me) or not me.levelKnown or me.level~=r.level or me.positionInferred or not position(me,o.mapId) then return false end
+    for _,m in ipairs(o.party.group.members) do
+        local u=o.players[m.guid]
+        if not m.online or not alive(u) or u.positionInferred or not position(u,o.mapId) then return false end
+    end
+    if not walking and (not near(position(me,o.mapId),r.from,.05) or me.positionRevision~=r.rev or
+       me.movementKnown~=true or me.moving or not M.fallback_ready(plan,o)) then return false end
+    local n=o.targets[r.guid]
+    if not alive(n) or n.positionRevision~=r.revision or not near(position(n,o.mapId),r.goal,.1) or
+       n.engaged or n.protected or n.attackable~=true then return false end
+    for g,p in pairs(r.hazards) do
+        local u=o.targets[g]
+        if not alive(u) or u.guid~=g or u.positionRevision~=p.revision or u.level~=p.level or not u.levelKnown or
+           u.trajectory or u.engaged or u.protected or u.attackable~=true or u.factionTemplateHostileToSelf~=true or
+           u.positionInferred or not near(position(u,o.mapId),p,.001) or patrol_moving(((state.patrols or {}).creatures or {})[g]) then return false end
+    end
+    if r.points and not walking then
+        local nearby=advance_nearby(o,r.level,r.points)
+        for g in pairs(r.hazards) do nearby[o.targets[g]]=nil end
+        local leaving={}
+        local legs=patrol_legs(o,r.level)
+        for i=2,#r.points do
+            local q=r.points[i]
+            if not advance_clear(o,r.level,q,r.from,leaving,nearby) or patrol_hit(o,q,r.level,nearby) or
+               patrol_leg_hit(legs,q) then return false end
+        end
+    end
+    return true
+end
+function M.ramp_projection(view,action,input)
+    local r=state.plan and state.plan.rampWalk
+    if r and view.task and view.task.id==r.child and action and action.capability=="travel_to" then
+        for g,u in pairs(r.hazards) do
+            local radius=input and (input.creatureClearances or {})[g]
+            if r.lost or not number(radius) or radius<u.radius then
+                r.lost=true
+                finish(view.task,"canceled")
+                return false
+            end
+        end
+    end
+    return true
+end
+function M.ramp_points(input,o)
+    local p=state.plan
+    local r=p and p.rampWalk
+    if r and r.child==p.child and input and o and not r.lost and
+       o.sessionId==p.sessionId and o.selfGuid==p.selfGuid and o.visitId==p.visitId and o.mapId==p.mapId then
+        for g,u in pairs(r.hazards) do input[g]=math.max(input[g] or 0,u.radius) end
+    end
+end
+function M.ramp_read(plan,o,cur,leg,now)
+    local T=M.plan_tuning
+    local me=o.players[o.selfGuid]
+    local n=o.targets[cur.targetGuid]
+    if not number(now) or not cur.otherFloor or cur.floorContinuation or cur.explore or leg.unwalkedEdge or
+       not n or not guid(n.positionRevision) or not guid(me.positionRevision) or
+       cur.goal.z-plan.anchor.z<=T.advance_floor_yards or not near(cur.from,leg.plannedPoints[1],.1) then return end
+    local r={from=cur.from,rev=me.positionRevision,team=M.pull_team(o),level=me.level,
+        guid=cur.targetGuid,revision=n.positionRevision,goal=cur.goal,hazards={},rays={},at=now}
+    if not M.ramp_valid(plan,o,r) then return end
+    local list={}
+    local path=leg.plannedPoints
+    local nearby=advance_nearby(o,me.level,path)
+    for g,u in pairs(o.targets) do
+        local p=nearby[u] and alive(u) and u.factionTemplateHostileToSelf~=false and position(u,o.mapId)
+        if p then
+            p.radius=plan_aggro(u,me.level)+T.advance_clear_yards
+            p.revision,p.level=u.positionRevision,u.level
+            list[g]=p
+        end
+    end
+    local distance=0
+    for i=2,math.min(#path,96) do
+        local a,b=path[i-1],path[i]
+        local d=dist3(a,b)
+        distance=distance+d
+        -- The native walkable path may descend locally. Require net floor
+        -- gain at the endpoint and check every exposed segment along the way.
+        if distance>T.advance_yards or d>2 then return end
+        local outside=true
+        for g,p in pairs(list) do
+            if near(b,p,p.radius+3) then outside=false end
+            if d>0 and near(a,p,p.radius+d) then
+                local dx,dy,dz=b.x-a.x,b.y-a.y,b.z-a.z
+                local t=math.max(0,math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy+(p.z-a.z)*dz)/(d*d)))
+                for _,f in ipairs({0,.5,1,t}) do
+                    local q={x=a.x+f*dx,y=a.y+f*dy,z=a.z+f*dz}
+                    if near(q,p,p.radius) then
+                        if p.z-q.z<=T.advance_floor_yards or not guid(p.revision) or #r.rays>=384 then return end
+                        r.hazards[g]=p
+                        q.z=q.z+1.5
+                        r.rays[#r.rays+1]={from=q,to={x=p.x,y=p.y,z=p.z+1.5}}
+                    end
+                end
+            end
+        end
+        if outside and #r.rays>0 and b.z-r.from.z>T.advance_floor_yards and not advance_blocked(plan,b) then
+            r.through=i;r.points={}
+            for j=1,i do r.points[j]=path[j] end
+            if M.ramp_valid(plan,o,r) then return r end
+            return
+        end
+    end
+end
+function M.ramp_batch(plan,o,cur,now)
+    local r=cur.ramp
+    if not M.ramp_valid(plan,o,r) or now<r.at or now-r.at>8000 or cur.sightError or cur.sightUncertain then return end
+    if r.sent then
+        if not cur.sight or #cur.sight~=r.sent-r.done then return end
+        for i,x in ipairs(cur.sight) do
+            local p=r.rays[r.done+i]
+            if x.clear~=false or x.error~="" or not x.pair or
+               not near(x.pair.from,p.from,.001) or not near(x.pair.to,p.to,.001) then return end
+        end
+        cur.sight=nil;r.done=r.sent
+    end
+    r.done=r.done or 0
+    if r.done==#r.rays then return true end
+    local rays={}
+    r.sent=math.min(r.done+32,#r.rays)
+    for i=r.done+1,r.sent do rays[#rays+1]=r.rays[i] end
+    return false,rays
+end
+local function advance_along_route(plan,obs,points,otherFloor,ramp)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local legs=patrol_legs(obs,level)
     local nearby=advance_nearby(obs,level,points)
+    if ramp then for g in pairs(ramp.hazards) do nearby[obs.targets[g]]=nil end end
     local to,walked,prev,stop,blocker=nil,0,nil,nil,nil
     local z0=points[1] and points[1].z
     local leftAt
@@ -5908,7 +6059,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             local hint=plan.floorHint;plan.floorHint=nil
             local cap,last=plan.capWalk,plan.capped
             plan.capWalk=nil;plan.capped=nil
-            plan.advanceTo=nil;plan.advanceRoute=nil;plan.advanceBlocked=nil
+            plan.advanceTo=nil;plan.advanceRoute=nil;plan.advanceBlocked=nil;plan.rampWalk=nil
             -- Stopped mid-walk by a newly observed creature or patrol zone on
             -- the remaining route: the point reached was clear on a validated
             -- route, so it is the new anchor, and an observed pullable
@@ -7187,6 +7338,42 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         if not leg then return advance_skipped(why or "route_unavailable") end
         if flat(leg.plannedPoints[1],plan.anchor)>T.home_yards then return advance_skipped("route_start_off_anchor") end
         local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints,cur.otherFloor)
+        if cur.ramp and cur.ramp.destination then
+            -- The shorter destination can have a different approach. Screen the
+            -- complete new path before requesting rays, never splice the two.
+            local prior=cur.ramp
+            if stop~="aggro_range" or not M.ramp_valid(plan,obs,prior) or not now or
+               now<prior.at or now-prior.at>8000 or leg.goalReached~=true or
+               not near(leg.endpoint,prior.destination,.001) then return advance_skipped("ramp_changed") end
+            cur.ramp=M.ramp_read(plan,obs,cur,leg,prior.at)
+            if not cur.ramp or cur.ramp.through~=#leg.plannedPoints then return advance_skipped("ramp_changed") end
+        elseif stop=="aggro_range" and not cur.ramp then
+            cur.ramp=M.ramp_read(plan,obs,cur,leg,now)
+            if cur.ramp then
+                local q=leg.plannedPoints[cur.ramp.through]
+                cur.ramp.destination=q
+                cur.route=nil
+                next_signal(plan,"advance_route","plan_route_leg",
+                    {expectedPositionRevision=cur.from.revision,mapId=plan.mapId,x=q.x,y=q.y,z=q.z})
+                return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            end
+        end
+        if cur.ramp then
+            local ok,batch=M.ramp_batch(plan,obs,cur,now)
+            if batch then
+                next_signal(plan,"advance_route","line_of_sight",{mapId=plan.mapId,pairs=batch})
+                return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            end
+            if ok then
+                local prefix={}
+                for i=1,cur.ramp.through do prefix[i]=leg.plannedPoints[i] end
+                local q,halt=advance_along_route(plan,obs,prefix,true,cur.ramp)
+                if not q or halt or q.index~=#prefix then return advance_skipped("ramp_interrupted") end
+                to,stop,blocker=q,nil,nil
+            else
+                cur.ramp=nil
+            end
+        end
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
         if stop then cur.floorDetour=nil end
@@ -7290,6 +7477,9 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=to.x,y=to.y,z=to.z,arrivalDistance=2}})
         if not state.next or state.next.id~=plan.child then
             plan.child=nil;plan.advanceTo=nil;plan_end(plan,"advance_not_admitted");return
+        end
+        if cur.ramp then
+            cur.ramp.rays=nil;cur.ramp.child=plan.child;plan.rampWalk=cur.ramp
         end
         if cur.floorDetour and not stop and leg.goalReached~=true and not leg.unwalkedEdge and
            near(to,leg.endpoint,.05) and math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards and
@@ -7638,6 +7828,9 @@ function plan_receipt(event)
             op.settled=true
             local cur=plan.current
             local res=r.outcome=="confirmed" and type(p.result)=="table" and p.result.results
+            if cur and cur.ramp and (p.phase~="line_of_sight_returned" or not res or
+               p.result.selfGuid~=plan.selfGuid or p.result.sessionId~=plan.sessionId or
+               p.result.mapId~=plan.mapId or p.result.visitId~=plan.visitId) then res=nil end
             if cur then
                 if type(res)=="table" and #res==op.pairs then cur.sight=res;cur.sightUncertain=op.uncertain
                 else cur.sightError=p.error or ("sight_"..tostring(r.outcome)) end
@@ -8067,6 +8260,13 @@ function M.regroup_path(t,o)
 end
 local function plan_advance_watch(plan,obs)
     if not plan or plan.childKind~="advance" or not plan.child or plan.advanceBlocked or type(plan.advanceRoute)~="table" then return end
+    local ramp=plan.rampWalk
+    if ramp and (ramp.child~=plan.child or not M.ramp_valid(plan,obs,ramp) or not ramp.sentTravel and
+       (not number(state.clockMs) or state.clockMs<ramp.at or state.clockMs-ramp.at>8000)) then
+        ramp.lost=true;plan.advanceBlocked={stop="ramp_interrupted"}
+        M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
+        return
+    end
     if not (state.current and state.current.id==plan.child) then return end
     local self=(obs.players or {})[obs.selfGuid]
     local p=position(self,obs.mapId)
@@ -8074,6 +8274,7 @@ local function plan_advance_watch(plan,obs)
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local route=plan.advanceRoute
     local nearby=advance_nearby(obs,level,route)
+    if ramp then for g in pairs(ramp.hazards) do nearby[obs.targets[g]]=nil end end
     local at,best=1,nil
     for i,q in ipairs(route) do
         local d=dist3(q,p)
@@ -8553,6 +8754,8 @@ function M.commit(view,chosen)
             view.task.routeGoal={x=chosen.x,y=chosen.y,z=chosen.z}
         end
         if chosen==view.action then
+            local ramp=state.plan and state.plan.rampWalk
+            if ramp and ramp.child==view.task.id and chosen and chosen.capability=="travel_to" then ramp.sentTravel=true end
             local request=instance_entry.commit(view.task,chosen)
             if chosen and chosen.capability=="travel_to" and view.origin then
                 view.task.operation.origin=view.origin

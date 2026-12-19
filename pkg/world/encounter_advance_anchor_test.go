@@ -59,6 +59,10 @@ func settleAdvanceRoute(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Encoun
 // settleAdvanceRouteLeg is settleAdvanceRoute with the leg's goalReached:
 // false is a partial corridor, cut short of the goal by the leg length.
 func settleAdvanceRouteLeg(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, d behavior.Decision, goalReached bool, corners ...[3]float64) map[string]any {
+	return planOf(t, readAdvanceRoute(t, p, o, d, goalReached, corners...).Output)
+}
+
+func readAdvanceRoute(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, d behavior.Decision, goalReached bool, corners ...[3]float64) behavior.Decision {
 	t.Helper()
 	a, _ := d.Output["action"].(map[string]any)
 	if a == nil || a["capability"] != "instance_entry_status" || a["expectedGroupGuid"] != nil {
@@ -100,7 +104,7 @@ func settleAdvanceRouteLeg(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Enc
 				"serverPositionRevision": "12", "plannedPoints": pts, "guidanceStatus": guidance}}}}); err != nil {
 		t.Fatal(err)
 	}
-	return planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	return p.decide(observeSparseEncounter(t, p, o))
 }
 
 // Nothing in the area: walk the actual route toward the nearest hostile, as far
@@ -1249,5 +1253,149 @@ func TestReachedFallbackDefersWrongFloor(t *testing.T) {
 	n.PositionAgeMs = proto.Uint64(38000)
 	if planOf(t, tick().Output)["stage"] != "advance_status" {
 		t.Fatal("batched new sighting did not reopen route")
+	}
+}
+func TestCheckedRamp(t *testing.T) {
+	for _, mode := range []string{"blocked", "no projection", "bend", "missing pose", "peer", "drift", "intruder", "visible", "moved", "uncertain", "combat", "owner", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			module, err := os.ReadFile("../../behaviors/movement-points.lua")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "no projection" {
+				module = []byte(strings.Replace(string(module), "function M.project(", "function M.project(...) return nil end\nlocal function original(", 1))
+			}
+			p, o := newRangedRoutePolicy(t, "local encounter_movement_points=(function()\n"+string(module)+"\nend)()\n"), leaderPlanObservation()
+			o.HostOwned = proto.Bool(true)
+			o.Interaction = &actionsv1.InteractionObservation{}
+			o.Navigation.MovementPointsSupported = true
+			for _, u := range o.Players {
+				u.X = 125.06666
+				u.Y = 483.46664
+				u.Z = -2.377455
+				u.MovementKnown = true
+				u.CombatKnown = true
+				u.PositionRevision++
+			}
+			n := o.Targets[fallbackGUID(fallbackNPC)]
+			n.X, n.Y, n.Z, n.PositionRevision = 121.059, 488.502, 28.6844, 2
+			n.Level = proto.Uint32(59)
+			n.PositionAgeMs = proto.Uint64(80000)
+			tick := func() behavior.Decision { return p.decide(observeSparseEncounter(t, p, o)) }
+			tick()
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "rise", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 5})
+			d := readAdvanceRoute(t, p, o, tick(), false, [3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 484.26664, -3.03}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
+			selected := d.Output["action"].(map[string]any)
+			if selected["capability"] != "plan_route_leg" {
+				t.Fatal("missing destination route")
+			}
+			// An ordinary walkable approach can dip before gaining the upper floor.
+			to := selected
+			pts, _ := routePoints([3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 484.26664, -3.03}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
+			var path [][3]float32
+			for _, point := range pts {
+				q := point.(map[string]any)
+				path = append(path, [3]float32{float32(q["x"].(float64)), float32(q["y"].(float64)), float32(q["z"].(float64))})
+				if math.Abs(q["y"].(float64)-to["y"].(float64)) < .001 {
+					break
+				}
+			}
+
+			reply := rangedLegReply(o, path)
+			reply["start"].(map[string]any)["revision"] = "77"
+			rangedReadReceipt(t, p, d, reply, behavior.ActionConfirmed)
+			d = tick()
+			for b := 0; b < 15; b++ {
+				a, _ := d.Output["action"].(map[string]any)
+				if a == nil || a["capability"] != "line_of_sight" {
+					pl := planOf(t, d.Output)
+					to, _ := pl["advanceTo"].(map[string]any)
+					accepted := mode == "blocked" || mode == "no projection" || mode == "bend" || mode == "missing pose" || mode == "peer" || mode == "drift"
+					if b == 0 || accepted && (to == nil || to["z"].(float64) < 10) || !accepted && to != nil {
+						t.Fatalf("b=%d phase=%v to=%v", b, pl["phase"], to)
+					}
+					if accepted {
+						switch mode {
+						case "missing pose":
+							o.Players["4"].PositionKnown = false
+						case "peer":
+							o.Players["3"].Present = false
+						case "drift":
+							o.Players["4"].X += 9
+							o.Players["4"].PositionRevision++
+						}
+						for j := 0; j < 6; j++ {
+							d = tick()
+							a, _ = d.Output["action"].(map[string]any)
+							status := rangedStatusReply(o)
+							switch a["capability"] {
+							case "instance_entry_status":
+								rangedReadReceipt(t, p, d, status, behavior.ActionConfirmed)
+							case "acquire_idle_interaction":
+								status["interactionOwner"], status["interactionLeaseRemainingMs"] = "exploration", "30000"
+								o.Interaction.Owner, o.Interaction.Token = "exploration", "ours"
+								rangedReadReceipt(t, p, d, map[string]any{"token": "ours", "state": status}, behavior.ActionConfirmed)
+							case "plan_route_leg":
+								path := append([][3]float32(nil), path...)
+								if mode == "bend" {
+									path[2][0] += .3
+								}
+								rangedReadReceipt(t, p, d, rangedLegReply(o, path), behavior.ActionConfirmed)
+							case "travel_to":
+								if mode != "blocked" {
+									t.Fatal("unexpected movement", mode)
+								}
+								mp := d.Output["movementPoints"].(map[string]any)
+								if mp["creatureClearances"].(map[string]any)[fallbackGUID(fallbackNPC)] != float64(30) {
+									t.Fatal("lost margin")
+								}
+								return
+							default:
+								if mode == "blocked" {
+									t.Fatalf("unexpected step %v %v", j, d.Output["task"])
+								}
+							}
+						}
+						if mode == "blocked" {
+							t.Fatal("no movement")
+						}
+					}
+					return
+				}
+				id, err := p.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var results []any
+				for _, pair := range a["pairs"].([]any) {
+					results = append(results, map[string]any{"pair": pair, "clear": mode == "visible", "error": ""})
+				}
+				out := behavior.ActionConfirmed
+				switch mode {
+				case "intruder":
+					addFallbackTarget(o, 99, 0, 1000)
+					u := o.Targets["99"]
+					u.X, u.Y, u.Z = 125, 490, 2
+					u.FactionTemplateHostileToSelf = proto.Bool(true)
+					observeSparseEncounter(t, p, o)
+					delete(o.Targets, "99")
+				case "moved":
+					n.PositionRevision++
+				case "uncertain":
+					out = behavior.ActionUnknown
+				case "combat":
+					o.Players["3"].InCombat = true
+				case "owner":
+					o.HostOwned = proto.Bool(false)
+				case "missing":
+					results = nil
+				}
+				if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: out, Payload: map[string]any{"capability": "line_of_sight", "policy_request_id": d.Output["actionRequestId"], "phase": "line_of_sight_returned", "result": map[string]any{"results": results, "sessionId": a["sessionId"], "selfGuid": a["selfGuid"], "visitId": a["visitId"], "mapId": a["mapId"]}}}}); err != nil {
+					t.Fatal(err)
+				}
+				d = tick()
+			}
+			t.Fatal("unbounded")
+		})
 	}
 }
