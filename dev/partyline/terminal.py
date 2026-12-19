@@ -14,6 +14,14 @@ from .sender import broadcast, Ended, Window
 from .worker import secure_process
 
 
+class YouTubeInterrupted(Exception):
+    """Only the session meter may cross the terminal error boundary."""
+
+    def __init__(self, attempted):
+        super().__init__("YouTube session interrupted")
+        self.attempted = attempted
+
+
 def read_key(fd, check):
     original = termios.tcgetattr(fd)
     hidden = termios.tcgetattr(fd)
@@ -95,9 +103,16 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
     cancelled = threading.Event()
 
     def authorized():
-        return (not cancelled.is_set() and _clear(paths)
-                and os.path.samestat(original[0], _directory(root))
-                and os.path.samestat(original[1], _directory(run_dir)) and permitted() is True)
+        if (cancelled.is_set() or not _clear(paths)
+                or not os.path.samestat(original[0], _directory(root))
+                or not os.path.samestat(original[1], _directory(run_dir))
+                or permitted() is not True):
+            return False
+        # The first connection reserve commits the start. Validate its
+        # deadline through that charge, never again on a running session.
+        if ongoing and not window.attempted:
+            return window.wall() < start_before and window.clock() < start_deadline
+        return True
 
     def hold():
         return not _clear((root / "STANDBY", run_dir / "STANDBY"))
@@ -125,16 +140,11 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
 
     def check_start(ready=None):
         window.check()
-        if hold():
+        if hold() or (ready is not None and not ready()):
             raise Ended
-        # STOP or revocation can arrive during the standby read. Check
-        # authority again before testing the feed, then sample both clocks
-        # after the feed lock so a wait cannot extend the entry window.
+        # A standby read or the feed lock can span a stop, grant
+        # revocation or start deadline. Revalidate after both waits.
         window.check()
-        if ready is not None and not ready():
-            raise Ended
-        if window.wall() >= start_before or window.clock() >= start_deadline:
-            raise Ended
 
     def acquire(ready):
         nonlocal secret
@@ -169,6 +179,10 @@ def _run(root, session, until, allowance, permitted, standby, reader, event, sto
             window.check()
             claim()
             broadcast(secret, standby, reader, window, event, hold=hold)
+    except (Exception, KeyboardInterrupt):
+        if ongoing and window.attempted:
+            raise YouTubeInterrupted(window.attempted) from None
+        raise
     finally:
         if secret is not None:
             secret[:] = bytes(len(secret))

@@ -138,24 +138,25 @@ class Feed:
         selected = self.select()
         return selected.block if selected else None
 
-    def _current(self):
+    def _trim_expired(self):
+        # Both entry and playout need the same consecutive, current suffix.
+        # A stale middle block also invalidates everything before it.
         now, wall = self.clock(), self.wall()
-        return all(0 <= now-when <= 5 and item.current(wall)
-                   for when, item, _ in self.pending)
+        while self.pending and not all(0 <= now-when <= 5 and item.current(wall)
+                                       for when, item, _ in self.pending):
+            self.primed = False
+            self.pending.popleft()
 
     def ready(self):
         """Check both verified GOPs without consuming either for the prompt."""
         with self.lock:
-            return len(self.pending) >= 2 and self._current()
+            self._trim_expired()
+            return len(self.pending) >= 2
 
     def select(self):
         with self.lock:
-            while self.pending:
-                # A stale second block cannot prime the first one either.
-                if not self._current():
-                    self.primed = False
-                    self.pending.popleft()
-                    continue
+            self._trim_expired()
+            if self.pending:
                 # Two consecutive independently decodable GOPs before resuming.
                 if not self.primed and len(self.pending) < 2:
                     return None
@@ -325,7 +326,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             window.wait(window.clock()+delay)
             delay = min(5., max(.5, delay*2))
     except Ended:
-        if acquire is not None and secret is None:
+        if acquire is not None and not window.attempted:
             raise
         report("broadcast ended")
     finally:

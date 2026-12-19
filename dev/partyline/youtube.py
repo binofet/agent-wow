@@ -82,9 +82,11 @@ def main():
         return 2
     try:
         attempted = launch()
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt) as failure:
         # Never render exception text from an input, control or output path.
         print("Party Line cancelled or unavailable. Do not retry.", file=sys.stderr)
+        if isinstance(failure, terminal.YouTubeInterrupted):
+            print(f"Attempted bytes including connection reserves: {failure.attempted}", file=sys.stderr)
         return 1
     print(f"Party Line ended. Attempted bytes including connection reserves: {attempted}")
     return 0

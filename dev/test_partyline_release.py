@@ -11,6 +11,7 @@ import pty
 import runpy
 import select
 import signal
+import subprocess
 import sys
 import tempfile
 import termios
@@ -364,6 +365,70 @@ class YouTube(unittest.TestCase):
             self.assert_no_late_prompt()
         self.assertEqual(self.clock(), self.grant["start_before"])
 
+    def test_revocation_during_final_program_check_suppresses_prompt(self):
+        ready = sender.Feed.ready
+
+        def revoke(feed):
+            result = ready(feed)
+            if self.marker.exists():
+                self.approval.unlink(missing_ok=True)
+            return result
+
+        with patch.object(sender.Feed, "ready", revoke):
+            self.assert_no_late_prompt()
+        self.assertFalse(self.approval.exists())
+
+    def test_start_expires_after_entry_while_checking_feed(self):
+        ready = sender.Feed.ready
+
+        def delay(feed):
+            result = ready(feed)
+            if self.prompt and termios.tcgetattr(self.slave) == self.settings:
+                self.clock.now = self.grant["start_before"]
+            return result
+
+        self.sink.write.side_effect = lambda data: self.stop.touch()
+        with patch.object(sender.Feed, "ready", delay):
+            self.assertEqual(self.enter(), 1)
+        self.assertEqual(self.clock(), self.grant["start_before"])
+        self.sink.assert_not_called()
+
+    def test_start_expires_at_initial_connection_reservation(self):
+        charge = sender.Window.charge
+
+        def delay(window, cost, **options):
+            if cost:
+                self.clock.now = self.grant["start_before"]
+            return charge(window, cost, **options)
+
+        self.sink.write.side_effect = lambda data: self.stop.touch()
+        with patch.object(sender.Window, "charge", delay):
+            self.assertEqual(self.enter(), 1)
+        self.assertEqual(self.clock(), self.grant["start_before"])
+        self.sink.assert_not_called()
+
+    def test_entry_survives_expired_prefix_with_a_fresh_pair(self):
+        self.authorize(start_before=220)
+        readv = os.readv
+
+        def pump(feed, *args):
+            self.feed = feed
+            feed.offer(sender.Verified(1, 164, PROGRAM), feed.epoch)
+            self.clock.now = 202
+            feed.offer(sender.Verified(2, 166, PROGRAM), feed.epoch)
+
+        def typing(fd, buffers):
+            self.clock.now = 204
+            self.feed.offer(sender.Verified(3, 168, PROGRAM), self.feed.epoch)
+            self.clock.now = 205.2
+            return readv(fd, buffers)
+
+        self.sink.write.side_effect = lambda data: self.stop.touch()
+        with patch.object(sender.Feed, "pump", pump), patch.object(os, "readv", typing):
+            self.assertEqual(self.enter(), 0)
+        self.sink.assert_called_once()
+        self.assertEqual([self.feed.select().item.sequence for _ in range(2)], [2, 3])
+
     def test_hidden_cancellation_spends_one_prompt(self):
         self.assertEqual(self.enter(lambda: signal.raise_signal(signal.SIGINT)), 1)
         self.assertEqual(self.invoke(), 1)
@@ -404,6 +469,28 @@ class YouTube(unittest.TestCase):
         self.assertEqual(self.invoke(), 1)
         self.tty.assert_called_once()
         self.sink.assert_called_once()
+
+    def assert_failed_close_accounted(self, failure):
+        self.sink.write.side_effect = lambda data: self.stop.touch()
+        self.sink.return_value.close.side_effect = failure
+        self.assertEqual(self.enter(), 1)
+        self.sink.assert_called_once()
+        self.sink.write.assert_called_once()
+        self.sink.return_value.close.assert_called_once()
+        expected = 65536 + len(self.sink.write.call_args.args[0])
+        self.assertIn(f"Attempted bytes including connection reserves: {expected}", self.output.getvalue())
+        self.assertNotIn("private diagnostic", self.output.getvalue())
+        self.assertFalse(any(self.sink.call_args.args[0]))
+        self.stop.unlink()
+        self.assertEqual(self.invoke(), 1)
+        self.tty.assert_called_once()
+        self.sink.assert_called_once()
+
+    def test_close_error_preserves_total_and_failure(self):
+        self.assert_failed_close_accounted(OSError("private diagnostic"))
+
+    def test_close_timeout_preserves_total_and_failure(self):
+        self.assert_failed_close_accounted(subprocess.TimeoutExpired("private diagnostic", 1))
 
     def test_no_echo_no_repeat_and_revocation_after_start_by_time(self):
         def stop_after_write(data):
