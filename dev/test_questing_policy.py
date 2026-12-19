@@ -2297,6 +2297,66 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.count_calls('buddy-actions.travel_to'),2)
             self.assertEqual(self.count_calls('buddy-actions.release_interaction'),2)
 
+    def test_priority_turnin_detours_around_a_zero_length_rise(self):
+        self.rise_detour('short')
+
+    def test_priority_rise_requires_fresh_binding_and_walkable_route(self):
+        for mode in ('blocked', 'different visit', 'drift', 'normal', 'mismatch', 'lost'):
+            with self.subTest(mode=mode):
+                self.rise_detour(mode)
+
+    def rise_detour(self, mode):
+        self.rpc = Endpoint()
+        self.auto_goal()
+        self.source.write_text(bundle.compose(priority_quest=None if mode == 'normal' else 7))
+        rpc = self.rpc
+        rpc.quest['questLog'][0].update(complete=True)
+        rpc.poi_blocks = [dict(mapId=0, objectiveIndex=-1, points=[dict(x=140, y=0)])]
+        call = rpc.call
+        plans, surveys = [], []
+
+        def ledge(method, params, timeout):
+            reply = call(method, params, timeout)
+            if method == 'buddy-actions.plan_route_leg':
+                plans.append(params)
+                reply['guidanceStatus'] = 'complete_corridor'
+                if mode == 'blocked' or len(plans) <= (3 if mode == 'short' else 1):
+                    start = {k: rpc.pose[k] for k in 'xyz'}
+                    reply.pop('pathLength')
+                    reply.pop('goalReached')
+                    reply.update(guidanceStatus='partial_corridor', pointCount=1, plannedPoints=[start],
+                        endpoint=dict(known=True, mapKnown=True, **start),
+                        unwalkedEdge={'from': start, 'to': dict(start, x=start['x']+.0137, z=start['z']+1.4104767),
+                                      'rise': 1.4104767, 'run': 1 if mode == 'mismatch' else .0137})
+            if method == 'buddy-actions.ground_layers' and plans:
+                surveys.append(params)
+                reply['visitId'] = '6' if mode == 'different visit' else rpc.visit_id
+            if mode == 'drift' and method == 'buddy-actions.acquire_interaction':
+                rpc.pose['revision'] = '6'
+            if mode == 'lost' and method == 'buddy-actions.travel_to':
+                raise host.Error('rpc_result_unconfirmed')
+            return reply
+
+        rpc.call = ledge
+        with host.Store(self.folder / mode) as store:
+            runner = self.runner(store)
+            if mode == 'short':
+                self.until(runner, lambda: rpc.pose['x']==140 and not rpc.lease, limit=40)
+                self.assertEqual([plans[0]['x'], plans[-1]['x']], [140, 140])
+                self.assertLess(abs(plans[3]['y']), abs(plans[1]['y']))
+                self.assertGreater(abs(plans[3]['y']), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 2)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+            else:
+                for _ in range(18):
+                    runner.tick()
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), int(mode == 'lost'))
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(mode == 'drift'))
+                self.assertEqual(len(runner.data['pending']), int(mode == 'lost'))
+                if mode == 'blocked':
+                    self.assertEqual(len(plans), 5)
+            self.assertEqual(len(surveys), int(mode not in ('normal', 'mismatch')))
+
     def test_priority_returns_before_same_quest_party_hunt(self):
         self.distant_turnin()
         self.source.write_text(bundle.compose(priority_quest=54))

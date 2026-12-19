@@ -806,14 +806,24 @@ end
 -- The direct corridor crossed deep water. Probe ground on either side
 -- of the bearing, then use the ordinary physical planner for each try.
 local DEEP_WATER="rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = no verified recovery leg: navigation water depth exceeds shallow wading limit"
+local function focused_return(context,frame)
+    local focus=context.state.priorityQuestId
+    return focus and equal(frame.data.questId,focus) and frame.data.turnin
+        and not frame.data.toward and not frame.climb and not frame.nearPoint and not frame.planAnchor
+end
 local function shore_survey(context,frame,ended)
     local p,goal=frame.planStart,frame.data
     local dx,dy=goal.x-number(p.x),goal.y-number(p.y)
     local d=math.sqrt(dx*dx+dy*dy)
     if d<4 then travel_blocked(context,"shore_too_close");return end
     local points={}
-    for _,radius in ipairs({50,25,12}) do
-        for _,deg in ipairs({45,-45,65,-65,25,-25,0}) do
+    -- Try both sides of a blocked step, then a shorter pair. The same
+    -- progress filter and four-plan limit apply even on a nearby return.
+    local radii=frame.riseProbe and {18,9,6,25} or {50,25,12}
+    local angles={65,40,20,55}
+    for i,radius in ipairs(radii) do
+        local pair=frame.riseProbe and {angles[i],-angles[i]} or {45,-45,65,-65,25,-25,0}
+        for _,deg in ipairs(pair) do
             local angle=deg*3.141592653589793/180
             local u,v=math.cos(angle),math.sin(angle)
             points[#points+1]={x=number(p.x)+radius*(dx*u-dy*v)/d,
@@ -847,6 +857,7 @@ local function shore_survey(context,frame,ended)
     end
     if not choices[1] then travel_blocked(context,"no_reunion_ground");return end
     frame.shore={origin=p,choices=choices,index=1}
+    frame.riseProbe=nil
     clear_plan(frame)
     return tasks.await(context,"checking_reunion_ground")
 end
@@ -966,10 +977,7 @@ handlers.travel=function(context,frame)
         end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
-            local focus=context.state.priorityQuestId
-            local returning=focus and equal(frame.data.questId,focus) and frame.data.turnin
-                and not frame.data.toward and not frame.climb and not frame.nearPoint
-                and not frame.planAnchor and turnin_current(context,frame)
+            local returning=focused_return(context,frame) and turnin_current(context,frame)
             if (beacon or returning) and reply.readError==DEEP_WATER then
                 if not frame.shore then
                     frame.stage="shore"
@@ -1018,6 +1026,22 @@ handlers.travel=function(context,frame)
         end
         if not turnin_current(context,frame,reply) or not climb_current(context,frame) then
             travel_blocked(context,"turnin_changed");return
+        end
+        -- A verified zero-length rise is a failed plan, never a walk.
+        -- Keep the local stair handler for a witnessed higher floor.
+        if focused_return(context,frame) and reply.unwalkedEdge
+           and (frame.shore or not frame.floorScope or not blocked_rise(reply,start)) then
+            if blocked_rise(reply,start) and quiet(context,false) and number(start.revision)>0 then
+                if not frame.shore then
+                    frame.stage,frame.riseProbe="shore",true
+                    return shore_survey(context,frame,ended)
+                elseif frame.shore.choices[frame.shore.index+1] then
+                    frame.shore.index=frame.shore.index+1
+                    clear_plan(frame)
+                    return tasks.await(context,"checking_reunion_ground")
+                end
+            end
+            travel_blocked(context,"turnin_step_refused");return
         end
         if (beacon or frame.shore) and (reply.unwalkedEdge or reply.guidanceStatus~="complete_corridor"
            or distance(start,frame.data)-distance(endpoint,frame.data)<3
