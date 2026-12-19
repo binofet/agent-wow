@@ -369,6 +369,32 @@ class Kite(unittest.TestCase):
         self.assertEqual(a['retainedUnknownActions'], held)
         self.no_step(self.play(o, pending=[pending(77, 'move_body', 'pending')])[0])
 
+    def test_wsg_melee_does_not_flee_its_opponent_as_an_unpulled_creature(self):
+        # Dec 19. Both opponents chose 2.5 s retreats at 3.3 yd, then
+        # chased each other again. Neither had a selected-target witness.
+        o = observation()
+        o.update(meleeKnown=True, spells={})
+        me, foe = o['players']['4'], o['hostilePlayers']['9']
+        me.update(classId=1, levelKnown=True, level=19, power=0, powerType=1)
+        foe.pop('meleeHitSelfAgeMs')
+        foe.update(classId=11, levelKnown=True, level=19, x=me['x'] + 3.3)
+        o['targetMovement']['rangeYards'] = 3.5
+        far = copy.deepcopy(o)
+        far.pop('targetMovement')
+        far['hostilePlayers']['9']['x'] = me['x'] + 15
+        for sample, expected in ((far, 'approach_target'), (o, 'melee_start')):
+            result, = self.play(sample, enabled=False)
+            self.assertEqual(result['action']['capability'], expected)
+            self.assertEqual(result['action']['targetGuid'], '9')
+            self.assertNotIn('kite', result)
+
+        # An actual untouched creature still matters even in the same fight.
+        o['targets']['101'] = dict(foe, guid='101', entry=999, x=me['x'] + 16, inCombat=False,
+                                  factionTemplateKnown=True, factionTemplateHostileToSelf=True, attackable=True)
+        result, = self.play(o, enabled=False)
+        self.assertEqual(result['action']['capability'], 'move_body')
+        self.assertEqual(result['proximity']['sourceGuid'], '101')
+
     def test_non_opted_or_outside_wsg_unchanged(self):
         for h in (True, False):
             o = observation(h)

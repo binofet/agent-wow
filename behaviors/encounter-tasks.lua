@@ -1496,6 +1496,7 @@ function M.on_event(event,poseOwner)
         if state.plan and state.plan.sub and state.plan.sub.pullTeam then M.observe_fallback(state.plan.sub,o) end
         if state.plan then M.watch_origin(state.plan,state.current or state.next,o) end
         if state.plan and (state.plan.capWalk or state.plan.capped) then M.cap_observe(state.plan,o) end
+        if state.plan then M.watch_turn(state.plan,o) end
         -- Off this map, Joel's idle clock ends: a new copy starts its own
         -- (Grommash, review of 953; the 17:48 fresh instance).
         if type(state.idle)=="table" and number(o.mapId) and state.idle.mapId~=o.mapId then state.idle=nil end
@@ -3996,11 +3997,15 @@ local function patrol_safe_anchor(plan,obs,level)
     end
     return best and {x=best.x,y=best.y,z=best.z} or nil
 end
--- An objective: an objective_entries row, a registered boss step or a
--- registered boss script's boss, for this map.
-local function frontier_objective(npc,mapId)
+-- A requested living objective competes on the same terms as a scripted
+-- boss or a configured objective. This only ranks fresh route reads.
+function M.requested_entry(requested,entry)
+    for _,e in ipairs(requested or {}) do if e==entry then return true end end
+end
+local function frontier_objective(npc,mapId,requested)
     local e=uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or nil
     if not e then return false end
+    if M.requested_entry(requested,npc.entry) then return true end
     for _,o in ipairs(type(M.plan_tuning.objective_entries)=="table" and M.plan_tuning.objective_entries or {}) do
         if type(o)=="table" and o.entry==e and (o.mapId==nil or o.mapId==mapId) then return true end
     end
@@ -4009,9 +4014,12 @@ local function frontier_objective(npc,mapId)
     if encounter_commands and encounter_commands.boss_script_for and encounter_commands.boss_script_for(e,mapId) then return true end
     return false
 end
-local function frontier_candidate(plan,obs,g,npc)
+function M.frontier_hostile(plan,obs,npc)
     return alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
-        npc.engaged~=true and not plan.frontierSkipped[g] and not excluded(plan,npc) and not old_path_origin(plan,obs,npc) and position(npc,obs.mapId)
+        npc.engaged~=true and not excluded(plan,npc) and not old_path_origin(plan,obs,npc) and position(npc,obs.mapId)
+end
+local function frontier_candidate(plan,obs,g,npc)
+    return not plan.frontierSkipped[g] and M.frontier_hostile(plan,obs,npc)
 end
 -- The frontier: the nearest observed live hostile, objectives first, then this
 -- floor before other floors (other floors only with advance_other_floors; the
@@ -4114,7 +4122,7 @@ local function plan_frontier(plan,obs)
         local same=p and math.abs(p.z-plan.anchor.z)<=T.advance_floor_yards
         if p and (same or T.advance_other_floors==true) then
             local r=same and 1 or 2
-            if T.frontier_prefer_objectives~=false and frontier_objective(npc,obs.mapId) then r=r-2 end
+            if T.frontier_prefer_objectives~=false and frontier_objective(npc,obs.mapId,plan.frontierEntries) then r=r-2 end
             local d=same and flat(p,plan.anchor) or dist3(p,plan.anchor)
             if not bestr or r<bestr or r==bestr and d<bestd then best,bestr,bestd,bp=g,r,d,p end
         end
@@ -4306,6 +4314,38 @@ local function floor_detour(plan,obs,verify)
     return goal
 end
 
+-- A ramp may start farther away in the horizontal plane. A verified
+-- arrival at that turn earns at most one extra route check per clear.
+-- Keep the ordinary skip in place and bind the check to the same sighting.
+function M.same_turn(plan,obs,hint)
+    local t=hint.turn
+    local n=(obs.targets or {})[hint.targetGuid]
+    -- A failed shot from the ledge can forbid another pull there. It
+    -- does not forbid reading the ramp. Leave all pull skips untouched.
+    local why=plan.skipped[hint.targetGuid]
+    if why~=t.refusal or why and why~="no_firing_point_worked" and why~="no_safe_firing_point" and
+       why~="no_floor_firing_point" then return false end
+    return plan.sessionId==obs.sessionId and plan.visitId==obs.visitId and plan.mapId==obs.mapId and
+        plan.selfGuid==obs.selfGuid and t.team and t.team==M.pull_team(obs) and
+        n and n.entry==t.entry and n.positionRevision==t.sighting and
+        near(witnessed_position(n,obs.mapId),hint.goal,.05) and M.frontier_hostile(plan,obs,n) and true or false
+end
+function M.turn_gathered(plan,obs,hint)
+    local a=state.observed and state.observed.anchor
+    if not a or a.positionRevision~=hint.revision or not near(a,plan.anchor,M.plan_tuning.home_yards) or
+       not M.fallback_ready(plan,obs) then return false end
+    for _,m in ipairs(obs.party.group.members or {}) do
+        if obs.players[m.guid].positionInferred==true then return false end
+    end
+    return true
+end
+function M.watch_turn(plan,obs)
+    local h=plan.floorHint or plan.turnProbe or plan.current
+    if h and h.turn and (party_fighting(obs) or not M.same_turn(plan,obs,h) or
+       h==plan.current and not M.turn_gathered(plan,obs,h)) then
+        if h==plan.current then h.interrupted=true else plan.floorHint=nil;plan.turnProbe=nil end
+    end
+end
 -- The landing is a hint for one fresh read, never a route to replay.
 -- Recheck the same stopped pose, party and landing through both replies.
 local function floor_ready(plan,obs,hint)
@@ -4315,7 +4355,9 @@ local function floor_ready(plan,obs,hint)
     return plan.stage~="end" and plan.advances<plan.maxAdvances and not plan_unready(plan,obs) and
         a and a.positionRevision==hint.revision and near(a,plan.anchor,M.plan_tuning.home_yards) and
         (not from or near(a,from,.05) and (not self.positionEstimated or self.writtenPositionRevision==from.revision)) and
-        not party_fighting(obs) and floor_detour(plan,obs,hint.goal)
+        not party_fighting(obs) and (not hint.turn and floor_detour(plan,obs,hint.goal) or
+            hint.turn and M.requested_entry(plan.frontierEntries,hint.turn.entry) and
+            M.same_turn(plan,obs,hint) and M.turn_gathered(plan,obs,hint))
 end
 
 -- A 256-point scan of the whole patrol history exceeded the 50 ms
@@ -5894,10 +5936,15 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 if hint and hint.child==child and same and not blocked and not halt and plan.childDefended~=child and
                    (state.lastMotionRecovery or {}).id~=child and
                    report.phase=="complete" and report.position and not report.position.inferred and
-                   flat(p,hint.goal)<=flat(plan.prevAnchor,hint.goal)-T.min_advance_yards and
+                   (hint.turn or flat(p,hint.goal)<=flat(plan.prevAnchor,hint.goal)-T.min_advance_yards) and
                    can_act and not in_combat and plan.stage=="gather" then
                     hint.revision=report.position.worldPositionRevision
-                    if (host_ledger_idle(frame) or frame.onlyExpiredAbilities) and floor_ready(plan,obs,hint) then continuation=hint end
+                    if hint.turn then
+                        -- Followers may still be finishing the first walk.
+                        if not chained and self.positionInferred~=true and M.same_turn(plan,obs,hint) then
+                            plan.turnProbe=hint
+                        end
+                    elseif (host_ledger_idle(frame) or frame.onlyExpiredAbilities) and floor_ready(plan,obs,hint) then continuation=hint end
                 end
             else
                 if plan.originMiss and plan.originMiss.child==child and
@@ -6831,6 +6878,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if dead and (plan.maxAdvances or 0)>(plan.advances or 0) then plan.deadStart=true end
         end
         local target,reason=choose_target(plan,obs)
+        local turn=plan.turnProbe;plan.turnProbe=nil
+        if turn and not target and can_act and not in_combat and (host_ledger_idle(frame) or frame.onlyExpiredAbilities) and
+           floor_ready(plan,obs,turn) then continuation=turn end
         if plan.deadStart then
             -- Nothing pulled from here last time: advance before trying again.
             plan.deadStart=nil;target=nil;reason="no_observed_target_in_area"
@@ -6960,8 +7010,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- exploreTried, never in frontierSkipped (that turned on the
             -- walk back to a known anchor, and the plan ping-ponged between
             -- two anchors, DMW 16 Dec 05:04-05:07).
-            if continuation then plan.current.floorContinuation=true;plan.current.revision=continuation.revision end
-            if continuation or remembered or plan.explores and toward=="explore:"..plan.explores then
+            if continuation then
+                plan.current.floorContinuation=true;plan.current.revision=continuation.revision
+                plan.current.turn=continuation.turn
+            end
+            if continuation and not continuation.turn or remembered or plan.explores and toward=="explore:"..plan.explores then
                 plan.advanceToward=nil;plan.current.explore=true;plan.current.remembered=remembered
             end
             plan.advanceTriedAt=number(now) and now or nil;state.lastAdvanceTriedAt=plan.advanceTriedAt
@@ -7101,14 +7154,22 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
         if stop then cur.floorDetour=nil end
-        -- The extra leg must reach the landing on a new, complete and
-        -- clear corridor. Never turn a stop into another detour or wait.
-        if cur.floorContinuation and (stop or not to or leg.unwalkedEdge or leg.goalReached~=true or
-           leg.serverPositionRevision~=cur.revision or not near(leg.start,cur.from,.05) or
-           not near(to,leg.endpoint,.05) or not near(to,cur.goal,T.home_yards) or
-           math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards or
-           flat(to,cur.goal)>flat(plan.anchor,cur.goal)-T.min_advance_yards) then
-            return advance_skipped(stop or "floor_continuation_incomplete")
+        -- The extra leg must gain the floor on a fresh, complete route.
+        -- For a hostile objective use only the ordinary clear prefix up to
+        -- its own aggro boundary. Never walk to the creature itself.
+        if cur.floorContinuation then
+            local reached=not stop and near(to,leg.endpoint,.05) and near(to,cur.goal,T.home_yards)
+            if cur.turn then
+                reached=stop=="aggro_range" and blocker==cur.targetGuid and
+                    leg.guidanceStatus=="complete_corridor" and near(leg.endpoint,cur.goal,2) and
+                    to and math.abs(to.z-cur.goal.z)<=T.advance_floor_yards
+            end
+            if not reached or leg.unwalkedEdge or leg.goalReached~=true or
+               leg.serverPositionRevision~=cur.revision or not near(leg.start,cur.from,.05) or
+               math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards or
+               flat(to,cur.goal)>flat(plan.anchor,cur.goal)-T.min_advance_yards then
+                return advance_skipped(stop or "floor_continuation_incomplete")
+            end
         end
         -- A patrol's leg ahead blocks the walk as its walked path does: the
         -- same pull, ambush or wait follows.
@@ -7194,6 +7255,16 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
            near(to,leg.endpoint,.05) and math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards and
            flat(to,cur.goal)<=flat(plan.anchor,cur.goal)-T.min_advance_yards then
             plan.floorHint={child=plan.child,goal=cur.goal,targetGuid=cur.targetGuid}
+        elseif cur.otherFloor and not cur.explore and not cur.floorContinuation and not plan.turnUsed and
+               not stop and not leg.unwalkedEdge and leg.guidanceStatus=="complete_corridor" and leg.goalReached~=true and
+               near(to,leg.endpoint,.05) and math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards and
+               flat(to,cur.goal)>flat(plan.anchor,cur.goal)-T.min_advance_yards then
+            local n=(obs.targets or {})[cur.targetGuid]
+            if n and guid(n.positionRevision) and M.requested_entry(plan.frontierEntries,n.entry) then
+                local hint={child=plan.child,goal=cur.goal,targetGuid=cur.targetGuid,
+                    turn={entry=n.entry,sighting=n.positionRevision,team=M.pull_team(obs),refusal=plan.skipped[cur.targetGuid]}}
+                if M.same_turn(plan,obs,hint) then plan.floorHint=hint;plan.turnUsed=true end
+            end
         end
         return wait("advancing_anchor")
     end
@@ -8301,7 +8372,16 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally,goal)
     local plan=state.plan
     local top=plan_top(plan)
     if plan and not state.current and not state.next then
+        -- Bind the commission only for this decision, never to an imported
+        -- or subsequent clear. The goal still owns all death witnesses.
+        if goal and goal.phase=="playing" and goal.child and plan.kind=="clear_area" and
+           plan.runId==goal.id and (plan.goalId or plan.id)==goal.child.id and
+           goal.instance.currentId==plan.id and goal.instance.phase=="clearing" and
+           goal.sessionId==obs.sessionId and goal.selfGuid==obs.selfGuid and goal.visitId==obs.visitId then
+            plan.frontierEntries=(goal.completion or {}).creatureEntries
+        end
         local planned=plan_step(plan,obs,frame,sequence,in_combat,can_act and not view.action)
+        plan.frontierEntries=nil
         if planned then view=planned
         elseif not state.plan and state.lastPlan then view.status=with_plan(view.status,state.lastPlan) end
     elseif plan and top.ownerEnded and not (top.child and (state.current and state.current.id==top.child or state.next and state.next.id==top.child)) then

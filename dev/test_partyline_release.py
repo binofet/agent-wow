@@ -1,0 +1,132 @@
+"""Exercise the input adapter, process isolation, and one-shot terminal handoff."""
+import hashlib
+import io
+import os
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from partyline import release, sender, terminal
+from test_partyline import SLATE, PROGRAM
+
+
+PREFIX = "/live/runs/test/generations/mock/views/program/"
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        self.keys = ["camera-a", "camera-a"]
+        self.stamp = time.time()-37
+        self.body = b"approved"
+        self.rows = [dict(frame=80+i, chosen="camera-a", bindings=dict(a="body"),
+                          time=self.stamp+i*.05, generation=4, testSignal=None) for i in (0, 20)]
+        self.init = b"init"
+        self.source = SimpleNamespace(folder=PREFIX, init=self.init,
+            seal=hashlib.sha256(self.init).hexdigest(), mix=dict(generation=4, bindings=dict(a="body")),
+            poll=Mock(side_effect=[[(2, self.keys, self.body)], EOFError]))
+        self.hashes = {hashlib.sha256(self.body).hexdigest(): 2}
+        self.pipe = io.BytesIO()
+
+    def run_once(self, permitted=True):
+        with patch.object(release, "remux", return_value=PROGRAM):
+            release.forward(self.source, PREFIX, {"camera-a"}, lambda: (self.hashes, {2: self.rows}),
+                            lambda: permitted, "/dev/null", pipe=self.pipe)
+
+    def test_verified_bytes_through_isolated_reader(self):
+        with self.assertRaises(EOFError):
+            self.run_once()
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = Path(tmp)/"adapter.py"
+            adapter.write_text("import sys\ndef stream():\n    sys.stdout.buffer.write("
+                               + repr(self.pipe.getvalue()) + ")\n")
+            reader = release.Reader(adapter, hashlib.sha256(adapter.read_bytes()).hexdigest())
+            data = reader()
+            self.assertEqual(next(data), sender.Verified(2, self.stamp, PROGRAM))
+            with self.assertRaises(EOFError):
+                next(data)
+            reader.cancel()
+
+    def test_withholds_unapproved_data(self):
+        for issue in ("test", "stale", "bindings", "generation", "hash", "folder", "init",
+                      "other", "confirm", "missing"):
+            with self.subTest(issue=issue):
+                self.setUp()
+                if issue == "test":
+                    self.rows[1]["testSignal"] = {}
+                elif issue == "stale":
+                    self.rows[0]["time"] -= 90
+                elif issue == "bindings":
+                    self.rows[1]["bindings"] = {}
+                elif issue == "generation":
+                    self.rows[1]["generation"] -= 1
+                elif issue == "hash":
+                    self.hashes.clear()
+                elif issue == "folder":
+                    self.source.folder = "/wrong/"
+                elif issue == "init":
+                    self.source.init = b"changed"
+                elif issue == "other":
+                    self.keys[0] = "unauthorized"
+                elif issue == "missing":
+                    self.rows.pop(0)
+                with self.assertRaises((ValueError, KeyError)):
+                    self.run_once(permitted=issue != "confirm")
+                self.assertFalse(self.pipe.getvalue())
+
+
+class Terminal(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.session = self.root/"one"
+        self.session.mkdir(mode=0o700)
+        self.key = bytearray(b"local_synthetic_key")
+        for name, value in (("secure_process", Mock()), ("read_key", Mock(return_value=self.key)),
+                            ("Splicer", Mock()), ("broadcast", Mock())):
+            fake = patch.object(terminal, name, value)
+            fake.start()
+            self.addCleanup(fake.stop)
+        tty = patch.object(terminal, "open", create=True)
+        tty.start()
+        self.addCleanup(tty.stop)
+
+    def launch(self):
+        return terminal.run(self.root, self.session.name, time.time()+60, 1_000_000, lambda: True,
+                            SLATE, None, Mock())
+
+    def test_standby_and_terminal_stop_are_distinct(self):
+        def send(key, standby, reader, window, event, *, hold):
+            self.assertFalse(hold())
+            slate = self.session/"STANDBY"
+            slate.touch()
+            self.assertTrue(hold())
+            window.check(500)
+            slate.unlink()
+            self.assertFalse(hold())
+            (self.root/"STOP").touch()
+            with self.assertRaises(sender.Ended):
+                window.check()
+        terminal.broadcast.side_effect = send
+        self.assertEqual(self.launch(), 500)
+        self.assertFalse(any(self.key))
+
+    def test_one_prompt_even_if_calling_twice(self):
+        self.launch()
+        with self.assertRaises(FileExistsError):
+            self.launch()
+        terminal.read_key.assert_called_once()
+        self.assertNotIn("synthetic", (self.session/"sender.started").read_text())
+
+    def test_no_prompt_after_stop(self):
+        (self.session/"STOP").touch()
+        with self.assertRaises(sender.Ended):
+            self.launch()
+        terminal.read_key.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
