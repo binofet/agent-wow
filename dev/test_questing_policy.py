@@ -5363,6 +5363,96 @@ class QuestingTests(unittest.TestCase):
         rpc.party_messages.append(dict(senderGuid='88', sequence='2', ageMs=1000, fields=['BAGS', '0', '3']))
         return runner
 
+    def missed_start(self, store):
+        r = self.hunt_with_full_member(store)
+        rpc = self.rpc
+        rpc.plan_error = ('rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = '
+                          'complete recovery corridor: start: sample is outside ground polygon')
+        rpc.peer = dict(guid='88', present=True, positionKnown=True, positionRevision='12', positionAgeMs=700,
+                        mapKnown=True, mapId=0, x=92, y=0, z=1.4, movementFlagsKnown=True, aliveKnown=True, alive=True)
+        rpc.phase = dict(phase='complete', kind='go_to')
+        method_call = rpc.call
+        def call(method, params, timeout=5):
+            value = method_call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                value['nearbyPlayers'] = [copy.deepcopy(rpc.peer)]
+            if method == 'session.policy_state':
+                value = dict(generation='1', fault='', latestDecision=dict(generation='1', output=dict(
+                    leadObjective=value['latestDecision']['leadObjective'], task=copy.deepcopy(rpc.phase))))
+                if len(rpc.events) >= 2:
+                    value['latestDecision']['output']['leadObjective']['phase'] = 'canceled'
+            if method == 'session.send_event' and params['value']['task'] == 'regain_floor':
+                if getattr(rpc, 'lost', False):
+                    raise host.Error('rpc_result_unconfirmed')
+                return dict(status='queued', sequence='5', sessionId=rpc.sid, characterGuid=rpc.guid)
+            return value
+        rpc.call = call
+        self.until(r, lambda: r.data['phase']=='confirming_refused_start')
+        return r
+
+    def test_full_bag_origin_step_rechecks_before_replanning(self):
+        with host.Store(self.folder / 'recover') as store:
+            r = self.missed_start(store)
+            self.until(r, lambda: len(self.rpc.events)==3)
+            event = self.rpc.events[-1]['value']
+            self.assertEqual(event, dict(task='regain_floor',id=event['id'],offmesh=True,
+                                         toward=dict(x=92,y=0,z=1.4)))
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'),2)
+            self.assertFalse(self.rpc.lease)
+            r.tick()
+            self.assertEqual(r.data['phase'], 'waiting_for_ground_recovery')
+            self.rpc.plan_error = ''
+            self.rpc.phase = dict(id=event['id'], kind='regain_floor', phase='complete',
+                                  reason='offmesh_step_observed', steps=1)
+            self.rpc.pose.update(x=96.5, z=4, revision='99')
+            self.until(r,lambda:self.rpc.pose['x']==-60)
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'),3)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'),1)
+            self.assertEqual(len(self.rpc.events),3)
+
+    def test_full_bag_origin_requires_unchanged_departure_and_eligible_peer(self):
+        for case in ('member_offline','visit','active','stale','moving','pose','goal','read'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.rpc = Endpoint()
+                r = self.missed_start(store)
+                self.until(r, lambda: self.count_calls('buddy-actions.plan_route_leg') == 2)
+                if case == 'member_offline': self.rpc.member_offline = True
+                if case == 'visit': self.rpc.visit_id = '6'
+                if case == 'active': self.rpc.phase['phase'] = 'in_progress'
+                if case == 'stale': self.rpc.peer['positionAgeMs'] = 15001
+                if case == 'moving': self.rpc.peer['movementFlags'] = 1
+                if case == 'pose': self.rpc.pose['revision'] = '99'
+                if case == 'goal': self.rpc.quest['questLog'][0]['complete'] = False
+                if case == 'read':
+                    # The first proof alone is insufficient.
+                    r.data['last']['error'] = 'rpc_result_unconfirmed'
+                r.tick()
+                self.assertNotIn('regain_floor',[e['value']['task'] for e in self.rpc.events])
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'),0)
+
+    def test_full_bag_origin_waits_for_a_matching_observed_step(self):
+        for case in ('refusal','unmoved','wrong','lost','same'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.rpc = Endpoint()
+                r = self.missed_start(store)
+                self.rpc.lost = case=='lost'
+                self.until(r,lambda:len(self.rpc.events)==3)
+                pending = copy.deepcopy(r.data['pending'])
+                event = self.rpc.events[-1]['value']
+                self.rpc.phase = dict(id=event['id'],kind='regain_floor',phase='complete',steps=1,
+                                      reason='offmesh_step_observed')
+                if case!='unmoved': self.rpc.pose.update(x=96,z=4,revision='99')
+                if case=='refusal': self.rpc.phase['reason']='offmesh_path_unsafe'
+                if case=='wrong': self.rpc.phase['id']='foreign'
+                if case=='lost':
+                    self.assertEqual(len(pending),1)
+                    r=self.runner(store)
+                for _ in range(4): r.tick()
+                self.assertEqual(sum(e['value']['task']=='regain_floor' for e in self.rpc.events),1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'),0)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'),3 if case=='same' else 2)
+                if case=='lost': self.assertEqual(r.data['pending'],pending)
+
     def test_full_member_reaches_own_handin_then_rediscovers_a_different_seller(self):
         with host.Store(self.folder / 'resupply') as store:
             runner = self.hunt_with_full_member(store)

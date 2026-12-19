@@ -654,7 +654,96 @@ local function next_landing(frame,p)
     end
     return best,index
 end
+-- A rejected origin cannot be repaired by choosing another destination.
+-- Confirm it independently on the same unissued departure before asking
+-- the encounter policy for its single guarded floor step.
+local OFF_GROUND_START="rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = complete recovery corridor: start: sample is outside ground polygon"
+local function floor_policy(context)
+    local policy=context.observations.policy or {}
+    local d=policy.latestDecision or {}
+    if (policy.fault or "")=="" and number(policy.generation)>0 and equal(d.generation,policy.generation) then
+        return d.output
+    end
+end
+local function floor_peer(context,p)
+    local obs=context.observations
+    local group=obs.party.group
+    local seen,peer,distanceTo={},nil,nil
+    for _,m in ipairs(group.members or {}) do
+        if not m.online or seen[m.guid] then return end
+        seen[m.guid]=true
+    end
+    if not seen[context.state.body.selfGuid] then return end
+    for _,u in ipairs(obs.world.nearbyPlayers or {}) do
+        if seen[u.guid] and not equal(u.guid,context.state.body.selfGuid) and u.present
+           and u.aliveKnown and u.alive and u.positionKnown and not u.positionInferred and u.mapKnown
+           and equal(u.mapId or 0,p.mapId or 0) and number(u.positionRevision)>0 and number(u.positionAgeMs)<=15000
+           and u.movementFlagsKnown and number(u.movementFlags)==0 and number(u.extraMovementFlags)==0 then
+            local d=distance(p,u)
+            if d>=5 and d<=20 and math.abs(number(u.z)-number(p.z))<=d*.5 and (not peer or d<distanceTo) then
+                peer,distanceTo=u,d
+            end
+        end
+    end
+    if peer then return {x=number(peer.x),y=number(peer.y),z=number(peer.z)} end
+end
+local function recover_start(context,frame)
+    local p=position(context)
+    local output=floor_policy(context)
+    local a=context.observations.actions or {}
+    if not frame.data.supplyScope or frame.floorCommand or frame.token or frame.planAnchor or frame.nearPoint
+       or number(frame.legs)>0 or not quiet(context,false) or (a.movementOwner or {}).active
+       or not turnin_current(context,frame) or not same_point(p,frame.planStart)
+       or not equal(p.revision,frame.planStart.revision) or #(context.state.pending or {})>0
+       or not output or output.action or (output.task and output.task.phase~="complete")
+       or (output.leadObjective and not output.leadObjective.ended and output.leadObjective.phase~="canceled") then return end
+    local now=context.state.now
+    if not frame.originMiss then
+        frame.originMiss={at=now,pose=p,generation=context.observations.policy.generation}
+        clear_plan(frame)
+        return tasks.await(context,"confirming_refused_start")
+    end
+    local miss=frame.originMiss
+    if now<miss.at or now-miss.at>15 or not same_point(miss.pose,p) or not equal(miss.pose.revision,p.revision)
+       or not equal(miss.generation,context.observations.policy.generation) then return end
+    local toward=floor_peer(context,p)
+    if not toward then return end
+    local id="return-floor-"..tostring(context.memory.serial+1)
+    frame.floorCommand={id=id,at=now}
+    frame.stage="regain"
+    local _,wait=tasks.call(context,frame,"session.send_event",
+        {kind="command",value={id=id,task="regain_floor",offmesh=true,toward=toward}},"requesting_ground_recovery")
+    return wait
+end
+local function settle_floor(context,frame)
+    local cmd=frame.floorCommand
+    if frame.waiting then
+        local reply,out=tasks.call(context,frame,"session.send_event")
+        if out then return out end
+        if not equal(reply.sessionId,context.state.body.sessionId) or not equal(reply.characterGuid,context.state.body.selfGuid)
+           or reply.status~="queued" or number(reply.sequence)<=0 then travel_blocked(context,"floor_request_unconfirmed");return end
+    end
+    local age=context.state.now-cmd.at
+    local output=floor_policy(context)
+    local result=output and output.task
+    if age<0 or age>=25 or not turnin_current(context,frame) or not output
+       or not equal(frame.originMiss.generation,context.observations.policy.generation) then
+        travel_blocked(context,"floor_return_expired");return
+    end
+    if not result or result.kind~="regain_floor" or result.id~=cmd.id or result.phase~="complete" then
+        return tasks.await(context,"waiting_for_ground_recovery")
+    end
+    local p,prior=position(context),frame.originMiss.pose
+    if result.reason~="offmesh_step_observed" or number(result.steps)~=1 or not quiet(context,false)
+       or not geometry(p,frame.data.mapId) or number(p.revision)<=number(prior.revision)
+       or distance(p,prior)<.5 or distance(p,prior)>9 then
+        travel_blocked(context,"floor_step_unconfirmed");return
+    end
+    clear_plan(frame)
+    return tasks.await(context,"replanning_from_observed_ground_step")
+end
 handlers.travel=function(context,frame)
+    if frame.stage=="regain" then return settle_floor(context,frame) end
     local a=context.observations.actions or {}
     local meeting=optional_return and optional_return(context,frame,quiet(context,false))
     if meeting=="return" then
@@ -753,6 +842,10 @@ handlers.travel=function(context,frame)
         end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
+            if reply.readError==OFF_GROUND_START and frame.data.supplyScope then
+                local result=recover_start(context,frame)
+                if result then return result end
+            end
             if frame.climb then
                 if reply.readError==OFF_GROUND_DESTINATION and climb_current(context,frame) then
                     clear_plan(frame)
