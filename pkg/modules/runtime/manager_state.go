@@ -40,6 +40,7 @@ type Manager struct {
 	policyWakes  atomic.Uint64 // server packets that wake an idle policy; see policy_wake.go
 	calls        callLog
 	policyRecord *policyrecord.Options // guarded by mu
+	combatFeed   *combatFeed           // guarded by mu
 	policyAct    *PolicyActOptions     // guarded by mu
 	// policyExternal is the policy-less external recorder, active only while
 	// policyRecord is set and no policy is attached. It is created lazily on the
