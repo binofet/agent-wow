@@ -5395,7 +5395,7 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
 
     def test_full_member_rechecks_marker_and_owner_before_walking(self):
-        for case in ('visit', 'withdrawn', 'changed', 'roster', 'unknown'):
+        for case in ('visit', 'withdrawn', 'changed', 'roster', 'offline', 'gone', 'room', 'declined', 'unknown'):
             with self.subTest(case=case), host.Store(self.folder / case) as store:
                 self.rpc = Endpoint()
                 runner = self.hunt_with_full_member(store)
@@ -5404,6 +5404,11 @@ class QuestingTests(unittest.TestCase):
                 if case == 'withdrawn': self.rpc.quest['questLog'][0] = {}
                 if case == 'changed': runner.data['memory']['poi']['7']['turnin']['x'] += 3
                 if case == 'roster': self.rpc.extra_members = ['89']
+                if case == 'offline': self.rpc.member_offline = True
+                if case == 'gone': runner.data['memory']['givers'].pop('5000')
+                if case in ('room', 'declined'):
+                    fields = ['BAGS', '4', '0'] if case == 'room' else ['BAGS', '0', '3', 'OTHER', '5000']
+                    self.rpc.party_messages.append(dict(senderGuid='88', sequence='3', ageMs=0, fields=fields))
                 if case == 'unknown':
                     call = self.rpc.call
                     def lost(method, params, timeout=5):

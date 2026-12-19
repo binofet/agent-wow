@@ -1630,14 +1630,14 @@ local function recent_hunt_step(state, frame, p, step)
         and inside(step, frame.data, 5) and within_radius(p, step, 24)
 end
 
--- A sale history is not a live shop. When a seller is full and the
+-- When a seller is full and the
 -- short-lived vendor list has expired, prefer a real, ready hand-in
--- near a giver where we actually sold something. Only travel to the
+-- near a giver where we attempted sales. Only travel to the
 -- journal marker. The ordinary inventory discovery must find a shop.
-local function supply_turnin(state, log)
+local function supply_turnin(state, log, booked)
     local memory, now, p = state.memory, number(state.now), own_pose(state)
-    if state.goal.params.vendorTrips ~= true or memory.vendorSale or memory.vendorTrip or not p
-       or now - number(memory.supplyTurninAt) < VENDOR_TRIP_RETRY_SECONDS then return end
+    if not log or state.goal.params.vendorTrips ~= true or memory.vendorSale or memory.vendorTrip or not p
+       or (not booked and now - number(memory.supplyTurninAt) < VENDOR_TRIP_RETRY_SECONDS) then return end
     local scope = regroup_scope(state)
     if not scope or not equal(state.observations.encounter.mapId, p.mapId or 0) then return end
     for _,v in pairs(memory.vendors or {}) do
@@ -1654,10 +1654,12 @@ local function supply_turnin(state, log)
         if quest and quest.complete and not quest.failed and pin.state == "located"
            and equal(pin.sessionId, state.body.sessionId) and goal and goal.objectiveIndex == -1
            and equal(goal.mapId, p.mapId or 0) and expedition.distance(p, goal) > 3
-           and now - number((memory.turninTrips or {})[key]) >= 300 then
+           and ((booked and equal(booked.questId, id))
+                or (not booked and now - number((memory.turninTrips or {})[key]) >= 300)) then
             for guid,visit in pairs(memory.vendorVisits or {}) do
                 local giver = (memory.givers or {})[guid]
-                if giver and visit.status == "sold" and number(visit.sold) > 0 and expedition.inventory_guid(guid)
+                if giver and (not booked or booked.supplyVendor == guid) and expedition.inventory_guid(guid)
+                   and visit.status == "sold" and number(visit.sold) > 0
                    and not expedition.vendor_cooling(visit, now) and equal(giver.mapId, goal.mapId)
                    and expedition.distance(giver, goal) <= 35 then
                     local urgent = own
@@ -1666,7 +1668,7 @@ local function supply_turnin(state, log)
                            and expedition.turnin_binding(state, r.sender) then urgent = true end
                     end
                     if urgent then
-                        return {questId=id, turnin=expedition.turnin_binding(state), supplyScope=scope,
+                        return {questId=id, turnin=expedition.turnin_binding(state), supplyScope=scope, supplyVendor=guid,
                             mapId=goal.mapId,x=goal.x,y=goal.y,z=goal.z}
                     end
                 end
@@ -2140,10 +2142,17 @@ local function update_turnin_trip(state)
     local visit = memory.turninVisit
     if not binding and not visit then return end
     if binding and trip.supplyScope then
+        -- Recheck the reason for interrupting a hunt through acquisition.
+        -- Once underway this is an ordinary owned hand-in, even if a
+        -- seller subsequently clears space or a bag report ages out.
+        local departing = number(frame.legs) == 0 and (frame.stage == "start" or frame.stage == "acquire")
         local pin = (memory.poi or {})[tostring(trip.questId)] or {}
         if trip.supplyScope ~= regroup_scope(state) or not equal(pin.sessionId,state.body.sessionId)
            or pin.state ~= "located" or not pin.turnin or pin.turnin.objectiveIndex ~= -1
-           or not same_destination(pin.turnin, trip) then frame.turninWithdrawn = true end
+           or not same_destination(pin.turnin, trip)
+           or (departing and not supply_turnin(state,quest_log(state.observations),trip)) then
+            frame.turninWithdrawn = true
+        end
     end
     if visit then
         local previous = visit.point.turnin
