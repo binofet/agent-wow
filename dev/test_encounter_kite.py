@@ -130,7 +130,10 @@ class Kite(unittest.TestCase):
         if not engage:
             first.pop("command")
         rows = [first, *later]
-        value = self.bridge.evaluate(self.source, dict(intent=dict(wsgKite=enabled, role=role), rows=rows))
+        intent = dict(role=role)
+        if enabled is not None:
+            intent['wsgKite'] = enabled
+        value = self.bridge.evaluate(self.source, dict(intent=intent, rows=rows))
         return value['results']
 
     def step(self, decision, phase='escape'):
@@ -464,6 +467,21 @@ class Kite(unittest.TestCase):
         result, = self.play(o, enabled=False)
         self.assertEqual(result['action']['capability'], 'move_body')
         self.assertEqual(result['proximity']['sourceGuid'], '101')
+
+    def test_ordinary_damage_profile_kites_only_independent_wsg_mages(self):
+        o = observation()
+        self.step(self.play(o, enabled=None)[0])
+        o['spells']['122'] = dict(spell(122, 0, 21), capability='generic', maxRange=0)
+        a, = self.play(o, enabled=None)
+        self.assertEqual(a['kite']['phase'], 'frost_nova')
+        self.no_step(self.play(o, enabled=False)[0])
+        o['navigation']['independent'] = False
+        self.no_step(self.play(o, enabled=None)[0])
+        self.no_step(self.play(observation(True), role='healer', enabled=None)[0])
+        for cls in (1, 4, 5, 9):
+            x = observation()
+            x['players']['4']['classId'] = cls
+            self.assertEqual(self.play(x, enabled=None), self.play(x, enabled=False))
 
     def test_non_opted_or_outside_wsg_unchanged(self):
         for h in (True, False):

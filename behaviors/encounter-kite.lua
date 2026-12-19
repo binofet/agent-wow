@@ -1,14 +1,17 @@
--- Optional WSG spacing in the shared encounter, never a pursuit or a new
+-- WSG spacing in the shared encounter, never a pursuit or a new
 -- objective. Only witnessed melee pressure triggers Nova or movement.
 -- The player_selection annotation on an engaged adversary has no hit time.
 local M = {}
 local step_ms, window_ms, cooldown_ms = 600, 1500, 4500
 
 function M.enabled(obs,intent)
-    if intent.wsgKite~=true or obs.mapId~=489 or not (obs.navigation or {}).independent then return false end
+    if obs.mapId~=489 or not (obs.navigation or {}).independent then return false end
     local me=(obs.players or {})[obs.selfGuid]
-    return me and me.classKnown and (intent.role=="healer" and me.classId==5 or
-        (not intent.role or intent.role=="damage") and me.classId==8)
+    if not me or not me.classKnown then return false end
+    -- The ordinary damage profile supplies only a role. Priests still opt in.
+    if intent.role=="healer" then return me.classId==5 and intent.wsgKite==true end
+    return me.classId==8 and (not intent.role or intent.role=="damage") and
+        (intent.wsgKite==true or intent.wsgKite==nil)
 end
 
 function M.mage(obs,intent,focus)
