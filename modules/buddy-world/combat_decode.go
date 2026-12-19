@@ -210,3 +210,33 @@ func combatPeriodic(data []byte) (*worldv1.CombatEvent, error) {
 	}
 	return event, nil
 }
+
+// CombatFact decodes the same incoming packet as the world journal without
+// retaining its bytes. A GO timestamp is not a duration.
+func CombatFact(op uint32, payload []byte, self uint64) (*worldv1.CombatEvent, *uint8, *uint32) {
+	event := decodeCombatEvent(op, payload, self)
+	if event == nil || event.Malformed {
+		return event, nil, nil
+	}
+	c := cursor{b: payload}
+	switch event.Kind {
+	case "cast_start", "cast_go":
+		combatReadGUID(&c)
+		combatReadGUID(&c)
+		count := c.u8()
+		if event.Kind == "cast_start" {
+			c.u32()
+			c.u32()
+			ms := c.u32()
+			return event, &count, &ms
+		}
+		return event, &count, nil
+	case "cast_failure":
+		if op != opcode.SMSGCastFailed {
+			combatReadGUID(&c)
+		}
+		count := c.u8()
+		return event, &count, nil
+	}
+	return event, nil, nil
+}

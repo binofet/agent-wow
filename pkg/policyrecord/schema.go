@@ -232,6 +232,7 @@ type Action struct {
 
 type Row struct {
 	T        string         `json:"t"`
+	Interval *Interval      `json:"interval,omitempty"`
 	Tick     uint64         `json:"tick"`
 	TMs      int64          `json:"t_ms"`
 	UnixMs   int64          `json:"unix_ms,omitempty"`
@@ -372,4 +373,29 @@ func OutcomeReason(payload map[string]any) map[string]any {
 		return nil
 	}
 	return reason
+}
+
+// Combat is a received server event, independent of the decision cadence.
+// Unmapped units stay absent. Never reinterpret a launch as a hit.
+type Combat struct {
+	T         string  `json:"t"`
+	Sequence  uint64  `json:"sequence"`
+	UnixMs    int64   `json:"unix_ms"`
+	Kind      string  `json:"kind"`
+	Source    *int    `json:"source_slot,omitempty"`
+	Target    *int    `json:"target_slot,omitempty"`
+	Spell     uint32  `json:"spell,omitempty"`
+	Count     *uint8  `json:"cast_count,omitempty"`
+	Duration  *uint32 `json:"duration_ms,omitempty"`
+	Amount    *uint32 `json:"amount,omitempty"`
+	Result    *uint32 `json:"result,omitempty"`
+	Malformed bool    `json:"malformed,omitempty"`
+	Dropped   uint64  `json:"dropped,omitempty"`
+}
+
+type Interval struct {
+	Previous  uint64 `json:"previous_tick"`
+	Elapsed   int64  `json:"elapsed_ms"`
+	Missing   uint64 `json:"missing_cycles"`
+	Irregular bool   `json:"irregular_time"`
 }

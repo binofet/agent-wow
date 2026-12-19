@@ -89,6 +89,8 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	feeds := []policyFeed{{phase: "encounter", method: encounterObservationMethod}}
+	// A received failure between decisions is independent of any policy press.
+	m.PublishObserved(opcode.SMSGCastFailed, []byte{0, 133, 0, 0, 0, 19}, &modv1.TransportScope{SelfGuid: 4, VisitRevision: 7, VisitBound: true})
 	for i := 0; i < 5; i++ {
 		// A refused or failed action still completes its tick.
 		_ = p.stepObservation(ctx, "record", feeds)
@@ -141,9 +143,24 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
 	// The spell press row carries the slot of spell 133, the creature's unit
 	// slot, the policy's internal-state blob and the exact Lua action.
 	episodes, _ := policyrecord.Episodes(root)
+	combatRows, intervals := 0, 0
+	defer func() {
+		if combatRows != 1 || intervals != 4 {
+			t.Errorf("combat records %d intervals %d", combatRows, intervals)
+		}
+	}()
 	var press map[string]any
 	var raw map[string]any
 	if _, err = policyrecord.ReadEpisode(episodes[0], func(_ int, record map[string]any) error {
+		if record["t"] == "combat" {
+			combatRows++
+			if record["kind"] != "cast_failure" || record["source_slot"] != float64(0) || record["result"] != float64(19) || record["raw_payload"] != nil {
+				t.Fatal(record)
+			}
+		}
+		if record["t"] == "row" && record["interval"] != nil {
+			intervals++
+		}
 		if record["t"] == "row" && record["action_id"] != nil && press == nil {
 			press = record
 			keys := record["obs"].(map[string]any)["self"].(map[string]any)["keys"].(map[string]any)
