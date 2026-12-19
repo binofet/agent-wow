@@ -2819,6 +2819,99 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual((lead['task'], lead['entries']), ('lead_objective', [201]))
                 self.assertNotIn('7', runner.data['memory'].get('completed', {}))
 
+    def focused_party(self, store, case=''):
+        self.source.write_text(bundle.compose(priority_quest=7))
+        runner = self.distant_item(store, case)
+        rpc, memory = self.rpc, runner.data['memory']
+        if case == 'member':
+            rpc.leader = '88'
+            memory['poi']['7']['objectiveUnresolved'] = True
+        else:
+            rpc.quest['questLog'][0] = {}
+            memory['poi'] = {}
+            memory['completed'] = {'7': dict(status='REWARD_CONFIRMED', questId=7,
+                                              serverRewardObserved=True, logRemovalConfirmed=True)}
+            rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000,
+                                       fields='SEEK|7|4|50432|0|900,87,88,89,90,91|87'.split('|'))]
+            if case == 'withdraw': rpc.party_messages[0]['ageMs'] = 0
+        return runner
+
+    def test_focus_member_without_floor_reports_then_locally_grounds(self):
+        with host.Store(self.folder / 'member') as store:
+            runner = self.focused_party(store, 'member')
+            self.until(runner, lambda: runner.data['phase'] == 'survey_distant')
+            self.assertEqual(self.rpc.sent_messages, ['SEEK|7|4|50432|0|900,87,88,89,90,91|88'])
+            self.assertEqual(self.count_calls('buddy-actions.ground_layers'), 0)
+            self.rpc.pose.update(x=300, revision='6')
+            with mock.patch.object(time, 'time', return_value=time.time()+33):
+                self.until(runner, lambda: len(self.rpc.sent_messages)>1)
+            need = self.rpc.sent_messages[1].split('|')
+            self.assertEqual(need[:4], ['NEED', '7', '4', '0'])
+            self.assertAlmostEqual(float(need[4]), 480, delta=1)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+            self.assertFalse(self.rpc.events)
+            self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 0)
+
+    def test_focus_rewarded_leader_uses_cache_until_member_has_ground(self):
+        with host.Store(self.folder / 'leader') as store:
+            runner = self.focused_party(store)
+            self.until(runner, lambda: runner.data['phase']=='awaiting_member_area', limit=36)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 2)
+            self.assertEqual(self.count_calls('buddy-quests.quest_poi'), 3)
+            self.assertFalse(self.rpc.events or self.rpc.lease or runner.data['pending'])
+            self.assertNotIn('7', runner.data['memory'].get('poi', {}))
+            self.rpc.party_messages.append(dict(senderGuid='88', sequence='2', ageMs=0,
+                fields='NEED|7|4|0|480|0|5|20|201'.split('|')))
+            self.until(runner, lambda: self.rpc.events)
+            self.assertEqual(self.rpc.events[0]['value']['entries'], [201])
+            self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 0)
+
+    def test_focus_survey_withdrawal_before_walk_releases_once(self):
+        for case in ('withdraw', 'turnin', 'group', 'visit', 'replace'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.focused_party(store, case)
+                self.until(runner, lambda: self.rpc.lease)
+                if case == 'group': self.rpc.group_guid = '901'
+                elif case == 'visit': self.rpc.visit_id = '6'
+                else:
+                    msg = {'withdraw':'DONE|7|4', 'turnin':'TURNIN|7|0|10|0|5',
+                           'replace':'SEEK|7|4|50433|0|900,87,88,89,90,91|87'}[case]
+                    self.rpc.party_messages.append(dict(senderGuid='89' if case=='turnin' else '88',
+                        sequence='2', ageMs=0, fields=msg.split('|')))
+                self.until(runner, lambda: not self.rpc.lease)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertFalse(self.rpc.events)
+
+    def test_focus_survey_needs_bound_receipt_report_and_local_cache(self):
+        for case in ('unpaid', 'missing_area', 'foreign', 'wrong_slot', 'roster', 'expired', 'malformed'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                runner = self.focused_party(store, case)
+                msg = self.rpc.party_messages[0]
+                if case == 'unpaid': runner.data['memory']['completed']['7']['logRemovalConfirmed'] = False
+                if case == 'roster': msg['fields'][5] = '900,87,88'
+                if case == 'expired': msg['ageMs'] = 300000
+                if case == 'malformed': msg['ageMs'] = 'stale'
+                for _ in range(5): runner.tick()
+                self.assertEqual(self.count_calls('buddy-quests.quest_poi'), int(case in ('missing_area','foreign','wrong_slot')))
+                self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 0)
+                self.assertFalse(self.rpc.lease or self.rpc.events)
+
+    def test_focus_survey_unknown_walk_stays_pending_on_withdrawal(self):
+        with host.Store(self.folder / 'unknown') as store:
+            runner = self.focused_party(store, 'unknown')
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to') == 1)
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertEqual(len(pending), 1)
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='2', ageMs=0, fields=['DONE','7','4'])]
+            runner = self.runner(store)
+            for _ in range(4): runner.tick()
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
+            self.assertFalse(self.rpc.events)
+
     def test_distant_item_defers_unbound_or_unreachable_areas_and_rechecks_after_acquire(self):
         for case in ('foreign', 'missing_area', 'truncated', 'wrong_slot', 'stale', 'no_floor', 'away',
                      'missing', 'handoff', 'complete', 'replaced'):
