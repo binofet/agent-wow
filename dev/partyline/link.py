@@ -30,7 +30,7 @@ class Link:
             self.close()
             raise
 
-    def exchange(self, pieces, expected, deadline):
+    def exchange(self, pieces, expected, deadline, *, begin=None, resume=None):
         def wait(writing):
             while True:
                 self.check()
@@ -46,6 +46,18 @@ class Link:
             buf = memoryview(piece)
             while buf:
                 wait(True)
+                # The worker consumes only complete frames. After a short
+                # write we can still abort, but cannot substitute another
+                # packet or charge the same attempt twice.
+                if begin is not None:
+                    if not begin():
+                        return False
+                    begin = None
+                elif resume is not None:
+                    if not resume():
+                        raise ConnectionAbortedError("incomplete cut withdrawn")
+                else:
+                    self.check()
                 n = self.sock.send(buf)
                 if n == 0:
                     raise BrokenPipeError
@@ -53,9 +65,13 @@ class Link:
         wait(False)
         if self.sock.recv(1) != expected:
             raise ConnectionResetError("output worker lost")
+        return True
 
-    def put(self, raw):
-        self.exchange((len(raw).to_bytes(4, "big"), raw), b".", time.monotonic()+3)
+    def put(self, raw, *, begin, resume=None):
+        # No intervening permission check between length and payload on
+        # a normal write. Partial writes keep the original attempt charge.
+        frame = len(raw).to_bytes(4, "big") + raw
+        return self.exchange((frame,), b".", time.monotonic()+3, begin=begin, resume=resume)
 
     def close(self):
         self.sock.close()

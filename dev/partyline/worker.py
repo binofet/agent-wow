@@ -28,6 +28,27 @@ def receive(sock, size):
         raise
 
 
+def packets(frame):
+    """Unpack a complete cut before giving the output its usual individual tags."""
+    if frame[:1] != b"\x08":
+        return (frame,)  # FLV header or a single video tag
+    # Only a continuous boundary groups two AAC tags with the new IDR.
+    # Ordinary audio still arrives as just one tag.
+    pos = 0
+    result = []
+    for kind in (8, 8, 9):
+        if len(frame) - pos < 15 or frame[pos] != kind:
+            raise ValueError
+        end = pos + 15 + int.from_bytes(frame[pos+1:pos+4], "big")
+        if end > len(frame) or int.from_bytes(frame[end-4:end], "big") != end-pos-4:
+            raise ValueError
+        result.append(frame[pos:end])
+        pos = end
+        if pos == len(frame) and len(result) in (1, 3):
+            return tuple(result)
+    raise ValueError
+
+
 def run(fd):
     secure_process()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -47,7 +68,8 @@ def run(fd):
                         return
                     if n > 1048576:
                         raise ValueError
-                    link.put(bytes(receive(sock, n)))
+                    for packet in packets(bytes(receive(sock, n))):
+                        link.put(packet)
                     sock.sendall(b".")
         finally:
             key[:] = bytes(length)
