@@ -1807,6 +1807,28 @@ local function waiting_for_member_turnin(state)
     return false
 end
 
+-- One post-arrival inquiry can precede another distant hunt. A marker
+-- alone never proves that the nearby giver actually has the hand-in.
+local function own_arrival_inquiry(state, log, row)
+    local visit = state.memory.turninVisit
+    local trip = visit and visit.point
+    local binding = trip and trip.turnin
+    local own = binding and log[tostring(trip.questId)]
+    if not own or not own.complete or own.failed or binding.member or visit.inquiry
+       or not visit.afterTravel or not visit.pose or not visit.pose.known or not visit.pose.mapKnown
+       or not equal(visit.pose.mapId or 0, trip.mapId or 0) or number(visit.pose.revision) <= 0 then return end
+    local age = number(state.now) - number(visit.at)
+    local p = own_pose(state)
+    if age < 0 or age >= 75 or number(state.memory.discoveredAt) < number(visit.at)
+       or not same_party_visit(expedition.turnin_binding(state), binding)
+       or not p or number(p.revision) < number(visit.pose.revision) or not equal(p.mapId or 0, trip.mapId or 0)
+       or not within_radius(p, visit.pose, equal(p.revision, visit.pose.revision) and 0 or 3)
+       or inside(p, row, 0) then return end
+    local _, browse = expedition.local_inquiry(state, log, visit)
+    if browse then visit.inquiry = true end
+    return browse
+end
+
 local function remember_party_trip(memory, report, binding, at)
     local key = tostring(report.member) .. ":" .. tostring(report.questId)
     memory.partyTurninTrips = memory.partyTurninTrips or {}
@@ -2074,7 +2096,9 @@ function policy.decide(state)
         elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
         elseif trip and trip.travel then stack[2] = {kind="travel", data=trip.travel, stage="start"}
         elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={sellOwn=trip.sellOwn == true}, stage="start"}
-        elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
+        elseif row then
+            stack[2] = (auto and role == "leader" and own_arrival_inquiry(state, log, row))
+                or {kind="quest_objective", data=row, stage="start"}
         elseif idle and auto and role ~= "member" and not trip and not expedition.local_inquiry(state, log) then
             -- Only the final trip starts the five-minute turn-in cooldown.
             -- Expedition reads the actual giver and hands the quest in.
