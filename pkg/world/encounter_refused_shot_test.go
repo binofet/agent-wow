@@ -45,6 +45,10 @@ func TestClearAreaNoAmmoStopsChangingFiringPoints(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, plan, shots, trace := refusedShots(t, 75, tc.change)
+			alert, _ := plan["supplyAlert"].(map[string]any)
+			if (alert != nil) != (tc.shots == 1) || alert != nil && (alert["reason"] != "NO_AMMO" || alert["serverFailure"] != float64(75) || alert["targetGuid"] != fallbackGUID(fallbackNPC) || alert["actionId"] == nil || alert["spellId"] != float64(3018)) {
+				t.Fatalf("wrong supply alert: %v", alert)
+			}
 			if shots != tc.shots || !planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") ||
 				planHistoryHas(plan, "pull_ammunition_unavailable", "") != (tc.shots == 1) {
 				t.Fatalf("got %d shots, want %d before normal fallback. trace %v history %v", shots, tc.shots, trace, plan["history"])
@@ -214,7 +218,7 @@ func rejectedDuringReturn(t *testing.T, code int, change map[string]any, scenari
 }
 
 func TestClearAreaNoAmmoAcrossTargets(t *testing.T) {
-	for _, c := range []string{"unchanged", "empty", "reselected", "stale", "other body", "other visit", "expired"} {
+	for _, c := range []string{"unchanged", "empty", "reselected", "stale", "other body", "other visit", "expired", "stocked", "wrong ammo", "ineligible"} {
 		t.Run(c, func(t *testing.T) {
 			p, o, plan, _, _ := refusedShots(t, 75, nil)
 			src := rangedRouteSource(t, "local encounter_intent={role='tank'}\n")
@@ -227,6 +231,14 @@ func TestClearAreaNoAmmoAcrossTargets(t *testing.T) {
 			if c != "unchanged" && c != "expired" {
 				v := map[string]any{"sessionId": o.SessionId, "selfGuid": "4", "worldVisitRevision": fallbackGUID(o.VisitId), "ammoKnown": true, "ammoEntry": 11285, "ammoRevision": "3"}
 				switch c {
+				case "stocked", "wrong ammo", "ineligible":
+					entry := 11285
+					if c == "wrong ammo" {
+						entry++
+					}
+					v["inventoryKnown"] = true
+					v["inventoryRevision"] = "6"
+					v["items"] = []any{map[string]any{"metadataKnown": true, "ammoSelectEligible": c != "ineligible", "item": map[string]any{"entry": entry, "itemGuid": "919", "stackCount": 20}}}
 				case "empty":
 					v["ammoEntry"] = 0
 				case "stale":
@@ -251,9 +263,13 @@ func TestClearAreaNoAmmoAcrossTargets(t *testing.T) {
 			if id, _ := sub["id"].(string); id != "" {
 				waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w2"})
 			}
-			want := c == "reselected" || c == "expired"
+			want := c == "reselected" || c == "expired" || c == "stocked" || c == "wrong ammo" || c == "ineligible"
 			for i := 0; i < 20; i++ {
 				d := p.decide(observeSparseEncounter(t, p, o))
+				// Renewing a shot attempt is independent from proof of fresh ammunition.
+				if alert, ok := d.Output["supplyAlert"].(map[string]any); ok != (c != "stocked") || ok && alert["reason"] != "NO_AMMO" {
+					t.Fatalf("alert lost or stale after %s: %v", c, alert)
+				}
 				task, _ := d.Output["task"].(map[string]any)
 				pl, _ := task["plan"].(map[string]any)
 				b, _ := pl["boss"].(map[string]any)
