@@ -59,6 +59,10 @@ func settleAdvanceRoute(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Encoun
 // settleAdvanceRouteLeg is settleAdvanceRoute with the leg's goalReached:
 // false is a partial corridor, cut short of the goal by the leg length.
 func settleAdvanceRouteLeg(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, d behavior.Decision, goalReached bool, corners ...[3]float64) map[string]any {
+	return planOf(t, readAdvanceRoute(t, p, o, d, goalReached, corners...).Output)
+}
+
+func readAdvanceRoute(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, d behavior.Decision, goalReached bool, corners ...[3]float64) behavior.Decision {
 	t.Helper()
 	a, _ := d.Output["action"].(map[string]any)
 	if a == nil || a["capability"] != "instance_entry_status" || a["expectedGroupGuid"] != nil {
@@ -100,7 +104,7 @@ func settleAdvanceRouteLeg(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Enc
 				"serverPositionRevision": "12", "plannedPoints": pts, "guidanceStatus": guidance}}}}); err != nil {
 		t.Fatal(err)
 	}
-	return planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	return p.decide(observeSparseEncounter(t, p, o))
 }
 
 // Nothing in the area: walk the actual route toward the nearest hostile, as far
@@ -1249,5 +1253,67 @@ func TestReachedFallbackDefersWrongFloor(t *testing.T) {
 	n.PositionAgeMs = proto.Uint64(38000)
 	if planOf(t, tick().Output)["stage"] != "advance_status" {
 		t.Fatal("batched new sighting did not reopen route")
+	}
+}
+func TestCheckedRamp(t *testing.T) {
+	for _, mode := range []string{"blocked", "visible", "moved", "uncertain", "combat", "owner", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+			o.HostOwned = proto.Bool(true)
+			o.Navigation.MovementPointsSupported = true
+			for _, u := range o.Players {
+				u.X = 125.06666
+				u.Y = 483.46664
+				u.Z = -2.377455
+				u.MovementKnown = true
+				u.CombatKnown = true
+				u.PositionRevision++
+			}
+			n := o.Targets[fallbackGUID(fallbackNPC)]
+			n.X, n.Y, n.Z, n.PositionRevision = 121.059, 488.502, 28.6844, 2
+			n.Level = proto.Uint32(59)
+			n.PositionAgeMs = proto.Uint64(80000)
+			tick := func() behavior.Decision { return p.decide(observeSparseEncounter(t, p, o)) }
+			tick()
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "rise", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 5})
+			d := readAdvanceRoute(t, p, o, tick(), false, [3]float64{125.06666, 483.46664, -2.377455}, [3]float64{125.06666, 520, 20.2}, [3]float64{125.06666, 535, 27.5})
+			for b := 0; b < 15; b++ {
+				a, _ := d.Output["action"].(map[string]any)
+				if a == nil || a["capability"] != "line_of_sight" {
+					pl := planOf(t, d.Output)
+					to, _ := pl["advanceTo"].(map[string]any)
+					if b == 0 || mode == "blocked" && (to == nil || to["z"].(float64) < 10) || mode != "blocked" && to != nil {
+						t.Fatalf("b=%d phase=%v to=%v", b, pl["phase"], to)
+					}
+					return
+				}
+				id, err := p.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var results []any
+				for _, pair := range a["pairs"].([]any) {
+					results = append(results, map[string]any{"pair": pair, "clear": mode == "visible", "error": ""})
+				}
+				out := behavior.ActionConfirmed
+				switch mode {
+				case "moved":
+					n.PositionRevision++
+				case "uncertain":
+					out = behavior.ActionUnknown
+				case "combat":
+					o.Players["3"].InCombat = true
+				case "owner":
+					o.HostOwned = proto.Bool(false)
+				case "missing":
+					results = nil
+				}
+				if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: out, Payload: map[string]any{"capability": "line_of_sight", "policy_request_id": d.Output["actionRequestId"], "phase": "line_of_sight_returned", "result": map[string]any{"results": results, "sessionId": a["sessionId"], "selfGuid": a["selfGuid"], "visitId": a["visitId"], "mapId": a["mapId"]}}}}); err != nil {
+					t.Fatal(err)
+				}
+				d = tick()
+			}
+			t.Fatal("unbounded")
+		})
 	}
 }
