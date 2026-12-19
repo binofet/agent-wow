@@ -166,7 +166,14 @@ func (r *Recorder) Write(record any) bool {
 	case r.queue <- record:
 		return true
 	default:
-		r.dropped.Add(1)
+		n := uint64(1)
+		if batch, ok := record.([]Combat); ok {
+			n = 0
+			for _, row := range batch {
+				n += max(uint64(1), row.Dropped)
+			}
+		}
+		r.dropped.Add(n)
 		return false
 	}
 }
@@ -254,6 +261,16 @@ func (w *writer) run() {
 var errBudget = errors.New("policy record byte budget reached")
 
 func (w *writer) handle(item any) error {
+	// One packet burst consumes one queue entry, leaving room for decision
+	// rows and visit boundaries. Emit each event separately on disk.
+	if batch, ok := item.([]Combat); ok {
+		for i := range batch {
+			if err := w.handle(batch[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if c, ok := item.(control); ok {
 		switch {
 		case c.begin != nil:
@@ -518,6 +535,7 @@ func (w *writer) finishEpisode(reason string) {
 		w.header = nil
 		return
 	}
+	w.gap += w.r.dropped.Swap(0)
 	if w.gap != 0 {
 		_ = w.emit(Gap{T: "gap", FromTick: w.last, ToTick: w.last, Reason: "queue_full", Dropped: w.gap})
 	}

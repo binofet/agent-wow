@@ -149,6 +149,7 @@ type Service struct {
 	// The body's own cast/GCD observation, server-evidenced only. Read-only
 	// facts for Lua; nothing here gates a press (see own_cast_observation.go).
 	ownCast                                   observedOwnCast
+	peerCasts                                 map[uint64]observedOwnCast
 	ownLaunch                                 observedOwnLaunch
 	ownGCDUntil                               time.Time
 	ownGCDObserved                            bool
@@ -1931,6 +1932,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 	// server packets before any handler consumes them. Observation only:
 	// this never consults or changes a press, cast or movement decision.
 	s.observeOwnCastPacketLocked(packet.Opcode, p)
+	s.observePeerCastLocked(packet.Opcode, p)
 	if handled, err := s.castPressPacketLocked(packet.Opcode, p); handled {
 		if err != nil {
 			s.state.MalformedPackets++

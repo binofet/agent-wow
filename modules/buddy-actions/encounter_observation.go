@@ -39,6 +39,7 @@ func (s *Service) observeEncounterVisitLocked(op uint32, payload []byte) {
 			// Leaving the world ends the evidence behind it: the body's own
 			// cast and global-cooldown facts do not survive the boundary.
 			s.ownCastResetLocked()
+			s.peerCasts = nil
 		}
 	case opcode.SMSGLoginVerifyWorld, opcode.SMSGNewWorld:
 		if !validEncounterWorldEntry(payload) {
@@ -55,6 +56,7 @@ func (s *Service) observeEncounterVisitLocked(op uint32, payload []byte) {
 		s.state.BodyMovement = nil
 		// A new world entry carries no cast or GCD evidence from before it.
 		s.ownCastResetLocked()
+		s.peerCasts = nil
 		if op == opcode.SMSGLoginVerifyWorld {
 			s.targetProtection.reset()
 		}
@@ -192,6 +194,7 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 	s.supportSnapshotLocked(w)
 	s.encounterPlayers(w, online, out)
 	s.encounterHostilePlayers(w, out)
+	s.projectPeerCastsLocked(w, out)
 	out.TargetMovement = s.targetMovementSnapshotLocked()
 	out.Navigation = &actionsv1.NavigationObservation{Independent: s.independent, MovementPointsSupported: true, CreatureClearancesSupported: true, MovementPoints: s.movementPointsStateLocked(), FollowRevision: s.followRevision, GroundNavigationConfigured: s.navDataDir != "", FollowFormationSupported: true, OwnerArrival: s.followNav.ownerArrival, FollowOwner: encounterFollowOwner(w.GetOwner()), BodyMovementSupported: true, BodyLandingSupported: true, Following: s.state.Following,
 		MovementOwner: s.movementOwnerStateLocked(), OwnerGuid: w.GetOwner().GetGuid(), Phase: s.state.Reason, Detail: s.state.NavReason, RouteAvailable: s.state.NavAvailable,

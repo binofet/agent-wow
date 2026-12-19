@@ -53,6 +53,9 @@ func (m *Manager) publishObserved(op uint16, body []byte, scope *modv1.Transport
 		return m.err
 	}
 	m.noteWakePacket(op)
+	if m.combatFeed != nil {
+		m.combatFeed.push(op, body, scope)
+	}
 	m.worldChanged()
 	for _, name := range m.order {
 		inst := m.instances[name]

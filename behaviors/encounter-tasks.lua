@@ -236,6 +236,18 @@ local function request(v)
     end
     if v.task=="regain_floor" then
         if not state.observed then return end
+        if v.singleStep~=nil then
+            local b,w=v.singleStep,v.toward
+            if type(b)~="table" or type(w)~="table" or state.current or state.next or state.plan or
+               v.offmesh or v.unstick or v.relog or v.witness or v.walkable or
+               not id(b.sessionId) or not guid(b.selfGuid) or not guid(b.visitId) or not number(b.mapId) or
+               not guid(b.groupGuid) or b.leaderGuid~=b.selfGuid or not guid(b.positionRevision) or
+               not number(b.x) or not number(b.y) or not number(b.z) or not number(state.clockMs) or
+               not number(w.x) or not number(w.y) or not number(w.z) or w.z-b.z>1 or b.z-w.z>3 or
+               math.abs(math.sqrt((w.x-b.x)^2+(w.y-b.y)^2)-1.4)>.03 then return end
+            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,singleStep=b,
+                    stepAt=state.clockMs,floorTarget={x=w.x,y=w.y,z=w.z}}
+        end
         if v.toward~=nil then
             -- Straight walk: bounded observed steps toward a point, for a
             -- short hop the route verifier refuses (a step it calls a ledge).
@@ -466,6 +478,10 @@ local function floor_event(task,event)
         end
         if not best then finish(task,"no_floor_nearby");return end
         task.floorTarget=best;task.floorStage="step"
+    elseif task.singleStep and (r.outcome~="settled_unverified" or p.phase~="body_input_written" or
+           p.sequence_id~=tostring(op.sequence) or p.visit_id~=task.visitId or p.self_guid~=task.selfGuid or
+           p.transport_outcome_unknown or p.correlation_ambiguous or p.motion_unconfirmed) then
+        task.floorUnknown=true
     elseif p.transport_written==true and not p.grpc_status then
         task.floorStage="observe";task.floorStepFrom=op
     else finish(task,"floor_step_not_written") end
@@ -1490,11 +1506,15 @@ function M.on_event(event,poseOwner)
             if number(state.lastMapId) and state.lastMapId~=o.mapId then forget_map_memory(o.mapId) end
             state.lastMapId=o.mapId
         end
+        for _,c in pairs({state.current,state.next}) do
+            if c.singleStep and not M.stride_valid(c,o) then c.stepInterrupted=true end
+        end
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
         if state.plan and state.plan.sub and state.plan.sub.pullTeam then M.observe_fallback(state.plan.sub,o) end
         if state.plan then M.watch_origin(state.plan,state.current or state.next,o) end
+        if state.plan and state.plan.returnPocket then M.observe_return(state.plan,o) end
         if state.plan and (state.plan.capWalk or state.plan.capped) then M.cap_observe(state.plan,o) end
         if state.plan then M.watch_turn(state.plan,o) end
         -- Off this map, Joel's idle clock ends: a new copy starts its own
@@ -2429,6 +2449,24 @@ local function heal_reach_step(task,obs,can_act)
     return view
 end
 local offmesh_clear
+-- The caller supplies a measured adjacent floor column. This is one
+-- ordinary clearance-checked stride, never a straight walk or a jump.
+function M.stride_valid(t,o)
+    local b,n,g=t.singleStep,o.navigation or {},(o.party or {}).group or {}
+    local u,h=(o.players or {})[o.selfGuid],o.selfMovementHealth or {}
+    local ia=o.interaction or {}
+    if t.stepInterrupted or o.sessionId~=b.sessionId or o.selfGuid~=b.selfGuid or
+       o.visitId~=b.visitId or o.mapId~=b.mapId or not o.hostOwned or not o.hostRequested or
+       n.independent~=true or n.following or (n.movementOwner or {}).active or n.motionUnconfirmed or
+       ia.active or ia.owner and ia.owner~="" or (o.recovery or {}).active or h.ownFalling or h.knockbackUnlanded or
+       not g.known or not g.inGroup or g.groupGuid~=b.groupGuid or g.leaderGuid~=b.leaderGuid or
+       not alive(u) or u.combatKnown~=true or u.inCombat or party_down_or_fighting(o) then return end
+    if t.floorSerial then return true end
+    return state.clockMs>=t.stepAt and state.clockMs-t.stepAt<=2500 and u.movementKnown==true and not u.moving and
+        u.positionKnown==true and not u.positionInferred and not u.positionEstimated and u.positionRevision==b.positionRevision and
+        number(u.x) and number(u.y) and number(u.z) and (u.x-b.x)^2+(u.y-b.y)^2+(u.z-b.z)^2<=.0001
+end
+
 local function floor_step(task,obs,sequence,can_act)
     local bound=task.requested or obs
     task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
@@ -2442,6 +2480,25 @@ local function floor_step(task,obs,sequence,can_act)
     elseif self and self.aliveKnown==true and self.alive==false then finish(task,"dead") end
     if task.floorUnknown and not task.finishing then finish(task,"floor_outcome_unknown") end
     if task.floorPending then return view end
+    if task.singleStep and not task.finishing then
+        if not M.stride_valid(task,obs) or task.floorStage=="step" and (task.floorSerial or not can_act) then
+            finish(task,"stride_interrupted")
+        elseif task.floorStage=="observe" then
+            local b,w,op=task.singleStep,task.floorTarget,task.floorStepFrom
+            local q=position(self,obs.mapId)
+            if op and state.clockMs-task.stepAt<5000 and sequence~=op.sequence and q and not self.positionInferred and self.movementKnown and not self.moving and
+               (self.positionEstimated and guid(self.writtenPositionRevision) and
+                (not op.clientRevision or newer_revision(self.writtenPositionRevision,op.clientRevision)) or
+                not self.positionEstimated and guid(self.positionRevision) and newer_revision(self.positionRevision,b.positionRevision)) and
+               (q.x-b.x)^2+(q.y-b.y)^2>=.25 and (q.x-w.x)^2+(q.y-w.y)^2<=.25 and
+               ((math.abs(q.z-b.z)<=1 and b.z-w.z<=1) or
+                (b.z-w.z>1 and b.z-q.z<=3 and math.abs(q.z-w.z)<=.5)) then
+                task.floorSteps=1
+                finish(task,"arrived")
+            elseif state.clockMs-task.stepAt>=5000 then finish(task,"floor_step_evidence_missing")
+            else return view end
+        end
+    end
     if task.finishing then
         pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget,error=task.floorError})
         local after=task.after
@@ -2593,7 +2650,7 @@ local function floor_step(task,obs,sequence,can_act)
         -- The straight walk's height check is per step: a step down or up a
         -- short rise is the server's to resolve, so the goal height is the
         -- body's own, nudged toward the point by at most a yard.
-        if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
+        if task.toward or task.singleStep then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
         -- A body stuck "moving" on stale flags may step: that step clears them.
         if task.offmesh then
             -- DMW 17 Dec 01:52-02:03: from a body off the ground mesh every
@@ -4220,6 +4277,40 @@ end
 function M.same_old_cap(old,n,map)
     return old and alive(n) and n.positionRevision==old.revision and
         (tonumber(n.positionAgeMs) or -1)>=old.age and near(position(n,map),old,.1)
+end
+-- A fallback can leave an exhausted anchor on the same floor. The
+-- route reader then clips a leg back to it just outside the exclusion
+-- radius. That last eligible point does not prove a new approach.
+function M.observe_return(plan,obs)
+    local r=plan.returnPocket
+    local reset=party_fighting(obs) or not near(plan.anchor,r.back,M.plan_tuning.home_yards)
+    for g,old in pairs(r.skips) do
+        local n=(obs.targets or {})[g]
+        if reset or not M.same_old_cap(old,n,obs.mapId) then
+            if plan.frontierSkipped[g]=="abandoned_floor_return" then plan.frontierSkipped[g]=nil end
+            r.skips[g]=nil
+        else old.age=tonumber(n.positionAgeMs) end
+    end
+    if reset then plan.returnPocket=nil end
+end
+function M.abandoned_return(plan,obs,cur,leg,to,stop)
+    local r,T=plan.returnPocket,M.plan_tuning
+    if not r or stop or cur.explore or not cur.otherFloor or cur.floorContinuation or
+       not guid(cur.targetGuid) or plan.advanceToward~=cur.targetGuid or party_fighting(obs) or
+       leg.goalReached~=false or leg.unwalkedEdge or not near(plan.anchor,r.back,T.home_yards) or
+       not near(leg.endpoint,r.from,T.blocked_anchor_yards) or to.index>=#leg.plannedPoints or
+       flat(to,cur.goal)<=flat(plan.anchor,cur.goal) then return end
+    local n=(obs.targets or {})[cur.targetGuid]
+    local age=n and tonumber(n.positionAgeMs)
+    local p=position(n,obs.mapId)
+    if not alive(n) or not age or age<=M.tuning.contact_age_ms or not guid(n.positionRevision) or
+       not near(p,cur.goal,.1) or math.abs(p.z-plan.anchor.z)<=T.advance_floor_yards then return end
+    for _,q in ipairs(leg.plannedPoints) do
+        if math.abs(q.z-plan.anchor.z)>T.advance_floor_yards then return end
+    end
+    p.age,p.revision=age,n.positionRevision
+    r.skips[cur.targetGuid]=p
+    return true
 end
 function M.same_cap_walk(prev,plan,obs,cur,leg,n,trace,to)
     if not prev or not prev.returned or not near(prev.from,plan.anchor,1) or not near(prev.to,to,1) or
@@ -6925,6 +7016,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local list=state.blockedAnchors
                 list[#list+1]={mapId=plan.mapId,visitId=plan.visitId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,atMs=number(now) and now or nil,reason="anchor_back"}
                 if #list>16 then local kept={};for i=#list-15,#list do kept[#kept+1]=list[i] end;state.blockedAnchors=kept end
+                if source=="reached" then plan.returnPocket={from=plan.anchor,back=back,skips={}} end
                 plan.anchorBack=true
                 plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.advancedToward=nil
                 plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={}
@@ -7076,7 +7168,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         end
         plan_note(plan,{event="advance_skipped",towards=plan.advanceToward,reason=reason})
         if plan.advanceToward then
-            plan.frontierSkipped[plan.advanceToward]=reason=="repeated_capped_advance" and reason or true
+            plan.frontierSkipped[plan.advanceToward]=(reason=="repeated_capped_advance" or reason=="abandoned_floor_return") and reason or true
         end
         for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
         plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
@@ -7210,6 +7302,10 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
                 walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z},pastUnseenPatrol=true})
         end
         if not to then return advance_skipped("no_clear_route") end
+        if M.abandoned_return(plan,obs,cur,leg,to,stop) then
+            plan.advanceGroup=nil
+            return advance_skipped("abandoned_floor_return")
+        end
         if M.repeated_cap(plan,obs,cur,leg,to,stop) then
             -- Defer only that stale focus, not an untried neighbor. The
             -- ordinary frontier scan still requires new status and route reads.
