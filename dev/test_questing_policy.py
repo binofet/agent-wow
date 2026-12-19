@@ -449,9 +449,14 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.count_calls('buddy-quests.discover'), 1)
             self.assertEqual(self.count_calls('buddy-quests.offer'), 0)
 
-    def member_offer_gap(self, store):
+    def member_offer_gap(self, store, movement=False):
         self.rpc = rpc = Endpoint()
         self.auto_goal()
+        if movement:
+            expedition_test.ExpeditionTests.movement_hold(self)
+            self.goal['allow'] = list(dict.fromkeys(self.goal['allow']))
+            actions = self.goal['observations']['actions']
+            actions['select'] = list(dict.fromkeys(actions['select']))
         rpc.extra_members = ['89', '90', '91']
         rpc.leader = '88'
         rpc.quest['questLog'][0] = dict(questId=701, complete=True)
@@ -492,6 +497,356 @@ class QuestingTests(unittest.TestCase):
         rpc.discover()
         self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
         self.assertFalse(runner.data['memory'].get('autoTodo'))
+
+    def formation_member(self, store, yards):
+        # Revisit after a real positive list was interrupted. The member has
+        # settled in formation beside its leader, just out of interaction range.
+        runner = self.member_offer_gap(store, movement=True)
+        self.hide_offering_giver(runner)
+        rpc = self.rpc
+        rpc.pose.update(x=10-yards, revision='8')
+        self.owner.update(x=10.2, aliveKnown=True, alive=True, movementFlagsKnown=True,
+                          positionRevision='8', positionAgeMs=500)
+        call, discover = rpc.call, rpc.discover
+
+        def nearby():
+            discover()
+            row = rpc.quest['nearby'][0]
+            if not row['canInteract']:
+                row.update(blockedReason='questgiver_outside_conservative_range')
+            rpc.nearby_creatures = [copy.deepcopy(row['creature'])]
+
+        def observed(method, params, timeout=5):
+            result = call(method, params, timeout)
+            if method == 'buddy-actions.plan_route_leg':
+                result.update(guidanceStatus='complete_corridor')
+            elif method == 'buddy-actions.send_party_message':
+                result['phase'] = 'transport_written'
+            elif method == 'buddy-world.snapshot':
+                result['self'].update(rpc.pose)
+            elif method == 'buddy-actions.encounter_observation':
+                result['party']['group'] = copy.deepcopy(call('buddy-party.state', {})['group'])
+            return result
+
+        rpc.discover, rpc.call = nearby, observed
+        nearby()
+        return runner
+
+    def member_at_marker(self, store, yards, formation):
+        runner = self.formation_member(store, yards)
+        rpc = self.rpc
+        # Translated geometry. Preserve the measured distances to the marker
+        # and giver, including a small height difference at the giver.
+        offset = math.sqrt(14.42**2 - .15**2)
+        x = (yards**2 - formation**2 + offset**2 - .15**2) / (2 * offset)
+        rpc.pose.update(x=10-x, y=math.sqrt(formation**2 - (offset-x)**2), z=5.15)
+        point = dict(mapId=0, x=10-offset, y=0, z=5.15, objectiveIndex=-1)
+        self.owner.update(x=point['x']+.27, z=point['z'])
+        runner.data['memory']['poi']['701']['turnin'] = point
+        discover = rpc.discover
+
+        def nearby():
+            discover()
+            row = rpc.quest['nearby'][0]
+            d = math.dist([rpc.pose[axis] for axis in 'xyz'], [10, 0, 5])
+            row.update(distance=d, canInteract=d<=4)
+            if d > 4: row['blockedReason'] = 'questgiver_outside_conservative_range'
+
+        rpc.discover = nearby
+        nearby()
+        return runner
+
+    def test_formation_member_closes_small_gap_once_and_waits_for_actual_reward(self):
+        for gap, marker in ((5.3717, None), (5.6226, None), (4.2562, None),
+                            (19.65, 5.50), (14.70, 5.22), (10.94, 4.19)):
+            with self.subTest(yards=gap), host.Store(self.folder / str(gap)) as store:
+                runner = self.member_at_marker(store, gap, marker) if marker else self.formation_member(store, gap)
+                first = len(self.rpc.calls)
+                with mock.patch.object(time, 'time', return_value=time.time()+11710) as clock:
+                    for _ in range(24):
+                        runner.tick()
+                        if self.count_calls('buddy-quests.claim_reward'): break
+                        clock.return_value += 3.2
+                    calls = [m for m, _ in self.rpc.calls[first:]]
+                    self.assertEqual(calls.count('buddy-actions.travel_to'), 1)
+                    self.assertEqual(calls.count('buddy-actions.plan_route_leg'), 1)
+                    self.assertEqual(calls.count('buddy-actions.release_interaction'), 1)
+                    self.assertFalse(self.rpc.lease)
+                    self.assertEqual(calls.count('buddy-quests.offer'), 1)
+                    self.assertIn('buddy-quests.discover', calls[calls.index('buddy-actions.release_interaction')+1:
+                                                             calls.index('buddy-quests.offer')])
+                    self.assertEqual(calls.count('buddy-quests.turn_in'), 1)
+                    self.assertEqual(calls.count('buddy-quests.claim_reward'), 1)
+                    self.assertNotIn('701', runner.data['memory'].get('completed', {}))
+                    self.rpc.confirm_reward()
+                    self.until(runner, lambda: '701' in runner.data['memory'].get('completed', {}))
+                    self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 1)
+
+    def test_formation_member_binds_a_longer_step_to_its_own_reported_stop(self):
+        for reason in ('foreign', 'wrong point', 'leader elsewhere', 'unreported', 'withdrawn', 'changed', 'stale'):
+            with self.subTest(reason=reason), host.Store(self.folder / reason) as store:
+                runner = self.member_at_marker(store, 19.65, 5.50)
+                rpc = self.rpc
+                pin = runner.data['memory']['poi']['701']
+                if reason == 'foreign': pin['sessionId'] = 'other'
+                if reason == 'wrong point': pin['turnin']['objectiveIndex'] = 0
+                if reason == 'leader elsewhere': self.owner['x'] += 4
+                with mock.patch.object(time, 'time', return_value=time.time()+65) as clock:
+                    if reason in ('withdrawn', 'changed', 'stale'):
+                        self.until(runner, lambda: rpc.lease)
+                        memory = runner.data['memory']
+                        if reason == 'changed': memory['poi']['701']['turnin']['x'] += .5
+                        if reason == 'withdrawn': memory['toldParty']['701']['kind'] = 'DONE'
+                        if reason == 'stale': memory['toldParty']['701']['at'] -= 301
+                        self.until(runner, lambda: not rpc.lease)
+                        self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+                    else:
+                        for _ in range(10):
+                            if reason == 'unreported':
+                                runner.data['memory']['toldParty']['701'] = dict(kind='DONE', at=clock.return_value)
+                            runner.tick()
+                        self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+
+    def test_formation_member_requires_its_exact_written_marker_but_keeps_report_pacing(self):
+        for mode in ('refused', 'uncertain', 'phase only', 'flag only', 'other visit', 'replaced', 'moved', 'lost'):
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                runner = self.member_at_marker(store, 19.65, 5.50)
+                rpc, call = self.rpc, self.rpc.call
+                sends = 0
+
+                def changed(method, params, timeout=5):
+                    nonlocal sends
+                    if method != 'buddy-actions.send_party_message' or not params['body'].startswith('TURNIN|'):
+                        return call(method, params, timeout)
+                    sends += 1
+                    if mode == 'refused':
+                        raise host.RPCRejected(method, 'offline', 1, -32000, 'scope changed',
+                            dict(module='buddy-actions', method='send_party_message', grpc_status='FailedPrecondition'))
+                    result = call(method, params, timeout)
+                    if mode == 'lost': raise host.Error('rpc_result_unconfirmed')
+                    if mode == 'uncertain': result.update(phase='transport_unconfirmed', transportWritten=False)
+                    if mode == 'phase only': result.pop('transportWritten')
+                    if mode == 'flag only': result.pop('phase')
+                    if mode == 'other visit': result['visitId'] = '6'
+                    if mode == 'replaced': result['selfGuid'] = '99'
+                    return result
+
+                rpc.call = changed
+                with mock.patch.object(time, 'time', return_value=time.time()+65) as clock:
+                    self.until(runner, lambda: sends)
+                    runner.tick()
+                    if mode == 'moved':
+                        runner.data['memory']['poi']['701']['turnin']['x'] -= .4
+                    pending = copy.deepcopy(runner.data['pending'])
+                    for _ in range(10):
+                        clock.return_value += 3.2
+                        runner.tick()
+                    self.assertEqual(sends, 1)
+                    self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 0)
+                    self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+                    self.assertEqual(bool(pending), mode == 'lost')
+                    self.assertEqual(runner.data['pending'], pending)
+
+    def test_formation_member_waits_briefly_for_a_fresh_leader_before_the_first_plan(self):
+        for refresh in (6, 8, None, 'age only', 'too late'):
+            with self.subTest(refresh=refresh), host.Store(self.folder / str(refresh)) as store:
+                runner = self.formation_member(store, 5.3717) if refresh == 6 else self.member_at_marker(store, 19.65, 5.5)
+                refresh_tick = {'age only': 6, 'too late': 10}.get(refresh, refresh)
+                with mock.patch.object(time, 'time', return_value=time.time()+65) as clock:
+                    for i in range(24):
+                        age = i
+                        if refresh_tick and i >= refresh_tick:
+                            if refresh != 'age only': self.owner['positionRevision'] = str(9+i//4)
+                            age = i % 4
+                        self.owner['positionAgeMs'] = 500+3200*age
+                        runner.tick()
+                        clock.return_value += 3.2
+                        if self.count_calls('buddy-quests.claim_reward'): break
+                expected = int(refresh in (6, 8))
+                for method in ('plan_route_leg', 'acquire_interaction', 'travel_to', 'release_interaction'):
+                    self.assertEqual(self.count_calls('buddy-actions.' + method), expected)
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1+expected)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), expected)
+                if not expected:
+                    self.assertFalse(runner.data['memory']['movementHold'].get('token'))
+                    self.assertEqual(len(runner.data['pending']), 0)
+
+    def test_formation_member_keeps_the_approved_step_across_the_preplan_cutoff(self):
+        # The refresh is received at +12.8 s. Only the plan reply straddles
+        # +14 s. Simulate normal follow the instant the hold is released.
+        for mode in ('before', 'after', 'slow', 'plan changed', 'grant changed'):
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                runner = self.member_at_marker(store, 19.65, 5.50)
+                rpc, call = self.rpc, self.rpc.call
+                expiry = None
+
+                def timed(method, params, timeout=5):
+                    nonlocal expiry
+                    reply = call(method, params, timeout)
+                    if method == 'buddy-actions.acquire_movement':
+                        expiry = clock.return_value + 30
+                    if method == 'buddy-actions.status' and reply.get('movementOwner', {}).get('active'):
+                        remaining = expiry - clock.return_value
+                        if remaining > 0: reply['movementOwner']['remainingMs'] = round(1000*remaining)
+                        else: reply['movementOwner'] = dict(revision='2')
+                    if method == 'buddy-actions.release_movement' and self.count_calls('buddy-actions.travel_to'):
+                        rpc.pose.update(x=4, y=0, z=5, revision='17')
+                    return reply
+
+                rpc.call = timed
+                with mock.patch.object(time, 'time', return_value=time.time()+65) as clock:
+                    for i in range(24):
+                        self.owner['positionAgeMs'] = 500+3200*(i if i<8 else i-8)
+                        if i >= 8: self.owner['positionRevision'] = '10'
+                        runner.tick()
+                        if (i,mode) in ((8,'plan changed'),(9,'grant changed')):
+                            leg = runner.data['memory']['stack'][-1]
+                            self.assertEqual(leg['kind'], 'travel')
+                            leg['localScope'] = 'replaced'
+                        clock.return_value += {('before',8):1.19, ('after',8):1.21}.get((mode,i),3.2)
+                        if self.count_calls('buddy-quests.claim_reward'): break
+                success = int(mode in ('before','after','slow'))
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(mode != 'plan changed'))
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), success)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), success)
+                self.assertFalse(rpc.lease or runner.data['pending'])
+
+    def test_formation_member_needs_range_only_refusal_and_a_stationary_meeting(self):
+        for cause in ('too far', 'another refusal', 'moving', 'old sighting', 'off floor', 'no witness'):
+            with self.subTest(cause=cause), host.Store(self.folder / cause) as store:
+                runner = self.formation_member(store, 6.01 if cause == 'too far' else 5.3717)
+                rpc = self.rpc
+                if cause == 'moving': self.owner.update(movementFlags=1)
+                if cause == 'old sighting': self.owner.update(positionAgeMs=15001)
+                if cause == 'off floor': self.owner.update(z=9)
+                discover = rpc.discover
+
+                def observed():
+                    discover()
+                    if cause == 'another refusal':
+                        rpc.quest['nearby'][0]['blockedReason'] = 'moving_questgiver_position_stale'
+                    if cause == 'no witness': rpc.nearby_creatures = []
+
+                rpc.discover = observed
+                with mock.patch.object(time, 'time', return_value=time.time()+65):
+                    for _ in range(9): runner.tick()
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+                self.assertIn('missed', runner.data['memory']['browsed'][rpc.npc])
+
+    def test_formation_member_failed_plan_spends_only_the_walk_not_a_later_local_inquiry(self):
+        with host.Store(self.folder / 'blocked') as store:
+            runner = self.formation_member(store, 5.3717)
+            rpc, call = self.rpc, self.rpc.call
+
+            def blocked(method, params, timeout=5):
+                value = call(method, params, timeout)
+                if method == 'buddy-actions.plan_route_leg':
+                    value['unwalkedEdge'] = dict(rise=2)
+                return value
+
+            rpc.call = blocked
+            with mock.patch.object(time, 'time', return_value=time.time()+65) as clock:
+                self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg'))
+                for _ in range(12):
+                    runner.tick()
+                    clock.return_value += 3.2
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                rpc.pose.update(x=8, revision='9')
+                rpc.discover()
+                for _ in range(16):
+                    runner.tick()
+                    if self.count_calls('buddy-quests.offer') == 2: break
+                    clock.return_value += 3.2
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 2)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+
+    def test_formation_member_rechecks_before_walking_and_releases_unused_custody(self):
+        for reason in ('edge', 'long', 'visit', 'leader', 'roster', 'moved', 'quest', 'expired',
+                       'hold replaced', 'in combat', 'lost flag', 'spline', 'stale mover', 'leader stale'):
+            with self.subTest(reason=reason), host.Store(self.folder / reason) as store:
+                runner = self.formation_member(store, 5.6226)
+                rpc = self.rpc
+                call = rpc.call
+
+                def changed(method, params, timeout=5):
+                    value = call(method, params, timeout)
+                    if method == 'buddy-actions.plan_route_leg':
+                        if reason == 'edge': value.update(unwalkedEdge=dict(rise=2))
+                        if reason == 'long': value.update(pathLength=13)
+                        if reason == 'visit': rpc.visit_id = '6'
+                    if method == 'buddy-actions.acquire_interaction':
+                        if reason == 'leader': self.owner.update(x=10.5, positionRevision='9')
+                        if reason == 'roster': rpc.extra_members[-1] = '92'
+                        if reason == 'moved': rpc.pose.update(revision='9')
+                        if reason == 'quest': rpc.quest['questLog'][0] = {}
+                        if reason == 'expired': clock.return_value += 20
+                        if reason == 'in combat': rpc.nearby_creatures[0]['unitFlags'] = 0x80000
+                        if reason == 'lost flag': rpc.nearby_creatures[0]['npcFlags'] = 0
+                        if reason == 'spline': rpc.nearby_creatures[0]['movementFlags'] = 0x08000000
+                        if reason == 'stale mover': rpc.nearby_creatures[0].update(movementFlags=1, positionAgeMs=1501)
+                        if reason == 'leader stale': self.owner['positionAgeMs'] = 19600
+                    if reason == 'hold replaced' and method == 'buddy-actions.status' and rpc.lease:
+                        value['movementOwner']['revision'] = '18'
+                    return value
+
+                rpc.call = changed
+                with mock.patch.object(time, 'time', return_value=time.time()+65) as clock:
+                    self.until(runner, lambda: self.count_calls('buddy-actions.plan_route_leg'))
+                    self.until(runner, lambda: len(runner.data['memory']['stack']) == 1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'),
+                                 int(reason not in ('edge', 'long', 'visit')))
+                self.assertFalse(rpc.lease)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 1)
+
+    def test_formation_member_does_not_repeat_a_partial_or_lost_approach(self):
+        for cause in ('partial', 'lost', 'rediscovery', 'claim'):
+            directory = self.folder / cause
+            with self.subTest(cause=cause), host.Store(directory) as store:
+                runner = self.formation_member(store, 4.2562)
+                rpc = self.rpc
+                call = rpc.call
+
+                def interrupted(method, params, timeout=5):
+                    value = call(method, params, timeout)
+                    if method == 'buddy-actions.travel_to':
+                        if cause == 'partial':
+                            rpc.pose.update(x=9)
+                            value.update(position=copy.deepcopy(rpc.pose), reason='exploration_navigation_unavailable')
+                        if cause == 'lost': raise host.Error('rpc_result_unconfirmed')
+                    if method == 'buddy-quests.discover' and self.count_calls('buddy-actions.travel_to'):
+                        if cause == 'rediscovery': value['nearby'] = []
+                    if method == 'buddy-quests.turn_in' and cause == 'claim': rpc.group_guid = '901'
+                    return value
+
+                rpc.call = interrupted
+                with mock.patch.object(time, 'time', return_value=time.time()+65):
+                    self.until(runner, lambda: self.count_calls('buddy-actions.travel_to'))
+                    if cause == 'lost': reservation = runner.data['pending'][0]['id']
+                    for _ in range(12): runner.tick()
+                if cause == 'partial':
+                    rpc.discover()
+                    with mock.patch.object(time, 'time', return_value=time.time()+130):
+                        for _ in range(12): runner.tick()
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(cause != 'lost'))
+                self.assertEqual(self.count_calls('buddy-quests.offer'), 2 if cause == 'claim' else 1)
+                self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+            if cause == 'lost':
+                with host.Store(directory) as store:
+                    rpc.visit_id = '9'
+                    runner = self.runner(store)
+                    for _ in range(3): runner.tick()
+                    self.assertEqual(runner.data['pending'][0]['id'], reservation)
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                    self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
 
     def test_member_revisits_an_unsubmitted_hand_in_only_after_a_fresh_offer(self):
         with host.Store(self.folder / 'state') as store:
