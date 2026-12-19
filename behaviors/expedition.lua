@@ -352,7 +352,8 @@ end
 -- grouped hunt. Never infer quest state or delay an already issued walk.
 local function member_at_giver(context,frame)
     local now,p=context.state.now,position(context)
-    if not frame.data.mission or not p or distance(p,frame.data)<=45
+    local mission=frame.data.mission
+    if not mission or not p or distance(p,mission.huntStep or frame.data)<=45
        or (frame.departBy and now>=frame.departBy) then return false end
     local world=context.observations.world or {}
     local group=(context.observations.party or {}).group or {}
@@ -547,7 +548,7 @@ handlers.travel=function(context,frame)
             end
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
             if member_at_giver(context,frame) then return wait_for_member(context,frame) end
-            frame.planGoal=frame.nearPoint or frame.data;frame.planAnchor=nil
+            frame.planGoal=(mission and mission.huntStep) or frame.nearPoint or frame.data;frame.planAnchor=nil
             if frame.climb then
                 -- The allowance comes from the original remaining budget.
                 -- Probing a refused route is not proof that we walked.
@@ -596,6 +597,7 @@ handlers.travel=function(context,frame)
                 end
                 travel_blocked(context,"travel_route_plan_unavailable");return
             end
+            if mission and mission.huntStep then travel_blocked(context,"hunt_return_no_route");return end
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
                 frame.nearTried=number(frame.nearTried)+1
                 frame.nearPoint=near_destination(frame,position(context),frame.nearTried)
@@ -620,6 +622,11 @@ handlers.travel=function(context,frame)
         end
         if not turnin_current(context,frame,reply) or not climb_current(context,frame) then
             travel_blocked(context,"turnin_changed");return
+        end
+        if mission and mission.huntStep and (reply.unwalkedEdge or not reply.goalReached
+           or reply.guidanceStatus~="complete_corridor" or number(reply.pathLength)>32
+           or distance(endpoint,mission.huntStep)>0.75) then
+            travel_blocked(context,"hunt_return_no_route");return
         end
         if frame.localScope and (frame.localScope~=climb_scope(context,frame)
            or not equal(reply.visitId,context.observations.encounter.visitId) or reply.unwalkedEdge
@@ -675,6 +682,10 @@ handlers.travel=function(context,frame)
         local reply,out=tasks.call(context,frame,"buddy-actions.acquire_interaction",
             {owner="exploration",leaseMs=30000},"acquiring_travel_custody")
         if out then return out end
+        if mission and mission.reentry and reply.callRejected then
+            if ended then return finish_interrupted_trip(context,ended) end
+            travel_blocked(context,"hunt_reentry_refused");return
+        end
         if type(reply.token)~="string" or reply.token=="" then return tasks.await(context,"travel_token_unavailable") end
         frame.token=reply.token;frame.stage="move"
     end
@@ -754,6 +765,7 @@ handlers.travel=function(context,frame)
            and equal(a.sessionId,context.state.body.sessionId) and equal(a.selfGuid,context.state.body.selfGuid)
            and number(a.interactionLeaseRemainingMs)==0 and geometry(p,frame.destination.mapId)
            and number(p.revision)>0 then
+            if mission and mission.huntStep then travel_blocked(context,"hunt_return_interrupted");return end
             if mission and mission.bearing then travel_blocked(context,"survey_interrupted");return end
             frame.blocked=nil;frame.partialReplyKnown=nil;frame.safetyInterrupted=nil
             frame.destination=nil;frame.planStart=nil;frame.planGoal=nil;frame.planAnchor=nil;frame.anchorTried=nil
@@ -794,6 +806,7 @@ handlers.travel=function(context,frame)
            and distance(frame.planStart,frame.destination)-distance(p,frame.destination)>=3
            and (not mission or (mission_progress(frame,frame.missionStop) and mission_progress(frame,p))) then
             context.memory.verifiedPartialLegs=number(context.memory.verifiedPartialLegs)+1
+            if mission and mission.huntStep then return finish_interrupted_trip(context,"returning_to_lead") end
             if mission and mission.bearing then
                 tasks.pop(context,{status="survey_step",pose=p})
                 return tasks.await(context,"partial_progress_replan")
@@ -808,6 +821,7 @@ handlers.travel=function(context,frame)
         if not geometry(p,frame.destination.mapId) or distance(p,frame.destination)>0.75 then
             travel_blocked(context,"travel_arrival_not_observed");return
         end
+        if mission and mission.huntStep then return finish_interrupted_trip(context,"returning_to_lead") end
         if mission and mission.bearing then
             -- This is a verified leg, never proof of reaching the item area.
             -- Let the survey refresh the bearing before a second plan.
@@ -1961,6 +1975,12 @@ end
 local policy={handlers=handlers,rewarded=rewarded_in,turnin_binding=turnin_binding,has_auto_work=has_auto_work,
     vendor_cooling=vendor_cooling,inventory_guid=inventory_guid,
     browse_status=browse_status,browse_due=browse_due,distance=distance,giver_at=giver_at,local_inquiry=local_inquiry}
+function policy.idle_for_route(context,map)
+    local a=context.observations.actions or {}
+    return quiet(context,false) and number(a.interactionLeaseRemainingMs)==0
+        and geometry(a.position,map) and number(a.position.revision)>0
+        and equal(context.observations.world.self.mapId or 0,map or 0)
+end
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
@@ -2371,14 +2391,17 @@ local function hold_movement(state,out)
     -- composed task that only waits (a member's objective in not_party_leader)
     -- is not, so the member keeps following.
     local stack=memory.stack or {}
-    local busy=#stack>1 and HOLD_KINDS[(stack[#stack] or {}).kind]==true and not out.done
+    local top=stack[#stack]
+    -- A leader returning to its active hunt has no follower drift to hold.
+    -- Taking a hold would mask its own idle report as waiting_for_body.
+    local reentry=top and top.kind=="travel" and (top.data.mission or {}).reentry
+    local busy=#stack>1 and HOLD_KINDS[top.kind]==true and not reentry and not out.done
     local context={state=state,memory=memory,observations=state.observations or {}}
     local renew=not ours or number(owner.remainingMs)<HOLD_RENEW_MS
     if out.action then
         -- A route plan is a pure read planned from the current pose. Without a
         -- hold, drop this undispatched read and hold first; travel plans again.
         if not busy or out.action.method~="buddy-actions.plan_route_leg" then return out end
-        local top=stack[#stack]
         -- Leave room for the four decisions through settlement on slower
         -- climbs. One refresh per proposal, even across a journal reload.
         local floor=top.kind=="travel" and top.climb and top.landing

@@ -1563,6 +1563,46 @@ local function optional_return(context, frame, stopped)
     return "return"
 end
 
+-- Even an approach in progress can report waiting_for_objective_area.
+-- Only the encounter's stationary notice requests a return to the area.
+local function idle_outside(lead)
+    return lead and lead.phase == "waiting_for_objective_area" and lead.goalStatus == "blocked"
+       and lead.reason == "leader_outside_authorized_objective_area"
+end
+
+local function reentry_free(state)
+    local obs = state.observations
+    local policy = obs.policy or {}
+    -- During policy replacement the last decision can still belong to
+    -- the previous generation, including after a rollback.
+    local decision = policy.latestDecision or {}
+    return (policy.fault or "") == "" and not ((obs.actions or {}).movementOwner or {}).active
+       and (not decision.output or (number(policy.generation)>0 and equal(decision.generation, policy.generation)))
+end
+
+-- A map objective may be on another floor. A recent pose is only a
+-- candidate for a new, short native route into the same hunt.
+local function hunt_party_here(state, frame, p)
+    local data, obs = frame.data, state.observations
+    local pin = (state.memory.poi or {})[tostring(data.questId)] or {}
+    if not frame.leadItem or frame.leadItem ~= area_item(state, data)
+       or not equal(pin.sessionId, state.body.sessionId) or not pin.objective
+       or pin.objective.objectiveIndex ~= data.objectiveIndex or pin.objective.radiusYards ~= data.radiusYards
+       or not same_destination(pin.objective, data) or not reentry_free(state)
+       or not p or not p.known or not p.mapKnown or (obs.actions or {}).motionUnconfirmed then return end
+    local scope, missing = road_party(state, p, regroup_scope(state))
+    local group = party_group(obs.encounter or {})
+    return scope and not missing and scope == frame.leadScope and group.known and group.inGroup
+        and equal(group.groupGuid, party_group(obs).groupGuid) and roster_key(state, group) == roster_key(state)
+end
+
+local function recent_hunt_step(state, frame, p, step)
+    local age = step and number(state.now) - step.at
+    return step and step.lead == frame.leadId and age >= 0 and age <= 20
+        and hunt_party_here(state, frame, p) and number(p.revision) > step.revision
+        and inside(step, frame.data, 5) and within_radius(p, step, 24)
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
@@ -1651,20 +1691,38 @@ function M.quest_objective(context, frame)
     else
         frame.targetGap = nil
     end
-    -- A live lead owns its area and fights; chasing a creature past the edge
-    -- is part of that fight. Walk back in only when no lead is running.
+    -- Pursuit can cross the edge. Keep it with the lead until that lead
+    -- explicitly reports that it has stopped outside its area.
     local live = frame.leadId and not frame.canceled and not (phase and M.ENDED[phase])
-    -- A live lead that reports the leader outside its area is not fighting:
-    -- walk in and keep the same lead.
-    local idleOutside = live and phase == "waiting_for_objective_area"
+    local idleOutside = live and idle_outside(lead) and reentry_free(state) and not inside(p, data, 0)
+    if live and lead and frame.leadItem and not frame.steppedBack and inside(p, data, 5)
+       and number(p.ageMs) <= 5000 and hunt_party_here(state, frame, p) then
+        frame.huntStep = {lead=frame.leadId, at=number(state.now), revision=number(p.revision),
+            known=true, mapKnown=true, mapId=data.mapId, x=number(p.x), y=number(p.y), z=number(p.z)}
+    end
     if (not live or idleOutside) and not inside(p, data, 5) then
         if not live then frame.leadId, frame.canceled = nil, nil end
         local binding = expedition.turnin_binding(state)
         local scope = regroup_scope(state)
-        if not binding or (binding.grouped and not scope) then return defer_objective(context, frame, "objective_changed") end
+        if not binding or (binding.grouped and not scope)
+           or (idleOutside and (not scope or frame.leadScope ~= scope)) then
+            return defer_objective(context, frame, "objective_changed")
+        end
+        -- The last idle report may predate a new chase or fight. Let the
+        -- lead settle before spending its one return or judging it lost.
+        if idleOutside and not expedition.idle_for_route(context, data.mapId) then
+            return tasks.await(context, "leading_objective:" .. phase)
+        end
+        local step
+        if idleOutside and frame.leadItem then
+            if frame.steppedBack or not recent_hunt_step(state, frame, p, frame.huntStep) then
+                return defer_objective(context, frame, "hunt_return_unavailable")
+            end
+            frame.steppedBack, step = true, frame.huntStep
+        end
         tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId,
             mission=scope and {scope=scope, visitId=binding.visitId, sessionId=state.body.sessionId,
-                item=area_item(state,data)} or nil})
+                item=area_item(state,data), reentry=idleOutside and frame.leadId or nil, huntStep=step} or nil})
         return
     end
     local enc = context.observations.encounter or {}
@@ -1749,7 +1807,8 @@ function M.quest_objective(context, frame)
     -- retired lead ids: the wall-clock second keeps a new lead's id new.
     frame.leadId = "quest:" .. tostring(data.questId) .. ":" .. tostring(context.memory.serial) .. ":"
         .. tostring(math.floor(number(state.now)))
-    frame.sentAt, frame.canceled = number(state.now), nil
+    frame.sentAt, frame.canceled, frame.leadScope = number(state.now), nil, regroup_scope(state)
+    frame.leadItem, frame.huntStep, frame.steppedBack = area_item(state,data), nil, nil
     local _, wait = tasks.call(context, frame, "session.send_event", {kind="command", value={
         task="lead_objective", id=frame.leadId, sessionId=state.body.sessionId, selfGuid=state.body.selfGuid,
         visitId=enc.visitId, mapId=enc.mapId, groupGuid=group.groupGuid,
@@ -2054,9 +2113,26 @@ function policy.decide(state)
     local current = memory.stack and memory.stack[#memory.stack]
     -- Keep the terminal reason through release, even if walking or following
     -- resumes before the next sighting. A pending call retains its own frame.
-    if current and current.kind == "travel" and current.data.mission and #(state.pending or {}) == 0
-       and not mission_current(state, memory.stack[#memory.stack-1], current.data) then
-        current.objectiveEnd = "objective_changed"
+    if current and current.kind == "travel" and current.data.mission and #(state.pending or {}) == 0 then
+        local parent, id = memory.stack[#memory.stack-1], current.data.mission.reentry
+        if not mission_current(state, parent, current.data) then
+            current.objectiveEnd = "objective_changed"
+        elseif id and (current.stage == "start" or current.stage == "acquire") then
+            local phase, lead = lead_phase(state.observations, id)
+            local actions = state.observations.actions or {}
+            -- Receiving our own lease can mask the idle notice. Even then the
+            -- same lead, original pose and all travel guards must still hold.
+            local acquiring = current.stage == "acquire" and current.waiting and
+                current.waiting.method == "buddy-actions.acquire_interaction" and
+                actions.interactionOwner == "exploration" and phase == "waiting_for_body"
+            local step = current.data.mission.huntStep
+            if id ~= parent.leadId or parent.canceled or not reentry_free(state)
+               or (step and not recent_hunt_step(state, parent, actions.position, step))
+               or inside(actions.position, parent.data, 0)
+               or not (idle_outside(lead) or acquiring) then
+                current.objectiveEnd = "returning_to_lead"
+            end
+        end
     end
     if current and current.kind == "travel" and current.data.regroupScope and #(state.pending or {}) == 0 then
         if current.data.regroupScope ~= regroup_scope(state) then current.regroupEnd = "regroup_changed"
