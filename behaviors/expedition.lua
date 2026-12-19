@@ -687,7 +687,44 @@ local function floor_peer(context,p)
     end
     if peer then return {x=number(peer.x),y=number(peer.y),z=number(peer.z)} end
 end
+-- The start can be on a ledge where the native hop hits a ceiling.
+-- Sample a single short stride around the *observed* body. A floor column
+-- only ranks bearings. The existing grounded press still has to establish
+-- physical support at every sample and keep creature clearances.
+local function edge_columns(p)
+    local points={}
+    for i=0,31 do
+        local angle=i*3.141592653589793/16
+        points[#points+1]={x=number(p.x)+1.4*math.cos(angle),y=number(p.y)+1.4*math.sin(angle),z=number(p.z)}
+    end
+    return points
+end
+local function edge_choice(context,p,reply)
+    local body=context.state.body
+    if not equal(reply.sessionId,body.sessionId) or not equal(reply.selfGuid,body.selfGuid)
+       or not equal(reply.visitId,(context.observations.encounter or {}).visitId)
+       or not equal(reply.mapId or 0,p.mapId or 0) or #(reply.columns or {})~=32 then return end
+    local best,offset
+    for i,q in ipairs(edge_columns(p)) do
+        local col=reply.columns[i]
+        if not col or not col.point or distance(q,col.point)>.01 or (col.error or "")~="" then return end
+        for _,h in ipairs(col.heights or {}) do
+            if type(h)~="number" or not (math.abs(h)<100000) then return end
+            local delta=math.abs(h-q.z)
+            if delta<=1 and (not best or delta<offset) then
+                best,offset={x=q.x,y=q.y,z=h},delta
+            end
+        end
+    end
+    return true,best
+end
 local function recover_start(context,frame)
+    local survey
+    if frame.stage=="edge" then
+        local reply,out=tasks.call(context,frame,"buddy-actions.ground_layers")
+        if out then return out end
+        survey=reply
+    end
     local p=position(context)
     local output=floor_policy(context)
     local a=context.observations.actions or {}
@@ -708,11 +745,33 @@ local function recover_start(context,frame)
        or not equal(miss.generation,context.observations.policy.generation) then return end
     local toward=floor_peer(context,p)
     if not toward then return end
+    if not survey then
+        if frame.stage=="edge" then return end
+        local body=context.state.body
+        frame.stage="edge"
+        local _,wait=tasks.call(context,frame,"buddy-actions.ground_layers",
+            {sessionId=body.sessionId,selfGuid=body.selfGuid,mapId=p.mapId or 0,points=edge_columns(p)},"measuring_return_footing")
+        return wait
+    end
+    local verified,edge=edge_choice(context,p,survey)
+    if not verified or frame.data.ownSupply and not edge then return end
+    local single
+    if edge then
+        local w=(context.observations.world or {}).self or {}
+        local group=context.observations.party.group
+        local body=context.state.body
+        if not equal(w.guid,body.selfGuid) or not equal(group.leaderGuid,body.selfGuid)
+           or not w.positionKnown or w.positionInferred or number(w.positionRevision)<=0
+           or not w.mapKnown or not equal(w.mapId or 0,p.mapId or 0) or distance(w,p)>.01 then return end
+        single={sessionId=body.sessionId,selfGuid=body.selfGuid,visitId=context.observations.encounter.visitId,
+                mapId=p.mapId or 0,groupGuid=group.groupGuid,leaderGuid=group.leaderGuid,
+                x=p.x,y=p.y,z=p.z,positionRevision=w.positionRevision}
+    end
     local id="return-floor-"..tostring(context.memory.serial+1)
-    frame.floorCommand={id=id,at=now}
+    frame.floorCommand={id=id,at=now,edge=edge}
     frame.stage="regain"
     local _,wait=tasks.call(context,frame,"session.send_event",
-        {kind="command",value={id=id,task="regain_floor",offmesh=true,toward=toward}},"requesting_ground_recovery")
+        {kind="command",value={id=id,task="regain_floor",offmesh=not edge or nil,toward=edge or toward,singleStep=single}},"requesting_ground_recovery")
     return wait
 end
 local function settle_floor(context,frame)
@@ -734,15 +793,21 @@ local function settle_floor(context,frame)
         return tasks.await(context,"waiting_for_ground_recovery")
     end
     local p,prior=position(context),frame.originMiss.pose
-    if result.reason~="offmesh_step_observed" or number(result.steps)~=1 or not quiet(context,false)
+    if result.reason~=(cmd.edge and "arrived" or "offmesh_step_observed") or number(result.steps)~=1 or not quiet(context,false)
        or not geometry(p,frame.data.mapId) or number(p.revision)<=number(prior.revision)
-       or distance(p,prior)<.5 or distance(p,prior)>9 then
+       or distance(p,prior)<.5 or distance(p,prior)>9 or cmd.edge and
+       (math.abs(number(p.z)-number(prior.z))>1 or (number(p.x)-cmd.edge.x)^2+(number(p.y)-cmd.edge.y)^2>.25) then
         travel_blocked(context,"floor_step_unconfirmed");return
     end
     clear_plan(frame)
     return tasks.await(context,"replanning_from_observed_ground_step")
 end
 handlers.travel=function(context,frame)
+    if frame.stage=="edge" then
+        local out=recover_start(context,frame)
+        if out then return out end
+        travel_blocked(context,"return_footing_changed");return
+    end
     if frame.stage=="regain" then return settle_floor(context,frame) end
     local a=context.observations.actions or {}
     local meeting=optional_return and optional_return(context,frame,quiet(context,false))

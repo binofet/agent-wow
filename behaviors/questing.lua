@@ -640,7 +640,7 @@ function M.approach_turnin(context, frame)
     local z = c.heights[1]
     for _,h in ipairs(c.heights) do if math.abs(h-number(p.z)) < math.abs(z-number(p.z)) then z = h end end
     tasks.push(context, "travel", {mapId=hint.mapId, x=number(c.point.x), y=number(c.point.y), z=z,
-        questId=frame.data.questId, toward=hint, turnin=frame.data.turnin})
+        questId=frame.data.questId, toward=hint, turnin=frame.data.turnin, supplyScope=frame.data.supplyScope, ownSupply=frame.data.ownSupply})
 end
 
 -- Party needs (known problem K17). Objectives are led by the party leader,
@@ -1634,7 +1634,7 @@ end
 -- short-lived vendor list has expired, prefer a real, ready hand-in
 -- near a giver where we attempted sales. Only travel to the
 -- journal marker. The ordinary inventory discovery must find a shop.
-local function supply_turnin(state, log, booked)
+local function supply_turnin(state, log, booked, hunt)
     local memory, now, p = state.memory, number(state.now), own_pose(state)
     if not log or state.goal.params.vendorTrips ~= true or memory.vendorSale or memory.vendorTrip or not p
        or (not booked and now - number(memory.supplyTurninAt) < VENDOR_TRIP_RETRY_SECONDS) then return end
@@ -1651,11 +1651,30 @@ local function supply_turnin(state, log, booked)
         local key = tostring(id)
         local quest, pin = log[key], (memory.poi or {})[key] or {}
         local goal = pin.turnin
-        if quest and quest.complete and not quest.failed and pin.state == "located"
-           and equal(pin.sessionId, state.body.sessionId) and goal and goal.objectiveIndex == -1
-           and equal(goal.mapId, p.mapId or 0) and expedition.distance(p, goal) > 3
-           and ((booked and equal(booked.questId, id))
-                or (not booked and now - number((memory.turninTrips or {})[key]) >= 300)) then
+        local ready = quest and quest.complete and not quest.failed and equal(pin.sessionId, state.body.sessionId)
+            and ((booked and equal(booked.questId, id))
+                 or (not booked and now - number((memory.turninTrips or {})[key]) >= 300))
+        local known = ready and goal and pin.state == "located" and goal.objectiveIndex == -1
+            and equal(goal.mapId, p.mapId or 0) and expedition.distance(p, goal) > 3
+        -- A full leader can finish the quest still being hunted for peers
+        -- without knowing a shop. A distant hint is only a bearing for
+        -- approach_turnin, never a floor, a vendor, or a final destination.
+        if ready and own and ((not booked and hunt and hunt.source == "party_need" and equal(hunt.questId, id))
+                               or (booked and booked.ownSupply)) then
+            local hint = pin.turninHint
+            local t = {questId=id, turnin=expedition.turnin_binding(state), supplyScope=scope, ownSupply=true}
+            if known then
+                t.mapId,t.x,t.y,t.z = goal.mapId,goal.x,goal.y,goal.z
+                return t
+            elseif not goal and hint and (pin.state == "located" or pin.state == "distant")
+               and type(hint.x) == "number" and type(hint.y) == "number"
+               and number(pin.retryAfter) <= now and equal(hint.mapId,p.mapId or 0)
+               and yards_xy(p,hint) > TURNIN_DIRECT then
+                t.bearing = {mapId=hint.mapId,x=hint.x,y=hint.y}
+                return t
+            end
+        end
+        if known then
             for guid,visit in pairs(memory.vendorVisits or {}) do
                 local giver = (memory.givers or {})[guid]
                 if giver and (not booked or booked.supplyVendor == guid) and expedition.inventory_guid(guid)
@@ -1687,7 +1706,22 @@ function M.quest_objective(context, frame)
     -- items) ends the lead without cooling the quest; the trip comes next.
     if not done and not frame.canceled and M.role(state) == "leader" and (state.goal.params or {}).autoQuests == true then
         local trip = M.party_vendor_trip(state)
-        if trip or supply_turnin(state, log) then frame.yieldTrip = true end
+        if trip or supply_turnin(state, log, nil, data) then
+            frame.yieldTrip = true
+        elseif data.source == "party_need" and own and own.complete and not own.failed
+           and not frame.waiting and not frame.child and not frame.deferWith and not frame.regroupTo
+           and state.goal.params.vendorTrips == true and not state.memory.vendorSale and not state.memory.vendorTrip then
+            -- A long lead can outlive the last scan. Old pressure only
+            -- authorizes another read, never cancellation or a sale.
+            local bags = state.memory.bagState or {}
+            local now = number(state.now)
+            if bags.pressure and bags.free == 0 and number(bags.sales) > 0
+               and now - number(bags.at) > 60 and now - number(state.memory.vendorsScannedAt) >= 60 then
+                state.memory.vendorsScannedAt = now
+                tasks.push(context, "vendor_scan", {sell=false})
+                return
+            end
+        end
     end
     if frame.yieldTrip then done = true end
     local child = frame.child; frame.child = nil
@@ -2135,6 +2169,15 @@ local function update_turnin_trip(state)
     local memory = state.memory
     local stack = memory.stack or {}
     local frame = #stack == 2 and stack[2]
+    local approach = stack[2]
+    if #stack == 3 and approach.kind == "approach_turnin" and approach.data.ownSupply and stack[3].kind == "travel" then
+        local data = approach.data
+        local fresh = supply_turnin(state,quest_log(state.observations),data)
+        if not fresh or fresh.supplyScope ~= data.supplyScope or not fresh.bearing
+           or fresh.bearing.mapId ~= data.bearing.mapId or yards_xy(fresh.bearing,data.bearing) > 0 then
+            stack[3].turninWithdrawn = true
+        end
+    end
     local trip = frame and frame.kind == "travel" and frame.data
     local request = trip and (trip.partyReturn or {}).request
     trip = request or trip
@@ -2145,7 +2188,7 @@ local function update_turnin_trip(state)
         -- Recheck the reason for interrupting a hunt through acquisition.
         -- Once underway this is an ordinary owned hand-in, even if a
         -- seller subsequently clears space or a bag report ages out.
-        local departing = number(frame.legs) == 0 and (frame.stage == "start" or frame.stage == "acquire")
+        local departing = number(frame.legs) == 0 and (frame.stage == "start" or frame.stage == "acquire" or frame.stage == "edge")
         local pin = (memory.poi or {})[tostring(trip.questId)] or {}
         if trip.supplyScope ~= regroup_scope(state) or not equal(pin.sessionId,state.body.sessionId)
            or pin.state ~= "located" or not pin.turnin or pin.turnin.objectiveIndex ~= -1
@@ -2265,8 +2308,11 @@ function policy.decide(state)
             memory.vendorsScannedAt = state.now
             stack[2] = {kind="vendor_scan", data={sell=false}, stage="start"}
         elseif row then
-            local supply = auto and role == "leader" and supply_turnin(state, log)
-            if supply and not expedition.local_inquiry(state,log) then
+            local supply = auto and role == "leader" and supply_turnin(state, log, nil, row)
+            if supply and expedition.local_inquiry(state,log) then supply = nil end
+            if supply and supply.bearing then
+                stack[2] = {kind="approach_turnin", data=supply, stage="start"}
+            elseif supply then
                 memory.supplyTurninAt = state.now
                 memory.turninTrips = memory.turninTrips or {}
                 memory.turninTrips[tostring(supply.questId)] = state.now

@@ -5327,8 +5327,8 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: any(m.startswith('BAGS') for m in self.rpc.sent_messages), limit=40)
             self.assertIn('BAGS|0|1', self.rpc.sent_messages)
 
-    def hunt_with_full_member(self, store):
-        self.vendor_goal(free=8)
+    def hunt_with_full_member(self, store, free=8):
+        self.vendor_goal(free=free)
         rpc = self.rpc
         call = rpc.call
 
@@ -5363,8 +5363,11 @@ class QuestingTests(unittest.TestCase):
         rpc.party_messages.append(dict(senderGuid='88', sequence='2', ageMs=1000, fields=['BAGS', '0', '3']))
         return runner
 
-    def missed_start(self, store):
-        r = self.hunt_with_full_member(store)
+    def missed_start(self, store, own=False):
+        r = self.full_leader_hint(store) if own else self.hunt_with_full_member(store)
+        if own:
+            r.data['memory']['bagState']['at'] -= 445
+            r.data['memory']['vendorsScannedAt'] = time.time()-445
         rpc = self.rpc
         rpc.plan_error = ('rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = '
                           'complete recovery corridor: start: sample is outside ground polygon')
@@ -5373,9 +5376,21 @@ class QuestingTests(unittest.TestCase):
         rpc.phase = dict(phase='complete', kind='go_to')
         method_call = rpc.call
         def call(method, params, timeout=5):
+            if method == 'buddy-actions.ground_layers' and len(params['points'])==32:
+                rpc.calls.append((method,copy.deepcopy(params)))
+                self.assertEqual(len(params['points']),32)
+                cols = [dict(point=q,heights=[]) for q in params['points']]
+                if getattr(rpc, 'edge', False):
+                    cols[0]['heights'] = [5+2.95]
+                    cols[8]['heights'] = [5-.48, 12]
+                    cols[19]['heights'] = [1]
+                if getattr(rpc, 'broken', False):
+                    cols[24]['error'] = 'partial query'
+                return dict(sessionId=rpc.sid,selfGuid=rpc.guid,visitId=rpc.visit_id,mapId=0,columns=cols)
             value = method_call(method, params, timeout)
             if method == 'buddy-world.snapshot':
                 value['nearbyPlayers'] = [copy.deepcopy(rpc.peer)]
+                value['self'].update(guid=rpc.guid,positionKnown=True,positionRevision='23',mapKnown=True,mapId=0,x=100,y=0,z=5)
             if method == 'session.policy_state':
                 value = dict(generation='1', fault='', latestDecision=dict(generation='1', output=dict(
                     leadObjective=value['latestDecision']['leadObjective'], task=copy.deepcopy(rpc.phase))))
@@ -5389,6 +5404,86 @@ class QuestingTests(unittest.TestCase):
         rpc.call = call
         self.until(r, lambda: r.data['phase']=='confirming_refused_start')
         return r
+
+    def test_return_footing_own_distant(self):
+        for case in ('step','no_floor','moved_hint','lost_scope','withdraw_seller'):
+            with self.subTest(case=case),host.Store(self.folder/case) as store:
+                self.rpc=Endpoint()
+                r=self.missed_start(store,own=True)
+                self.rpc.edge=case!='no_floor'
+                self.until(r,lambda:r.data['phase']=='measuring_return_footing')
+                if case=='moved_hint':r.data['memory']['poi']['7']['turninHint']['x']-=1
+                if case=='lost_scope':self.rpc.group_guid='901'
+                if case=='withdraw_seller':r.data['memory']['bagState']['free']=3
+                r.tick()
+                if case!='step':
+                    self.assertEqual(len(self.rpc.events),2)
+                    continue
+                event=self.rpc.events[-1]['value']
+                self.assertEqual(event['task'],'regain_floor')
+                self.assertNotIn('offmesh',event)
+                self.assertEqual(event['singleStep'],dict(groupGuid='900',leaderGuid=self.rpc.guid,
+                    sessionId=self.rpc.sid,selfGuid=self.rpc.guid,visitId=self.rpc.visit_id,mapId=0,
+                    x=100,y=0,z=5,positionRevision='23'))
+                self.rpc.plan_error=''
+                self.rpc.phase=dict(id=event['id'],kind='regain_floor',phase='complete',steps=1,reason='arrived')
+                self.rpc.pose.update(y=1.39,revision='99')
+                self.until(r,lambda:self.rpc.pose['x']==-180,limit=40)
+                self.assertEqual(len(self.rpc.events),3)
+
+    def test_return_footing_uses_one_measured_short_step_then_replans(self):
+        with host.Store(self.folder/'measured') as store:
+            r=self.missed_start(store)
+            self.rpc.edge=True
+            self.until(r,lambda:self.count_calls('buddy-actions.ground_layers')==1)
+            r=self.runner(store)
+            self.until(r,lambda:len(self.rpc.events)==3)
+            event=self.rpc.events[-1]['value']
+            self.assertNotIn('offmesh',event)
+            self.assertEqual(event['singleStep']['positionRevision'],'23')
+            self.assertEqual(event['task'],'regain_floor')
+            self.assertAlmostEqual(event['toward']['x'],100)
+            self.assertAlmostEqual(event['toward']['y'],1.4)
+            self.assertAlmostEqual(event['toward']['z'],4.52)
+            self.rpc.plan_error=''
+            self.rpc.phase=dict(id=event['id'],kind='regain_floor',phase='complete',steps=1,reason='arrived')
+            self.rpc.pose.update(y=1.39,revision='99')
+            self.until(r,lambda:self.rpc.pose['x']==-60)
+            self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'),3)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'),1)
+            self.assertEqual(len(self.rpc.events),3)
+
+    def test_return_footing_revalidates_survey_and_landing(self):
+        for case in ('shift','stale','visit','partial','footing','wrong_way','not_written','lost'):
+            with self.subTest(case=case),host.Store(self.folder/case) as store:
+                self.rpc=Endpoint()
+                r=self.missed_start(store)
+                self.rpc.edge=True
+                self.rpc.broken=case=='partial'
+                self.until(r,lambda:self.count_calls('buddy-actions.ground_layers')==1)
+                if case=='shift': self.rpc.pose['revision']='99'
+                if case=='stale': self.rpc.peer['positionAgeMs']=15001
+                if case=='visit': self.rpc.visit_id='6'
+                self.rpc.lost=case=='lost'
+                r.tick()
+                if case in ('shift','stale','visit','partial'):
+                    self.assertEqual(len(self.rpc.events),2)
+                else:
+                    self.assertEqual(len(self.rpc.events),3)
+                    event=self.rpc.events[-1]['value']
+                    pending=copy.deepcopy(r.data['pending'])
+                    self.rpc.pose.update(y=-1.39 if case=='wrong_way' else 1.39,
+                                         z=2.52 if case=='footing' else 5, revision='99')
+                    self.rpc.phase=dict(id=event['id'],kind='regain_floor',phase='complete',steps=1,
+                                        reason='floor_move_body_refused' if case=='not_written' else 'arrived')
+                    if case=='lost':
+                        self.assertEqual(len(pending),1)
+                        r=self.runner(store)
+                    for _ in range(3): r.tick()
+                    if case=='lost': self.assertEqual(r.data['pending'],pending)
+                    self.assertEqual(sum(e['value']['task']=='regain_floor' for e in self.rpc.events),1)
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'),2)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'),0)
 
     def test_full_bag_origin_step_rechecks_before_replanning(self):
         with host.Store(self.folder / 'recover') as store:
@@ -5452,6 +5547,98 @@ class QuestingTests(unittest.TestCase):
                 self.assertEqual(self.count_calls('buddy-actions.travel_to'),0)
                 self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'),3 if case=='same' else 2)
                 if case=='lost': self.assertEqual(r.data['pending'],pending)
+
+    def full_leader(self, store):
+        runner = self.hunt_with_full_member(store, free=0)
+        mem = runner.data['memory']
+        mem.update(givers={}, vendorVisits={}, vendors={},
+                   bagState=dict(free=0, pressure=True, sales=1, at=time.time()))
+        self.rpc.party_messages.pop()  # The leader's own inventory is the only sale evidence.
+        return runner
+
+    def full_leader_hint(self, store):
+        runner = self.full_leader(store)
+        pin = runner.data['memory']['poi']['7']
+        del pin['turnin']
+        pin['turninHint'] = dict(mapId=0, x=-180, y=0)
+        self.rpc.poi_blocks = [dict(mapId=0, objectiveIndex=-1, points=[dict(x=-180, y=0)])]
+        call = self.rpc.call
+        def ground(method, params, timeout=5):
+            result = call(method, params, timeout)
+            if method == 'buddy-actions.ground_layers':
+                result['visitId'] = self.rpc.visit_id
+            return result
+        self.rpc.call = ground
+        return runner
+
+    def test_full_leader_resolves_distant_handin(self):
+        with host.Store(self.folder / 'hint') as store:
+            runner = self.full_leader_hint(store)
+            self.until(runner, lambda: self.rpc.pose['x'] == -180, limit=40)
+            self.assertEqual([p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.travel_to'], [-40, -180])
+            self.assertGreaterEqual(self.count_calls('buddy-actions.ground_layers'), 2)
+            self.assertEqual(self.count_calls('buddy-inventory.sell'), 0)
+
+    def test_full_leader_refreshes_stale_pressure_before_long_approach(self):
+        with host.Store(self.folder / 'stale') as store:
+            runner = self.full_leader_hint(store)
+            memory = runner.data['memory']
+            memory['bagState']['at'] -= 445
+            memory['vendorsScannedAt'] = time.time() - 445
+            memory['poi']['7']['turninHint']['x'] = -320
+            self.rpc.poi_blocks[0]['points'][0]['x'] = -320
+            scans = self.count_calls('buddy-inventory.discover')
+            self.until(runner, lambda: self.count_calls('buddy-inventory.discover') > scans, limit=5)
+            self.assertEqual(len(self.rpc.events), 1)
+            self.until(runner, lambda: self.rpc.pose['x'] == -320, limit=55)
+            self.assertEqual([p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.travel_to'], [-40, -180, -320])
+            self.assertGreaterEqual(self.count_calls('buddy-actions.ground_layers'), 3)
+            self.assertEqual(self.count_calls('buddy-inventory.sell'), 0)
+
+    def test_full_leader_rechecks_before_approach(self):
+        for case in ('room', 'stale', 'withdrawn', 'marker', 'visit', 'roster', 'unknown'):
+            with self.subTest(case=case), host.Store(self.folder / case) as store:
+                self.rpc = Endpoint()
+                runner = self.full_leader_hint(store)
+                self.until(runner, lambda: self.rpc.lease)
+                mem = runner.data['memory']
+                if case == 'room': mem['bagState']['free'] = 1
+                if case == 'stale': mem['bagState']['at'] = time.time() - 70
+                if case == 'withdrawn': self.rpc.quest['questLog'][0] = {}
+                if case == 'marker': mem['poi']['7']['turninHint']['x'] += 4
+                if case == 'visit': self.rpc.visit_id = '6'
+                if case == 'roster': self.rpc.extra_members = ['89']
+                if case == 'unknown':
+                    call = self.rpc.call
+                    def lost(method, params, timeout=5):
+                        if method == 'buddy-actions.travel_to':
+                            self.rpc.calls.append((method, params))
+                            raise host.Error('rpc_result_unconfirmed')
+                        return call(method, params, timeout)
+                    self.rpc.call = lost
+                    runner.tick()
+                    pending = copy.deepcopy(runner.data['pending'])
+                    self.assertTrue(pending)
+                    runner = self.runner(store)
+                    for _ in range(3): runner.tick()
+                    self.assertEqual(pending, runner.data['pending'])
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+                    self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
+                else:
+                    self.until(runner, lambda: not self.rpc.lease, limit=4)
+                    self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                    self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+
+    def test_full_leader_prefers_own_handin_without_sale_history(self):
+        with host.Store(self.folder / 'no-shop') as store:
+            runner = self.full_leader(store)
+            self.until(runner, lambda: self.rpc.pose['x'] == -60, limit=20)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=self.rpc.events[0]['value']['id']))
+            self.until(runner, lambda: not self.rpc.lease)
+            self.assertEqual([p['x'] for m, p in self.rpc.calls if m == 'buddy-actions.travel_to'], [-60])
+            self.assertEqual(self.count_calls('buddy-inventory.sell'), 0)
+            self.assertEqual(self.count_calls('buddy-quests.claim_reward'), 0)
+            self.assertFalse(runner.data['memory'].get('vendors'))
 
     def test_full_member_reaches_own_handin_then_rediscovers_a_different_seller(self):
         with host.Store(self.folder / 'resupply') as store:
