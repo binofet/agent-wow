@@ -819,8 +819,8 @@ local function shore_survey(context,frame,ended)
     local points={}
     -- Try both sides of a blocked step, then a shorter pair. The same
     -- progress filter and four-plan limit apply even on a nearby return.
-    local radii=frame.riseProbe and {18,9,6,25} or {50,25,12}
-    local angles={65,40,20,55}
+    local radii=frame.riseProbe and {25,12,9,6} or {50,25,12}
+    local angles={45,45,40,20}
     for i,radius in ipairs(radii) do
         local pair=frame.riseProbe and {angles[i],-angles[i]} or {45,-45,65,-65,25,-25,0}
         for _,deg in ipairs(pair) do
