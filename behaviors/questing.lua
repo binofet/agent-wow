@@ -2285,6 +2285,12 @@ function M.meeting(state,active)
     for _,player in ipairs(w.nearbyPlayers or {}) do
         if player.present then seen[tostring(player.guid)]=nil end
     end
+    -- Older quest goals project only world.owner and nearbyPlayers.
+    -- Respect additional encounter evidence whenever supplied.
+    for id,player in pairs(e.players or {}) do
+        if player.present then seen[tostring(id)]=nil end
+        if equal(id,body.selfGuid) and player.inCombat then return end
+    end
     if equal(body.selfGuid,leader) then
         if active or now-number(state.memory.meetingSent)<20 then return end
         seen[leader]=nil
@@ -2302,7 +2308,8 @@ function M.meeting(state,active)
         local m=msgs[i]
         local f=m.fields or {}
         if equal(m.senderGuid,leader) and f[1]=="MEET" then
-            local age=number(m.ageMs)
+            local age=m.ageMs
+            if type(age)~="number" or age%1~=0 then return end
             if #f~=6 or f[2]~=key or not equal(f[3],e.mapId) or number(m.sequence)<=0
                or age<0 or age>=20000 then return end
             local point={mapId=e.mapId,x=tonumber(f[4]),y=tonumber(f[5]),z=tonumber(f[6])}

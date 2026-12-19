@@ -160,6 +160,7 @@ class QuestingTests(unittest.TestCase):
             if method == 'buddy-world.snapshot' and not lead:
                 reply['owner'] = dict(guid='88', present=getattr(rpc, 'owner_visible', False))
             if method == 'buddy-actions.encounter_observation':
+                reply['players'] = getattr(rpc, 'meeting_players', {})
                 reply['party']['group'] = call('buddy-party.state', {}, timeout)['group']
             if method == 'buddy-actions.plan_route_leg':
                 reply['guidanceStatus'] = 'complete_corridor'
@@ -178,6 +179,7 @@ class QuestingTests(unittest.TestCase):
 
     def test_meeting_unseen_member_one_leg(self):
         self.meeting_party()
+        self.goal["observations"]["encounter"]["select"].remove("players")  # Existing immutable goals.
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
             self.until(runner, lambda: self.rpc.pose['x'] > 10)
@@ -189,13 +191,17 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(sum(name == 'buddy-actions.travel_to' for name, _ in self.rpc.calls), 1)
 
     def test_meeting_rechecks_before_walking(self):
-        for mode in ('leader visible', 'new visit', 'roster', 'expired', 'new message', 'leader replaced', 'movement'):
+        for mode in ('leader visible', 'new visit', 'roster', 'expired', 'new message', 'leader replaced', 'movement',
+                     'encounter visible', 'combat', 'bad age'):
             with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
                 self.rpc = Endpoint()
                 self.meeting_party()
                 rpc = self.rpc
                 runner = self.runner(store)
                 self.until(runner, lambda: rpc.lease)
+                if mode == 'encounter visible': rpc.meeting_players = {'88': dict(guid='88', present=True)}
+                if mode == 'combat': rpc.meeting_players = {'87': dict(guid='87', present=True, inCombat=True)}
+                if mode == 'bad age': rpc.party_messages[0]['ageMs'] = 'not-known'
                 if mode == 'leader visible': rpc.owner_visible = True
                 if mode == 'new visit': rpc.visit_id = '6'
                 if mode == 'roster': rpc.extra_members = ['89']

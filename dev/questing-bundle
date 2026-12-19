@@ -55,7 +55,7 @@ def goal(goal_id, params):
                 select=['sessionId', 'summary', 'questIds']),
             journal=dict(method='buddy-quests.journal', params={}, select=['sessionId', 'questLogRevision', 'entries']),
             party=dict(method='buddy-party.state', params={}, select=['sessionId', 'group']),
-            encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'party', 'targets']),
+            encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'party', 'players', 'targets']),
             loot=dict(method='buddy-loot.state', params={}, select=['sessionId', 'phase', 'pendingCorpseGuid', 'pendingGameObjectGuid',
                 'lastCorpseGuid', 'lootWindowsObserved', 'itemsStoredConfirmed', 'recentItems', 'lastGather']),
             policy=dict(method='session.policy_state', params={}, select=['generation', 'fault', 'latestDecision'])))
