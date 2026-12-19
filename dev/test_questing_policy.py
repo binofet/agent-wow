@@ -146,6 +146,107 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: len(self.rpc.events) == 2)
             self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=lead['id']))
 
+    def meeting_party(self, lead=False):
+        self.auto_goal()
+        rpc = self.rpc
+        rpc.visible_below = -100
+        rpc.leader = '87' if lead else '88'
+        rpc.quest['questLog'] = [{} for _ in range(25)]
+        rpc.nearby = []
+        call = rpc.call
+        def observe(method, params, timeout):
+            reply = call(method, params, timeout)
+            if method == 'buddy-world.snapshot' and not lead:
+                reply['owner'] = dict(guid='88', present=getattr(rpc, 'owner_visible', False))
+            if method == 'buddy-actions.encounter_observation':
+                reply['party']['group'] = call('buddy-party.state', {}, timeout)['group']
+            if method == 'buddy-actions.plan_route_leg':
+                reply['guidanceStatus'] = 'complete_corridor'
+                if getattr(rpc, 'unwalked', False): reply['unwalkedEdge'] = dict(skipped=1)
+            return reply
+        rpc.call = observe
+        rpc.party_messages = [dict(senderGuid='88', sequence='3', ageMs=1000,
+                                    fields=['MEET', '900,87,88', '0', '220', '0', '5'])]
+
+    def test_meeting_leader_reports_own_observation(self):
+        self.meeting_party(True)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.sent_messages)
+            self.assertEqual(self.rpc.sent_messages, ['MEET|900,87,88|0|10|0|5'])
+
+    def test_meeting_unseen_member_one_leg(self):
+        self.meeting_party()
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.pose['x'] > 10)
+            for _ in range(6):
+                runner.tick()
+            self.assertFalse(self.rpc.lease)
+            self.assertEqual(self.rpc.pose['x'], 190)
+            self.assertEqual(sum(name == 'buddy-actions.travel_to' for name, _ in self.rpc.calls), 1)
+
+    def test_meeting_rechecks_before_walking(self):
+        for mode in ('leader visible', 'new visit', 'roster', 'expired', 'new message', 'leader replaced', 'movement'):
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                self.rpc = Endpoint()
+                self.meeting_party()
+                rpc = self.rpc
+                runner = self.runner(store)
+                self.until(runner, lambda: rpc.lease)
+                if mode == 'leader visible': rpc.owner_visible = True
+                if mode == 'new visit': rpc.visit_id = '6'
+                if mode == 'roster': rpc.extra_members = ['89']
+                if mode == 'expired': rpc.party_messages[0]['ageMs'] = 20000
+                if mode == 'new message': rpc.party_messages.append(dict(rpc.party_messages[0], sequence='4'))
+                if mode == 'leader replaced': rpc.leader = '87'
+                if mode == 'movement': rpc.pose.update(x=11, revision='6')
+                self.until(runner, lambda: not rpc.lease)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), 0)
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 1)
+
+    def test_meeting_rejects_untrusted_report(self):
+        for mode in ('peer', 'wrong map', 'unwalked', 'old', 'remote', 'missing'):
+            with self.subTest(mode=mode), host.Store(self.folder / mode) as store:
+                self.rpc = Endpoint()
+                self.meeting_party()
+                rpc = self.rpc
+                runner = self.runner(store)
+                msg = rpc.party_messages[0]
+                if mode == 'peer': msg['senderGuid'] = '87'
+                if mode == 'wrong map': msg['fields'][2] = '1'
+                if mode == 'unwalked': rpc.unwalked = True
+                if mode == 'old': msg['ageMs'] = 21000
+                if mode == 'remote': msg['fields'][3] = '2000'
+                if mode == 'missing': msg['fields'][3] = 'unknown'
+                for _ in range(11):
+                    runner.tick()
+                self.assertEqual(self.count_calls('buddy-actions.plan_route_leg'), int(mode == 'unwalked'))
+                self.assertEqual(self.count_calls('buddy-actions.acquire_interaction'), 0)
+
+    def test_meeting_lost_travel_preserves_custody(self):
+        self.meeting_party()
+        call = self.rpc.call
+        def lost(method, params, timeout):
+            reply = call(method, params, timeout)
+            if method == 'buddy-actions.travel_to':
+                raise host.Error('rpc_result_unconfirmed')
+            return reply
+        self.rpc.call = lost
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count_calls('buddy-actions.travel_to'))
+            pending = copy.deepcopy(runner.data['pending'])
+            self.assertEqual(len(pending), 1)
+        self.rpc.owner_visible = True
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for _ in range(3):
+                runner.tick()
+            self.assertEqual(runner.data['pending'], pending)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 1)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 0)
+
     def auto_goal(self):
         self.goal = bundle.goal('questing-auto', dict(autoQuests=True, nearbyGiverYards=20, rendezvous={'known': False}))
         square = lambda cx, cy: [dict(x=cx - 10, y=cy - 10), dict(x=cx + 10, y=cy - 10), dict(x=cx + 10, y=cy + 10), dict(x=cx - 10, y=cy + 10)]

@@ -1151,6 +1151,14 @@ function M.tell_party(context, frame)
             tasks.pop(context, {status="party_message_not_possible"})
             return tasks.await(context, "party_message_not_possible")
         end
+        if frame.data.kind=="MEET" then
+            local fresh=M.meeting(state)
+            if not fresh or fresh.kind~="MEET" or fresh.body~=frame.data.body or fresh.binding~=frame.data.binding then
+                tasks.pop(context,{status="leader_report_changed"})
+                return tasks.await(context,"leader_report_changed")
+            end
+            context.memory.meetingSent=state.now
+        end
         if frame.data.kind=="TURNIN" then
             local pin=(context.memory.poi or {})[frame.data.key] or {}
             if pin.state=="located" and pin.turnin and pin.turnin.objectiveIndex==-1
@@ -1165,6 +1173,10 @@ function M.tell_party(context, frame)
         selfGuid=state.body.selfGuid, visitId=enc.visitId, expectedGroupGuid=group.groupGuid, body=frame.data.body},
         "telling_party_quest_need")
     if wait then return wait end
+    if frame.data.kind=="MEET" then
+        tasks.pop(context,{status="meeting_report_finished"})
+        return tasks.await(context,"meeting_report_finished")
+    end
     if frame.data.kind == "BAGS" then
         context.memory.bagsTold = {pressure=frame.data.pressure, sales=frame.data.sales, deferred=frame.data.deferred,
                                    started=frame.data.started, at=state.now}
@@ -2232,6 +2244,83 @@ local function update_turnin_trip(state)
     end
 end
 
+-- A member who has never seen its leader has no last-seen follow target.
+-- Use one recent party observation for one planned leg, never as arrival.
+local function members(group)
+    if not group.known or not group.inGroup or number(group.groupGuid)<=0
+       or #(group.members or {})<2 or #group.members>5 then return end
+    local ids,seen={},{}
+    for _,m in ipairs(group.members) do
+        local id=tostring(m.guid)
+        if not m.online or number(id)<=0 or seen[id] then return end
+        seen[id]=true
+        local i=#ids+1
+        while i>1 and ids[i-1]>id do ids[i]=ids[i-1];i=i-1 end
+        ids[i]=id
+    end
+    local key=tostring(group.groupGuid)
+    for _,id in ipairs(ids) do key=key..","..id end
+    return key,seen
+end
+
+function M.meeting(state,active)
+    local obs,body,now=state.observations,state.body,number(state.now)
+    local a,e,w=obs.actions or {},obs.encounter or {},obs.world or {}
+    local p,me,group=own_pose(state),w.self or {},party_group(obs)
+    local party=e.party or {}
+    local live=party.group or {}
+    local key,seen=members(group)
+    local leader=tostring(group.leaderGuid)
+    local errors=state.observationErrors or {}
+    if not key or not seen[tostring(body.selfGuid)] or not seen[leader] or members(live)~=key
+       or not equal(live.leaderGuid,leader) or errors.actions or errors.party or errors.encounter or errors.world
+       or not equal(obs.party.sessionId,body.sessionId) or not equal(e.sessionId,body.sessionId)
+       or not equal(e.selfGuid,body.selfGuid) or number(e.visitId)<=0 or type(e.mapId)~="number"
+       or not equal(a.sessionId,body.sessionId) or not equal(a.selfGuid,body.selfGuid)
+       or not equal(me.guid,body.selfGuid) or not me.present or not me.aliveKnown or not me.alive
+       or not me.mapKnown or not equal(me.mapId or 0,e.mapId) or not p or number(p.revision)<=0
+       or not equal(p.mapId or 0,e.mapId) or a.motionUnconfirmed or a.moving or a.traveling
+       or (a.movementOwner or {}).active or (a.recovery or {}).active or a.castPending
+       or (not active and (a.interactionOwner or "")~="") then return end
+    for _,player in ipairs(w.nearbyPlayers or {}) do
+        if player.present then seen[tostring(player.guid)]=nil end
+    end
+    if equal(body.selfGuid,leader) then
+        if active or now-number(state.memory.meetingSent)<20 then return end
+        seen[leader]=nil
+        for _ in pairs(seen) do
+            local text="MEET|"..key.."|"..tostring(e.mapId).."|"..fmt(p.x).."|"..fmt(p.y).."|"..fmt(p.z)
+            if #text<=200 then return {kind="MEET",body=text,binding=report_key(state)} end
+        end
+        return
+    end
+    local owner=w.owner or {}
+    if not seen[leader] or not equal(owner.guid,leader) or owner.present or owner.positionKnown then return end
+    local scope=report_key(state).."|"..tostring(body.sessionId).."|"..tostring(body.selfGuid)
+    local msgs=party.messages or {}
+    for i=#msgs,1,-1 do
+        local m=msgs[i]
+        local f=m.fields or {}
+        if equal(m.senderGuid,leader) and f[1]=="MEET" then
+            local age=number(m.ageMs)
+            if #f~=6 or f[2]~=key or not equal(f[3],e.mapId) or number(m.sequence)<=0
+               or age<0 or age>=20000 then return end
+            local point={mapId=e.mapId,x=tonumber(f[4]),y=tonumber(f[5]),z=tonumber(f[6])}
+            for _,axis in ipairs({"x","y","z"}) do
+                local v=point[axis]
+                if not v or v~=v or math.abs(v)>40000 then return end
+            end
+            local distance=yards(p,point)
+            if distance<15 or distance>800 or math.abs(point.z-number(p.z))>150 then return end
+            local last=state.memory.lastMeeting or {}
+            if not active and last.scope==scope and (number(last.sequence)>=number(m.sequence)
+               or now-number(last.at)<15) then return end
+            point.beacon={scope=scope,visitId=e.visitId,sequence=m.sequence,at=now,expires=now+20-age/1000}
+            return point
+        end
+    end
+end
+
 expedition.attach({enterHunt=enter_hunt, optionalReturn=optional_return, waitingForMemberTurnin=waiting_for_member_turnin, handlers={survey_objective=M.survey, quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     approach_turnin=M.approach_turnin, scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
@@ -2268,6 +2357,14 @@ function policy.decide(state)
         if current.data.regroupScope ~= regroup_scope(state) then current.regroupEnd = "regroup_changed"
         elseif state.partyTogether and not current.regroupEnd then current.regroupEnd = "party_reunited" end
     end
+    if current and current.kind=="travel" and current.data.beacon and #(state.pending or {})==0 then
+        local b=current.data.beacon
+        local fresh=M.meeting(state,true)
+        if not fresh or fresh.beacon.scope~=b.scope or not equal(fresh.beacon.sequence,b.sequence)
+           or number(state.now)>=b.expires or not same_destination(fresh,current.data) then
+            current.regroupEnd="leader_report_changed"
+        end
+    end
     learn_drop_sources(state)
     if (state.goal.params or {}).autoQuests == true then  -- Also while travelling.
         M.remember_givers(state); M.rate_towns(state)
@@ -2291,6 +2388,7 @@ function policy.decide(state)
         local grouped = auto and role ~= "solo"
         local accept = grouped and M.share_to_accept(state)
         if grouped and not message then message = M.have_message(state) end
+        local sighting=grouped and not message and idle and #unlocated==0 and M.meeting(state)
         local share = grouped and not message and M.next_share(state)
         if accept then stack[2] = {kind="accept_share", data=accept, stage="start"}
         elseif share then
@@ -2300,6 +2398,11 @@ function policy.decide(state)
         elseif #unlocated > 0 then
             stack[2] = {kind="locate_quests", data={questIds=unlocated}, stage="start"}
         elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
+        elseif sighting and sighting.kind=="MEET" then
+            stack[2]={kind="tell_party",data=sighting,stage="start"}
+        elseif sighting and not expedition.local_inquiry(state,log) then
+            memory.lastMeeting=sighting.beacon
+            stack[2]={kind="travel",data=sighting,stage="start"}
         elseif trip and trip.travel then stack[2] = {kind="travel", data=trip.travel, stage="start"}
         elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={sellOwn=trip.sellOwn == true}, stage="start"}
         elseif row and auto and role == "leader" and memory.turninVisit and memory.turninVisit.point.supplyScope

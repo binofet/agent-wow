@@ -818,7 +818,8 @@ handlers.travel=function(context,frame)
     local ended=frame.regroupEnd or frame.objectiveEnd
     local step=frame.data.memberStep
     local escort=frame.data.memberGiver
-    local bound=frame.data.mission or frame.data.partyReturn or step or escort
+    local beacon=frame.data.beacon
+    local bound=frame.data.mission or frame.data.partyReturn or step or escort or beacon
     local mission=frame.data.mission or frame.climb or step or escort
     if ended and not frame.waiting and not frame.token then return finish_interrupted_trip(context,ended) end
     if frame.stage=="survey" then return survey_floors(context,frame,ended) end
@@ -919,7 +920,7 @@ handlers.travel=function(context,frame)
                 end
                 travel_blocked(context,"travel_route_plan_unavailable");return
             end
-            if step or escort then travel_blocked(context,"member_step_no_route");return end
+            if step or escort or beacon then travel_blocked(context,"member_step_no_route");return end
             if mission and mission.huntStep then travel_blocked(context,"hunt_return_no_route");return end
             if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
                 frame.nearTried=number(frame.nearTried)+1
@@ -945,6 +946,10 @@ handlers.travel=function(context,frame)
         end
         if not turnin_current(context,frame,reply) or not climb_current(context,frame) then
             travel_blocked(context,"turnin_changed");return
+        end
+        if beacon and (reply.unwalkedEdge or reply.guidanceStatus~="complete_corridor"
+           or distance(start,goal)-distance(endpoint,goal)<3) then
+            travel_blocked(context,"leader_report_no_route");return
         end
         if mission and mission.huntStep and (reply.unwalkedEdge or not reply.goalReached
            or reply.guidanceStatus~="complete_corridor" or number(reply.pathLength)>32
@@ -1011,7 +1016,7 @@ handlers.travel=function(context,frame)
         local reply,out=tasks.call(context,frame,"buddy-actions.acquire_interaction",
             {owner="exploration",leaseMs=30000},"acquiring_travel_custody")
         if out then return out end
-        if (step or escort) and (type(reply.token)~="string" or reply.token=="") then
+        if (step or escort or beacon) and (type(reply.token)~="string" or reply.token=="") then
             travel_blocked(context,"member_step_no_custody");return
         end
         if mission and mission.reentry and reply.callRejected then
@@ -1088,6 +1093,7 @@ handlers.travel=function(context,frame)
             if mission and (reply.position or {}).known then frame.releasePose=reply.position end
         elseif a.motionUnconfirmed or a.moving or a.traveling then return tasks.await(context,"travel_cleanup_unconfirmed") end
         frame.token=nil
+        if beacon then return finish_interrupted_trip(context,ended or "leader_report_leg_finished") end
         if ended then return finish_interrupted_trip(context,ended) end
         if frame.recheckMeeting then
             frame.recheckMeeting=nil
