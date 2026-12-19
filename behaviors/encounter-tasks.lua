@@ -4545,7 +4545,9 @@ function M.ramp_read(plan,o,cur,leg,now)
         local a,b=path[i-1],path[i]
         local d=dist3(a,b)
         distance=distance+d
-        if distance>75 or b.z<a.z-.25 or d>2 then return end
+        -- The native walkable path may descend locally. Require net floor
+        -- gain at the endpoint and check every exposed segment along the way.
+        if distance>T.advance_yards or d>2 then return end
         local outside=true
         for g,p in pairs(list) do
             if near(b,p,p.radius+3) then outside=false end
@@ -7336,7 +7338,26 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         if not leg then return advance_skipped(why or "route_unavailable") end
         if flat(leg.plannedPoints[1],plan.anchor)>T.home_yards then return advance_skipped("route_start_off_anchor") end
         local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints,cur.otherFloor)
-        if stop=="aggro_range" and not cur.ramp then cur.ramp=M.ramp_read(plan,obs,cur,leg,now) end
+        if cur.ramp and cur.ramp.destination then
+            -- The shorter destination can have a different approach. Screen the
+            -- complete new path before requesting rays, never splice the two.
+            local prior=cur.ramp
+            if stop~="aggro_range" or not M.ramp_valid(plan,obs,prior) or not now or
+               now<prior.at or now-prior.at>8000 or leg.goalReached~=true or
+               not near(leg.endpoint,prior.destination,.001) then return advance_skipped("ramp_changed") end
+            cur.ramp=M.ramp_read(plan,obs,cur,leg,prior.at)
+            if not cur.ramp or cur.ramp.through~=#leg.plannedPoints then return advance_skipped("ramp_changed") end
+        elseif stop=="aggro_range" and not cur.ramp then
+            cur.ramp=M.ramp_read(plan,obs,cur,leg,now)
+            if cur.ramp then
+                local q=leg.plannedPoints[cur.ramp.through]
+                cur.ramp.destination=q
+                cur.route=nil
+                next_signal(plan,"advance_route","plan_route_leg",
+                    {expectedPositionRevision=cur.from.revision,mapId=plan.mapId,x=q.x,y=q.y,z=q.z})
+                return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            end
+        end
         if cur.ramp then
             local ok,batch=M.ramp_batch(plan,obs,cur,now)
             if batch then
