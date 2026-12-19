@@ -216,6 +216,19 @@ class SpectatorPackageTest(unittest.TestCase):
         ])
         self.assertFalse(path.exists())
 
+    def test_wsg_roster_only_for_bound_originals_without_chat_or_events(self):
+        roster = self.root / "roster.json"
+        base = ["--observed-packets", str(self.root / "observed.ndjson")]
+        def launch(*args):
+            return self.run_launcher("Mira", "127.0.0.42", "--wsg-roster", str(roster),
+                                     *args, session="fixture-session")
+        cmd = launch(*base)["observer_command"]()
+        self.assertEqual(cmd[cmd.index("--wsg-roster") + 1], roster)
+        self.assertNotIn("--buddy-rpc-port", cmd)
+        for args in ([], [*base, "--event-feed"], [*base, "--party-chat"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                launch(*args)
+
     def test_packet_follow_passes_exact_session_and_rpc_only_for_party_chat(self):
         path = self.root / "observed.ndjson"
         recorder = self.run_launcher("Mira", "127.0.0.42", "--observed-packets", str(path),
