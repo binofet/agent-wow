@@ -716,3 +716,40 @@ func TestDeadBodyKeepsDecidingItsRecoveryUnderItsOwnCustody(t *testing.T) {
 		t.Fatal("a living body ran death recovery under an operator hold", out)
 	}
 }
+
+func TestCompletedPullDoesNotConfineHealerToOldAnchor(t *testing.T) {
+	for _, reason := range []string{"pull_arrived", "canceled"} {
+		t.Run(reason, func(t *testing.T) {
+			p, obs := beginWaitTask(t)
+			if reason == "pull_arrived" {
+				addFallbackTarget(obs, fallbackNPC, 3, 500)
+				npc := obs.Targets[fallbackGUID(fallbackNPC)]
+				npc.X, npc.Y, npc.Z = 15, 10, 10
+				obs.ObservedOwnerFocus = fallbackNPC
+			} else {
+				waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "pull-1"})
+			}
+			d := p.decide(observeSparseEncounter(t, p, obs))
+			settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "release", "task:pull-1", "")
+			obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Revision: 2}
+			out := p.decide(observeSparseEncounter(t, p, obs)).Output
+			if status := out["task"].(map[string]any); status["phase"] != "complete" || status["reason"] != reason {
+				t.Fatal(status)
+			}
+			if reason == "canceled" {
+				if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- completed hold"), p.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+			}
+			heal := positionedHealObservation()
+			heal.Navigation = obs.Navigation
+			heal.Healing.Patients[0].Distance = float64Pointer(76)
+			heal.Players["8"].X = 86
+			out = p.decide(observeSparseEncounter(t, p, heal)).Output
+			a, _ := out["action"].(map[string]any)
+			if a["capability"] != "approach_target" || a["targetGuid"] != "8" || out["healHold"] != nil {
+				t.Fatalf("prior pull restricted ordinary healing: action=%v hold=%v task=%v", a, out["healHold"], out["task"])
+			}
+		})
+	}
+}
