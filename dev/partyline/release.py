@@ -1,6 +1,7 @@
 """Read one authorized, delayed public program in a replaceable input process."""
 
 import hashlib
+import math
 import os
 from pathlib import Path
 import select
@@ -10,13 +11,16 @@ import sys
 import threading
 import time
 
-from .mux import remux, require
+from .mux import FRAME_MS, FRAMES, remux, require
 from .sender import Verified, boot
 
 # This pipe goes only from the approved reader to the local sender. The
 # release verifier supplies the capture clock, never the download clock.
 _RECORD = struct.Struct("!QdI32s")
 _MAX = 3 << 20
+# Size bit outside the admitted range. Older readers fail closed.
+_HAS_OLDEST = 1 << 31
+_OLDEST = struct.Struct("!d")
 
 
 def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
@@ -42,16 +46,25 @@ def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
             require(keys and all(k in cameras for k in keys))
             require(hashes[hashlib.sha256(media).hexdigest()] == index)
             rows = cuts[index]
-            require(rows[0]["frame"] == index * 40 and [r["chosen"] for r in rows] == keys)
+            first = index * FRAMES
+            require(rows[0]["frame"] == first and [r["chosen"] for r in rows] == keys)
             require(all(r["testSignal"] is None and r["generation"] == released.mix["generation"]
                         and r["bindings"] == released.mix["bindings"] for r in rows))
-            captured = rows[0]["time"]
+            # The first cut is the START of a two-second GOP. Delay even
+            # the last frame, including any lag visible in later cut rows.
+            require(all(type(r["frame"]) is int and first <= r["frame"] < first + FRAMES
+                        and math.isfinite(r["time"]) for r in rows))
+            captured = max(r["time"] + (first + FRAMES - r["frame"]) * FRAME_MS / 1000
+                           for r in rows)
+            oldest = min(r["time"] for r in rows)
             flv = remux(ffmpeg, init, media)
             require(0 < len(flv) <= _MAX)
             require(confirm() is True and released.folder == prefix)
-            require(30 <= time.time() - captured < 70)
-            pipe.write(_RECORD.pack(index, captured, len(flv), hashlib.sha256(flv).digest()))
-            pipe.write(flv)
+            require(Verified(index, captured, flv, oldest).current(time.time()))
+            payload = _OLDEST.pack(oldest) + flv
+            pipe.write(_RECORD.pack(index, captured, len(flv) | _HAS_OLDEST,
+                                    hashlib.sha256(payload).digest()))
+            pipe.write(payload)
             pipe.flush()
             previous = index
 
@@ -73,9 +86,12 @@ def _read(fd, size, deadline, cancelled):
 
 class Reader:
     """A blocked site, decoder, or camera check can only cost the picture."""
-    def __init__(self, adapter, digest):
+    def __init__(self, adapter, digest, *, legacy_end_stamped=False):
         self.adapter = Path(adapter).resolve(strict=True)
         self.digest = digest
+        # The former ledger adapter stamped the first frame. Only a pinned
+        # operator adapter known to stamp the END can use the old layout.
+        self.legacy_end_stamped = legacy_end_stamped is True
         self.cancelled = threading.Event()
 
     def cancel(self):
@@ -94,10 +110,14 @@ class Reader:
                 deadline = boot()+10
                 header = _read(fd, _RECORD.size, deadline, self.cancelled)
                 sequence, captured, size, digest = _RECORD.unpack(header)
+                extra = _OLDEST.size if size & _HAS_OLDEST else 0
+                require(extra or self.legacy_end_stamped)
+                size &= ~_HAS_OLDEST
                 require(0 < size <= _MAX)
-                data = _read(fd, size, deadline, self.cancelled)
+                data = _read(fd, size + extra, deadline, self.cancelled)
                 require(hashlib.sha256(data).digest() == digest)
-                yield Verified(sequence, captured, data)
+                oldest = _OLDEST.unpack_from(data)[0] if extra else None
+                yield Verified(sequence, captured, data[extra:], oldest)
         finally:
             child.stdout.close()
             if child.poll() is None:

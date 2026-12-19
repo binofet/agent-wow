@@ -132,6 +132,19 @@ class Splicer:
         for ms, k, body in sorted((*video, *audio), key=lambda tag: tag[0]):
             yield ms, packet(k, ms, body)
 
+    def playout(self, block, position, tail, *, continuous):
+        """Resolve the previous GOP's audio only once the next shot is known."""
+        # An AAC packet can straddle the picture cut and the decoder overlaps
+        # one more packet. Hold both until the boundary (at most 43 ms). In
+        # every phase both start AFTER the last video frame at 1950 ms.
+        packets = list(self.packets(block, position))
+        if not continuous or not block.audio:
+            tail = [(ms, packet(AUDIO, ms, self.silence)) for ms, _ in tail]
+        if block.audio:
+            require(all(raw[0] == AUDIO for _, raw in packets[-2:]))
+            return tail + packets[:-2], packets[-2:]
+        return tail + packets, []
+
 
 def remux(ffmpeg, init, media):
     """Call from the isolated input path only. No network, decoding or re-encoding."""
