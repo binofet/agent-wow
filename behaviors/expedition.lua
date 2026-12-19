@@ -811,6 +811,17 @@ local function focused_return(context,frame)
     return focus and equal(frame.data.questId,focus) and frame.data.turnin
         and not frame.data.toward and not frame.climb and not frame.nearPoint and not frame.planAnchor
 end
+-- The leader may already have handed in the quest. The parent keeps
+-- checking the outstanding member report through planning and dispatch.
+local function focused_hunt(context,frame)
+    local stack=context.memory.stack
+    local parent=stack[#stack-1]
+    local m=frame.data.mission
+    return m and not m.bearing and not m.huntStep and not m.reentry and not frame.planAnchor
+        and not frame.nearPoint and not frame.climb and not frame.data.toward
+        and context.state.priorityQuestId and equal(frame.data.questId,context.state.priorityQuestId)
+        and parent and parent.kind=="quest_objective" and parent.data.source=="party_need"
+end
 local function shore_survey(context,frame,ended)
     local p,goal=frame.planStart,frame.data
     local dx,dy=goal.x-number(p.x),goal.y-number(p.y)
@@ -821,6 +832,9 @@ local function shore_survey(context,frame,ended)
     -- progress filter and four-plan limit apply even on a nearby return.
     local radii=frame.riseProbe and {25,12,9,6} or {50,25,12}
     local angles={45,45,40,20}
+    if frame.riseProbe and focused_hunt(context,frame) then
+        radii,angles={6,9},{-20,-40}
+    end
     for i,radius in ipairs(radii) do
         local pair=frame.riseProbe and {angles[i],-angles[i]} or {45,-45,65,-65,25,-25,0}
         for _,deg in ipairs(pair) do
@@ -837,7 +851,7 @@ local function shore_survey(context,frame,ended)
     if ended then return finish_interrupted_trip(context,ended) end
     local here=position(context)
     if not equal(reply.sessionId,body.sessionId) or not equal(reply.selfGuid,body.selfGuid)
-       or not equal(reply.visitId,(goal.beacon or goal.turnin).visitId) or not equal(reply.mapId or 0,goal.mapId)
+       or not equal(reply.visitId,(goal.beacon or goal.turnin or goal.mission).visitId) or not equal(reply.mapId or 0,goal.mapId)
        or not same_point(here,p) or not equal(here.revision,p.revision)
        or #(reply.columns or {})~=#points then travel_blocked(context,"reunion_survey_changed");return end
     local choices={}
@@ -1029,7 +1043,7 @@ handlers.travel=function(context,frame)
         end
         -- A verified zero-length rise is a failed plan, never a walk.
         -- Keep the local stair handler for a witnessed higher floor.
-        if focused_return(context,frame) and reply.unwalkedEdge
+        if (focused_return(context,frame) or focused_hunt(context,frame)) and reply.unwalkedEdge
            and (frame.shore or not frame.floorScope or not blocked_rise(reply,start)) then
             if blocked_rise(reply,start) and quiet(context,false) and number(start.revision)>0 then
                 if not frame.shore then

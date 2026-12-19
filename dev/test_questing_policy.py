@@ -2367,6 +2367,64 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: self.remaining[-1] < 3 and not self.rpc.lease, limit=80)
             self.assertFalse(self.rpc.events)
 
+    def test_priority_party_need_probes_a_verified_detour_at_a_rise(self):
+        self.party_rise('walk')
+
+    def test_priority_party_rise_requires_current_report_and_visit(self):
+        for mode in ('visit', 'withdrawn', 'lost'):
+            with self.subTest(mode=mode):
+                self.rpc = Endpoint()
+                self.party_rise(mode)
+
+    def party_rise(self, mode):
+        self.auto_goal()
+        self.source.write_text(bundle.compose(priority_quest=33))
+        self.rpc.extra_members = ['89']
+        self.rpc.party_messages = [dict(senderGuid=sender,sequence=str(i),ageMs=1000,
+            fields=['NEED',quest,'0','0','150','0','5','40',entry])
+            for i,(sender,quest,entry) in enumerate([('88','33','299'),('89','7','123')],1)]
+        rpc = self.rpc
+        call, plans = rpc.call, []
+
+        def ledge(method, params, timeout):
+            reply = call(method, params, timeout)
+            if method == 'buddy-actions.plan_route_leg':
+                plans.append(params)
+                reply['guidanceStatus'] = 'complete_corridor'
+                if len(plans) == 1:
+                    start = {k: rpc.pose[k] for k in 'xyz'}
+                    reply.pop('pathLength')
+                    reply.pop('goalReached')
+                    reply.update(guidanceStatus='partial_corridor', pointCount=1, plannedPoints=[start],
+                        endpoint=dict(known=True, mapKnown=True, **start),
+                        unwalkedEdge={'from': start, 'to': dict(start, x=start['x']+.01438, z=start['z']+1.23953),
+                                      'rise': 1.23953, 'run': .01438})
+            if method == 'buddy-actions.ground_layers':
+                reply['visitId'] = '6' if mode == 'visit' else rpc.visit_id
+            if method == 'buddy-actions.acquire_interaction' and mode == 'withdrawn':
+                rpc.extra_members = []
+            if method == 'buddy-actions.travel_to' and mode == 'lost':
+                raise host.Error('rpc_result_unconfirmed')
+            return reply
+
+        rpc.call = ledge
+        with host.Store(self.folder / mode) as store:
+            runner = self.runner(store)
+            if mode != 'walk':
+                for _ in range(16):
+                    runner.tick()
+                self.assertGreaterEqual(self.count_calls('buddy-actions.ground_layers'), 1)
+                self.assertEqual(self.count_calls('buddy-actions.travel_to'), int(mode == 'lost'))
+                self.assertEqual(self.count_calls('buddy-actions.release_interaction'), int(mode == 'withdrawn'))
+                self.assertEqual(len(runner.data['pending']), int(mode == 'lost'))
+                return
+            self.until(runner, lambda: rpc.events, limit=38)
+            self.assertEqual(rpc.events[0]['value']['entries'], [299])
+            self.assertEqual([plans[0]['x'], plans[-1]['x']], [150, 150])
+            self.assertLess(plans[1]['y'], -1)
+            self.assertEqual(self.count_calls('buddy-actions.travel_to'), 2)
+            self.assertEqual(self.count_calls('buddy-actions.release_interaction'), 2)
+
     def test_priority_resumes_matching_party_need_after_removal(self):
         self.auto_goal()
         self.source.write_text(bundle.compose(priority_quest=33))
