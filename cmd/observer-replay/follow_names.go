@@ -17,6 +17,7 @@ const (
 // The roster comes from the authenticated source session's raw group updates.
 // All mutable fields here are protected by worldWire.namesMu.
 type followRosterNames struct {
+	wsg     *wsgNames
 	self    ViewCharacter
 	seen    bool
 	group   uint64
@@ -29,6 +30,14 @@ func (world *worldWire) followNameQuery(body []byte) error {
 	if len(body) != 8 {
 		return nil
 	}
+	// Resolve in wire order. Never queue a reply behind a withdrawal
+	// using visibility observed before that withdrawal.
+	write := world.write
+	if world.followNames.wsg != nil {
+		world.writeMu.Lock()
+		defer world.writeMu.Unlock()
+		write = world.writeLocked
+	}
 	guid := binary.LittleEndian.Uint64(body)
 	world.namesMu.Lock()
 	names := world.followNames
@@ -36,7 +45,7 @@ func (world *worldWire) followNameQuery(body []byte) error {
 	if positiveNameReply(guid, recorded) {
 		delete(names.pending, guid)
 		world.namesMu.Unlock()
-		return world.write(opcode.SMSGNameQueryResponse, recorded)
+		return write(opcode.SMSGNameQueryResponse, recorded)
 	}
 
 	character, known := names.members[guid]
@@ -45,6 +54,9 @@ func (world *worldWire) followNameQuery(body []byte) error {
 	} else if !names.seen {
 		// Some captures carry scoped party chat before any roster update.
 		character, known = world.liveNames[guid]
+	}
+	if !known {
+		character, known = names.wsg.player(guid)
 	}
 	if known && guid != names.self.GUID {
 		fields, observed := names.players[guid]
@@ -62,10 +74,10 @@ func (world *worldWire) followNameQuery(body []byte) error {
 	world.namesMu.Unlock()
 
 	if known {
-		return world.write(opcode.SMSGNameQueryResponse, viewerNameResponse(character))
+		return write(opcode.SMSGNameQueryResponse, viewerNameResponse(character))
 	}
 	if recorded != nil {
-		return world.write(opcode.SMSGNameQueryResponse, recorded)
+		return write(opcode.SMSGNameQueryResponse, recorded)
 	}
 	return nil
 }
@@ -118,16 +130,33 @@ func (world *worldWire) observeFollowRoster(op uint16, body []byte) []uint64 {
 	return ready
 }
 
-func (world *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
+// Decode once. Withdraw before sending an update, but publish CREATE
+// evidence only after writing its complete packet to the local client.
+func (world *worldWire) beforeFollowPlayers(op uint16, body []byte) []movementinfo.ObjectBlock {
 	blocks, err := movementinfo.ObjectUpdateBlocks(body, op == opcode.SMSGCompressedUpdateObject)
-	if err != nil {
-		return nil // Leave original forwarding and other query handling intact.
+	if world.followNames.wsg != nil {
+		world.namesMu.Lock()
+		defer world.namesMu.Unlock()
+		if err != nil {
+			clear(world.followNames.wsg.visible)
+		}
+		for _, block := range blocks {
+			world.followNames.withdrawWSG(block)
+		}
 	}
+	return blocks
+}
+func (world *worldWire) afterFollowPlayers(blocks []movementinfo.ObjectBlock) []uint64 {
 	world.namesMu.Lock()
 	defer world.namesMu.Unlock()
 	names := world.followNames
 	var ready []uint64
 	for _, block := range blocks {
+		// Reapply withdrawals in order in case a CREATE in the same packet
+		// was superseded by a later block.
+		if names.wsg != nil {
+			names.withdrawWSG(block)
+		}
 		if block.ObjectType != 4 || block.GUID == names.self.GUID || len(block.Masks) < 4 {
 			continue
 		}
@@ -156,6 +185,9 @@ func (world *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
 			}
 		}
 		names.players[block.GUID] = fields
+		if names.wsg != nil {
+			names.wsg.observe(block, fields)
+		}
 		if _, waiting := names.pending[block.GUID]; waiting {
 			_, member := names.members[block.GUID]
 			_, chatSender := world.liveNames[block.GUID]
@@ -164,5 +196,5 @@ func (world *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
 			}
 		}
 	}
-	return ready
+	return world.primeWSGOpponents(blocks, ready)
 }

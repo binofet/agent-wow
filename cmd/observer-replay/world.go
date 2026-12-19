@@ -72,13 +72,17 @@ func worldHeader(op uint16, size int) []byte {
 }
 
 func (p *worldWire) write(op uint16, body []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	return p.writeLocked(op, body)
+}
+
+func (p *worldWire) writeLocked(op uint16, body []byte) error {
 	size := len(body) + 2
 	if size > worldconn.MaxPacketSize {
 		return errors.New("playback packet exceeds the supported size")
 	}
 	header := worldHeader(op, size)
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
 	if err := p.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return err
 	}
@@ -132,7 +136,7 @@ func (p *worldWire) writeThenDisableLocalInput(op uint16, original []byte, mover
 func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr error) {
 	world := &worldWire{Conn: conn, trace: s.trace, keepOpen: s.keepOpen, teleportAck: make(chan struct{}, 1)}
 	if follow, ok := s.recording.(*followCapture); ok {
-		world.followNames = &followRosterNames{self: follow.character}
+		world.followNames = &followRosterNames{self: follow.character, wsg: follow.wsg}
 	}
 	if err := world.SetReadDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 		return err

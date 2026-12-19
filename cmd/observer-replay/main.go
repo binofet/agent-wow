@@ -23,6 +23,7 @@ import (
 const observerAccount = "OBSERVER"
 
 func main() {
+	wsgRoster := flag.String("wsg-roster", "", "private 5v5 observed-player roster of absolute capture paths and SHA-256 header pins")
 	capturePath := flag.String("capture", "", "path to an observer packet recording (a readable partial capture can also play)")
 	follow := flag.Bool("follow-capture", false, "follow a private session-start world stream written by char play --observer-live-capture")
 	wireCapturePath := flag.String("capture-viewer-wire", "", "save the live spectator's public synthetic world packets to a new local replay file")
@@ -43,6 +44,9 @@ func main() {
 	eventFeed := flag.Bool("event-feed", false, "show the watched character's chat, whispers, system messages, loot rolls, loot and money in the viewer chat frame")
 	navigation := registerNavigationFlags()
 	flag.Parse()
+	if *wsgRoster != "" && (!*follow || *buddySessionID == "" || *partyChat || *eventFeed) {
+		log.Fatal("--wsg-roster requires a session-bound capture without chat or events")
+	}
 	presentation, err := loadPresentation(*gear, *enchants, *presentationPath)
 	if err != nil {
 		log.Fatal(err)
@@ -102,6 +106,11 @@ func main() {
 			log.Fatal(err)
 		}
 		defer func() { _ = feed.close() }()
+		if *wsgRoster != "" {
+			if err := feed.loadWSG(*wsgRoster); err != nil {
+				log.Fatal(err)
+			}
+		}
 		realmName := "Buddy Live"
 		if *partyChat || *eventFeed {
 			feed.party, err = bindLiveBuddy(ctx, *buddyPort, feed.character)

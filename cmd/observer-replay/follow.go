@@ -57,6 +57,7 @@ type followCapture struct {
 	lastUS    int64
 	readBytes int
 	claimed   atomic.Bool
+	wsg       *wsgNames
 	party     *liveBuddy
 	onEnd     func(error)
 }
@@ -153,22 +154,24 @@ func (f *followCapture) continueSegment(ctx context.Context, segment int) error 
 	return nil
 }
 
+type followHeader struct {
+	Format    string                              `json:"format"`
+	Source    string                              `json:"source"`
+	StartedAt time.Time                           `json:"startedAt"`
+	SessionID string                              `json:"sessionId"`
+	Selection *observercapture.SyntheticSelection `json:"selection"`
+	Character struct {
+		GUID uint64 `json:"guid,string"`
+		Name string `json:"name"`
+	} `json:"character"`
+}
+
 func (f *followCapture) readBootstrap(ctx context.Context, expected ViewCharacter, expectedSession string) error {
 	line, err := f.readLine(ctx)
 	if err != nil {
 		return err
 	}
-	var header struct {
-		Format    string                              `json:"format"`
-		Source    string                              `json:"source"`
-		StartedAt time.Time                           `json:"startedAt"`
-		SessionID string                              `json:"sessionId"`
-		Selection *observercapture.SyntheticSelection `json:"selection"`
-		Character struct {
-			GUID uint64 `json:"guid,string"`
-			Name string `json:"name"`
-		} `json:"character"`
-	}
+	var header followHeader
 	if err := decodeCaptureLine(line, &header); err != nil {
 		return fmt.Errorf("observed capture header: %w", err)
 	}
@@ -484,6 +487,9 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 				}
 			}
 			continue
+		}
+		if f.wsg != nil {
+			world.wsgPacket(packet, f.startedAt.Add(elapsed))
 		}
 		if stop := gait.stopBeforeAuthority(packet); stop != nil {
 			if err := world.writeThenDisableLocalInput(opcode.MSGMoveTeleportAck, stop, f.character.GUID); err != nil {
