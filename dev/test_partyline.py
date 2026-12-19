@@ -181,6 +181,54 @@ class Sender(unittest.TestCase):
                 with self.assertRaises(sender.Ended):
                     window.check()
 
+    def test_plain_packet_fails_closed_when_control_resample_also_blocks(self):
+        for partial in (False, True):
+            for control in ("stop", "revoked", "uncertain"):
+                with self.subTest(partial=partial, control=control):
+                    clock = Clock()
+                    wire = bytearray()
+                    checks = 0
+                    slow = changed = False
+
+                    def writable(rx, tx, *_):
+                        nonlocal slow
+                        if tx and (not partial or wire):
+                            slow = True
+                        return rx, tx, []
+
+                    def local_clear():
+                        nonlocal checks, changed
+                        if changed and control == "stop":
+                            return False
+                        if slow:
+                            checks += 1
+                            if checks == 2:
+                                clock.sleep(.004)
+                            elif checks == 3:
+                                changed = True
+                                clock.sleep(.04)
+                        return True
+
+                    def write(data):
+                        n = len(data)-1 if partial and not wire else len(data)
+                        wire.extend(data[:n])
+                        return n
+
+                    packet = mux.packet(mux.AUDIO, 21, self.splicer.silence)
+                    window = clock.window(guard=lambda: not (changed and control == "revoked"))
+                    window.local_clear = local_clear
+                    initial = window.remaining
+                    worker = object.__new__(link.Link)
+                    worker.check, worker.sock = window.check, Mock()
+                    worker.sock.send.side_effect = write
+                    worker.sock.recv.return_value = b"."
+                    with patch.object(link, "select", SimpleNamespace(select=writable)), self.assertRaises(sender.Ended):
+                        worker.put(packet, begin=lambda: window.charge(len(packet)))
+                    self.assertTrue(changed and window.ended)
+                    self.assertEqual(initial - window.remaining, len(packet) if partial else 0)
+                    frame = len(packet).to_bytes(4, "big")+packet
+                    self.assertEqual(wire, frame[:-1] if partial else b"")
+
     def test_telemetry_failure_does_not_break_output(self):
         connected = memory_sink()
         sender.broadcast(self.key, SLATE, None, self.t.window(2),
@@ -664,7 +712,8 @@ class Sender(unittest.TestCase):
     def test_incomplete_cut_is_aborted_before_any_worker_output(self):
         for cut in (1, 2):
             for cause in ("withdraw", "hold", "unreadable", "expired", "stop", "valid",
-                          "late hold", "late stop", "late revoke", "selection revoke"):
+                          "late hold", "late stop", "late revoke", "selection revoke",
+                          "wait pulse", "first scan pulse", "owner pulse"):
                 with self.subTest(cut=cut, cause=cause):
                     clock = Clock()
                     feed = sender.Feed(self.splicer, clock, clock)
@@ -698,6 +747,8 @@ class Sender(unittest.TestCase):
                         nonlocal scans, changed
                         if interrupted:
                             scans += 1
+                            if scans == 1 and cause == "first scan pulse":
+                                changed = True
                             if scans == 3 and cause.startswith("late"):
                                 clock.sleep(.04)
                                 changed = True
@@ -716,6 +767,9 @@ class Sender(unittest.TestCase):
                         return current(item, wait=wait)
 
                     def permitted():
+                        nonlocal changed
+                        if interrupted and scans == 1 and cause == "owner pulse":
+                            changed = True
                         return not ((interrupted and cause == "stop") or (changed and cause.endswith("revoke")))
 
                     def connect(key, check):
@@ -733,6 +787,8 @@ class Sender(unittest.TestCase):
 
                     window = clock.window(2*cut+2, guard=permitted)
                     window.local_clear = lambda: not (changed and cause == "late stop")
+                    window.control_version = lambda: ((interrupted and cause == "wait pulse")
+                                                      or (changed and cause.endswith("pulse")))
                     initial = window.remaining
                     with patch.object(sender, "Feed", return_value=feed), \
                             patch.object(feed, "still_current", selected), \
@@ -769,7 +825,7 @@ class Sender(unittest.TestCase):
                           "slow selection", "selection stop", "selection hold", "selection revoke", "selection pulse",
                           "standby scan hold", "standby scan unreadable", "standby scan revoke",
                           "stop scan hold", "stop scan unreadable", "stop scan stop", "stop scan revoke",
-                          "stop scan pulse", "repeated stall"):
+                          "stop scan pulse", "first scan pulse", "preselection pulse", "repeated stall"):
                 with self.subTest(cut=cut, cause=cause), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp).resolve()
                     session = root / "one"
@@ -793,8 +849,15 @@ class Sender(unittest.TestCase):
 
                     def lookup(path):
                         nonlocal scans, triggered
+                        if (cause == "preselection pulse" and not triggered
+                                and clock() == 2*cut and path == session/"STANDBY"):
+                            triggered = True
+                            pulse()
                         if feed.last_selected == cut and path == session/"STANDBY":
                             scans += 1
+                            if scans == 1 and cause == "first scan pulse":
+                                triggered = True
+                                pulse()
                             if scans == 2 and cause in ("slow scan", "unreadable"):
                                 triggered = True
                                 clock.sleep(.25)

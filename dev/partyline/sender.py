@@ -45,6 +45,14 @@ class Window:
             raise Ended
         self._check_time()
 
+    def snapshot(self):
+        try:
+            return self.control_version()
+        except Exception:
+            # Missing control directories also make STOP unverifiable.
+            self.ended = True
+            raise Ended from None
+
     def cut_clear(self, hold, sampled, version):
         # Check both sides of the standby read after waiting for the feed.
         # Reject a change even if the marker is already gone. A delayed
@@ -55,7 +63,7 @@ class Window:
             self.check()
             held = hold()
             self.check()
-            if version != self.control_version():
+            if version != self.snapshot():
                 self.check()  # Latch a STOP that raced the final lookup.
                 return False
             now = self.clock()
@@ -80,6 +88,10 @@ class Window:
                 self._check_local()
                 if self.clock() < start + _TAG_TICK:
                     break
+            else:
+                # Neither post-permission sample was current. This also
+                # applies to a zero-cost continuation of a partial tag.
+                raise Ended
             # Either the owner check or the feed lock can block. Neither
             # can extend the window, even for a standby replacement.
             ready = current is None or current()
@@ -257,6 +269,15 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         mux = Splicer(standby)
         window.check()
         feed = Feed(mux, window.clock, window.wall)
+        # Bind queued media before selection or any worker wait. Only a
+        # withdrawal can accept a new version. In particular a short send
+        # must finish against the same version as the original attempt.
+        version = window.snapshot()
+
+        def discard():
+            nonlocal version
+            version = window.snapshot()
+            feed.withdraw()
 
         def on_hold():
             try:
@@ -264,7 +285,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     return False
             except Exception:
                 pass  # An unreadable standby control must also cut both tracks.
-            feed.withdraw()
+            discard()
             return True
 
         if reader is not None:
@@ -301,7 +322,6 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                             return False
 
                         def ready():
-                            version = window.control_version()
                             if on_hold():
                                 return False
                             window.check()
@@ -309,12 +329,12 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                             # Never block on the producer after that scan.
                             current = feed.still_current(selected)
                             if not window.cut_clear(on_hold, sampled, version):
-                                feed.withdraw()
+                                discard()
                                 return False
                             valid = (current and feed.still_current(selected, wait=False)
                                      and (prior is None or prior.current(window.wall())))
                             if window.clock() >= sampled + FRAME_MS/1000:
-                                feed.withdraw()
+                                discard()
                                 return False
                             return valid
 
@@ -351,6 +371,8 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
 
                 while True:
                     window.wait(start + position*BLOCK_MS/1000)
+                    if window.snapshot() != version:
+                        discard()
                     selected = None if on_hold() or position == 0 else feed.select()
                     if selected and previous != "program":
                         report("program", position)
@@ -370,7 +392,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             finally:
                 if link is not None:
                     link.close()
-            feed.withdraw()
+            discard()
             window.wait(window.clock()+delay)
             delay = min(5., max(.5, delay*2))
     except Ended:
