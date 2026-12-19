@@ -3987,7 +3987,7 @@ local function patrol_safe_anchor(plan,obs,level)
     for _,h in ipairs(plan.history or {}) do if h.event=="anchor_advanced" and type(h.from)=="table" then known[#known+1]=h.from end end
     local best,bestd
     for _,q in ipairs(known) do
-        local blocked=flat(q,plan.anchor)<T.home_yards
+        local blocked=flat(q,plan.anchor)<T.home_yards or M.rejected_origin(plan,q)
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         if not blocked and number(q.x) and number(q.y) and number(q.z) and not patrol_hit(obs,q,level) then
             local d=dist3(q,plan.anchor)
@@ -4170,6 +4170,7 @@ local function advance_clear(obs,level,q,start,leaving,nearby)
     return true
 end
 local function advance_blocked(plan,q)
+    if M.rejected_origin(plan,q) then return true end
     local yards=M.plan_tuning.blocked_anchor_yards
     for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<yards then return true end end
     for _,b in ipairs(state.blockedAnchors or {}) do
@@ -5074,6 +5075,7 @@ local function flank_clear(plan,obs,g,q,level)
         local r=p and floor_radius(p,plan_aggro(other,level)+T.advance_clear_yards,q.z)
         if r and flat(p,q)<r then return false end
     end
+    if M.rejected_origin(plan,q) then return false end
     for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
     return not patrol_hit(obs,q,level)
 end
@@ -5481,6 +5483,15 @@ function M.origin_sample(plan,o,seq)
     local level=me.levelKnown and me.level or 1
     if not advance_blocked(plan,p) and advance_clear(o,level,p) and way_clear(o,g,p,nil,nil,level) then return p end
 end
+-- The start, previous advances and fight history can all name the
+-- same bad point. Keep that history, but never choose the rejected
+-- pose as a retreat. A five-yard blocked zone would include good ground.
+function M.rejected_origin(plan,q)
+    if not plan.rejectedOrigins or not q then return end
+    for _,p in ipairs(plan.rejectedOrigins) do
+        if near(p,q,.0001) then return true end
+    end
+end
 function M.origin_landing(plan,o,seq)
     local a=plan.originAwait
     local p=M.origin_sample(plan,o,seq)
@@ -5489,8 +5500,15 @@ function M.origin_landing(plan,o,seq)
     if not newer_revision(seq,a.first.sequence) then return end
     -- Replace only the failed local anchor. No frontier credit, timer
     -- reset or route authority. The next route is planned afresh.
+    plan.rejectedOrigins=plan.rejectedOrigins or {}
+    local list=plan.rejectedOrigins
+    list[#list+1]={x=a.from.x,y=a.from.y,z=a.from.z}
+    if #list>M.plan_tuning.max_known_anchors then
+        for i=2,#list do list[i-1]=list[i] end
+        list[#list]=nil
+    end
     plan.anchor={x=p.x,y=p.y,z=p.z}
-    if near(plan.prevAnchor,a.from,M.plan_tuning.home_yards) then plan.prevAnchor=nil end
+    if M.rejected_origin(plan,plan.prevAnchor) then plan.prevAnchor=nil end
     M.reset_cap(plan)
     plan.originAwait=nil
     return true
@@ -5601,6 +5619,7 @@ function fallback_anchor(plan,obs,now)
         if plan.anchor and near(q,plan.anchor,T.gather_yards) then return false end
         if number(q.backUsedAt) and number(now) and now>=q.backUsedAt and now-q.backUsedAt<(T.fight_anchor_reuse_ms or 600000) then return false end
         if dead_anchor_at(plan,q,state.clockMs) then return false end
+        if M.rejected_origin(plan,q) then return false end
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
         for _,b in ipairs(state.blockedAnchors or {}) do
             if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards and map_block_live(b) then return false end
@@ -6478,6 +6497,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- the rest to the never_stop ladder (nit, review of 952).
             local key=type(ps)=="table" and number(ps.x) and math.floor(ps.x)..":"..math.floor(ps.y) or nil
             if now-plan.unseenSince>=(T.regroup_unseen_ms or 20000) and type(ps)=="table" and ps.mapId==obs.mapId and ps.visitId==obs.visitId and
+               not M.rejected_origin(plan,ps) and
                number(ps.at) and now-ps.at<=(T.regroup_seen_max_ms or 300000) and me and key and plan.regroupKey~=key and
                flat(me,ps)>T.gather_yards and (not number(plan.regroupAt) or now-plan.regroupAt>=(T.regroup_retry_ms or 60000)) and can_act then
                 plan.regroupAt=now;plan.regroupKey=key;plan.serial=plan.serial+1
@@ -6714,7 +6734,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not back and who and why=="away_from_anchor" and (plan.advances or 0)>0 then
             for i=#plan.history,1,-1 do
                 local h=plan.history[i]
-                if h.event=="anchor_advanced" then back=h.from;plan.advancedToward=plan.advancedToward or h.towards;break end
+                if h.event=="anchor_advanced" and not M.rejected_origin(plan,h.from) then back=h.from;plan.advancedToward=plan.advancedToward or h.towards;break end
             end
         end
         if back and number(now) then
@@ -6765,6 +6785,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     local u=position((obs.targets or {})[g],obs.mapId)
                     if u and number(r) and math.abs(u.z-q.z)<=10 and flat(u,q)<r+(T.way_edge_yards or 1.5) then unsafe="inside_clearance";break end
                 end
+                if M.rejected_origin(plan,q) then unsafe="blocked_anchor" end
                 for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then unsafe="blocked_anchor" end end
                 for _,b in ipairs(state.blockedAnchors or {}) do
                     if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards then unsafe="blocked_anchor" end

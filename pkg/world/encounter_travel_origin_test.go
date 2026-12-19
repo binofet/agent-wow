@@ -38,6 +38,17 @@ func travelOriginRun(t *testing.T, mode string) {
 	// The normal ladder is due at the second return. No clock reset or
 	// synthetic origin failure on the successful route reads.
 	src := strings.Replace(rangedRouteSource(t, ""), "local function decide(frame)", "local originMS=0\nlocal function decide(frame)\noriginMS=originMS+1900; frame.clock.monotonicMs=frame.clock.monotonicMs+originMS", 1)
+	if mode == "jump" {
+		// The original start is still in reached history. Ask the real
+		// retreat selector after landing, even before the next patrol.
+		hook := "plan.originAwait=nil\n    return true"
+		if !strings.Contains(src, hook) {
+			t.Fatal("missing landing hook")
+		}
+		src = strings.Replace(src, hook, `if patrol_safe_anchor(plan,o,60) or not advance_blocked(plan,a.from) or
+           advance_blocked(plan,p) then error("reselected the rejected origin or blocked new ground") end
+        `+hook, 1)
+	}
 	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
 	if err != nil {
 		t.Fatal(err)
