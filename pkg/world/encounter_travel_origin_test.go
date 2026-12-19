@@ -24,6 +24,9 @@ const refusedOrigin = "client navmesh planner: find navigation path: start: samp
 func TestTravelOriginRefusals(t *testing.T) {
 	for _, mode := range []string{"jump", "reload", "landed after delay", "refused jump", "unknown jump", "unbound landing", "counter only",
 		"unreachable", "wrong receipt", "landing hazard", "owner interruption", "interrupted by defense", "unstable",
+		"body refusal wrong sequence", "ambiguous refusal", "transport uncertain", "admission refusal", "other visit", "other jump",
+		"active knockback", "falling", "wrong direction", "old written revision", "stopped then moving", "written changed", "raw landing",
+		"vertical settle", "watchdog", "defense cancellation", "fall before travel", "knockback before travel", "preempting lease",
 		"wrong request", "wrong revision", "foreign body", "foreign session", "fresh owner", "wrong result", "wrong start", "destination", "written", "unknown", "uncertain", "moved", "replaced", "motion", "combat", "hazard"} {
 		t.Run(mode, func(t *testing.T) { travelOriginRun(t, mode) })
 	}
@@ -75,13 +78,44 @@ func travelOriginRun(t *testing.T, mode string) {
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ori", "spellId": 3018, "areaYards": 20, "maxAdvances": 8, "settleMs": 0, "markIcon": 0})
 	travels, jumps := 0, 0
 	hold := mode == "unknown jump" || mode == "unbound landing" || mode == "counter only" ||
-		mode == "unreachable" || mode == "wrong receipt" || mode == "landing hazard" || mode == "owner interruption" || mode == "interrupted by defense" || mode == "unstable"
-	want := hold || mode == "jump" || mode == "reload" || mode == "landed after delay" || mode == "refused jump"
+		mode == "unreachable" || mode == "wrong receipt" || mode == "landing hazard" || mode == "owner interruption" || mode == "unstable" ||
+		mode == "body refusal wrong sequence" || mode == "ambiguous refusal" || mode == "transport uncertain" ||
+		mode == "other visit" || mode == "other jump" || mode == "active knockback" || mode == "falling" || mode == "wrong direction" || mode == "old written revision"
+	refused := mode == "refused jump" || mode == "admission refusal"
+	want := hold || refused || mode == "jump" || mode == "reload" || mode == "landed after delay" || mode == "interrupted by defense" ||
+		mode == "stopped then moving" || mode == "written changed" || mode == "raw landing" || mode == "vertical settle" || mode == "watchdog" || mode == "defense cancellation" || mode == "preempting lease"
 	after, reads := 0, 0
 	var steps []string
 	for tick := 1; tick <= 55; tick++ {
 		if jumps > 0 {
 			after++
+			switch mode {
+			case "stopped then moving":
+				if after == 2 {
+					self.Moving = true
+					observe()
+					self.Moving = false
+				}
+			case "written changed":
+				if after == 2 {
+					self.WrittenPositionRevision++
+				}
+			case "defense cancellation":
+				peer.InCombat = after == 1
+			case "preempting lease":
+				if after == 1 {
+					o.Interaction.Owner = "trade"
+				} else {
+					o.Interaction.Owner = ""
+				}
+			case "watchdog":
+				if after == 18 {
+					if _, err = host.Reload(context.Background(), src+"\n-- delayed", host.Status().Revision); err != nil {
+						t.Fatal(err)
+					}
+					o.Navigation.BodyMovement.PositionEstimated = true
+				}
+			}
 			if mode == "unstable" {
 				self.Y = 15 + float32(after%2)
 				o.Navigation.BodyMovement.Y = self.Y
@@ -89,10 +123,15 @@ func travelOriginRun(t *testing.T, mode string) {
 			if mode == "landed after delay" && after == 6 {
 				self.Y += 5
 				self.PositionEstimated = true
-				self.WrittenPositionRevision = 12
+				self.WrittenPositionRevision = 122
 			}
 		}
 		d := p.decide(observe())
+		if jumps > 0 && (mode == "stopped then moving" || mode == "written changed") && after == 2 {
+			if pl := planOf(t, d.Output); pl["anchor"].(map[string]any)["y"] != float64(10) {
+				t.Fatal("reused stale observation")
+			}
+		}
 		task, _ := d.Output["task"].(map[string]any)
 		a, _ := d.Output["action"].(map[string]any)
 		act, _ := a["capability"].(string)
@@ -125,14 +164,14 @@ func travelOriginRun(t *testing.T, mode string) {
 			}
 		}
 		if jumps > 0 && (act == "instance_entry_status" || act == "plan_route_leg" || act == "travel_to") {
-			if hold || mode == "landed after delay" && after < 7 {
+			if hold || mode == "landed after delay" && after < 7 || mode == "watchdog" && after < 20 || (mode == "stopped then moving" || mode == "written changed") && after < 4 {
 				t.Fatal("continued without verified support", steps)
 			}
 			if act == "plan_route_leg" {
-				if mode != "refused jump" {
+				if !refused {
 					pl := planOf(t, d.Output)
 					anchor := pl["anchor"].(map[string]any)
-					if anchor["y"] != float64(self.Y) || pl["advances"] != float64(0) {
+					if anchor["y"] != float64(self.Y) || anchor["z"] != float64(self.Z) || pl["advances"] != float64(0) {
 						t.Fatal("wrong anchor or unearned advance", anchor, pl["advances"])
 					}
 				}
@@ -165,7 +204,7 @@ func travelOriginRun(t *testing.T, mode string) {
 		case "travel_to":
 			travels++
 			if travels > 2 {
-				if want && mode != "refused jump" && a["y"].(float64) == 10 && a["x"].(float64) == 10 {
+				if want && !refused && a["y"].(float64) == 10 && a["x"].(float64) == 10 {
 					t.Fatal("returned to refused origin", steps)
 				}
 				if want && (jumps == 0 || reads == 0) {
@@ -182,6 +221,10 @@ func travelOriginRun(t *testing.T, mode string) {
 					t.Fatal(err)
 				}
 				switch mode {
+				case "fall before travel", "knockback before travel":
+					o.SelfMovementHealth = &actionsv1.SelfMovementHealth{Known: true, OwnFlagsKnown: true, OwnFalling: mode == "fall before travel", KnockbackUnlanded: mode == "knockback before travel"}
+					observe()
+					o.SelfMovementHealth = nil
 				case "wrong request":
 					payload["policy_request_id"] = "other"
 				case "wrong revision":
@@ -243,8 +286,19 @@ func travelOriginRun(t *testing.T, mode string) {
 			if !want || travels != 2 || jumps != 1 {
 				t.Fatal("unsafe recovery", travels, jumps, steps)
 			}
-			if mode == "refused jump" {
-				settle(behavior.ActionFailed, map[string]any{"phase": "local_physics_refused", "transport_written": false})
+			if refused || mode == "body refusal wrong sequence" || mode == "ambiguous refusal" || mode == "transport uncertain" {
+				pay := map[string]any{"phase": "local_physics_refused", "self_guid": "4", "visit_id": "1", "sequence_id": a["sequenceId"], "effect_observed": false, "transport_written": false}
+				switch mode {
+				case "body refusal wrong sequence":
+					pay["sequence_id"] = "12345"
+				case "ambiguous refusal":
+					pay["correlation_ambiguous"] = true
+				case "transport uncertain":
+					pay["transport_outcome_unknown"] = true
+				case "admission refusal":
+					pay = map[string]any{"admissionRejected": true, "transport_written": false}
+				}
+				settle(behavior.ActionNotDispatched, pay)
 				continue
 			}
 			if mode == "unknown jump" {
@@ -255,11 +309,21 @@ func travelOriginRun(t *testing.T, mode string) {
 			if mode == "wrong receipt" {
 				seq = "1"
 			}
-			settle(behavior.ActionSettledUnverified, map[string]any{"phase": "body_input_written", "effect_observed": false, "transport_written": true, "self_guid": "4", "visit_id": "1", "sequence_id": seq})
-			self.Y += 5
+			phase := "body_input_written"
+			if mode == "vertical settle" {
+				phase = "body_settled_written"
+			}
+			settle(behavior.ActionSettledUnverified, map[string]any{"phase": phase, "effect_observed": false, "transport_written": true, "self_guid": "4", "visit_id": "1", "sequence_id": seq})
+			if mode == "vertical settle" {
+				self.Z -= .125
+			} else if mode == "wrong direction" {
+				self.Y -= 5
+			} else {
+				self.Y += 5
+			}
 			self.PositionEstimated = true
-			self.WrittenPositionRevision = 12
-			o.Navigation.BodyMovement = &actionsv1.BodyMovementState{VisitId: o.VisitId, Phase: "body_input_written", TransportWritten: true, PositionEstimated: true, X: self.X, Y: self.Y, Z: self.Z}
+			self.WrittenPositionRevision = 122
+			o.Navigation.BodyMovement = &actionsv1.BodyMovementState{VisitId: o.VisitId, Phase: phase, TransportWritten: true, PositionEstimated: true, X: self.X, Y: self.Y, Z: self.Z}
 			if _, err = fmt.Sscan(a["sequenceId"].(string), &o.Navigation.BodyMovement.SequenceId); err != nil {
 				t.Fatal(err)
 			}
@@ -267,6 +331,22 @@ func travelOriginRun(t *testing.T, mode string) {
 				o.Navigation.BodyMovement.SequenceId++
 			}
 			switch mode {
+			case "raw landing":
+				self.PositionEstimated = false
+				self.WrittenPositionRevision = 0
+				self.PositionRevision++
+			case "old written revision":
+				self.WrittenPositionRevision = 12
+			case "active knockback", "falling":
+				o.SelfMovementHealth = &actionsv1.SelfMovementHealth{Known: true, OwnFlagsKnown: true, OwnFalling: mode == "falling", KnockbackUnlanded: mode == "active knockback"}
+			case "other visit":
+				o.VisitId++
+				observe()
+				o.VisitId--
+			case "other jump":
+				o.Navigation.BodyMovement.SequenceId++
+			case "watchdog":
+				o.Navigation.BodyMovement.PositionEstimated = false
 			case "unreachable":
 				self.Y += 12
 				o.Navigation.BodyMovement.Y = self.Y

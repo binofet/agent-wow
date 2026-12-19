@@ -400,7 +400,6 @@ local function floor_event(task,event)
     local p=r.payload or {}
     if p.policy_request_id~=op.id or p.capability~=op.capability then return end
     task.floorReceipt=r
-    if task.originGuard then task.originResultAt=event.sequence end
     -- Plain move_body retires the host row even for an unconfirmed
     -- dispatch. The correlated phase still forbids a retry, including
     -- when transport_written only proves an earlier packet in the step.
@@ -421,12 +420,6 @@ local function floor_event(task,event)
                 written=op.clientRevision,actionId=r.action_id,phase=p.phase}
         end
         task.floorUnknown=true;return
-    end
-    -- A positive refusal of the input created no motion to reconcile.
-    -- The opportunity at this stationary origin is still spent.
-    if task.originGuard and state.plan and state.plan.originAwait==task.id and
-       (r.outcome=="failed" or r.outcome=="not_dispatched") and p.transport_written==false then
-        state.plan.originAwait=nil
     end
     if op.witness then
         -- An older native client lacks the press; stop proposing it there.
@@ -1641,6 +1634,7 @@ function M.on_event(event,poseOwner)
         finish(task,arrival_slot_problem(task,event.value))
     end
     if task and task.kind=="use_owned_key" then key_event(task,event) end
+    if state.plan and state.plan.originAwait and event.receipt then M.origin_outcome(state.plan,event) end
     if task and task.kind=="regain_floor" then floor_event(task,event) end
     if task and task.kind=="heal_reach" then heal_reach_event(task,event) end
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
@@ -2478,26 +2472,11 @@ local function floor_step(task,obs,sequence,can_act)
     if task.floorStage=="observe" then
         local op=task.floorStepFrom
         if task.originGuard then
-            if not M.origin_landed(task,obs,self,sequence,p) then
-                task.landing=nil
-                view.status=status(task,"waiting_for_travel_origin_landing");return view
-            end
-            if not task.landing or not near(p,task.landing,.0001) then
-                task.landing={x=p.x,y=p.y,z=p.z,sequence=sequence}
-                return view
-            end
-            if not newer_revision(sequence,task.landing.sequence) then return view end
             local plan=state.plan
-            if not plan or plan.originAwait~=task.id or not M.origin_safe(plan,task,obs,p) then
-                view.status=status(task,"travel_origin_landing_unverified");return view
-            end
-            -- Revisit only the local anchor that failed. The measured body
-            -- step is neither a frontier arrival nor an advance credit.
-            plan.anchor={x=p.x,y=p.y,z=p.z}
-            M.reset_cap(plan)
-            plan.originAwait=nil
-            task.floorSteps=1;task.floorStepFrom=nil
-            finish(task,"offmesh_step_observed")
+            if plan and plan.originAwait and plan.originAwait.id==task.id and M.origin_landing(plan,obs,sequence) then
+                task.floorSteps=1;task.floorStepFrom=nil
+                finish(task,"offmesh_step_observed")
+            else view.status=status(task,"waiting_for_travel_origin_landing") end
             return view
         end
         local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and guid(op.clientRevision) and
@@ -5365,6 +5344,8 @@ end
 function M.origin_pose(plan,o,task,landed)
     local me=(o.players or {})[o.selfGuid]
     local nav,ia=o.navigation or {},o.interaction or {}
+    local h=o.selfMovementHealth or {}
+    if h.knockbackUnlanded or h.ownFalling then return end
     if plan.kind~="clear_area" or plan.ownerEnded or plan.stage=="end" or
        plan.sessionId~=o.sessionId or plan.selfGuid~=o.selfGuid or plan.visitId~=o.visitId or plan.mapId~=o.mapId or
        o.hostOwned~=true or o.hostRequested~=true or nav.independent~=true or nav.following==true or
@@ -5391,14 +5372,18 @@ function M.same_origin(a,b)
 end
 function M.watch_origin(plan,task,o)
     local op=task and task.operation
-    if task and task.originIssued then
-        local nav=o.navigation or {}
-        local g=task.originGuard
-        if o.hostOwned~=true or o.hostRequested~=true or g.team~=M.pull_team(o) or
-           g.owner~=nav.ownerGuid or g.follow~=nav.followRevision or nav.independent~=true or
-           (nav.movementOwner or {}).active==true or (o.interaction or {}).owner and o.interaction.owner~="" or
-           (o.recovery or {}).active or party_fighting(o) or party_down_or_fighting(o) then
-            task.originInterrupted=true
+    local pending=plan.originAwait
+    if pending then
+        local nav,g=o.navigation or {},pending.from
+        local group=(o.party or {}).group or {}
+        -- Never adopt an old landing under another controller, visit or
+        -- membership. Transient combat/lease gaps require fresh evidence.
+        if plan.sessionId~=o.sessionId or plan.selfGuid~=o.selfGuid or plan.visitId~=o.visitId or
+           plan.mapId~=o.mapId or nav.following or nav.independent==false or
+           nav.ownerGuid and g.owner~=nav.ownerGuid or nav.followRevision and g.follow~=nav.followRevision or
+           (nav.movementOwner or {}).active or group.known and M.pull_team(o)~=g.team then pending.replaced=true end
+        if pending.first and not M.same_origin(pending.first,M.origin_sample(plan,o,state.observed.sequence)) then
+            pending.first=nil
         end
     end
     local guard=task and task.originGuard and not task.originIssued
@@ -5439,34 +5424,69 @@ function M.origin_receipt(plan,task,r)
         x.request~=last.request and x.child~=last.child or nil
     plan.originMiss=x
 end
-function M.origin_safe(plan,task,o,p)
-    local from=task.originGuard
-    local me=o.players[o.selfGuid]
-    local level=me.levelKnown and me.level or 1
-    local now=M.origin_pose(plan,o,nil,true)
-    local T=M.plan_tuning
-    return now and not task.originInterrupted and now.team==from.team and
-        now.owner==from.owner and now.follow==from.follow and plan.child==task.id and
-        near(plan.anchor,from,T.home_yards) and math.abs(p.z-from.z)<=T.advance_floor_yards and
-        flat(p,from)<=(number(me.groundRunSpeed) and me.groundRunSpeed>0 and me.groundRunSpeed or 7)*1.1+.05 and not advance_blocked(plan,p) and
-        advance_clear(o,level,p) and way_clear(o,from,p,nil,nil,level)
+-- The clear, not the short-lived ladder child, owns this one input's
+-- receipt. A watchdog or defense may retire the child before its landing.
+function M.origin_outcome(plan,event)
+    local a=plan.originAwait
+    local r=event.receipt
+    local p=r.payload or {}
+    if a.phase or p.policy_request_id~=a.request or p.capability~="move_body" or
+       not guid(r.action_id) or not newer_revision(r.action_id,a.from.action) or
+       a.action and a.action~=r.action_id then return end
+    a.action=r.action_id
+    if p.transport_outcome_unknown or p.correlation_ambiguous or p.reconciliationRequired or p.motion_unconfirmed then return end
+    local bound=p.self_guid==plan.selfGuid and p.visit_id==plan.visitId and p.sequence_id==a.sequence
+    if r.outcome=="not_dispatched" and p.transport_written==false and
+       (p.admissionRejected==true and not p.sequence_id and not p.self_guid and not p.visit_id or
+        bound and (p.phase=="local_physics_refused" or p.phase=="body_scope_not_dispatched")) then
+        plan.originAwait=nil
+    elseif bound and r.outcome=="settled_unverified" and p.transport_written==true and not p.grpc_status and
+           not p.error and (p.phase=="body_input_written" or p.phase=="body_settled_written") then
+        a.phase=p.phase;a.received=event.sequence
+    end
 end
-function M.origin_landed(task,o,self,seq,p)
-    local op=task.floorStepFrom
-    local r=task.floorReceipt or {}
-    local receipt=r.payload or {}
-    local nav=o.navigation or {}
-    local body=nav.bodyMovement or {}
-    return newer_revision(seq,task.originResultAt) and self.movementKnown==true and self.moving~=true and
-        self.positionInferred~=true and nav.motionUnconfirmed~=true and not near(p,op.from,.5) and
-        guid(r.action_id) and r.outcome=="settled_unverified" and receipt.transport_written==true and
-        not receipt.transport_outcome_unknown and not receipt.correlation_ambiguous and receipt.phase=="body_input_written" and
-        receipt.self_guid==task.selfGuid and receipt.visit_id==task.visitId and receipt.sequence_id==op.sequence and
-        body.sequenceId==op.sequence and body.visitId==task.visitId and body.phase=="body_input_written" and
-        body.transportWritten==true and body.positionEstimated==true and
-        number(body.x) and number(body.y) and number(body.z) and near(p,body,.0001) and
-        (self.positionEstimated==true and newer_revision(self.writtenPositionRevision,op.clientRevision) or
-         self.positionEstimated~=true and newer_revision(self.positionRevision,op.positionRevision))
+function M.origin_sample(plan,o,seq)
+    local a=plan.originAwait
+    if a.replaced or not a.phase or not newer_revision(seq,a.received) then return end
+    local me=(o.players or {})[o.selfGuid]
+    local body=(o.navigation or {}).bodyMovement or {}
+    local p=M.origin_pose(plan,o,nil,true)
+    local g=a.from
+    if not p or p.team~=g.team or p.owner~=g.owner or p.follow~=g.follow or me.positionInferred or
+       body.sequenceId~=a.sequence or body.visitId~=plan.visitId or body.phase~=a.phase or
+       body.transportWritten~=true or body.positionEstimated~=true or not number(body.x) or not number(body.y) or
+       not number(body.z) or not near(p,body,.0001) or
+       not (me.positionEstimated and p.revision==g.revision and newer_revision(p.written,g.client) or
+           not me.positionEstimated and newer_revision(p.revision,g.revision)) then return end
+    local T=M.plan_tuning
+    if not near(plan.anchor,g,T.home_yards) or math.abs(p.z-g.z)>T.advance_floor_yards then return end
+    -- Native physics may settle a short vertical gap in place instead
+    -- of jumping. Require actual descent in that distinct outcome.
+    local d=flat(p,g)
+    if a.phase=="body_settled_written" then
+        if d>.01 or p.z>=g.z-.0001 then return end
+    else
+        local f=flat(a.toward,g)
+        if d<=.5 or f<.5 or d>a.limit or
+           math.abs((p.x-g.x)-(a.toward.x-g.x)*d/f)>.05 or
+           math.abs((p.y-g.y)-(a.toward.y-g.y)*d/f)>.05 then return end
+    end
+    local level=me.levelKnown and me.level or 1
+    if not advance_blocked(plan,p) and advance_clear(o,level,p) and way_clear(o,g,p,nil,nil,level) then return p end
+end
+function M.origin_landing(plan,o,seq)
+    local a=plan.originAwait
+    local p=M.origin_sample(plan,o,seq)
+    if not p then a.first=nil;return end
+    if not M.same_origin(a.first,p) then p.sequence=seq;a.first=p;return end
+    if not newer_revision(seq,a.first.sequence) then return end
+    -- Replace only the failed local anchor. No frontier credit, timer
+    -- reset or route authority. The next route is planned afresh.
+    plan.anchor={x=p.x,y=p.y,z=p.z}
+    if near(plan.prevAnchor,a.from,M.plan_tuning.home_yards) then plan.prevAnchor=nil end
+    M.reset_cap(plan)
+    plan.originAwait=nil
+    return true
 end
 
 -- Khadgar, DMW 17 Dec 01:52-02:03: eleven minutes with no pull. The tank
@@ -5506,7 +5526,10 @@ local function offmesh_step(plan,obs,now)
     if not best then return end
     local cmd={task="regain_floor",id=plan.id.."-o"..(plan.serial+1),toward={x=best.x,y=best.y,z=best.z},offmesh=true}
     if not start_ladder_child(plan,cmd,now) then return end
-    if origin then state.next.originGuard=origin;plan.originMiss=nil end
+    if origin then
+        origin.limit=(number(self.groundRunSpeed) and self.groundRunSpeed>0 and self.groundRunSpeed or 7)*1.1+.05
+        state.next.originGuard=origin;plan.originMiss=nil
+    end
     S.n=S.n+1;S.at=now
     -- never_stop's caller reports plan.ladder.rung for a started child.
     plan.ladder={rung="offmesh_step",n=S.n,idleMs=number(now) and number(plan.idleSince) and now-plan.idleSince or nil}
@@ -6424,7 +6447,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if state.current or state.next then return wait("waiting_for_owner_task") end
     -- The child watchdog can release the task slot. It cannot prove that
     -- an issued jump landed or authorize another walk from its old origin.
-    if plan.originAwait then return wait("travel_origin_landing_unverified") end
+    if plan.originAwait then
+        if plan.originAwait.replaced then plan_end(plan,"superseded_by_owner_task");return end
+        if not M.origin_landing(plan,obs,sequence) then return wait("travel_origin_landing_unverified") end
+        return wait("travel_origin_support_observed")
+    end
     -- DMW 16 Dec 16:33: the tank was revived at the entrance, 500 yd from
     -- the party; neither saw the other, so the plan gathered at the entrance
     -- for ever and no member could follow an unseen leader. A leader that
@@ -8297,7 +8324,8 @@ function M.commit(view,chosen)
         task.floorPending=op
         if task.originGuard and state.plan then
             task.originIssued=true
-            state.plan.originAwait=task.id
+            state.plan.originAwait={id=task.id,from=task.originGuard,toward=task.floorTarget,
+                request=op.id,sequence=op.sequence,limit=task.originGuard.limit}
             state.offMesh.originUsed=true
         end
         return op.id
