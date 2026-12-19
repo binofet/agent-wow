@@ -1023,6 +1023,16 @@ local function member_drop_entries(state, id, area)
     return out
 end
 
+local function report_key(state)
+    local group = party_group(state.observations or {})
+    local key = tostring(group.groupGuid) .. "|" .. tostring(group.leaderGuid) .. "|" .. tostring((state.observations.encounter or {}).visitId)
+    for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
+    return key
+end
+local function turnin_message(key, t)
+    return "TURNIN|" .. key .. "|" .. tostring(number(t.mapId)) .. "|" .. fmt(t.x) .. "|" .. fmt(t.y) .. "|" .. fmt(t.z)
+end
+
 -- What this member should tell the party now, if anything: one message.
 function M.member_message(state)
     local memory = state.memory or {}
@@ -1035,9 +1045,7 @@ function M.member_message(state)
     -- A new leader, roster or visit has not heard earlier announcements:
     -- say everything again. (A restarted leader runner still hears the
     -- periodic resend within NEED_TTL_MS.)
-    local group = party_group(state.observations or {})
-    local key = tostring(group.groupGuid) .. "|" .. tostring(group.leaderGuid) .. "|" .. tostring((state.observations.encounter or {}).visitId)
-    for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
+    local key = report_key(state)
     if memory.toldKey ~= key then memory.toldParty, memory.toldKey = {}, key end
     local told = memory.toldParty or {}
     -- First retract announcements that no longer hold.
@@ -1059,9 +1067,7 @@ function M.member_message(state)
         local located = (memory.poi or {})[key] or {}
         if due and own and not own.failed then
             if own.complete and located.turnin then
-                local t = located.turnin
-                return {key=key, kind="TURNIN", body="TURNIN|" .. key .. "|" .. tostring(number(t.mapId)) .. "|" ..
-                        fmt(t.x) .. "|" .. fmt(t.y) .. "|" .. fmt(t.z)}
+                return {key=key, kind="TURNIN", body=turnin_message(key,located.turnin)}
             elseif not own.complete then
                 local o = member_area(state, id)
                 if o and journal_known(state.observations or {}, id) then
@@ -1145,8 +1151,17 @@ function M.tell_party(context, frame)
             tasks.pop(context, {status="party_message_not_possible"})
             return tasks.await(context, "party_message_not_possible")
         end
+        if frame.data.kind=="TURNIN" then
+            local pin=(context.memory.poi or {})[frame.data.key] or {}
+            if pin.state=="located" and pin.turnin and pin.turnin.objectiveIndex==-1
+               and equal(pin.sessionId,state.body.sessionId) and frame.data.body==turnin_message(frame.data.key,pin.turnin) then
+                frame.report={sessionId=state.body.sessionId,selfGuid=state.body.selfGuid,visitId=enc.visitId,
+                    roster=report_key(state),point=pin.turnin,at=state.now,
+                    logRevision=(context.observations.quests or {}).questLogRevision}
+            end
+        end
     end
-    local _, wait = tasks.call(context, frame, "buddy-actions.send_party_message", {sessionId=state.body.sessionId,
+    local reply, wait = tasks.call(context, frame, "buddy-actions.send_party_message", {sessionId=state.body.sessionId,
         selfGuid=state.body.selfGuid, visitId=enc.visitId, expectedGroupGuid=group.groupGuid, body=frame.data.body},
         "telling_party_quest_need")
     if wait then return wait end
@@ -1162,7 +1177,19 @@ function M.tell_party(context, frame)
         return tasks.await(context, "party_told")
     end
     context.memory.toldParty = context.memory.toldParty or {}
-    context.memory.toldParty[frame.data.key] = {kind=frame.data.kind, objectiveIndex=frame.data.objectiveIndex, at=state.now}
+    -- Throttle even a refusal. Only a matching transport write can bind a
+    -- later local approach. This says nothing about delivery to the leader.
+    local row = {kind=frame.data.kind, objectiveIndex=frame.data.objectiveIndex, at=state.now}
+    local report = frame.report
+    local pin=(context.memory.poi or {})[frame.data.key] or {}
+    if report and reply.transportWritten==true and reply.phase=="transport_written"
+       and equal(report.sessionId,reply.sessionId) and equal(report.selfGuid,reply.selfGuid) and equal(report.visitId,reply.visitId)
+       and equal(report.sessionId,state.body.sessionId) and equal(report.selfGuid,state.body.selfGuid)
+       and equal(report.visitId,enc.visitId) and report.roster==report_key(state)
+       and pin.turnin and same_destination(report.point,pin.turnin) then
+        row.writtenStop=report
+    end
+    context.memory.toldParty[frame.data.key] = row
     tasks.pop(context, {status="party_told"})
     return tasks.await(context, "party_told")
 end
