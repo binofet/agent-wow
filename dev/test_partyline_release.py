@@ -35,19 +35,41 @@ class Release(unittest.TestCase):
             release.forward(self.source, PREFIX, {"camera-a"}, lambda: (self.hashes, {2: self.rows}),
                             lambda: permitted, "/dev/null", pipe=self.pipe)
 
-    def test_verified_bytes_through_isolated_reader(self):
-        with self.assertRaises(EOFError):
-            self.run_once()
+    def read_record(self, payload):
         with tempfile.TemporaryDirectory() as tmp:
             adapter = Path(tmp)/"adapter.py"
             adapter.write_text("import sys\ndef stream():\n    sys.stdout.buffer.write("
-                               + repr(self.pipe.getvalue()) + ")\n")
+                               + repr(payload) + ")\n")
             reader = release.Reader(adapter, hashlib.sha256(adapter.read_bytes()).hexdigest())
             data = reader()
-            self.assertEqual(next(data), sender.Verified(2, self.stamp+2, PROGRAM))
+            item = next(data)
             with self.assertRaises(EOFError):
                 next(data)
             reader.cancel()
+            return item
+
+    def test_verified_bytes_through_isolated_reader(self):
+        self.rows[1]["time"] += .25
+        with self.assertRaises(EOFError):
+            self.run_once()
+        record = self.pipe.getvalue()
+        item = self.read_record(record)
+        self.assertEqual(item, sender.Verified(2, self.stamp+2.25, PROGRAM, self.stamp))
+        feed = sender.Feed(Mock(), wall=lambda: self.stamp+70)
+        with self.assertRaises(ValueError):
+            feed.offer(item, feed.epoch)
+        # A modified oldest timestamp must fail the payload check.
+        changed = bytearray(record)
+        changed[release._RECORD.size] ^= 1
+        with self.assertRaises(ValueError):
+            self.read_record(bytes(changed))
+
+    def test_legacy_end_stamp_ages_the_whole_block(self):
+        record = release._RECORD.pack(2, self.stamp, len(PROGRAM), hashlib.sha256(PROGRAM).digest())
+        item = self.read_record(record + PROGRAM)
+        self.assertEqual(item, sender.Verified(2, self.stamp, PROGRAM))
+        self.assertTrue(item.current(self.stamp+67.99))
+        self.assertFalse(item.current(self.stamp+68))
 
     def test_delay_starts_at_gop_end_and_covers_late_cuts(self):
         for now, extra, accepted in ((31.99, 0, False), (32, 0, True),

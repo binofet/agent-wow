@@ -214,6 +214,31 @@ class Sender(unittest.TestCase):
         self.assertEqual([row[1:] for row in self.events if row[1] in ("program", "standby")],
                          [("standby", 0), ("program", 1), ("standby", 3)])
 
+    def test_oldest_frame_expires_in_queue_before_first_program_cut(self):
+        for age in (68, 69):
+            with self.subTest(age=age):
+                clock = Clock()
+                feed = sender.Feed(self.splicer, clock, clock)
+                for n in (1, 2):
+                    start = 2*(n-1) - age
+                    feed.offer(sender.Verified(n, start+2.25, PROGRAM, start), feed.epoch)
+                sink = Mock()
+                events = []
+                with patch.object(sender, "Feed", return_value=feed):
+                    sender.broadcast(secret(), SLATE, None, clock.window(4),
+                                     lambda *e: events.append(e), connect=sink)
+                # After the first slate, the first cut is 70 or 71 seconds
+                # old. The later block cannot get either track on air alone.
+                self.assertNotIn(("program", 1), events)
+                sent = b"".join(c.args[0] for c in sink.return_value.put.call_args_list)
+                expected = self.splicer.header + b"".join(
+                    b for pos in range(2) for _, b in self.splicer.packets(self.splicer.loop[pos], pos))
+                self.assertEqual(sent, expected)
+                self.assertIsNone(feed.take())
+                for n in (3, 4):
+                    feed.offer(sender.Verified(n, clock()-36 + (n-3)*2, PROGRAM), feed.epoch)
+                    self.assertEqual(feed.take() is not None, n == 4)
+
     def test_rejects_early_stale_or_corrupted(self):
         for age in (-1, 29.99, 70, float("nan")):
             with self.assertRaises(ValueError):

@@ -18,6 +18,10 @@ from .sender import Verified, boot
 # release verifier supplies the capture clock, never the download clock.
 _RECORD = struct.Struct("!QdI32s")
 _MAX = 3 << 20
+# Size bit outside the admitted range. Older readers fail closed, while
+# current readers also accept the original fixed-duration operator records.
+_HAS_OLDEST = 1 << 31
+_OLDEST = struct.Struct("!d")
 
 
 def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
@@ -53,13 +57,15 @@ def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
                         and math.isfinite(r["time"]) for r in rows))
             captured = max(r["time"] + (first + FRAMES - r["frame"]) * FRAME_MS / 1000
                            for r in rows)
+            oldest = min(r["time"] for r in rows)
             flv = remux(ffmpeg, init, media)
             require(0 < len(flv) <= _MAX)
             require(confirm() is True and released.folder == prefix)
-            now = time.time()
-            require(30 <= now - captured and all(now - r["time"] < 70 for r in rows))
-            pipe.write(_RECORD.pack(index, captured, len(flv), hashlib.sha256(flv).digest()))
-            pipe.write(flv)
+            require(Verified(index, captured, flv, oldest).current(time.time()))
+            payload = _OLDEST.pack(oldest) + flv
+            pipe.write(_RECORD.pack(index, captured, len(flv) | _HAS_OLDEST,
+                                    hashlib.sha256(payload).digest()))
+            pipe.write(payload)
             pipe.flush()
             previous = index
 
@@ -102,10 +108,13 @@ class Reader:
                 deadline = boot()+10
                 header = _read(fd, _RECORD.size, deadline, self.cancelled)
                 sequence, captured, size, digest = _RECORD.unpack(header)
+                extra = _OLDEST.size if size & _HAS_OLDEST else 0
+                size &= ~_HAS_OLDEST
                 require(0 < size <= _MAX)
-                data = _read(fd, size, deadline, self.cancelled)
+                data = _read(fd, size + extra, deadline, self.cancelled)
                 require(hashlib.sha256(data).digest() == digest)
-                yield Verified(sequence, captured, data)
+                oldest = _OLDEST.unpack_from(data)[0] if extra else None
+                yield Verified(sequence, captured, data[extra:], oldest)
         finally:
             child.stdout.close()
             if child.poll() is None:

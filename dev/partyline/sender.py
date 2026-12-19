@@ -51,8 +51,15 @@ class Window:
 @dataclass(frozen=True)
 class Verified:
     sequence: int
-    captured: float
+    captured: float  # End of the block, for minimum delay.
     flv: bytes
+    oldest: float | None = None
+
+    def current(self, now):
+        # Legacy approved readers supply just the end of a fixed-length
+        # block. A cut ledger can show that it actually took longer.
+        start = self.captured - BLOCK_MS/1000 if self.oldest is None else self.oldest
+        return 30 <= now - self.captured <= now - start < 70
 
 
 class Feed:
@@ -75,8 +82,7 @@ class Feed:
 
     def offer(self, item, epoch):
         # Encoder priming can put an extra AAC packet in segment zero.
-        if (type(item.sequence) is not int or item.sequence <= 0
-                or not 30 <= self.wall() - item.captured < 70):
+        if type(item.sequence) is not int or item.sequence <= 0 or not item.current(self.wall()):
             raise ValueError("invalid release position")
         block = self.splicer.program(item.flv)
         with self.lock:
@@ -92,17 +98,19 @@ class Feed:
 
     def take(self):
         with self.lock:
+            now, wall = self.clock(), self.wall()
             while self.pending:
-                when, item, block = self.pending[0]
-                if not (0 <= self.clock()-when <= 5 and 30 <= self.wall()-item.captured < 70):
+                # A stale second block cannot prime the first one either.
+                if not all(0 <= now-when <= 5 and item.current(wall)
+                           for when, item, _ in self.pending):
                     self.primed = False
                     self.pending.popleft()
                     continue
                 # Two consecutive independently decodable GOPs before resuming.
                 if not self.primed and len(self.pending) < 2:
                     return None
-                self.pending.popleft()
                 self.primed = True
+                _, _, block = self.pending.popleft()
                 return block
             self.primed = False
             return None
