@@ -166,7 +166,14 @@ func (r *Recorder) Write(record any) bool {
 	case r.queue <- record:
 		return true
 	default:
-		r.dropped.Add(1)
+		n := uint64(1)
+		if batch, ok := record.([]Combat); ok {
+			n = 0
+			for _, row := range batch {
+				n += max(uint64(1), row.Dropped)
+			}
+		}
+		r.dropped.Add(n)
 		return false
 	}
 }

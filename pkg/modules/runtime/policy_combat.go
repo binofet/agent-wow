@@ -55,7 +55,7 @@ func (f *combatFeed) push(op uint16, p []byte, scope *modv1.TransportScope) {
 	f.queue = append(f.queue, incomingCombat{scope.VisitRevision, e.SourceGuid, e.TargetGuid, c})
 }
 
-func (f *combatFeed) take(visit uint64, final bool) ([]incomingCombat, uint64) {
+func (f *combatFeed) take(visit uint64, final bool) ([]incomingCombat, uint64, uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// The network may already be in a later visit than the policy.
@@ -65,29 +65,33 @@ func (f *combatFeed) take(visit uint64, final bool) ([]incomingCombat, uint64) {
 	}
 	batch := f.queue[:i:i]
 	f.queue = f.queue[i:]
-	var lost uint64
+	var lost, unbound uint64
 	for v, count := range f.dropped {
 		if v <= visit || final {
-			lost += count
+			if v == visit {
+				lost += count
+			} else {
+				unbound += count
+			}
 			delete(f.dropped, v)
 		}
 	}
 	if final {
-		lost += uint64(len(f.queue))
+		unbound += uint64(len(f.queue))
 		f.queue = nil
 	}
-	return batch, lost
+	return batch, lost, unbound
 }
 
 func (r *policyRecording) flushCombat(final bool) {
 	if r.encoder == nil {
 		return
 	}
-	batch, lost := r.feed.take(r.visit, final)
+	batch, lost, unbound := r.feed.take(r.visit, final)
 	var rows []policyrecord.Combat
 	for _, v := range batch {
 		if v.visit != r.visit {
-			lost++
+			unbound++
 			continue
 		}
 		row := v.record
@@ -101,6 +105,10 @@ func (r *policyRecording) flushCombat(final bool) {
 	}
 	if lost > 0 {
 		rows = append(rows, policyrecord.Combat{T: "combat", Kind: "gap", Dropped: lost})
+	}
+	// Never attribute a skipped or still-future visit to this episode.
+	if unbound > 0 {
+		rows = append(rows, policyrecord.Combat{T: "combat", Kind: "unbound_gap", Dropped: unbound})
 	}
 	if len(rows) > 0 {
 		r.recorder.Write(rows)

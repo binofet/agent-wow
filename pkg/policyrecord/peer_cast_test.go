@@ -46,6 +46,9 @@ func TestCombatBurstRollover(t *testing.T) {
 	if !r.Write(events) || r.Begin(Header{VisitID: "2"}) {
 		t.Fatal("saturated queue accepted new header")
 	}
+	if r.Write(events) || r.dropped.Load() != 4097 {
+		t.Fatal("dropped records counted as one batch")
+	}
 	got := (<-r.queue).([]Combat)
 	if len(got) != len(events) || *got[4095].Source != 0 || got[4095].Sequence != 4096 {
 		t.Fatal("burst corruption")
