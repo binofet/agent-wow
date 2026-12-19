@@ -148,6 +148,7 @@ class QuestingTests(unittest.TestCase):
 
     def meeting_party(self, lead=False):
         self.auto_goal()
+        self.goal["params"]["holdMovementWhileBusy"] = not lead
         rpc = self.rpc
         rpc.visible_below = -100
         rpc.leader = '87' if lead else '88'
@@ -184,6 +185,7 @@ class QuestingTests(unittest.TestCase):
                 runner.tick()
             self.assertFalse(self.rpc.lease)
             self.assertEqual(self.rpc.pose['x'], 190)
+            self.assertEqual(self.count_calls("buddy-actions.acquire_movement"), 0)
             self.assertEqual(sum(name == 'buddy-actions.travel_to' for name, _ in self.rpc.calls), 1)
 
     def test_meeting_rechecks_before_walking(self):

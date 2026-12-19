@@ -2808,7 +2808,9 @@ local function hold_movement(state,out)
     local top=stack[#stack]
     -- A leader returning to its active hunt has no follower drift to hold.
     -- Taking a hold would mask its own idle report as waiting_for_body.
-    local reentry=top and top.kind=="travel" and (top.data.mission or {}).reentry
+    -- An out-of-sight member yields to normal following on reacquisition.
+    -- A hold would invalidate the next idle check before its first leg.
+    local reentry=top and top.kind=="travel" and (top.data.beacon or (top.data.mission or {}).reentry)
     local busy=#stack>1 and HOLD_KINDS[top.kind]==true and not reentry and not out.done
     local context={state=state,memory=memory,observations=state.observations or {}}
     local renew=not ours or number(owner.remainingMs)<HOLD_RENEW_MS
