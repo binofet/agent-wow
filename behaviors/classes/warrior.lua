@@ -312,6 +312,11 @@ end
 function M.export_state() return {version=1,data=state} end
 function M.import_state(c)
  if c.version~=1 or type(c.data)~='table' or type(c.data.cooldowns)~='table' then return false end
+ local h=c.data.hamstrings
+ if h then
+  if type(h)~='table' or type(h.visit)~='string' or type(h.at)~='table' then return false end
+  for guid,at in pairs(h.at) do if type(guid)~='string' or type(at)~='number' or not number(at) or at<0 then return false end end
+ end
  if c.data.uncertainCasts and type(c.data.uncertainCasts)~='table' then return false end
  local cast=c.data.lastPackCast
  if cast and (type(cast)~='table' or cast.slot~='swing' and cast.slot~='clap' or not number(cast.id) or
@@ -323,15 +328,42 @@ function M.import_state(c)
  for _,v in pairs(c.data.cooldowns) do if not number(v) or v<0 then return false end end
  state=c.data;inventory=nil;return true
 end
+-- In Warsong the opponent need not have selected us. A swing on the
+-- current hostile focus is sufficient for Hamstring only, never for
+-- manufacturing a witnessed attack or changing the encounter queue.
+local function hamstring_due(obs,self,focus,now)
+ if obs.mapId~=489 or self.mapId~=489 or focus.player~=true or
+    obs.meleeKnown~=true or obs.activeMeleeTargetGuid~=focus.guid or
+    self.combatKnown~=true or self.inCombat~=true or obs.spellbookKnown~=true or
+    focus.positionInferred==true or focus.positionAgeKnown~=true or
+    (number(focus.positionAgeMs) or math.huge)>2000 then return false end
+ local complete=false
+ for _,set in ipairs((obs.support or {}).playerAuras or {}) do
+  if set.targetGuid==focus.guid then
+   complete=set.complete==true
+   for _,a in ipairs(set.auras or {}) do
+    if a.spellId==1715 and (a.durationKnown~=true or (number(a.remainingMs) or math.huge)>1000) then return false end
+   end
+  end
+ end
+ -- Missing coverage is not dispel evidence. Wait a full duration then.
+ -- A complete absence permits an earlier fresh decision after a miss.
+ local h=state.hamstrings
+ local last=h and h.visit==obs.visitId and h.at[focus.guid]
+ return not last or now-last>=(complete and 3000 or 10000)
+end
+
 function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_pose,queue,pulse_radius)
  proposed=nil;loose={}
  local self=(obs.players or {})[obs.selfGuid]
  if not self or self.classKnown~=true or self.classId~=1 or self.powerKnown~=true or self.powerType~=1 or
    self.aliveKnown~=true or self.alive~=true or not focus or focus.present~=true or focus.aliveKnown~=true or focus.alive~=true or
-   obs.targetProtectionOverflow==true or focus.protected==true or focus.attackable~=true or focus.engaged~=true or #(frame.pending or {})~=0 then return end
+   obs.targetProtectionOverflow==true or focus.protected==true or focus.attackable~=true or #(frame.pending or {})~=0 then return end
  local now=frame.clock and number(frame.clock.monotonicMs)
  if not now then return end
  if state.session~=obs.sessionId or state.self~=obs.selfGuid then state={session=obs.sessionId,self=obs.selfGuid,cooldowns={}} end
+ local slow=active_melee and hamstring_due(obs,self,focus,now)
+ if not slow and focus.engaged~=true then return end
  local shout_active=observed_shout(obs)
  intent=intent or {}
  local function action(family,self_only,margin)
@@ -377,6 +409,7 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   proposed={action=result,family=family,now=now,row=row}
   return result
  end
+ if focus.engaged~=true then return action(1715,false) end
  local tank=intent.role=='tank'
  loose=tank and loose_enemies(obs,focus,queue) or {}
  local victim=(obs.engagement or {})[focus.guid]
@@ -453,6 +486,10 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  if not active_melee then return end -- begin ordinary autoswing first
  if tank and victim==obs.selfGuid and self.healthKnown==true and (self.maxHealth or 0)>0 and self.health/self.maxHealth<=M.tuning.shield_block_health_fraction then
   local a=action(2565,true);if a then return a end
+ end
+ if slow then
+  local press=action(1715,false)
+  if press then return press end
  end
  -- The human run demonstrates Battle Shout, not a fixed refresh timer.
  -- Its area effect uses the existing implicit-self learned cast contract.
@@ -565,6 +602,12 @@ function M.commit(action)
   local delay=math.max(number(p.row.cooldownMs) or 0,number(p.row.categoryCooldownMs) or 0,number(p.row.globalCooldownMs) or 0)
   -- Do not overwrite an existing Rend on every global cooldown when its
   -- observation arrives late; this is policy refresh timing, not effect proof.
+  if p.family==1715 then
+   if not state.hamstrings or state.hamstrings.visit~=action.visitId then
+    state.hamstrings={visit=action.visitId,at={}}
+   end
+   state.hamstrings.at[action.targetGuid]=p.now
+  end
   if p.family==772 then delay=math.max(delay,15000) end
   if p.family==1160 then delay=math.max(delay,M.tuning.demoralizing_refresh_ms) end
   if p.family==355 then state.lastTauntAt=p.now end
