@@ -2089,7 +2089,8 @@ local function decide_core(frame)
     end
     patrol_response(frame,current,out)
     proximity_guard(frame,current,out)
-    if encounter_kite and intent.wsgKite==true and movement and current and current.sessionId==frame.session_id and
+    if encounter_kite and movement and current and current.sessionId==frame.session_id and
+       (state.kite or encounter_kite.enabled(current,intent)) and
        frame.input.kind=="encounter" and frame.input.observationSequence==state.sequence and current_visit(current) and
        state.settledAt~=state.sequence then
         local busy=not encounter_kite.clear(observation) or task_support_action or prior_requested_spell or out.actionRequestId or out.portalCatchup or out.followFormation or
