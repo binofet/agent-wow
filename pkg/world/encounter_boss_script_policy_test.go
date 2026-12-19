@@ -66,7 +66,7 @@ func TestBossScriptPullsIllyannaOnlyAtTheApexWithAReadyParty(t *testing.T) {
 }
 
 func TestRavenoakEscort(t *testing.T) {
-	for _, mode := range []string{"paired", "replace", "replaceSame", "otherBoss", "batchExit", "outside", "stale", "escort stale", "different", "protected", "far", "neighbor"} {
+	for _, mode := range []string{"initialStale", "initialGone", "initialSwap", "paired", "replace", "replaceSame", "otherBoss", "batchExit", "outside", "stale", "escort stale", "different", "protected", "far", "neighbor"} {
 		t.Run(mode, func(t *testing.T) {
 			module, err := os.ReadFile("../../behaviors/movement-points.lua")
 			if err != nil {
@@ -103,8 +103,27 @@ func TestRavenoakEscort(t *testing.T) {
 			if _, e := p.host.Enqueue(behavior.Event{Kind: "command", Value: map[string]any{"task": "boss_script", "id": "window", "script": "dmw_illyanna"}}); e != nil {
 				t.Fatal(e)
 			}
+			if mode == "initialStale" || mode == "initialSwap" {
+				escort.PositionAgeMs = proto.Uint64(2700)
+			}
+			if mode == "initialGone" {
+				delete(o.Targets, fallbackGUID(fallbackNPC+1))
+			}
 			tick()
 			switch mode {
+			case "initialStale", "initialGone":
+				escort.PositionAgeMs = proto.Uint64(300)
+				o.Targets[fallbackGUID(fallbackNPC+1)] = escort
+				mode = "paired"
+			case "initialSwap":
+				delete(o.Targets, fallbackGUID(fallbackNPC+1))
+				add(fallbackNPC+3, 14308, 81)
+				out := tick()
+				a, _ := out["action"].(map[string]any)
+				if a["targetGuid"] == fallbackGUID(fallbackNPC) {
+					t.Fatal("replaced escort", a)
+				}
+				return
 			case "replace", "replaceSame":
 				id := "new"
 				if mode == "replaceSame" {

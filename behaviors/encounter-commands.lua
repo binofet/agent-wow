@@ -1609,6 +1609,19 @@ local function fresh_patrol(n,def)
         age and age>=0 and age<=def.maxPositionAgeMs and type(n.x)=="number" and
         type(n.y)=="number" and type(n.z)=="number"
 end
+-- Keep identity separate from permission to approach. A delayed first
+-- sighting can identify the escort, but cannot replace a previous one.
+local function remember_escort(obs,bs,def)
+    if not bs.team or bs.escort then return end
+    for id,n in pairs(obs.targets or {}) do
+        for _,entry in ipairs(def.escortEntries or {}) do
+            if n.entry==entry and alive(n) then
+                if bs.escort or not guid(id) or n.guid~=id then bs.escort="ambiguous";return end
+                bs.escort=id
+            end
+        end
+    end
+end
 local function script_escort(obs,bs,def)
     -- Only the named companion of this scripted pull. Proximity alone
     -- never releases another creature, even inside the melee ring.
@@ -1668,6 +1681,8 @@ check_patrol_window=function(obs)
        bs.team and script_team(obs)~=bs.team then
         retire_pull("patrol_left_window")
         bs.active,bs.phase=false,"patrol_left_window"
+    else
+        remember_escort(obs,bs,def)
     end
 end
 local function boss_script_step(obs,in_combat)
@@ -1718,7 +1733,7 @@ local function boss_script_step(obs,in_combat)
         sessionId=state.session,selfGuid=state.selfGuid}
     bs.phase="pulled"
     bs.team=script_team(obs)
-    bs.escort=bs.team and script_escort(obs,bs,def)
+    remember_escort(obs,bs,def)
 end
 local function queue_intent(obs,frame,in_combat)
     refresh(obs)
