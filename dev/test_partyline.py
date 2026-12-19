@@ -1,0 +1,204 @@
+"""Media-clock and failure-injection tests. Never connect to any live service."""
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from partyline import link, mux, release, sender, terminal
+from test_partyline_mux import clip
+
+SLATE = clip(160, 375)
+PROGRAM = clip()
+
+
+def secret():
+    return bytearray(b"local_test_stream")
+
+
+class Clock:
+    now = 0.
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, delta):
+        self.now += delta
+
+    def window(self, seconds=100, allowance=5_000_000, guard=lambda: True):
+        return sender.Window(seconds, allowance, guard, clock=self, wall=self, sleep=self.sleep)
+
+
+class Sender(unittest.TestCase):
+    def setUp(self):
+        pin = patch.object(mux, "STANDBY_SHA", hashlib.sha256(SLATE).hexdigest())
+        pin.start()
+        self.addCleanup(pin.stop)
+        self.t = Clock()
+        self.key = secret()
+        self.events = []
+        self.splicer = mux.Splicer(SLATE)
+        self.feed = sender.Feed(self.splicer, self.t, self.t)
+
+    def log(self, *args):
+        self.events.append((self.t(), *args))
+
+    def offer(self, n, age=35):
+        self.feed.offer(sender.Verified(n, self.t()-age, PROGRAM), self.feed.epoch)
+
+    def test_outlasts_source_and_reconnects_with_new_idr_without_overlap(self):
+        connections = []
+        clock = self.t
+
+        class Sink:
+            closed = False
+
+            def __init__(self, key, check):
+                if connections and not connections[-1].closed:
+                    raise AssertionError("overlapping outputs")
+                self.data = bytearray()
+                self.number = len(connections)
+                connections.append(self)
+
+            def put(self, payload):
+                if self.number == 0 and clock() >= 44:
+                    raise ConnectionResetError
+                self.data.extend(payload)
+
+            def close(self):
+                self.closed = True
+
+        sender.broadcast(self.key, SLATE, None, self.t.window(seconds=51), self.log, connect=Sink)
+        self.assertFalse(any(self.key))
+        self.assertEqual([r[0] for r in self.events if r[1] == "transport opened"], [0, 44])
+        self.assertEqual(len(connections), 2)
+        for sink, count in zip(connections, (880, 140)):
+            self.assertTrue(sink.closed)
+            rows = list(mux.tags(bytes(sink.data)))
+            self.assertEqual(rows[:2], [(k, 0, self.splicer.config[k]) for k in (9, 8)])
+            pics = [(ms, raw) for k, ms, raw in rows[2:] if k == 9]
+            self.assertEqual([t for t, _ in pics], list(range(0, count*50, 50)))
+            self.assertTrue(mux.idr(pics[0][1]))
+            self.assertTrue(all(raw == self.splicer.silence for k, _, raw in rows[2:] if k == 8))
+
+    def test_open_failures_have_bounded_backoff_and_stop(self):
+        times = []
+
+        def fail(key, check):
+            times.append(self.t())
+            raise TimeoutError("private reason")
+
+        w = self.t.window(guard=lambda: self.t() < 17)
+        sender.broadcast(self.key, SLATE, None, w, self.log, connect=fail)
+        self.assertEqual(times, [0, 0, .5, 1.5, 3.5, 7.5, 12.5])
+        self.assertNotIn("private", repr(self.events))
+        self.assertFalse(any(self.key))
+        self.assertTrue(w.ended)
+
+    def test_budget_charges_failed_attempts_and_never_resets(self):
+        fail = Mock(side_effect=BrokenPipeError)
+        w = self.t.window(allowance=65536*2+5)
+        sender.broadcast(self.key, SLATE, None, w, self.log, connect=fail)
+        self.assertEqual(fail.call_count, 2)
+        self.assertEqual(w.remaining, 5)
+        self.assertTrue(w.ended)
+
+    def test_failure_of_meter_is_terminal(self):
+        w = self.t.window(guard=Mock(side_effect=OSError))
+        fail = Mock()
+        sender.broadcast(self.key, SLATE, None, w, self.log, connect=fail)
+        fail.assert_not_called()
+        self.assertTrue(w.ended)
+
+    def test_wall_clock_rollback_does_not_extend_show(self):
+        w = sender.Window(25, 3, lambda: True, clock=self.t, wall=lambda: 10-self.t())
+        self.t.now = 15
+        with self.assertRaises(sender.Ended):
+            w.check()
+
+    def test_telemetry_failure_does_not_break_output(self):
+        connected = Mock()
+        sender.broadcast(self.key, SLATE, None, self.t.window(2),
+                         Mock(side_effect=BrokenPipeError), connect=connected)
+        connected.assert_called_once()
+        self.assertGreater(connected.return_value.put.call_count, 100)
+
+    def test_wipe_on_failed_setup(self):
+        with self.assertRaises(ValueError):
+            sender.broadcast(self.key, SLATE[:-1], None, self.t.window(), self.log, connect=Mock())
+        self.assertFalse(any(self.key))
+
+    def test_two_fresh_consecutive_blocks_no_replay(self):
+        self.offer(1)
+        self.assertIsNone(self.feed.take())
+        self.offer(3)
+        self.assertIsNone(self.feed.take())
+        self.offer(4)
+        self.assertIsNotNone(self.feed.take())
+        epoch = self.feed.epoch
+        self.feed.withdraw()
+        self.feed.offer(sender.Verified(5, -35, PROGRAM), epoch)
+        self.offer(4)
+        self.offer(5)
+        self.assertIsNone(self.feed.take())
+        self.offer(6)
+        self.assertIsNotNone(self.feed.take())
+        self.t.now += 6
+        self.assertIsNone(self.feed.take())
+
+    def test_hold_flushes_unsent_and_needs_new_priming(self):
+        for ix in (1, 2):
+            self.offer(ix)
+        sink = Mock()
+        paused = Mock(side_effect=[False, True, False, False])
+        with patch.object(sender, "Feed", return_value=self.feed):
+            sender.broadcast(self.key, SLATE, None, self.t.window(8), self.log,
+                             connect=sink, hold=paused)
+        self.assertFalse(any(row[1] == "program" for row in self.events))
+        self.assertFalse(self.feed.pending)
+
+    def test_rejects_early_stale_or_corrupted(self):
+        for age in (-1, 29.99, 70, float("nan")):
+            with self.assertRaises(ValueError):
+                self.offer(5, age)
+        with self.assertRaises(ValueError):
+            self.feed.offer(sender.Verified(5, -35, PROGRAM[:-1]), self.feed.epoch)
+
+    def test_hung_open_is_reaped_without_a_second_worker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp) / "hang.py"
+            script.write_text("import time\ntime.sleep(60)\n")
+            started = time.monotonic()
+            def stop():
+                if time.monotonic()-started >= .15:
+                    raise sender.Ended
+            with patch.object(link.Link, "worker", script):
+                with self.assertRaises(sender.Ended):
+                    link.Link(self.key, stop)
+            self.assertLess(time.monotonic()-started, 3)
+
+    def test_dead_source_process_and_wrong_pin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "source.py"
+            path.write_text("def stream():\n    print('bad', flush=True)\n")
+            for pin in ("0"*64, hashlib.sha256(path.read_bytes()).hexdigest()):
+                with self.assertRaises(EOFError):
+                    next(release.Reader(path, pin)())
+
+    def test_stalled_pipe_fast_cancellation(self):
+        r, w = os.pipe()
+        try:
+            stop = threading.Event()
+            stop.set()
+            with self.assertRaises(TimeoutError):
+                release._read(r, 20, sender.boot()+10, stop)
+        finally:
+            os.close(r)
+            os.close(w)
+
+
+if __name__ == "__main__":
+    unittest.main()
