@@ -4497,6 +4497,20 @@ function M.ramp_valid(plan,o,r)
     end
     return true
 end
+function M.ramp_projection(view,action,input)
+    local r=state.plan and state.plan.rampWalk
+    if r and view.task and view.task.id==r.child and action and action.capability=="travel_to" then
+        for g,u in pairs(r.hazards) do
+            local radius=input and (input.creatureClearances or {})[g]
+            if r.lost or not number(radius) or radius<u.radius then
+                r.lost=true
+                finish(view.task,"canceled")
+                return false
+            end
+        end
+    end
+    return true
+end
 function M.ramp_points(input,o)
     local p=state.plan
     local r=p and p.rampWalk

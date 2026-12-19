@@ -1256,11 +1256,14 @@ func TestReachedFallbackDefersWrongFloor(t *testing.T) {
 	}
 }
 func TestCheckedRamp(t *testing.T) {
-	for _, mode := range []string{"blocked", "bend", "missing pose", "peer", "drift", "intruder", "visible", "moved", "uncertain", "combat", "owner", "missing"} {
+	for _, mode := range []string{"blocked", "no projection", "bend", "missing pose", "peer", "drift", "intruder", "visible", "moved", "uncertain", "combat", "owner", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			module, err := os.ReadFile("../../behaviors/movement-points.lua")
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "no projection" {
+				module = []byte(strings.Replace(string(module), "function M.project(", "function M.project(...) return nil end\nlocal function original(", 1))
 			}
 			p, o := newRangedRoutePolicy(t, "local encounter_movement_points=(function()\n"+string(module)+"\nend)()\n"), leaderPlanObservation()
 			o.HostOwned = proto.Bool(true)
@@ -1287,7 +1290,7 @@ func TestCheckedRamp(t *testing.T) {
 				if a == nil || a["capability"] != "line_of_sight" {
 					pl := planOf(t, d.Output)
 					to, _ := pl["advanceTo"].(map[string]any)
-					accepted := mode == "blocked" || mode == "bend" || mode == "missing pose" || mode == "peer" || mode == "drift"
+					accepted := mode == "blocked" || mode == "no projection" || mode == "bend" || mode == "missing pose" || mode == "peer" || mode == "drift"
 					if b == 0 || accepted && (to == nil || to["z"].(float64) < 10) || !accepted && to != nil {
 						t.Fatalf("b=%d phase=%v to=%v", b, pl["phase"], to)
 					}

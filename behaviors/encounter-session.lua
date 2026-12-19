@@ -1946,7 +1946,9 @@ local function decide_core(frame)
     out.patrolMonitor=patrol_monitor(frame,policy_observation or observation)
     if transient_tasks and transient_tasks.withholds_assistance and transient_tasks.withholds_assistance() then
         if task_view and out.action and out.action==task_view.action then
-            out.actionRequestId=transient_tasks.commit(task_view,out.action)
+            if transient_tasks.ramp_projection and not transient_tasks.ramp_projection(task_view,out.action,out.movementPoints) then
+            out.action=nil;out.actionRequestId=nil
+        else out.actionRequestId=transient_tasks.commit(task_view,out.action) end
         end
         return out
     end
@@ -2102,7 +2104,9 @@ local function decide_core(frame)
     if shot_proposal and shot_proposal.action==out.action then state.pulseShot={key=shot_proposal.key,target=shot_proposal.target} end
     if commands and commands.ranged_finish then commands.ranged_finish(out.action) end
     if transient_tasks and task_view and task_view.action==out.action then
-        out.actionRequestId=transient_tasks.commit(task_view,out.action)
+        if transient_tasks.ramp_projection and not transient_tasks.ramp_projection(task_view,out.action,out.movementPoints) then
+            out.action=nil;out.actionRequestId=nil
+        else out.actionRequestId=transient_tasks.commit(task_view,out.action) end
     end
     if spell_invocation then out.actionRequestId=spell_invocation.commit(out.action) or out.actionRequestId end
     out.actionRequestId=classes.commit(out.action) or out.actionRequestId
