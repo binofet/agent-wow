@@ -5436,10 +5436,17 @@ function M.origin_outcome(plan,event)
     a.action=r.action_id
     if p.transport_outcome_unknown or p.correlation_ambiguous or p.reconciliationRequired or p.motion_unconfirmed then return end
     local bound=p.self_guid==plan.selfGuid and p.visit_id==plan.visitId and p.sequence_id==a.sequence
+    -- Host rejection happens before the body RPC and has no motion
+    -- sequence. Inside the RPC only explicit pre-write refusals qualify.
+    local rpc=p.phase=="admission_rejected" and (p.grpc_status=="FailedPrecondition" or
+        p.grpc_status=="InvalidArgument" or p.grpc_status=="NotFound" or p.grpc_status=="PermissionDenied")
+    local preflight=p.phase=="policy_spell_bridge_unavailable" or p.phase=="missing_action_origin"
+    local refused=not p.grpc_status and (p.phase=="local_physics_refused" or p.phase=="body_scope_not_dispatched")
     if r.outcome=="not_dispatched" and p.transport_written==false and
-       (p.admissionRejected==true and not p.sequence_id and not p.self_guid and not p.visit_id or
-        bound and (p.phase=="local_physics_refused" or p.phase=="body_scope_not_dispatched")) then
-        plan.originAwait=nil
+       (p.admissionRejected==true and not p.phase and not p.effect_observed and
+        not p.sequence_id and not p.self_guid and not p.visit_id or
+        bound and p.effect_observed==false and (refused or rpc or preflight)) then
+        if not a.replaced then plan.originAwait=nil end
     elseif bound and r.outcome=="settled_unverified" and p.transport_written==true and not p.grpc_status and
            not p.error and (p.phase=="body_input_written" or p.phase=="body_settled_written") then
         a.phase=p.phase;a.received=event.sequence

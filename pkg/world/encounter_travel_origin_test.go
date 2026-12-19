@@ -24,7 +24,9 @@ const refusedOrigin = "client navmesh planner: find navigation path: start: samp
 func TestTravelOriginRefusals(t *testing.T) {
 	for _, mode := range []string{"jump", "reload", "landed after delay", "refused jump", "unknown jump", "unbound landing", "counter only",
 		"unreachable", "wrong receipt", "landing hazard", "owner interruption", "interrupted by defense", "unstable",
-		"body refusal wrong sequence", "ambiguous refusal", "transport uncertain", "admission refusal", "other visit", "other jump",
+		"body refusal wrong sequence", "ambiguous refusal", "transport uncertain", "admission refusal",
+		"RPC refusal", "RPC mismatched", "RPC unexpected", "RPC uncertain", "RPC observed",
+		"replaced refusal", "replaced admission", "bridge timeout", "bridge down", "missing origin", "other visit", "other jump",
 		"active knockback", "falling", "wrong direction", "old written revision", "stopped then moving", "written changed", "raw landing",
 		"vertical settle", "watchdog", "defense cancellation", "fall before travel", "knockback before travel", "preempting lease",
 		"wrong request", "wrong revision", "foreign body", "foreign session", "fresh owner", "wrong result", "wrong start", "destination", "written", "unknown", "uncertain", "moved", "replaced", "motion", "combat", "hazard"} {
@@ -77,11 +79,11 @@ func travelOriginRun(t *testing.T, mode string) {
 	p.decide(observe())
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ori", "spellId": 3018, "areaYards": 20, "maxAdvances": 8, "settleMs": 0, "markIcon": 0})
 	travels, jumps := 0, 0
-	hold := mode == "unknown jump" || mode == "unbound landing" || mode == "counter only" ||
+	hold := strings.HasPrefix(mode, "replaced ") || mode == "unknown jump" || mode == "unbound landing" || mode == "counter only" ||
 		mode == "unreachable" || mode == "wrong receipt" || mode == "landing hazard" || mode == "owner interruption" || mode == "unstable" ||
 		mode == "body refusal wrong sequence" || mode == "ambiguous refusal" || mode == "transport uncertain" ||
-		mode == "other visit" || mode == "other jump" || mode == "active knockback" || mode == "falling" || mode == "wrong direction" || mode == "old written revision"
-	refused := mode == "refused jump" || mode == "admission refusal"
+		strings.HasPrefix(mode, "RPC ") && mode != "RPC refusal" || mode == "other visit" || mode == "other jump" || mode == "active knockback" || mode == "falling" || mode == "wrong direction" || mode == "old written revision"
+	refused := mode == "missing origin" || strings.HasPrefix(mode, "bridge ") || mode == "refused jump" || mode == "admission refusal" || mode == "RPC refusal"
 	want := hold || refused || mode == "jump" || mode == "reload" || mode == "landed after delay" || mode == "interrupted by defense" ||
 		mode == "stopped then moving" || mode == "written changed" || mode == "raw landing" || mode == "vertical settle" || mode == "watchdog" || mode == "defense cancellation" || mode == "preempting lease"
 	after, reads := 0, 0
@@ -286,17 +288,45 @@ func travelOriginRun(t *testing.T, mode string) {
 			if !want || travels != 2 || jumps != 1 {
 				t.Fatal("unsafe recovery", travels, jumps, steps)
 			}
-			if refused || mode == "body refusal wrong sequence" || mode == "ambiguous refusal" || mode == "transport uncertain" {
+			if refused || strings.HasPrefix(mode, "replaced ") || strings.HasPrefix(mode, "RPC ") || mode == "body refusal wrong sequence" || mode == "ambiguous refusal" || mode == "transport uncertain" {
 				pay := map[string]any{"phase": "local_physics_refused", "self_guid": "4", "visit_id": "1", "sequence_id": a["sequenceId"], "effect_observed": false, "transport_written": false}
 				switch mode {
+				case "RPC refusal", "RPC mismatched", "RPC unexpected", "RPC uncertain", "RPC observed":
+					pay["phase"], pay["grpc_status"] = "admission_rejected", "FailedPrecondition"
+					switch mode {
+					case "RPC mismatched":
+						pay["sequence_id"] = "99"
+					case "RPC unexpected":
+						pay["grpc_status"] = "DeadlineExceeded"
+					case "RPC uncertain":
+						pay["transport_outcome_unknown"] = true
+					case "RPC observed":
+						pay["effect_observed"] = true
+					}
 				case "body refusal wrong sequence":
 					pay["sequence_id"] = "12345"
 				case "ambiguous refusal":
 					pay["correlation_ambiguous"] = true
 				case "transport uncertain":
 					pay["transport_outcome_unknown"] = true
-				case "admission refusal":
-					pay = map[string]any{"admissionRejected": true, "transport_written": false}
+				case "bridge timeout", "bridge down":
+					pay["phase"] = "policy_spell_bridge_unavailable"
+					if mode == "bridge timeout" {
+						pay["grpc_status"] = "DeadlineExceeded"
+					}
+				case "missing origin":
+					pay["phase"] = "missing_action_origin"
+				case "admission refusal", "replaced admission":
+					pay = map[string]any{"admissionRejected": true, "transport_written": false, "admissionPhase": "reservation"}
+				}
+				if strings.HasPrefix(mode, "replaced ") {
+					reserved, err = host.ReserveAction(d)
+					if err != nil {
+						t.Fatal(err)
+					}
+					o.Navigation.MovementOwner.Active = true
+					observe()
+					o.Navigation.MovementOwner.Active = false
 				}
 				settle(behavior.ActionNotDispatched, pay)
 				continue
