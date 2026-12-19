@@ -1514,6 +1514,7 @@ function M.on_event(event,poseOwner)
         state.observed.anchor=witness_anchor(o,event.sequence)
         if state.plan and state.plan.sub and state.plan.sub.pullTeam then M.observe_fallback(state.plan.sub,o) end
         if state.plan then M.watch_origin(state.plan,state.current or state.next,o) end
+        if state.plan and state.plan.returnPocket then M.observe_return(state.plan,o) end
         if state.plan and (state.plan.capWalk or state.plan.capped) then M.cap_observe(state.plan,o) end
         if state.plan then M.watch_turn(state.plan,o) end
         -- Off this map, Joel's idle clock ends: a new copy starts its own
@@ -4277,6 +4278,40 @@ function M.same_old_cap(old,n,map)
     return old and alive(n) and n.positionRevision==old.revision and
         (tonumber(n.positionAgeMs) or -1)>=old.age and near(position(n,map),old,.1)
 end
+-- A fallback can leave an exhausted anchor on the same floor. The
+-- route reader then clips a leg back to it just outside the exclusion
+-- radius. That last eligible point does not prove a new approach.
+function M.observe_return(plan,obs)
+    local r=plan.returnPocket
+    local reset=party_fighting(obs) or not near(plan.anchor,r.back,M.plan_tuning.home_yards)
+    for g,old in pairs(r.skips) do
+        local n=(obs.targets or {})[g]
+        if reset or not M.same_old_cap(old,n,obs.mapId) then
+            if plan.frontierSkipped[g]=="abandoned_floor_return" then plan.frontierSkipped[g]=nil end
+            r.skips[g]=nil
+        else old.age=tonumber(n.positionAgeMs) end
+    end
+    if reset then plan.returnPocket=nil end
+end
+function M.abandoned_return(plan,obs,cur,leg,to,stop)
+    local r,T=plan.returnPocket,M.plan_tuning
+    if not r or stop or cur.explore or not cur.otherFloor or cur.floorContinuation or
+       not guid(cur.targetGuid) or plan.advanceToward~=cur.targetGuid or party_fighting(obs) or
+       leg.goalReached~=false or leg.unwalkedEdge or not near(plan.anchor,r.back,T.home_yards) or
+       not near(leg.endpoint,r.from,T.blocked_anchor_yards) or to.index>=#leg.plannedPoints or
+       flat(to,cur.goal)<=flat(plan.anchor,cur.goal) then return end
+    local n=(obs.targets or {})[cur.targetGuid]
+    local age=n and tonumber(n.positionAgeMs)
+    local p=position(n,obs.mapId)
+    if not alive(n) or not age or age<=M.tuning.contact_age_ms or not guid(n.positionRevision) or
+       not near(p,cur.goal,.1) or math.abs(p.z-plan.anchor.z)<=T.advance_floor_yards then return end
+    for _,q in ipairs(leg.plannedPoints) do
+        if math.abs(q.z-plan.anchor.z)>T.advance_floor_yards then return end
+    end
+    p.age,p.revision=age,n.positionRevision
+    r.skips[cur.targetGuid]=p
+    return true
+end
 function M.same_cap_walk(prev,plan,obs,cur,leg,n,trace,to)
     if not prev or not prev.returned or not near(prev.from,plan.anchor,1) or not near(prev.to,to,1) or
        not number(prev.walked) or math.abs(to.walked-prev.walked)>1 or
@@ -6981,6 +7016,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local list=state.blockedAnchors
                 list[#list+1]={mapId=plan.mapId,visitId=plan.visitId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,atMs=number(now) and now or nil,reason="anchor_back"}
                 if #list>16 then local kept={};for i=#list-15,#list do kept[#kept+1]=list[i] end;state.blockedAnchors=kept end
+                if source=="reached" then plan.returnPocket={from=plan.anchor,back=back,skips={}} end
                 plan.anchorBack=true
                 plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.advancedToward=nil
                 plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={}
@@ -7132,7 +7168,7 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
         end
         plan_note(plan,{event="advance_skipped",towards=plan.advanceToward,reason=reason})
         if plan.advanceToward then
-            plan.frontierSkipped[plan.advanceToward]=reason=="repeated_capped_advance" and reason or true
+            plan.frontierSkipped[plan.advanceToward]=(reason=="repeated_capped_advance" or reason=="abandoned_floor_return") and reason or true
         end
         for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
         plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
@@ -7266,6 +7302,10 @@ function plan_route_or_pull(plan,obs,frame,sequence,in_combat,can_act,cur,wait)
                 walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z},pastUnseenPatrol=true})
         end
         if not to then return advance_skipped("no_clear_route") end
+        if M.abandoned_return(plan,obs,cur,leg,to,stop) then
+            plan.advanceGroup=nil
+            return advance_skipped("abandoned_floor_return")
+        end
         if M.repeated_cap(plan,obs,cur,leg,to,stop) then
             -- Defer only that stale focus, not an untried neighbor. The
             -- ordinary frontier scan still requires new status and route reads.
