@@ -3609,14 +3609,26 @@ end
 function M.reset_cap(plan)
     local c=plan.capped
     if c and plan.frontierSkipped[c.guid]=="repeated_capped_advance" then plan.frontierSkipped[c.guid]=nil end
+    for g in pairs(c and c.stale or {}) do
+        if plan.frontierSkipped[g]=="repeated_capped_advance" then plan.frontierSkipped[g]=nil end
+    end
     plan.capped=nil;plan.capWalk=nil
 end
 function M.cap_observe(plan,obs)
     local c=plan.capWalk or plan.capped
-    local n=(obs.targets or {})[c.guid]
+    local targets=obs.targets or {}
+    local n=targets[c.guid]
     local q=n and position(n,obs.mapId)
     if party_fighting(obs) or q and (n.positionRevision~=c.revision or not near(q,c.goal,.1)) then
         M.reset_cap(plan)
+        return
+    end
+    for g,old in pairs(c.stale or {}) do
+        local other=targets[g]
+        if other and not M.same_old_cap(old,other,obs.mapId) then
+            c.stale[g]=nil
+            if plan.frontierSkipped[g]=="repeated_capped_advance" then plan.frontierSkipped[g]=nil end
+        end
     end
 end
 -- Joel, 15 Dec: "As soon as combat ends you start a timer. If it hits 60
@@ -4144,6 +4156,43 @@ end
 -- The two different targets reset consecutive floor misses on every lap.
 -- Require two returns, the same capped landing and unchanged target proof.
 -- A new sighting, another advance or actual combat starts fresh.
+-- West R3: the very next enemy had a different final destination but
+-- walked back to within half a yard of the same spot. Compare only the
+-- checked part we would actually walk. Resample by distance so that a
+-- different density of navmesh vertices does not disguise the same path.
+function M.cap_trace(points,to)
+    local trace={}
+    local length=0
+    for i=2,to.index do
+        local p,q=points[i-1],points[i]
+        local step=dist3(p,q)
+        while step>0 and #trace<19 and (#trace+1)*to.walked/20<=length+step do
+            local u=((#trace+1)*to.walked/20-length)/step
+            trace[#trace+1]={x=p.x+(q.x-p.x)*u,y=p.y+(q.y-p.y)*u,z=p.z+(q.z-p.z)*u}
+        end
+        length=length+step
+    end
+    return trace
+end
+function M.same_old_cap(old,n,map)
+    return old and alive(n) and n.positionRevision==old.revision and
+        (tonumber(n.positionAgeMs) or -1)>=old.age and near(position(n,map),old,.1)
+end
+function M.same_cap_walk(prev,plan,obs,cur,leg,n,trace,to)
+    if not prev or not prev.returned or not near(prev.from,plan.anchor,1) or not near(prev.to,to,1) or
+       not number(prev.walked) or not prev.trace or #trace~=19 or #prev.trace~=#trace or
+       math.abs(to.walked-prev.walked)>1 then return false end
+    for i,p in ipairs(trace) do if not near(p,prev.trace[i],1) then return false end end
+    if prev.guid==cur.targetGuid then
+        return prev.revision==n.positionRevision and near(prev.goal,cur.goal,.1) and
+            near(prev.endpoint,leg.endpoint,1) and math.abs(prev.length-leg.pathLength)<=1
+    end
+    -- Each target gets a fresh route. A different destination beyond the
+    -- cap matters only on a later leg. Require both old sightings first.
+    local seen=prev.stale or {}
+    if not M.same_old_cap(seen[prev.guid],obs.targets[prev.guid],obs.mapId) then return false end
+    return M.same_old_cap(seen[cur.targetGuid],n,obs.mapId)
+end
 function M.repeated_cap(plan,obs,cur,leg,to,stop)
     plan.capWalk=nil
     if stop~="advance_yards" or cur.otherFloor or cur.explore or plan.targetGuid or
@@ -4151,12 +4200,22 @@ function M.repeated_cap(plan,obs,cur,leg,to,stop)
     local n=(obs.targets or {})[cur.targetGuid]
     if not alive(n) or not guid(n.positionRevision) or not near(position(n,obs.mapId),cur.goal,.1) then return end
     local prev=plan.capped
-    local again=prev and prev.returned and prev.guid==cur.targetGuid and prev.revision==n.positionRevision and
-        near(prev.goal,cur.goal,.1) and near(prev.from,plan.anchor,1) and near(prev.to,to,1) and
-        near(prev.endpoint,leg.endpoint,1) and math.abs(prev.length-leg.pathLength)<=1
+    local trace=M.cap_trace(leg.plannedPoints,to)
+    local again=M.same_cap_walk(prev,plan,obs,cur,leg,n,trace,to)
     if again and prev.twice then return true end
+    local stale=again and prev.stale or {}
+    if not again then
+        for g,other in pairs(obs.targets or {}) do
+            local age=tonumber(other.positionAgeMs)
+            local q=age and age>=M.plan_tuning.idle_budget_ms and alive(other) and
+                guid(other.positionRevision) and position(other,obs.mapId)
+            if q and math.abs(q.z-plan.anchor.z)<=M.plan_tuning.advance_floor_yards then
+                q.age=age;q.revision=other.positionRevision;stale[g]=q
+            end
+        end
+    end
     plan.capWalk={from=plan.anchor,to=to,guid=cur.targetGuid,revision=n.positionRevision,goal=cur.goal,
-        endpoint=leg.endpoint,length=leg.pathLength,twice=again or nil}
+        endpoint=leg.endpoint,length=leg.pathLength,walked=to.walked,trace=trace,stale=stale,twice=again or nil}
 end
 
 -- A failed climb can send the next attempt back to the original anchor.
