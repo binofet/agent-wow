@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -199,4 +201,66 @@ func TestWSGNeedsCurrentMatchingPlayer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Reading just the header leaves the relay blocked writing the packet body.
+// A concurrent local lookup must already see the withdrawal, never a new
+// CREATE until the complete update has been delivered.
+func TestWSGWithdrawsBeforeSendingAnObjectUpdate(t *testing.T) {
+	for _, reason := range []string{"range", "contradiction", "malformed", "wrong-kind", "replacement"} {
+		t.Run(reason, func(t *testing.T) {
+			f, path, _ := wsgFixture(t)
+			if err := f.loadWSG(path); err != nil {
+				t.Fatal(err)
+			}
+			l, r := net.Pipe()
+			defer l.Close()
+			defer r.Close()
+			w := &worldWire{Conn: l, followNames: &followRosterNames{self: f.character, wsg: f.wsg}}
+			w.wsgPacket(capturePacket{Opcode: opcode.SMSGNewWorld, Payload: liveWorldPosition(ViewPose{MapID: 489})}, f.startedAt)
+			u := liveSceneUnit{character: f.wsg.roster[7].character, player: true, scale: 1}
+			w.observeFollowPlayers(opcode.SMSGUpdateObject, u.create(0))
+			if _, ok := f.wsg.player(7); !ok {
+				t.Fatal("missing initial proof")
+			}
+			body := u.create(0)
+			switch reason {
+			case "range":
+				body = append([]byte{1, 0, 0, 0, 4, 1, 0, 0, 0}, packedGUID(7)...)
+			case "contradiction":
+				u.character.Race = 6
+				body = u.values()
+			case "wrong-kind":
+				u.player = false
+				body = u.create(0)
+			case "malformed":
+				body = []byte{0}
+			}
+			done := make(chan error, 1)
+			go func() { done <- w.writeCapturedFrame(context.Background(), opcode.SMSGUpdateObject, body) }()
+			_ = r.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.ReadFull(r, make([]byte, 4)); err != nil {
+				t.Fatal(err)
+			}
+			w.namesMu.RLock()
+			_, visible := f.wsg.player(7)
+			w.namesMu.RUnlock()
+			if _, err := io.ReadFull(r, make([]byte, len(body))); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if visible {
+				t.Fatal("prior visibility during blocked withdrawal")
+			}
+			if _, ok := f.wsg.player(7); ok != (reason == "replacement") {
+				t.Fatal("incorrect proof at completion")
+			}
+		})
+	}
+}
+
+func (w *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
+	return w.afterFollowPlayers(w.beforeFollowPlayers(op, body))
 }

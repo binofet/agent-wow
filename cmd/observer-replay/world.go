@@ -72,13 +72,17 @@ func worldHeader(op uint16, size int) []byte {
 }
 
 func (p *worldWire) write(op uint16, body []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	return p.writeLocked(op, body)
+}
+
+func (p *worldWire) writeLocked(op uint16, body []byte) error {
 	size := len(body) + 2
 	if size > worldconn.MaxPacketSize {
 		return errors.New("playback packet exceeds the supported size")
 	}
 	header := worldHeader(op, size)
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
 	if err := p.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return err
 	}

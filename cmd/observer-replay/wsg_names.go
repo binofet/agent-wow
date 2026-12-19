@@ -23,10 +23,12 @@ type wsgSource struct {
 	Path   string `json:"path"`
 	SHA256 string `json:"sha256"`
 }
+
 type wsgPlayer struct {
 	character ViewCharacter
 	started   time.Time
 }
+
 type wsgNames struct {
 	roster  map[uint64]wsgPlayer
 	visible map[uint64]bool
@@ -46,6 +48,7 @@ func wsgFile(path string) (*os.File, error) {
 	}
 	return openPrivateCapture(path)
 }
+
 func (s wsgSource) read() (followHeader, error) {
 	var h followHeader
 	f, err := wsgFile(s.Path)
@@ -61,6 +64,7 @@ func (s wsgSource) read() (followHeader, error) {
 	}
 	return h, nil
 }
+
 func (f *followCapture) loadWSG(path string) error {
 	file, err := wsgFile(path)
 	if err != nil {
@@ -129,12 +133,14 @@ func (world *worldWire) wsgPacket(p capturePacket, at time.Time) {
 		}
 	}
 }
+
 func (w *wsgNames) player(guid uint64) (ViewCharacter, bool) {
 	if w == nil || !w.inMatch || !w.visible[guid] {
 		return ViewCharacter{}, false
 	}
 	return w.roster[guid].character, true
 }
+
 func (w *wsgNames) observe(block movementinfo.ObjectBlock, fields uint32) {
 	if !w.inMatch {
 		return
@@ -145,4 +151,20 @@ func (w *wsgNames) observe(block movementinfo.ObjectBlock, fields uint32) {
 	}
 	c := p.character
 	w.visible[block.GUID] = block.ObjectType == 4 && !w.at.Before(p.started) && byte(fields) == c.Race && byte(fields>>8) == c.Class && byte(fields>>16) == c.Gender
+}
+
+func (names *followRosterNames) withdrawWSG(block movementinfo.ObjectBlock) {
+	switch block.Kind {
+	case 4: // OUT_OF_RANGE
+		for _, id := range block.GUIDs {
+			delete(names.wsg.visible, id)
+			delete(names.pending, id)
+		}
+	case 2, 3: // replacement CREATE, even if no longer a player
+		delete(names.wsg.visible, block.GUID)
+	case 0:
+		if len(block.Masks) >= 4 && binary.LittleEndian.Uint32(block.Masks)&(1<<0x17) != 0 {
+			delete(names.wsg.visible, block.GUID)
+		}
+	}
 }
