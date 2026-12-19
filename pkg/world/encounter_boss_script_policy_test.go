@@ -41,7 +41,18 @@ func TestBossScriptPullsIllyannaOnlyAtTheApexWithAReadyParty(t *testing.T) {
 	if out := phase("waiting_at_anchor"); out["action"] != nil {
 		t.Fatal("pulled away from the wait anchor", out["action"])
 	}
+	// The former wait point overlaps the pack south of the ramp. Even
+	// with Illyanna at her apex, standing in that pack is no longer ready.
 	self.X, self.Y, self.Z = 90, 500, 28.6
+	if out := phase("waiting_at_anchor"); out["action"] != nil {
+		t.Fatal("pulled from the occupied wait point", out["action"])
+	}
+	self.X, self.Y, self.Z = 96, 520, 28.6
+	boss.PositionAgeMs = proto.Uint64(2501)
+	if out := phase("waiting_for_fresh_position"); out["action"] != nil {
+		t.Fatal("pulled from a stale apex sighting", out["action"])
+	}
+	boss.PositionAgeMs = proto.Uint64(400)
 	boss.X, boss.Y = -40, 547
 	if out := phase("waiting_for_patrol_apex"); out["action"] != nil {
 		t.Fatal("pulled away from the apex", out["action"])
@@ -81,7 +92,7 @@ func TestRavenoakEscort(t *testing.T) {
 			o.Navigation.MovementPointsSupported = true
 			for _, u := range o.Players {
 				u.MapId = o.MapId
-				u.X, u.Y, u.Z = 90, 500, 28.6
+				u.X, u.Y, u.Z = 96, 520, 28.6
 				u.MovementKnown = true
 				u.CombatKnown = true
 			}

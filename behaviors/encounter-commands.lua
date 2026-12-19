@@ -48,10 +48,12 @@ local boss_scripts={
     -- east-west line along y~547 between x~-53 and x~86 (about 2.5 minutes a
     -- loop). Wait at the ramp and pull at the east apex nearest it, so the fight
     -- happens at the ramp instead of chasing her across the courtyard.
+    -- Keep the wait point on the upper ramp between the southern pack
+    -- and the near end of the patrol. The route still checks each creature.
     -- escortEntries: creatures that walk with the boss, so a leader plan that
     -- meets one of them hands off to this same script.
     dmw_illyanna={mapId=429,entry=11488,apex={x=80,y=546.5},triggerYards=10,maxPositionAgeMs=2500,
-        waitAnchor={x=90,y=500,z=28.6},anchorYards=12,escortEntries={14308}},
+        waitAnchor={x=96,y=520,z=28.6},stageYards=3,anchorYards=12,escortEntries={14308}},
 }
 -- The registered script for a creature entry on a map, if any: the leader's
 -- clear_area plan starts it as a child step when its next objective is one.
@@ -65,7 +67,7 @@ local function boss_script_for(entry,mapId)
     if found then
         local def=boss_scripts[found]
         return {name=found,mapId=def.mapId,entry=def.entry,waitAnchor=def.waitAnchor,anchorYards=def.anchorYards,
-            anchorFloorYards=def.anchorFloorYards}
+            anchorFloorYards=def.anchorFloorYards,stageYards=def.stageYards}
     end
 end
 local function retire_pull(phase)
