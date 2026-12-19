@@ -2186,6 +2186,7 @@ handlers.journal_sync=function(context,frame)
     local params=context.state.goal.params
     local cooldown=params.blockedChildCooldownSeconds or 60
     assert(type(cooldown)=="number" and cooldown>=5 and cooldown<=300,"bounded blocked-child cooldown required")
+    local finishedChild=frame.child~=nil
     local offered=frame.child and (frame.child.status=="browsed" or frame.child.status=="giver_turn_in_observed")
     if frame.child then
         local child=frame.child;frame.child=nil
@@ -2381,6 +2382,18 @@ handlers.journal_sync=function(context,frame)
             end
         end
         return tasks.await(context,"waiting_for_member_turnin")
+    end
+    -- The composed scheduler runs only on a bare root. Give it the next
+    -- tick after a child result before leaving an earned return for camp.
+    if finishedChild and optional_return and auto_mode(context) and (params.rendezvous or {}).known
+       and turnin_binding(context.state) then
+        for id,own in pairs(log) do
+            local pin=(context.memory.poi or {})[tostring(id)]
+            if own.complete and not own.failed and pin and equal(pin.sessionId,context.state.body.sessionId)
+               and (pin.turninHint or pin.turnin) then
+                return tasks.await(context,"rechecking_completed_turnin")
+            end
+        end
     end
     return rendezvous(context,frame,params.rendezvous,cooling)
 end

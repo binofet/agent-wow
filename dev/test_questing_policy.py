@@ -2217,6 +2217,22 @@ class QuestingTests(unittest.TestCase):
 
         rpc.call = observe
 
+    def test_distant_turnin_does_not_undo_each_leg_at_a_known_rendezvous(self):
+        self.distant_turnin()
+        self.goal['params']['rendezvous'] = dict(known=True, mapId=0,
+            **{k: self.rpc.pose[k] for k in ('x','y','z')})
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            with mock.patch.object(time, 'time', return_value=time.time()) as clock:
+                for _ in range(80):
+                    clock.return_value += 2.4
+                    runner.tick()
+                    if self.remaining[-1] < 3 and not self.rpc.lease:
+                        break
+            self.assertLess(self.remaining[-1], 3, self.remaining)
+            self.assertTrue(all(a > b for a, b in zip(self.remaining, self.remaining[1:])), self.remaining)
+            self.assertEqual(self.count_calls('buddy-quests.turn_in'), 0)
+
     def test_distant_turnin_uses_verified_legs_then_resolves_actual_floor(self):
         self.distant_turnin()
         # A partial route may end short of the sampled floor. Only its own
