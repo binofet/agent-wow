@@ -769,7 +769,7 @@ local function party_signal(o,clock)
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid;state.signalControlAt=tonumber(state.clockMs)
         end
-    elseif f[1]=="regroup_home" then
+    elseif f[1]=="regroup_home" or f[1]=="regroup_healer" then
         if state.current or state.next or state.plan or state.clearResume or not state.observed.anchor or
            not encounter_death_recovery or not encounter_death_recovery.home_invitation then return end
         local h=encounter_death_recovery.home_invitation(o,pick,(clock or {}).monotonicMs)
@@ -7857,10 +7857,36 @@ end
 -- aggro and patrol zones; a newly blocked point cancels the walk where it is.
 -- Admit only one verified leg of a current party invitation. This order
 -- names the leader's witnessed anchor, never the member's actual location.
-function M.regroup_anchor(o,seq)
+function M.regroup_anchor(o,seq,goal)
     local p=(state.observed or {}).anchor
-    if p and p.sequence==seq and p.positionSource=="received" and
-       not state.current and not state.next and not state.plan and not party_fighting(o) then return p end
+    if not p or p.sequence~=seq or state.current or state.next or party_fighting(o) then return end
+    local plan=state.plan
+    if not plan then
+        if not goal and p.positionSource=="received" then return p end
+        return
+    end
+    -- A surviving leader can be gathering at the frontier while the
+    -- released healer walks back through the instance entrance. Keep the
+    -- current clear and its witnessed anchor. No coordinates from a peer.
+    if not goal or not goal.child or plan.kind~="clear_area" or plan.runId~=goal.id or
+       (plan.goalId or plan.id)~=goal.child.id or plan.runGroup~=goal.instance.groupGuid or
+       plan.id~=goal.instance.currentId or plan.stage~="gather" or plan.phase~="waiting_for_party_ready" or
+       plan.child or plan.sub or plan.ownerEnded or plan.abortReason or plan.endReason or
+       plan.pendingSignal or plan.signal and (not plan.signal.settled or plan.signal.uncertain) or
+       plan.sessionId~=o.sessionId or plan.selfGuid~=o.selfGuid or plan.visitId~=o.visitId or plan.mapId~=o.mapId or
+       not near(p,plan.anchor,2) or M.rejected_origin(plan,p) then return end
+    local self=o.players[o.selfGuid]
+    if p.positionSource~="received" and not guid(self.writtenPositionRevision) then return end
+    local who,why=plan_unready(plan,o)
+    if why~="unobserved" or not plan.unready or plan.unready.guid~=who or plan.unready.reason~=why then return end
+    for _,m in ipairs(o.party.group.members or {}) do
+        if m.guid~=who then
+            local peer=o.players[m.guid]
+            if not alive(peer) or peer.positionInferred or
+               not near(position(peer,o.mapId),plan.anchor,M.plan_tuning.gather_yards) then return end
+        end
+    end
+    return p,who,plan.id
 end
 function M.regroup_step(t,o,now)
     local h=t.regroupLeg
