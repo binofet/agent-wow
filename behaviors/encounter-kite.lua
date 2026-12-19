@@ -1,5 +1,5 @@
 -- Optional WSG spacing in the shared encounter, never a pursuit or a new
--- objective. Only the attacker's witnessed, positive melee hit qualifies.
+-- objective. Only witnessed melee pressure triggers Nova or movement.
 -- The player_selection annotation on an engaged adversary has no hit time.
 local M = {}
 local step_ms, window_ms, cooldown_ms = 600, 1500, 4500
@@ -173,6 +173,35 @@ function M.receipt(k,r)
     end
 end
 
+-- Prefer the fastest learned slow over damage per second during a kite.
+-- Family 122 is a caster-centered instant. It needs no object target.
+local function frost(obs,me,family,d2)
+    if not obs.spellbookKnown or not me.powerKnown or (me.powerType or 0)~=0 or
+       (me.gcdRemainingMs or 0)>0 or me.moving then return end
+    local best,cast,rank
+    for key,r in pairs(obs.spells or {}) do
+        local id,ms,tier=tonumber(key),r.castTimeMs or 0,r.rank or 0
+        if id and id>0 and id%1==0 and id<=4294967295 and tostring(id)==key and
+           r.familyId==family and r.known and r.metadataKnown and r.ready and r.available and
+           (r.powerType or 0)==0 and (tonumber(r.cost) or math.huge)<=(me.power or 0) and
+           (r.cooldownRemainingMs or 0)==0 and
+           (family==122 and ms==0 and r.capability=="generic" or
+            family==116 and (r.capability=="generic" or r.capability=="offense") and
+            d2>=(r.minRange or 0)^2 and d2<(r.maxRange or 0)^2) and
+           (not best or ms<cast or ms==cast and (tier>rank or tier==rank and id<best)) then
+            best,cast,rank=id,ms,tier
+        end
+    end
+    return best
+end
+
+local function ranged_press(obs,proposal,target,id)
+    if obs.spells[tostring(id)].capability=="offense" then return proposal(obs,"offense",target,id) end
+    local action=proposal(obs,"cast_spell",nil,id)
+    action.targets={mask=2,objectGuid=target}
+    return action
+end
+
 function M.decide(frame,obs,state,out,intent,busy,classes,movement,damage_spell,proposal)
     local me=(obs.players or {})[obs.selfGuid]
     local nav=obs.navigation or {}
@@ -250,7 +279,31 @@ function M.decide(frame,obs,state,out,intent,busy,classes,movement,damage_spell,
             spaced=distance2(me,a)>=1 and distance2(me,p)>math.max(a.dist,4^2) and not id and
                 (me.positionRevision~=a.pose or me.writtenPositionRevision~=a.written)
             out.kite={phase=spaced and "gap_increased" or "no_progress",sourceGuid=a.id}
+            -- Nova's global cooldown can outlast the step. Recheck the
+            -- measured gap on the next frame within the original window.
+            if spaced and a.focus==out.focusGuid and k.novaUntil and now<k.novaUntil and
+               (me.gcdRemainingMs or 0)>0 then
+                out.action=nil
+                return
+            end
             k.step=nil
+        end
+    end
+    local d2=distance2(me,focus)
+    local threatened=not a and not turn and not (k.untilMs and now<k.untilMs) and d2<=15^2 and
+        focus.combatKnown and focus.inCombat and focus.selectedTargetGuid==obs.selfGuid
+    local slow=not healer and not intent.damage and not obs.damage and not id and
+        (spaced or turn or threatened) and living(focus) and fresh(focus) and d2>4^2 and frost(obs,me,116,d2)
+    -- A fresh, close opponent targeting us in combat can be slowed before
+    -- the first hit. Never move or turn on selection alone.
+    if slow and threatened and
+       view.phase=="in_position" and movement.matches_target_position(view,obs.visitId,out.focusGuid,
+           {rangeYards=obs.spells[tostring(slow)].maxRange,requireLos=true}) then
+        local dx,dy=(focus.x or 0)-(me.x or 0),(focus.y or 0)-(me.y or 0)
+        if dx*math.cos(me.orientation or 0)+dy*math.sin(me.orientation or 0)>0 then
+            out.action=ranged_press(obs,proposal,out.focusGuid,slow)
+            out.kite={phase="frostbolt",sourceGuid=out.focusGuid}
+            return
         end
     end
     -- A timed movement owns the dispatch through STOP. A free moving
@@ -260,7 +313,7 @@ function M.decide(frame,obs,state,out,intent,busy,classes,movement,damage_spell,
        (me.moving and id or not me.moving and not id and (spaced or turn)) then
         local opts=me.moving and {instant_only=true,mobile=true,ranged_only=true} or
             {ranged_only=true,genericDamageFamily=116,family_weights={[116]=2}}
-        local spell=damage_spell(obs,focus,opts)
+        local spell=slow or damage_spell(obs,focus,opts)
         local rank=spell and obs.spells[tostring(spell)]
         if me.moving and spell then
             out.action=proposal(obs,"offense",out.focusGuid,spell)
@@ -283,12 +336,7 @@ function M.decide(frame,obs,state,out,intent,busy,classes,movement,damage_spell,
                 local dx,dy=(focus.x or 0)-(me.x or 0),(focus.y or 0)-(me.y or 0)
                 if dx*math.cos(me.orientation or 0)+dy*math.sin(me.orientation or 0)>0 and
                    distance2(me,focus)>=turn.minRangeYards^2 then
-                    if rank.capability=="generic" then
-                        out.action=proposal(obs,"cast_spell",nil,spell)
-                        out.action.targets={mask=2,objectGuid=out.focusGuid}
-                    else
-                        out.action=proposal(obs,"offense",out.focusGuid,spell)
-                    end
+                    out.action=ranged_press(obs,proposal,out.focusGuid,spell)
                     out.kite={phase="cast_after_turn",sourceGuid=turn.target}
                 end
             end
@@ -307,6 +355,19 @@ function M.decide(frame,obs,state,out,intent,busy,classes,movement,damage_spell,
     -- floor, obstacles and creature clearances before any transport write.
     local step=movement.anchor_step(obs,state.sequence,to,nil,{maxMs=step_ms})
     if not step then return end
+    if not healer and not retry and id==out.focusGuid and not intent.damage and not obs.damage and
+       not (k.novaUntil and now<k.novaUntil) and not next(obs.protectedAuras or {}) and
+       not next(state.controls or {}) and not next(obs.controlObserved or {}) then
+        local nova=frost(obs,me,122)
+        if nova then
+            -- One attempt before a fresh escape decision, independent of
+            -- whether the server roots, resists or never acknowledges it.
+            k.novaUntil=now+cooldown_ms
+            out.action=proposal(obs,"cast_spell",nil,nova)
+            out.kite={phase="frost_nova",sourceGuid=id}
+            return
+        end
+    end
     k.step={seq=state.sequence,id=id,focus=out.focusGuid,x=me.x,y=me.y,z=me.z,dist=dist,angle=angle,at=now,
         pose=me.positionRevision,written=me.writtenPositionRevision,alternate=retry or false}
     k.untilMs=now+cooldown_ms
