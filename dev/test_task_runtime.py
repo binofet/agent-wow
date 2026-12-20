@@ -504,12 +504,68 @@ class RuntimeTests(unittest.TestCase):
             self.assertNotIn('attempts', raw)
             with self.assertRaisesRegex(m.Error, 'already_attempted'):
                 self.runner(store).request(dict(id='audit-0', method='vendor.list', params={}))
-            log = self.folder/'attempts.jsonl'
+            log = self.folder/runner.data['attempts'].filename
             original = log.read_bytes()
             log.write_bytes(original.replace(b'audit-0', b'altered'))
             with self.assertRaisesRegex(m.Error, 'attempt_log_invalid'): store.load()
             log.write_bytes(original[:-1])
             with self.assertRaisesRegex(m.Error, 'attempt_log_short'): store.load()
+
+    def test_unbound_log_collision_never_overwrites_existing_bytes(self):
+        with m.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.audit(runner, 1)
+            store.save(dict(runner.data, attempts=list(runner.data['attempts'])))
+            collision = m.uuid.uuid4()
+            existing = self.folder/('attempts-' + collision.hex + '.jsonl')
+            existing.write_bytes(b'unrelated'*200)
+            existing.chmod(0o600)
+            with patch.object(m.uuid, 'uuid4', return_value=collision):
+                with self.assertRaises(FileExistsError):
+                    self.runner(store).request(self.buy()['action'])
+            self.assertEqual(self.purchases(), [])
+            self.assertEqual(existing.read_bytes(), b'unrelated'*200)
+            self.runner(store).persist()
+            self.assertEqual(len(store.load()['attempts']), 1)
+            self.assertEqual(existing.read_bytes(), b'unrelated'*200)
+
+    def test_empty_legacy_and_zero_prefix_checkpoint_ignore_unbound_file(self):
+        for legacy in (False, True):
+            with m.Store(self.folder/str(legacy)) as store:
+                runner = self.runner(store)
+                if legacy:
+                    store.save(dict(runner.data, attempts=[]))
+                else:
+                    runner.persist()
+                existing = store.folder/'attempts.jsonl'
+                existing.write_bytes(b'unbound'*200)
+                existing.chmod(0o600)
+                self.runner(store).request(self.buy()['action'])
+                self.assertEqual(existing.read_bytes(), b'unbound'*200)
+                self.assertEqual(store.load()['attempts'][0]['outcome'], 'rpc_result')
+
+    def test_interrupted_first_settlement_keeps_unbound_file_and_pending(self):
+        with m.Store(self.folder) as store:
+            runner = self.runner(store)
+            runner.persist()
+            replace = os.replace
+            def fail(src, dst):
+                if list(self.folder.glob('attempts*.jsonl')): raise OSError('interrupted publication')
+                replace(src, dst)
+            with patch.object(os, 'replace', fail):
+                with self.assertRaises(OSError): runner.request(self.buy()['action'])
+            orphan, = self.folder.glob('attempts*.jsonl')
+            before = orphan.read_bytes()
+            self.assertTrue(before)
+        with m.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.assertEqual(runner.data['pending'][0]['id'], 'buy-1')
+            with self.assertRaisesRegex(m.Error, 'already_attempted'): runner.request(self.buy()['action'])
+            runner.request(dict(id='later', method='vendor.list', params={}))
+            self.assertNotEqual(runner.data['attempts'].filename, orphan.name)
+            self.assertEqual(orphan.read_bytes(), before)
+            self.assertEqual(len(store.load()['attempts']), 2)
+            self.assertEqual(len(self.purchases()), 1)
 
     def test_failed_publication_recovers_only_committed_prefix(self):
         for after in (False, True):
@@ -520,12 +576,12 @@ class RuntimeTests(unittest.TestCase):
                 runner.persist()
                 sync = store.sync_directory
                 def fail():
-                    if (folder/'attempts.jsonl').stat().st_size > prior: raise OSError('sync')
+                    if (folder/runner.data['attempts'].filename).stat().st_size > prior: raise OSError('sync')
                     sync()
-                prior = (folder/'attempts.jsonl').stat().st_size
+                prior = (folder/runner.data['attempts'].filename).stat().st_size
                 replace = os.replace
                 def before(src, dst):
-                    if (folder/'attempts.jsonl').stat().st_size > prior: raise OSError('rename')
+                    if (folder/runner.data['attempts'].filename).stat().st_size > prior: raise OSError('rename')
                     replace(src, dst)
                 with patch.object(store, 'sync_directory', fail) if after else patch.object(os, 'replace', before):
                     with self.assertRaises(OSError): runner.request(self.buy()['action'])
@@ -544,7 +600,7 @@ class RuntimeTests(unittest.TestCase):
                 runner = self.runner(store)
                 rows = self.audit(runner, count)
                 runner.persist()
-                log = store.folder/'attempts.jsonl'
+                log = store.folder/runner.data['attempts'].filename
                 prior = log.read_bytes()
                 with patch.object(m.Attempts, '__iter__', side_effect=AssertionError), \
                         patch.object(m.Attempts, '__deepcopy__', side_effect=AssertionError), \
@@ -563,7 +619,7 @@ class RuntimeTests(unittest.TestCase):
             runner = self.runner(store)
             self.audit(runner, 300)
             with self.assertRaisesRegex(m.Error, 'controller_storage_budget_reached'): runner.persist()
-            self.assertFalse((store.folder/'attempts.jsonl').exists())
+            self.assertFalse(list(store.folder.glob('attempts*.jsonl')))
             store.save(runner.data, lifecycle=True)
             self.assertEqual(len(store.load()['attempts']), 300)
             with self.assertRaisesRegex(m.Error, 'controller_storage_budget_reached'):
@@ -575,7 +631,7 @@ class RuntimeTests(unittest.TestCase):
             runner = self.runner(store)
             self.audit(runner, 5)
             runner.persist()
-            log = store.folder/'attempts.jsonl'
+            log = store.folder/runner.data['attempts'].filename
             sync = os.fsync
             def fail(fd):
                 if os.fstat(fd).st_ino == log.stat().st_ino: raise OSError('audit sync')
@@ -593,7 +649,7 @@ class RuntimeTests(unittest.TestCase):
         with m.Store(self.folder) as store:
             runner=self.runner(store);rows=self.audit(runner,165)
             rows[-1]['outcome']='pending';runner.data['pending']=[rows[-1]];runner.persist()
-            self.assertGreater((self.folder/'attempts.jsonl').stat().st_size,m.MAX_POLICY_STATE)
+            self.assertGreater((self.folder/runner.data['attempts'].filename).stat().st_size,m.MAX_POLICY_STATE)
             before=copy.deepcopy(rows);resumed=self.runner(store);resumed.tick()
             self.assertEqual(resumed.data['attempts'],before);self.assertEqual(resumed.data['pending'],[before[-1]])
             self.assertNotIn('attempts',self.bridge.inputs[-1]);m.packed(self.bridge.inputs[-1],m.MAX_INPUT)

@@ -156,6 +156,7 @@ class Attempts(list):
         super().__init__(rows)
         self.by_id = {row['id']: i for i, row in enumerate(self)}
         self.open_slots = {i for i, row in enumerate(self) if not offset or row['outcome'] == 'pending'}
+        self.filename = None
         self.file_identity = None
         self.offset = offset
         self.digest = digest or hashlib.sha256()
@@ -186,7 +187,13 @@ class Attempts(list):
         end = self.offset + len(suffix)
         checkpoint = dict(value)
         del checkpoint['attempts']
+        # Never infer ownership of a pre-existing file from an empty prefix.
+        # On interrupted first publication, leave that file intact and allocate
+        # a fresh name on retry. Only a published nonempty prefix binds a log.
+        if not self.offset and suffix:
+            self.filename = 'attempts-' + uuid.uuid4().hex + '.jsonl'
         checkpoint.update(version=2, attemptLog=dict(count=len(self), size=end,
+                          file=self.filename if end else None,
                           sha256=digest.hexdigest(), pending=pending))
         return packed(checkpoint, limit-end), suffix, digest, {i for i, _ in pending}
 
@@ -210,7 +217,9 @@ def restore_attempts(folder, data, budget):
 
     remaining = log['size']
     if remaining:
-        with checked_file(folder/'attempts.jsonl', MAX_CONTROLLER_LIMIT) as (fd, info), \
+        require(isinstance(log.get('file'), str)
+                and re.fullmatch(r'attempts-[a-f0-9]{32}\.jsonl', log['file']), 'attempt_log_invalid')
+        with checked_file(folder/log['file'], MAX_CONTROLLER_LIMIT) as (fd, info), \
                 os.fdopen(fd, 'rb', closefd=False) as stream:
             require(info.st_size >= remaining, 'attempt_log_short')
             while remaining:
@@ -224,6 +233,7 @@ def restore_attempts(folder, data, budget):
     require(digest.hexdigest() == log.get('sha256') and None not in rows, 'attempt_log_invalid')
     attempts = Attempts(rows, log['size'], digest)
     if attempts.offset:
+        attempts.filename = log['file']
         attempts.file_identity = (info.st_dev, info.st_ino)
     data.update(version=1, attempts=attempts)
 
@@ -315,8 +325,8 @@ class Store:
         offset = attempts.offset
         if not offset and not suffix:
             return
-        flags = os.O_WRONLY if offset else os.O_WRONLY | os.O_CREAT
-        with checked_file(self.folder/'attempts.jsonl', self.max_bytes, flags=flags) as (fd, info):
+        flags = os.O_WRONLY if offset else os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with checked_file(self.folder/attempts.filename, self.max_bytes, flags=flags) as (fd, info):
             identity = (info.st_dev, info.st_ino)
             require(not offset or attempts.file_identity == identity, 'attempt_log_replaced')
             require(info.st_size >= offset, 'attempt_log_short')
@@ -792,9 +802,7 @@ class Runner:
                         catalogRevision=catalog['revision'])
         self.data = store.load()
         if self.data is None:
-            try: (store.folder/'attempts.jsonl').lstat()
-            except FileNotFoundError: pass
-            else: raise Error('attempt_checkpoint_missing')
+            require(not any(store.folder.glob('attempts*.jsonl')), 'attempt_checkpoint_missing')
             self.data = dict(version=1, identity=identity, goalId=goal['id'], memory={}, phase='starting', done=False, tick=0,
                              last=None, pending=[], attempts=[], goodRevision='', rejectedRevision='', policyError='')
         require(isinstance(self.data, dict) and type(self.data.get('version')) is int and self.data['version'] == 1
