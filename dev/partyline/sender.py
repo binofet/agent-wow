@@ -11,7 +11,7 @@ from .link import Link
 from .music import Unavailable
 from .mux import AUDIO, BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
-_TAG_TICK = .001  # FLV timestamp unit, never a control-read deadline.
+_TAG_TICK = .001  # Existing finite-session sampling rule. Never bounds ongoing YouTube.
 _FLV_CLOCK_MS = 1 << 32
 
 
@@ -80,15 +80,38 @@ class Window:
             self.end("control_unreadable")
 
     def cut_clear(self, hold, sampled, version):
-        # The age bound belongs to the selected picture. A successful
-        # control read has no relationship to the FLV timestamp units.
-        self.check()
-        held = hold()
-        self.check()
-        return (not held and version == self.snapshot()
-                and self.clock() < sampled + FRAME_MS/1000)
+        # Keep the original two-sample freshness rule for bounded shows.
+        # A stable ongoing scan always returns on its first pass.
+        for _ in range(2):
+            start = self.clock()
+            self.check()
+            held = hold()
+            self.check()
+            if version != self.snapshot():
+                self.check()  # Latch a STOP that raced the final lookup.
+                return False
+            now = self.clock()
+            if held or now >= sampled + FRAME_MS/1000:
+                return False
+            if self.until is None or now < start + _TAG_TICK:
+                return True
+        return False
 
     def _scan(self, version):
+        if self.until is not None:
+            # Preserve the finite, metered launcher's original fail-closed
+            # resample, including a zero-cost continuation of a short write.
+            for _ in range(2):
+                if self.permitted() is not True:
+                    self.end("owner_revoked")
+                start = self.clock()
+                self._check_local()
+                if self.clock() < start + _TAG_TICK:
+                    break
+            else:
+                self.end("control_stale")
+            return version is None or version == self.snapshot()
+
         # Bracket all local lookups with ownership checks. A successful
         # ongoing scan completes even under sustained scheduling delay.
         if self.permitted() is not True:
