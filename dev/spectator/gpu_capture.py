@@ -19,7 +19,7 @@ GPU_FILES = ("d3d9.dll", "libwb_gpu_capture.so", "VkLayer_wb_gpu_capture.json", 
 RUNTIME_FILES = ("proton", "files/bin/wine", "files/bin/wineserver",
                  "files/lib/wine/x86_64-unix/winevulkan.so", "files/lib/wine/dxvk/i386-windows/d3d9.dll")
 DEVICE = "NVIDIA GeForce RTX 4090"
-SCENE_MASK = "filtered-720p-v1"
+SCENE_MASK = "filtered-720p-idr-v2"
 # ALSA can write its recovery prefix, optional PCM label and diagnostic
 # text separately. Only these exact prefixes may share a frame line.
 FRAME = re.compile(r"(?:ALSA lib pcm\.c:[0-9]+:\(snd_pcm_recover\) (?:\[error\.pcm\] )?)?"

@@ -224,7 +224,7 @@ struct Cuda {
     void configure_privacy(const WbHostEncoderInfo& info) {
         const char* profile = std::getenv("WB_GPU_CAPTURE_PRIVACY");
         if (!profile) return;
-        if (std::strcmp(profile, "filtered-720p-v1") != 0 ||
+        if (std::strcmp(profile, "filtered-720p-idr-v2") != 0 ||
             info.width != 1280 || info.height != 720 || info.pitch != 1280 * 4 ||
             info.output_format != WB_HOST_ENCODER_MATROSKA)
             throw std::runtime_error("unsupported filtered GPU privacy layout");
@@ -470,13 +470,15 @@ struct Encoder {
         check(api.nvEncGetEncodePresetConfigEx(encoder, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID, tuning, &preset),
             "obtain synchronous no-reorder H.264 preset");
         auto& config = preset.presetCfg;
-        config.frameIntervalP = 1;
-        config.gopLength = info.fps;
+        // Only the filtered viewer is paced from individual compressed pictures.
+        // No picture may reference entry UI or a skipped presentation slot.
+        config.frameIntervalP = cuda.fill_scene ? 0 : 1;
+        config.gopLength = cuda.fill_scene ? 1 : info.fps;
         config.rcParams.enableLookahead = 0;
         config.rcParams.zeroReorderDelay = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         config.rcParams.averageBitRate = capture_bitrate();
-        config.encodeCodecConfig.h264Config.idrPeriod = info.fps;
+        config.encodeCodecConfig.h264Config.idrPeriod = config.gopLength;
         config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
         NV_ENC_INITIALIZE_PARAMS init{};
         init.version = NV_ENC_INITIALIZE_PARAMS_VER;
@@ -521,7 +523,7 @@ struct Encoder {
     }
 
     void encode(uint32_t width, uint32_t height, uint32_t pitch, uint32_t index, uint64_t timestamp,
-                EncodedOutput& sink) {
+                EncodedOutput& sink, bool independent) {
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map.registeredResource = registration;
@@ -538,6 +540,8 @@ struct Encoder {
         picture.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         picture.frameIdx = index;
         picture.inputTimeStamp = timestamp;
+        if (independent)
+            picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         check(api.nvEncEncodePicture(encoder, &picture), "encode device frame");
         NV_ENC_LOCK_BITSTREAM bitstream{};
         bitstream.version = NV_ENC_LOCK_BITSTREAM_VER;
@@ -546,6 +550,8 @@ struct Encoder {
         locked = true;
         if (!bitstream.bitstreamSizeInBytes || bitstream.outputTimeStamp != timestamp)
             throw std::runtime_error("NVENC produced no packet for the requested frame timestamp");
+        if (independent && bitstream.pictureType != NV_ENC_PIC_TYPE_IDR)
+            throw std::runtime_error("filtered GPU picture was not independently decodable");
         sink.write({static_cast<const uint8_t*>(bitstream.bitstreamBufferPtr), bitstream.bitstreamSizeInBytes},
                    timestamp, bitstream.pictureType == NV_ENC_PIC_TYPE_IDR);
         check(api.nvEncUnlockBitstream(encoder, output), "unlock compressed output");
@@ -651,13 +657,14 @@ extern "C" int wb_host_encoder_encode(WbHostEncoder* consumer, uint64_t sequence
         CurrentContext current(consumer->cuda);
         consumer->cuda.transfer(consumer->pitch, consumer->height);
         consumer->encoder.encode(consumer->width, consumer->height, consumer->pitch,
-                                 static_cast<uint32_t>(consumer->frames), timestamp, consumer->output);
+                                 static_cast<uint32_t>(consumer->frames), timestamp, consumer->output,
+                                 consumer->cuda.fill_scene != nullptr);
         current.restore();
         consumer->last_sequence = sequence;
         consumer->last_timestamp = timestamp;
         ++consumer->frames;
         if (consumer->frames == 1 && consumer->cuda.fill_scene)
-            std::fprintf(stderr, "WB_GPU_PRIVACY filtered-720p-v1\n");
+            std::fprintf(stderr, "WB_GPU_PRIVACY filtered-720p-idr-v2\n");
         return consumer->frame_limit && consumer->frames==consumer->frame_limit ? WB_HOST_ENCODER_COMPLETE : WB_HOST_ENCODER_OK;
     } catch (const std::exception& exception) {
         consumer->failed = true;

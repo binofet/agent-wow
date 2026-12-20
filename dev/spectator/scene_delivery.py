@@ -1,0 +1,264 @@
+"""Stage one already selected, independently cleared GPU view for its owner.
+
+Run with dev on the module path. No source discovery, viewer actions, new
+network connection, preview registration or publisher control. A private
+candidate directory is never itself permission to use its contents.
+"""
+from contextlib import ExitStack
+import fcntl
+import os
+from pathlib import Path
+import select
+import threading
+
+from partyline.world import _commit
+from .private_preview import Changes, graph_identity, owner, read
+from .scene_blocks import ALIASES, _checked, extract, require
+
+
+class _Input:
+    """A forward-only pinned file. Short reads never turn a live edge into EOF."""
+
+    def __init__(self, stack, path, wait):
+        self.path, self.wait = path, wait
+        self.size = 0
+        owner(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        self.file = stack.enter_context(os.fdopen(fd, "rb", buffering=0))
+        self.check()
+
+    def check(self):
+        info = os.fstat(self.file.fileno())
+        require(owner(self.path)[:2] == (info.st_dev, info.st_ino)
+                and info.st_nlink == 1 and info.st_size >= self.size, "changed input file")
+        self.size = info.st_size
+
+    def read(self, size):
+        require(size > 0, "invalid demux request")
+        while True:
+            data = self.file.read(size)
+            if data:
+                return data
+            self.wait()
+
+
+def _children(stack, status):
+    parent = status["launcherPid"]
+    ids = {status[key] for key in ("displayPid", "observerPid", "rendererPid", "focusPid")}
+    handles = []
+    for pid in ids | {parent}:
+        fd = os.pidfd_open(pid)
+        stack.callback(os.close, fd)
+        handles.append(fd)
+    children = Path(f"/proc/{parent}/task/{parent}/children")
+    require(len(ids) == 4 and ids <= set(map(int, children.read_text().split())),
+            "lost original recorder children")
+    return handles
+
+
+def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, report_gap):
+    """Follow a single explicit recording from its beginning, privately.
+
+    attest(evidence, status) supplies an independent, nonblocking Coverage
+    for those exact inputs after checking filtered identity, visual clearance,
+    owner and holds. The owner must signal loss_fd on *any* loss, including
+    a stop that is later removed. It remains live throughout blocked I/O.
+    offer(block, folder, check, revoked_fd) receives only sealed files and
+    their mapping. The consumer must dup the read end for that take, check
+    before use and invalidate its queue on readability (including EOF on
+    writer death). withdraw(take, reason) targets that take only and must
+    not wait on offer. No callback is retried.
+    """
+    import av
+
+    with ExitStack() as stack:
+        root = directory / "take"
+        alias = directory.name
+        lane, = [lane for lane, name in ALIASES.items() if name == alias]
+        work = root / ("view-" + alias.lower())
+        for folder in (directory, root, work, receivers, output):
+            require(folder.resolve(strict=True) == folder, "indirect source directory")
+            owner(folder, True)
+        require(output.name == lane, "wrong destination lane")
+        # Serialize only competing writers for this lane or this recording.
+        def exclusive(path):
+            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+
+        lock, lane_lock = exclusive(work), exclusive(output)
+
+        status = work / "recording-status.json"
+        evidence = directory / "source.json"
+        binding = receivers / (lane + ".json")
+        stops = {directory / "WITHDRAWN", root / "STOP_RECORDING", work / ".gpu-stop"}
+        protected = {directory, root, work, receivers, output, evidence, binding, *stops}
+        initial = read(status)
+        audio = initial["audio"]
+        require(audio["mode"] in ("none", "game"), "unrecognized audio input")
+        runtime = graph = None
+        if audio["mode"] == "game":
+            runtime = Path(audio["runtime"])
+            graph = graph_identity(runtime)
+            protected.update((runtime, runtime / "pipewire-0", runtime / "pulse", runtime / "pulse/native"))
+        watch = Changes(work, protected)
+        stack.callback(os.close, watch.fd)
+        # Separate wakeups so a synchronous clearance check cannot consume
+        # the edge that wakes a blocked Matroska or CSV read.
+        progress = Changes(work, set())
+        stack.callback(os.close, progress.fd)
+        original = read(evidence)
+        pin = owner(binding)
+        require(original["alias"] == alias and pin[1:] ==
+                (original["bindingInode"], original["bindingUpdated"]), "wrong source binding")
+        first = attest(original, initial)
+        identity = _checked(first)
+        require(first.status is initial and first.lane == lane, "wrong viewer")
+        live = [loss_fd, *_children(stack, initial)]
+        cancel, signal = os.pipe2(os.O_CLOEXEC)
+        stack.callback(os.close, cancel)
+        stack.callback(os.close, signal)
+        guard = threading.Lock()
+        ended = threading.Event()
+        active = None
+        start_boundary = initial.get("discardThroughSequence", 0)
+        revoked_fd = revoke_writer = None
+        failures = []
+
+        def wait():
+            readable, _, _ = select.select([cancel, progress.fd], [], [])
+            require(cancel not in readable, "recording withdrawn")
+            progress.check()
+
+        media = _Input(stack, work / (alias.lower() + "-view-video.mkv"), wait)
+        rows = _Input(stack, work / "gpu-readbacks.csv", wait)
+
+        def revoke(take, reason):
+            nonlocal active, revoke_writer
+            with guard:
+                if active != take:
+                    return
+                active = None
+                writer, revoke_writer = revoke_writer, None
+                # EOF invalidates the consumer's duplicate even if the owner
+                # callback gets interrupted. A newer take has its own pipe.
+                os.close(writer)
+            withdraw(take, reason)
+
+        def observe():
+            with guard:
+                require(not ended.is_set(), "recording withdrawn")
+                watch.check()
+                require(not any(os.path.lexists(path) for path in stops)
+                        and owner(binding) == pin and read(evidence) == original
+                        and os.path.samestat(os.fstat(lane_lock), output.lstat())
+                        and os.path.samestat(os.fstat(lock), work.lstat()), "lost source or stop")
+                media.check()
+                rows.check()
+                current = read(status)
+                require(current["audio"] == audio and (runtime is None or graph_identity(runtime) == graph)
+                        and Path(current["video"]["captureHealth"]["output"]) == media.path,
+                        "changed graph or recording")
+                sample = attest(original, current)
+                require(sample.status is current and _checked(sample) == identity, "changed clearance")
+                watch.check()
+                require(not select.select(live, [], [], 0)[0], "lost viewer or owner")
+                expired = active if current.get("discardThroughSequence", 0) > start_boundary else None
+            if expired:
+                revoke(expired, "no new picture for a receiver block")
+            return sample
+
+        def monitor():
+            # Never wait for the encoder, demuxer, filesystem commit or
+            # receiving callback to return before invalidating a delivery.
+            try:
+                while True:
+                    ready, _, _ = select.select([cancel, watch.fd, *live], [], [])
+                    if cancel in ready:
+                        return
+                    observe()
+            except BaseException as exc:
+                failures.append(exc)
+                ended.set()
+                os.write(signal, b"x")
+                try:
+                    with guard:
+                        take = active
+                    if take:
+                        revoke(take, "lost viewer or clearance")
+                except BaseException as failure:
+                    failures.append(failure)
+
+        def confirmed():
+            number = initial["firstCoveredSequence"]
+            while True:
+                s = observe().status
+                if number > s["lastCoveredSequence"]:
+                    wait()
+                    continue
+                # The launcher flushes this prefix before replacing status.
+                for _ in range(s["lastCoveredSequence"] - number + 1):
+                    line = rows.file.readline()
+                    require(line.endswith(b"\n"), "lost confirmed readback")
+                    number += 1
+                    yield line
+
+        target = None
+        folder_fd = None
+
+        def commit(block):
+            nonlocal active, start_boundary, target, folder_fd, revoked_fd, revoke_writer
+            take = block.take
+            current = observe()
+            boundary = current.status.get("discardThroughSequence", 0)
+            require(block.rows[0][0] > boundary, "retired block")
+            if block.sequence == 0:
+                with guard:
+                    require(active is None and not ended.is_set(),
+                            "delivery already active or retired")
+                    if revoked_fd is not None:
+                        os.close(revoked_fd)
+                        revoked_fd = None
+                    revoked_fd, revoke_writer = os.pipe2(os.O_CLOEXEC)
+                    active, start_boundary = take, boundary
+                target = output / take
+                target.mkdir(mode=0o700)
+                if folder_fd is not None:
+                    os.close(folder_fd)
+                    folder_fd = None
+                folder_fd = os.open(target, os.O_DIRECTORY | os.O_NOFOLLOW)
+
+            def check():
+                s = observe().status
+                require(active == take and not ended.is_set()
+                        and s.get("discardThroughSequence", 0) == boundary
+                        and owner(target, True)[:2] == (os.fstat(folder_fd).st_dev, os.fstat(folder_fd).st_ino),
+                        "changed delivery")
+
+            check()
+            stem = f"{block.sequence:06d}"
+            _commit(folder_fd, stem + ".mkv", block.media, check)
+            _commit(folder_fd, stem + ".json", block.manifest, check)
+            check()
+            offer(block, target, check, revoked_fd)
+            check()
+
+        observe()
+        watcher = threading.Thread(target=monitor)
+        watcher.start()
+        try:
+            with av.open(media, "r", format="matroska", options={"protocol_whitelist": "pipe"}) as src:
+                extract(src, confirmed(), observe=observe, emit=commit, withdraw=revoke, report_gap=report_gap)
+        finally:
+            ended.set()
+            os.write(signal, b"x")
+            watcher.join()
+            if folder_fd is not None:
+                os.close(folder_fd)
+            if revoked_fd is not None:
+                os.close(revoked_fd)
+            if revoke_writer is not None:
+                os.close(revoke_writer)
+            if failures:
+                raise RuntimeError("lost delivery guard") from failures[0]

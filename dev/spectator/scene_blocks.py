@@ -17,7 +17,8 @@ import time
 
 MS = Fraction(1, 1000)
 NS = 1_000_000_000
-PICTURES = 60
+FPS = 30
+PICTURES = 2 * FPS
 SILENCE = bytes(1600 * 2 * 2)  # 48 kHz, 30 pictures/s, stereo s16le
 ALIASES = {"WORLD": "World", "INSTANCE": "West"}
 
@@ -46,7 +47,7 @@ class Block:
     take: str
     sequence: int
     origin: int  # Conservative whole-second delay anchor. Exact UTC stays in rows.
-    rows: tuple  # one-based sequence, elapsed us, UTC lower/upper ns, global slot
+    rows: tuple  # display slot -> original (sequence, elapsed us, UTC lower/upper ns, slot)
     media: bytes
     manifest: bytes
 
@@ -58,8 +59,10 @@ def _block(sample, take, index, origin, clock, raw):
     end = start + 2
     require(sample.until == "owner-stop" or type(sample.until) is int and end <= sample.until,
             "block crosses owner stop")
-    require((start - 1) * NS < clock[0][3] <= start * NS and clock[-1][3] <= end * NS,
-            "conservative receiver clock changed")
+    require(len(clock) == PICTURES and end * NS <= sample.through_ns
+            and any(row[3] >= start * NS for row in clock)
+            and all(row[3] <= start * NS + i * NS // FPS for i, row in enumerate(clock)),
+            "uncovered receiver interval")
     def utc(seconds):
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
     seal = dict(source=sample.lane, take=take, sequence=index, startUtc=utc(start), endUtc=utc(end),
@@ -100,7 +103,7 @@ def _idr(packet, length):
 
 
 def _remux(stream, pictures):
-    """Copy AVC access units, subtract only the cut origin and interleave silence."""
+    """Copy independent AVC access units onto the display clock with silence."""
     import av
 
     output = BytesIO()
@@ -160,15 +163,25 @@ def _checked(sample):
             and s["observationOnly"] is True and s["video"]["trackReady"] is True
             and s["privateEntry"] == {"login": "character_list", "selection": "confirmed"}
             and not {"error", "reason", "marker", "signal", "exitedChildren", "cleanup"} & s.keys()
-            and health.get("preEncodeMask") == "filtered-720p-v1" and "error" not in health
+            and s["video"]["viewport"] == {"width": 1280, "height": 720}
+            and s["video"]["recordFps"] == FPS and "spool" not in s
+            and health.get("preEncodeMask") == "filtered-720p-idr-v2" and "error" not in health
             and health.get("rawCpuPixelTransfer") is False and health.get("presentationSurface") is False
             and type(s["window"]) is str and s["window"],
             "unqualified filtered recording")
+    require(type(s["sceneThroughUtcNs"]) is int and sample.through_ns <= s["sceneThroughUtcNs"] <= now
+            and type(s.get("discardThroughSequence", 0)) is int
+            and 0 <= s.get("discardThroughSequence", 0) <= s["lastCoveredSequence"],
+            "lost verified GPU clock")
     bounds = tuple(s["firstFrameUtcBoundsNs"])
     require(len(bounds) == 2 and all(type(n) is int and n > 0 for n in bounds)
             and bounds[0] + 2_000 <= bounds[1] <= sample.through_ns, "invalid first readback")
+    tail = tuple(s["lastFrameUtcBoundsNs"])
+    require(len(tail) == 2 and all(type(n) is int and n > 0 for n in tail)
+            and tail[1] - tail[0] == bounds[1] - bounds[0]
+            and bounds[1] <= tail[1] <= s["sceneThroughUtcNs"], "invalid covered tail")
     require(all(type(s[k]) is int and s[k] > 0 for k in (
-                "launcherPid", "rendererPid", "observerPid", "displayPid",
+                "launcherPid", "rendererPid", "observerPid", "displayPid", "focusPid",
                 "firstCoveredSequence", "lastCoveredSequence", "coveredFrames"))
             and s["lastCoveredSequence"] == s["firstCoveredSequence"] + s["coveredFrames"] - 1
             and type(health["frames"]) is int and type(s["missedSlots"]) is int and s["missedSlots"] >= 0
@@ -176,24 +189,58 @@ def _checked(sample):
             and 0 < s["coveredFrames"] <= s["lastCoveredSequence"] <= health["frames"],
             "inconsistent confirmed prefix")
     return (sample.lane, sample.generation, sample.until, s["launcherPid"], s["rendererPid"], s["observerPid"],
-            s["displayPid"], s["window"], s["firstCoveredSequence"], bounds)
+            s["displayPid"], s["focusPid"], s["window"], s["firstCoveredSequence"], bounds)
+
+
+class _Presentation:
+    """Assign display slots only between two confirmed, advancing real frames.
+
+    The original recorder clock is never quantized here. Use the latest IDR
+    whose *upper* UTC bound has passed at a given display instant. Neither a
+    missing receipt nor a repeated display slot can advance the capture count.
+    """
+
+    def __init__(self, row, payload):
+        self.origin = (row[3] + NS - 1) // NS
+        self.held = row, payload
+        self.number = 0
+        self.clock = []
+        self.pictures = []
+
+    def advance(self, row, payload):
+        held, avc = self.held
+        self.held = row, payload
+        require(held[3] < row[3] < held[3] + 2 * NS, "uncovered picture interval")
+        # A frame that lands exactly on a boundary owns that slot. Do not
+        # extrapolate even the last slot of a block beyond the next readback.
+        elapsed = (row[3] - self.origin * NS) * FPS
+        while True:
+            # A sample past display slot 59 may still precede the end of
+            # its interval. Keep the complete block private until bracketed.
+            if len(self.clock) == PICTURES and self.number * NS <= elapsed:
+                yield self.number // PICTURES - 1, self.clock, self.pictures
+                self.clock, self.pictures = [], []
+            if self.number * NS >= elapsed:
+                return
+            self.clock.append(held)
+            self.pictures.append((round(len(self.pictures) * 1000 / FPS), True, avc))
+            self.number += 1
 
 
 def extract(container, rows, *, observe, emit, withdraw, report_gap):
-    """Consume a single owner-controlled stream. Never retry a failed emit.
+    """Consume one owner-controlled growing input. Never retry a failed emit.
 
-    rows yields complete confirmed CSV lines on recorder events. A gap revokes
-    the previous delivery, including queued blocks. Each new take starts at
-    block zero, the clock anchor. Only blocks one and two can prime the
-    receiver. withdraw(take, reason) may revoke only that pinned delivery.
-    report_gap(reason, sequence, slot) receives no payload. A failed callback
-    is terminal. Only emit receives covered bytes, never a release control.
+    rows yields only confirmed CSV lines, starting at the first post-entry
+    receipt. report_gap reports actual missed capture slots separately from
+    delivery loss. A break in coverage also invalidates all queued blocks.
+    Only emit receives a private candidate. No publication control is created.
     """
-    take = None
+    take = presentation = None
 
     def retire(reason):
-        nonlocal take
-        old, take = take, None  # Do not repeat an uncertain withdrawal on unwind.
+        nonlocal take, presentation
+        presentation = None
+        old, take = take, None  # Never replay an uncertain withdrawal on unwind.
         if old is not None:
             withdraw(old, reason)
 
@@ -201,27 +248,27 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap):
         first = observe()
         pinned = _checked(first)
         first_sequence, bounds = pinned[-2:]
-        prior_through = first.through_ns
-        prior_last = first.status["lastCoveredSequence"]
-        discard_through = prior_last
-        misses = first.status["missedSlots"]
+        through = first.through_ns
+        reported = first.status["missedSlots"]
+        last = discard = first.status["lastCoveredSequence"]
+        boundary = first.status.get("discardThroughSequence", 0)
         started = time.time_ns()
 
         def check():
-            nonlocal prior_through, prior_last, misses, discard_through
+            nonlocal through, last, discard, boundary, started, reported
             current = observe()
-            require(_checked(current) == pinned and current.through_ns >= prior_through
-                    and current.status["lastCoveredSequence"] >= prior_last, "changed take or coverage")
-            prior_through = current.through_ns
-            prior_last = current.status["lastCoveredSequence"]
-            # The recorder may be ahead of demux. Retire queued output on
-            # evidence of loss immediately, without waiting to reach that row.
-            observed = current.status["missedSlots"]
-            require(type(observed) is int and observed >= misses, "lost gap history")
-            if observed > misses:
-                gap("recorder reported loss", prior_last, current.status["lastCoveredSlot"])
-                discard_through = prior_last
-                misses = observed
+            s = current.status
+            stop = s.get("discardThroughSequence", 0)
+            require(_checked(current) == pinned and current.through_ns >= through
+                    and s["lastCoveredSequence"] >= last and stop >= boundary
+                    and s["missedSlots"] >= reported,
+                    "changed take or regressed coverage")
+            through, last = current.through_ns, s["lastCoveredSequence"]
+            reported = s["missedSlots"]
+            if stop > boundary:
+                retire("no new picture for a receiver block")
+                boundary, discard, started = stop, last, time.time_ns()
+                report_gap("delivery withdrawn", last, s["lastCoveredSlot"])
             return current
 
         stream, = container.streams
@@ -231,49 +278,14 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap):
         for _ in range(first_sequence - 1):
             next(packets)
         first_pts = previous = None
-        pictures, clock = [], []
-        pending = None
-        index = origin = zero = None
-
-        def gap(reason, seq, slot):
-            nonlocal pending
-            retire(reason)
-            pending = None
-            pictures.clear()
-            clock.clear()
-            report_gap(reason, seq, slot)
-
-        def finish(covered):
-            nonlocal pending, take, index, origin
-            if pending is None:
-                return
-            times, payloads = pending
-            # The last picture usually arrives one frame interval before
-            # the block ends. Wait for verified coverage of that interval.
-            if covered.through_ns < times[0][3] + 2 * NS:
-                return
-            raw = _remux(stream, payloads)
-            covered = check()
-            if pending is None:  # Loss while closing the container.
-                return
-            if take is None:
-                take, index = secrets.token_hex(16), 0
-                origin = (times[0][3] + NS - 1) // NS
-            candidate = _block(covered, take, index, origin, times, raw)
-            check()
-            if pending is None:
-                return
-            pending = None
-            emit(candidate)
-            index += 1
-            check()
-
+        missed = 0
         for number, line in enumerate(rows, first_sequence):
             require(line.endswith(b"\n"), "partial confirmed row")
-            seq, pts, low, high, slot = map(int, line.split(b","))
+            row = tuple(map(int, line.split(b",")))
+            seq, pts, low, high, slot = row
             packet = next(packets)
-            current = check()
-            require(seq == number <= prior_last and pts >= 0 and 0 < low <= high <= prior_through
+            s = check().status
+            require(seq == number <= last and pts >= 0 and 0 < low <= high <= through
                     and not packet.is_corrupt and packet.time_base == MS
                     and packet.pts == packet.dts == (pts + 500) // 1000,
                     "packet outside confirmed coverage")
@@ -281,43 +293,37 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap):
                 first_pts = pts
             delta = pts - first_pts
             require((low, high) == (bounds[0] + delta * 1000, bounds[1] + delta * 1000)
-                    and slot == (delta * 30 + 500_000) // 1_000_000, "changed readback clock")
-            if seq == prior_last:
-                require(slot == current.status["lastCoveredSlot"]
-                        and (low, high) == tuple(current.status["lastFrameUtcBoundsNs"]),
-                        "changed final receipt")
+                    and slot == (delta * FPS + 500_000) // 1_000_000, "changed readback clock")
             if previous is not None:
-                require(pts > previous[0], "regressed frame time")
-                if seq > discard_through and low > started and slot != previous[1] + 1:
-                    gap("capture gap", seq, slot)
-            previous = pts, slot
-            if seq <= discard_through or low <= started:
+                require(pts > previous[1], "regressed frame time")
+                lost = max(0, slot - previous[4] - 1)
+                missed += lost
+                if lost and seq > discard and low > started:
+                    report_gap(f"missed {lost} capture slots", seq, slot)
+            previous = row
+            if seq == last:
+                require(slot == s["lastCoveredSlot"] and missed == s["missedSlots"]
+                        and (low, high) == tuple(s["lastFrameUtcBoundsNs"]), "changed final receipt")
+            if seq <= discard or low <= started:
                 continue
-            key = _idr(packet, length)
-            if not pictures and (take is not None or pending is not None) and (
-                    not key or packet.pts != zero + 2000):
-                gap("unmatched block boundary", seq, slot)
-            finish(current)
-            if seq <= discard_through:
+            require(_idr(packet, length), "dependent or unmasked backend picture")
+            if presentation is None:
+                presentation = _Presentation(row, bytes(packet))
                 continue
-            if not pictures and not key:
-                continue
-            if not pictures:
-                zero = packet.pts
-            relative = packet.pts - zero
-            if relative != round(len(pictures) * 1000 / 30):
-                # The receiver requires exact packet spacing. Never retime
-                # an irregular packet or use it to complete the old cut.
-                gap("receiver clock mismatch", seq, slot)
-                if not key:
-                    continue
-                zero, relative = packet.pts, 0
-            pictures.append((relative, key, bytes(packet)))
-            clock.append((seq, pts, low, high, slot))
-            if len(pictures) == PICTURES:
-                require(pending is None, "unconfirmed preceding block")
-                pending = clock, pictures
-                pictures, clock = [], []
-                finish(current)
+            for index, clock, pictures in presentation.advance(row, bytes(packet)):
+                raw = _remux(stream, pictures)
+                sample = check()
+                if presentation is None:
+                    break
+                if take is None:
+                    take = secrets.token_hex(16)
+                candidate = _block(sample, take, index, presentation.origin, clock, raw)
+                check()
+                if presentation is None:
+                    break
+                emit(candidate)
+                check()
+                if presentation is None:
+                    break
     finally:
         retire("end of extraction")
