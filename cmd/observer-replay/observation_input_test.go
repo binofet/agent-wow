@@ -94,13 +94,14 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
      "x":%d,"y":2,"z":3,"orientation":0.5,"raceId":1,"classId":5,"level":40,"health":71,"maxHealth":100,
      "name":"PRIVATE","appearance":{"genderKnown":true,"displayId":49,"other":"PRIVATE",
        "visibleItems":[{"slot":4,"entryId":123,"itemGuid":"PRIVATE"}]}},
-    "owner":{"guid":"3","present":true,"mapKnown":true,"mapId":%d,"positionKnown":true,"x":4,
+    "owner":{"guid":"3","dynamicFlags":32,"present":true,"mapKnown":true,"mapId":%d,"positionKnown":true,"x":4,
      "raceId":1,"classId":1,"name":"PRIVATE","appearance":{"genderKnown":true}},
-    "nearbyPlayers":[{"guid":"4","name":"PRIVATE","present":true,"mapKnown":true,"mapId":%d,
+    "nearbyPlayers":[{"guid":"4","dynamicFlags":32,"name":"PRIVATE","present":true,"mapKnown":true,"mapId":%d,
       "positionKnown":true,"raceId":1,"classId":1,"appearance":{"genderKnown":true}},
       {"guid":"5","present":true,"mapKnown":true,"mapId":999,"positionKnown":true,
        "raceId":1,"classId":5,"appearance":{"genderKnown":true}}],
     "nearbyCreatures":[{"guid":"17379390962022744065","entry":123,"displayId":321,"present":true,
+     "dynamicFlagsKnown":true,"dynamicFlags":32,
      "mapKnown":true,"mapId":%d,"positionKnown":true,"x":6,"name":"PRIVATE","trajectory":"PRIVATE"}],
     "selfEquipment":[{"slotKnown":true,"slot":5,"entry":99,"itemGuid":"PRIVATE"}],
     "events":["PRIVATE"],"chat":"PRIVATE","packets":"PRIVATE","partyMembers":["PRIVATE"],
@@ -366,7 +367,10 @@ func TestObservationInputLocalHTTPOnly(t *testing.T) {
 func TestObservationInputSelfFields(t *testing.T) {
 	f := newObservationFixture(t, "scene", 11, 0)
 	f.fault.Store("flags")
-	var snapshot struct{ Self map[string]json.RawMessage }
+	var snapshot struct {
+		Self                           map[string]json.RawMessage
+		NearbyPlayers, NearbyCreatures []map[string]json.RawMessage
+	}
 	if err := f.viewer.read(t.Context(), "buddy-world.snapshot", &snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -374,6 +378,18 @@ func TestObservationInputSelfFields(t *testing.T) {
 		if _, ok := snapshot.Self[key]; ok {
 			t.Errorf("unexpected self field %s", key)
 		}
+	}
+	if len(snapshot.NearbyPlayers) != 2 || len(snapshot.NearbyCreatures) != 1 {
+		t.Fatal("expected owner, nearby player and creature")
+	}
+	for _, player := range snapshot.NearbyPlayers {
+		if player["dynamicFlags"] != nil || player["dynamicFlagsKnown"] != nil {
+			t.Errorf("unused dynamic flags on player %s", player["guid"])
+		}
+	}
+	creature := snapshot.NearbyCreatures[0]
+	if string(creature["dynamicFlagsKnown"]) != "true" || string(creature["dynamicFlags"]) != "32" {
+		t.Error("lost known creature flags")
 	}
 	var flags uint32
 	if json.Unmarshal(snapshot.Self["unitFlags"], &flags) != nil || flags != viewerVisualUnitFlags || string(snapshot.Self["unitFlagsKnown"]) != "true" {

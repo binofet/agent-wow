@@ -123,6 +123,12 @@ func (in *observationInput) observe(ctx context.Context, method string) (any, er
 	snapshot.NearbyPlayers = slices.DeleteFunc(snapshot.NearbyPlayers, func(u liveObservedUnit) bool {
 		return !u.visibleOn(p.MapID, p.GUID, true)
 	})
+	// PlayerState has no dynamicFlagsKnown observation. Only a creature
+	// can supply the qualified dynamic flags used by the scene renderer.
+	for i := range snapshot.NearbyPlayers {
+		player := &snapshot.NearbyPlayers[i]
+		player.DynamicFlags, player.DynamicFlagsKnown = 0, false
+	}
 	snapshot.NearbyCreatures = slices.DeleteFunc(snapshot.NearbyCreatures, func(u liveObservedUnit) bool {
 		return !u.visibleOn(p.MapID, p.GUID, false)
 	})
