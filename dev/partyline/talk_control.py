@@ -27,9 +27,8 @@ KEY = "commentary"
 V = GLib.Variant
 
 
-def headset():
+def headset(graph):
     # Metadata only. The BlueZ loopback can exist even in playback-only mode.
-    graph = json.loads(subprocess.check_output(["/usr/bin/pw-dump"]))
     cards = []
     sources = []
     for obj in graph:
@@ -50,12 +49,13 @@ def headset():
             or source["device.id"] != card or source["node.name"] != "bluez_input." + address
             or type(source["object.serial"]) is not int or source["object.serial"] <= 0):
         raise ValueError
-    return str(source["object.serial"]), address
+    return source["node.name"], address, source["object.serial"]
 
 
 class Panel:
     def __init__(self, channel, key):
         self.channel, self.key = channel, key
+        self.checking = None
         self.pipe = self.session = self.binding = self.target = self.pending = None
         self.channel.setblocking(False)
         GLib.io_add_watch(channel.fileno(), GLib.IO_HUP | GLib.IO_ERR | GLib.IO_IN, self.lost)
@@ -129,6 +129,9 @@ class Panel:
             self.exit()  # Includes backpressure. Never leave a release queued.
 
     def muted(self, note, label):
+        if self.checking is not None:
+            self.checking.force_exit()
+            self.checking = None
         pipe, self.pipe = self.pipe, None
         if pipe is not None:
             self.send(b"-")
@@ -174,7 +177,7 @@ class Panel:
                                          None, None, 0, -1, None).unpack()
             if active:
                 raise ValueError
-            self.target = headset()
+            self.target = headset(json.loads(subprocess.check_output(["/usr/bin/pw-dump"])))
         except Exception:
             self.disarm("Select Headset Head Unit (mSBC) in Sound, then arm again. "
                         "This can reduce headphone playback quality.")
@@ -242,12 +245,33 @@ class Panel:
         elif args[1] == KEY and self.target:
             if signal == "Deactivated":
                 self.ready()
-            elif signal == "Activated" and self.pipe is None:
-                self.start()
+            elif signal == "Activated" and self.pipe is None and self.checking is None:
+                # The card, profile or PipeWire server could have changed
+                # since arming. Never block delivery of the release signal.
+                flags = Gio.SubprocessFlags
+                self.checking = Gio.Subprocess.new(["/usr/bin/pw-dump"], flags.STDOUT_PIPE | flags.STDERR_SILENCE)
+                self.checking.communicate_async(None, None, self.checked)
+
+    def checked(self, process, result, *_):
+        if process is not self.checking:
+            return
+        self.checking = None
+        try:
+            ok, graph, _ = process.communicate_finish(result)
+            if not ok or not process.get_successful() or headset(json.loads(graph.get_data())) != self.target:
+                raise ValueError
+        except Exception:
+            self.disarm("AirPods input changed. Check Sound and arm again.")
+            return
+        try:
+            self.start()
+        except Exception:
+            self.exit()
 
     def start(self):
         # Never target the default device. WirePlumber must destroy this stream
-        # if the exact serial disappears, even if another mic has higher priority.
+        # if the exact BlueZ node disappears. Target its device-specific name,
+        # since a restarted PipeWire server can recycle numeric serials.
         pipe = Gst.parse_launch(
             'pipewiresrc name=mic ! audioconvert ! audioresample ! '
             'audio/x-raw,format=S16LE,rate=48000,channels=1 ! '
