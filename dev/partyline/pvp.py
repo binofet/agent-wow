@@ -11,6 +11,7 @@ import hashlib
 from io import BytesIO
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -25,6 +26,14 @@ SECONDS = mux.BLOCK_MS // 1000
 CONTENT = {"PVP": "Warsong camera", "WORLD": "World camera", "INSTANCE": "West camera"}
 GAME_AUDIO = "game-only stereo 48000 Hz PCM"
 MUTED = "muted stereo 48000 Hz PCM"
+
+
+def content_for(lane):
+    # Only an explicit operator selection enables additional, literal slots.
+    # No paths, personal labels or metadata from the producer go on screen.
+    require(isinstance(lane, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*", lane)
+            and lane != "PROGRAM" and len("source-" + lane + ".json") <= 255)
+    return CONTENT.get(lane, lane + " camera")
 
 
 class Cutoff:
@@ -372,11 +381,12 @@ def _utc(stamp):
 
 def scene_muted(row, lane, until):
     """Validate a rotating producer's explicit coverage, stop, panel and sound."""
-    require(lane in CONTENT and row["sceneCovered"] is True
+    label = content_for(lane)
+    require(row["sceneCovered"] is True
             and type(row["until"]) is type(until) and row["until"] == until
             and row["panel"] in (lane, "none"))
     muted = row["audioSource"] == "muted"
-    content = "PvP camera" if lane == "PVP" and row["panel"] == "none" else CONTENT[lane]
+    content = "PvP camera" if lane == "PVP" and row["panel"] == "none" else label
     require((muted or row["audioSource"] == lane) and row["gameAudio"] is (not muted)
             and row["audio"] == (MUTED if muted else GAME_AUDIO) and row["content"] == content)
     return muted
@@ -407,12 +417,13 @@ class _Prepared:
             os.close(directory)
 
 
-def _convert(root, identity, take, origin, until, n, lane, jobs=None, codec=None):
+def _convert(root, identity, take, origin, until, n, lane, jobs=None, codec=None, *, decode=None):
     """Only the source owner's final JSON commits a closed two-second pair."""
     # Only the original fixed Warsong adapter has no lane argument. Every
     # rotating input, including Warsong, needs the producer's panel/audio seal.
     slot = "PVP" if lane is None else lane
-    require(slot in CONTENT)
+    content_for(slot)
+    require(decode is not None or slot in CONTENT)
     root = Path(root)
     start = origin + n * SECONDS
     end = start + SECONDS
@@ -441,7 +452,13 @@ def _convert(root, identity, take, origin, until, n, lane, jobs=None, codec=None
                 require(m.get("panel") == slot == m.get("audioSource"))
         raw, media_version = _read(directory, media)
         require(hashlib.sha256(raw).hexdigest() == m["sha256"])
-        if covered and codec is not None:
+        if decode is not None:
+            # A program input has no video encoder. Even an idle frame needs
+            # the explicit continuous scene, ownership, audio and privacy seals.
+            require(covered)
+            decode(raw, muted)
+            flv = b""
+        elif covered and codec is not None:
             flv = codec.convert(raw, muted)
         else:
             flv = encode(raw, covered=covered, muted=muted, jobs=jobs)
@@ -484,12 +501,12 @@ def serve(root, identity, take, origin, until, *, lane=None):
     # slots before spending resources on any subsequent block.
     width = 2 if camera is not None else 1
     pending = deque()
-    n = int((time.time() - origin - 30) // SECONDS) - 2
+    n = mux.first_playable(origin, time.time())
     with open(os.devnull, "wb") as sink, ThreadPoolExecutor(max_workers=width) as pool:
         try:
             while release.covers(until, time.time() + SECONDS):
                 while len(pending) < width:
-                    due = origin + (n + 1) * SECONDS + 30
+                    due = origin + (n + 1) * SECONDS + mux.PROGRAM_DELAY_SECONDS
                     if not release.covers(until, due + SECONDS):
                         break
                     pending.append(pool.submit(convert, n, due))
