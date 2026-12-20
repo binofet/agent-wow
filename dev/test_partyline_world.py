@@ -24,7 +24,7 @@ from test_partyline import Clock, secret
 from test_partyline_music import ffmpeg, tone_level
 
 
-def record(hue=0, frequency=1000):
+def record(hue=0, frequency=1000, *, cue=None, mark=500):
     # Exercise the recorder's real encoder settings with lavfi in place of
     # BOTH devices. EOF flushes 48 good frames plus 15 clones into file two.
     source = Path(__file__).with_name("spectator") / "record_view.py"
@@ -35,14 +35,21 @@ def record(hue=0, frequency=1000):
         assert role == "encoder"
         subprocess.run(command, check=True)
 
+    # Mixed-show tests put a simultaneous color/tone edge inside block one.
+    audio = f"sine=frequency={frequency}:sample_rate=48000:duration=9.6"
+    edge = 120
+    if cue is not None:
+        edge = 90
+        audio = (f"sine=f={frequency}:r=48000:d=3[a];sine=f={cue}:r=48000:d=6.6[b];"
+                 "[a][b]concat=n=2:v=0:a=1")
     scope = {"spawn": encode}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), scope)
     command = [
         "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
         f"testsrc2=s=1280x720:r=30:d=9.6,hue=h={hue},drawbox=0:640:iw:80:black:t=fill,"
-        "drawbox=500:200:100:100:color=red:t=fill:enable='lt(n,120)',"
-        "drawbox=500:200:100:100:color=blue:t=fill:enable='gte(n,120)',tpad=stop_mode=clone:stop=15",
-        "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000:duration=9.6,apad=pad_len=24000",
+        f"drawbox={mark}:200:100:100:color=red:t=fill:enable='lt(n,{edge})',"
+        f"drawbox={mark}:200:100:100:color=blue:t=fill:enable='gte(n,{edge})',tpad=stop_mode=clone:stop=15",
+        "-f", "lavfi", "-i", audio + ",apad=pad_len=24000",
         "-map", "0:v:0", "-map", "1:a:0", "-ac", "2", "-c:a", "aac", "-b:a", "160k", "-threads", "3"
     ]
     with tempfile.TemporaryDirectory() as tmp:
@@ -102,10 +109,22 @@ class Fixture(unittest.TestCase):
         self.current = self.take = replace(self.take, name="replacement", generation="synthetic-b")
         return self.delivery()
 
+    def read_pair(self, camera):
+        # Use the real isolated reader, with the same synthetic clock as probe.
+        camera.bind(self.home)
+        code = b"import time\ntime.time = lambda: %r\n" % self.now() + camera.reader.adapter.read_bytes()
+        adapter = self.home / (camera.lane + "-" + camera.args[2] + ".py")
+        cli.write(adapter, code)
+        camera.reader = pvp.Reader(adapter, hashlib.sha256(code).hexdigest(), until=camera.args[-1])
+        camera.reader.active = camera.active
+        with closing(camera()) as shots:
+            return next(shots), next(shots)
+
 
 class Delivery(Fixture):
     @staticmethod
-    def compose(raw, folder, start, sequence, count):
+    def compose(raw, folder, start, sequence, count, *, rotation, muted, overlay):
+        assert rotation is None and not muted and overlay
         for i in range(count):
             (folder / f"{i:06d}.mkv").write_bytes(bytes([i]))
 
@@ -742,17 +761,6 @@ class Pipeline(Fixture):
             compose.assert_not_called()
             self.assertEqual(list(producer.target.iterdir()), [])
             self.assertFalse(self.control.exists())
-
-    def read_pair(self, camera):
-        # Use the real isolated reader, with the same synthetic clock as probe.
-        camera.bind(self.home)
-        code = b"import time\ntime.time = lambda: %r\n" % self.now() + camera.reader.adapter.read_bytes()
-        adapter = self.home / (self.take.name + ".py")
-        cli.write(adapter, code)
-        camera.reader = pvp.Reader(adapter, hashlib.sha256(code).hexdigest(), until=self.take.until)
-        camera.reader.active = camera.active
-        with closing(camera()) as shots:
-            return next(shots), next(shots)
 
     def check_media(self, target):
         panels = []

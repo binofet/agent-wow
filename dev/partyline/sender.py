@@ -1,6 +1,6 @@
 """Drive one approved broadcast. Input outages and output failures are independent."""
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import re
 import threading
@@ -156,6 +156,7 @@ class Verified:
     captured: float  # End of the block, for minimum delay.
     flv: bytes
     oldest: float | None = None
+    muted: bool = field(default=False, kw_only=True)
 
     # A live owner can revoke a block even after its first picture.
     revocable = False
@@ -189,6 +190,7 @@ class Feed:
         self.epoch = 0
         self.primed = False
         self.last_selected = -1
+        self.last_muted = False
 
     def withdraw(self, rejected=None):
         with self.lock:
@@ -247,8 +249,12 @@ class Feed:
                 # A fast recovery can prime two new blocks before the next
                 # cut. A queue overrun can also skip a block without a gap
                 # in the received sequence. Neither continues the old audio.
-                continuous = self.primed and item.sequence == self.last_selected + 1
+                # A mute change on the same camera is also an audio cut.
+                # Do not join the held AAC pair to the next picture or mix.
+                continuous = (self.primed and item.sequence == self.last_selected + 1
+                              and item.muted == self.last_muted)
                 self.last_selected = item.sequence
+                self.last_muted = item.muted
                 self.primed = True
                 return Selection(when, item, block, self.epoch, continuous)
             self.primed = False
