@@ -10,7 +10,7 @@ from .director import AudioGuard, Director, finish_cut
 from .link import Link
 from .music import Unavailable
 from .mux import MAX_CAMERA_AGE_SECONDS, PROGRAM_DELAY_SECONDS
-from .mux import AUDIO, BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
+from .mux import AUDIO, BLOCK_MS, VIDEO, Block, Cadence, Splicer, packet
 
 _TAG_TICK = .001  # Existing finite-session sampling rule. Never bounds ongoing YouTube.
 _FLV_CLOCK_MS = 1 << 32
@@ -52,6 +52,8 @@ class Window:
         self.ended = False
         self.end_reason = None
         self.stopped = stopped
+        self.tick = Cadence.STANDARD.tick
+        self.control_interval = CONTROL_INTERVAL
 
     def end(self, reason):
         # Only fixed codes go to the receipt. In particular, never serialize
@@ -97,7 +99,7 @@ class Window:
                 self.check()  # Latch a STOP that raced the final lookup.
                 return False
             now = self.clock()
-            if held or now >= sampled + FRAME_MS/1000:
+            if held or now >= sampled + self.tick:
                 return False
             if self.until is None or now < start + _TAG_TICK:
                 return True
@@ -167,7 +169,7 @@ class Window:
                 # A slow closing scan must not extend a camera decision.
                 # Reject this cut and let the existing fallback take over.
                 if (not retained
-                        or (sampled is not None and now >= sampled + FRAME_MS/1000)):
+                        or (sampled is not None and now >= sampled + self.tick)):
                     self._check_time()
                     return False
             self._check_time()
@@ -185,7 +187,7 @@ class Window:
             left = target-self.clock()
             if left <= 0:
                 return
-            self.sleep(min(left, CONTROL_INTERVAL))
+            self.sleep(min(left, self.control_interval))
 
 
 @dataclass(frozen=True)
@@ -400,6 +402,9 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
         from .gpu import PROGRAM, Program, ProgramFeed
         program = isinstance(reader, Program)
         mux = reader.mux if program else Splicer(standby, mix)
+        fast = mux.cadence is Cadence.HD30
+        window.tick = mux.cadence.tick
+        window.control_interval = window.tick if fast else CONTROL_INTERVAL
         window.check()
         if program:
             reader = {PROGRAM: reader}
@@ -455,7 +460,7 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                 held_bed = []
 
                 def send(ms, raw, selected=None, prior=None, *, playing=False):
-                    if (mix and selected is None and raw[0] == AUDIO and mix.held(ms)
+                    if (mix and not fast and selected is None and raw[0] == AUDIO and mix.held(ms)
                             and (window.deadline is None or start + (position+1)*BLOCK_MS/1000 < window.deadline)):
                         # Standby and revoked cuts also have overlapping AAC.
                         # Resolve them with the next control sample, except
@@ -493,7 +498,7 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                                 return False
                             valid = (current and check(selected, wait=False)
                                      and (prior is None or prior.current(window.wall())))
-                            if window.clock() >= sampled + FRAME_MS/1000:
+                            if window.clock() >= sampled + window.tick:
                                 discard()
                                 return False
                             return valid
@@ -525,8 +530,69 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                     slate += 1
                     return block.video
 
+                def emit30(block, selected):
+                    nonlocal tail, tail_source
+                    try:
+                        groups, pending = mux.groups30(block, position)
+                    except Unavailable:
+                        report("input unavailable", "camera audio")
+                        return False
+
+                    def safe(tags, replacement):
+                        return [(t, packet(VIDEO, t, next(replacement)) if raw[0] == VIDEO
+                                 else packet(AUDIO, t, mux.bed(t))) for t, raw in tags]
+
+                    def clear_prefix():
+                        # A discontinuity mutes the whole overlap. A deferred
+                        # P picture still needs its old authority or a new IDR.
+                        for t, raw in tail:
+                            if raw[0] == AUDIO:
+                                send(t, packet(AUDIO, t, mux.bed(t)))
+                            elif tail_source is None:
+                                send(t, raw)  # Already the resident loop.
+                            elif not (selected and tail_source.epoch == selected.epoch
+                                      and send(t, raw, selected, tail_source.item)):
+                                send(t, packet(VIDEO, t, standby_video()[0]))
+
+                    for index, group in enumerate(groups):
+                        stamp = group[-1][0]
+                        payload = b"".join(raw for _, raw in group)
+                        committed = False
+                        if tail:
+                            if (selected and selected.continuous and tail_source
+                                    and selected.epoch == tail_source.epoch and keep_tail
+                                    and tail_source.item.current(window.wall())):
+                                prefix = (mix.continuation(tail) if mix else
+                                          b"".join(raw for _, raw in tail))
+                                if len(prefix) + len(payload) <= 1 << 20:
+                                    committed = send(stamp, prefix + payload, selected, tail_source.item)
+                            if not committed:
+                                clear_prefix()
+                            tail, tail_source = [], None
+                        if not committed and not send(stamp, payload, selected, playing=bool(index)):
+                            if not index:
+                                return False
+                            # One GPU program feeds the director. No second
+                            # lane is available to splice mid-GOP. Substitute
+                            # the remaining ticks from the resident IDR and
+                            # keep camera audio out of the next boundary too.
+                            replacement = iter(standby_video())
+                            for rest in groups[index:]:
+                                for t, raw in safe(rest, replacement):
+                                    send(t, raw)
+                                    if raw[0] == VIDEO:
+                                        changed(None)
+                            tail, tail_source = safe(pending, replacement), None
+                            return True
+                        if not index:
+                            changed(selected)
+                    tail, tail_source = pending, selected
+                    return True
+
                 def emit(block, selected=None):
                     nonlocal tail, tail_source, previous, slate
+                    if fast:
+                        return emit30(block, selected)
                     # Prepare the safe prefix first. A continuous, still-current
                     # tail can replace it only in the same worker write as the
                     # first picture. No wait can separate those decisions.
@@ -599,7 +665,7 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                     keep_tail = True
                     if mix and position:
                         game = selected.block.audio if selected else ()
-                        previous_audio = (tail_source.block.audio if tail and selected
+                        previous_audio = (tail_source.block.audio if tail and tail_source and selected
                                           and selected.continuous else ())
                         keep_tail = mix.prepare(position, mux.silence, game, previous_audio)
                         window.check()

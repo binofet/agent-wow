@@ -8,7 +8,7 @@ import os
 import subprocess
 import threading
 
-from .mux import AUDIO, BLOCK_MS, FRAME_MS, HEADER, audio_ms, packet, require, tags
+from .mux import AUDIO, BLOCK_MS, HEADER, audio_ms, packet, require, tags
 
 SAMPLES = 1024  # AAC-LC at the pinned 48 kHz, mono
 CONFIG = bytes.fromhex("af00118856e500")
@@ -207,8 +207,8 @@ class Mixer:
         before = window.clock()
         # The next picture needs its own authorization. Before connection
         # only STOP, owner and the existing output window apply.
-        tick = FRAME_MS / 1000
-        due = None if stamp is None else self.start + (stamp + FRAME_MS)/1000
+        tick = window.tick
+        due = None if stamp is None else self.start + stamp / 1000 + tick
         pending, results = {}, dict.fromkeys(calls)
         try:
             for kind, (call, encoder) in calls.items():
@@ -263,7 +263,7 @@ class Mixer:
         first, self.end = index(start), index(start + BLOCK_MS)
         count = self.end - first
         self.cue = self.clean_tail = None
-        self.bed = {k: v for k, v in self.bed.items() if k >= first - 2}
+        self.bed = {k: v for k, v in self.bed.items() if k >= first - 3}
         old = self.levels
         levels = self.work(stamp, {"controls": (self.controls, None)})["controls"]
         if levels is None:
@@ -304,13 +304,13 @@ class Mixer:
             calls["camera"] = partial(camera.finish, *args), camera
 
         # The same camera may still be authorized through a music mute.
-        # Reconstruct just its contribution to the guarded pair. Never
+        # Reconstruct its contribution to the held audio packets. Never
         # substitute raw camera audio for a reduced or muted game bus.
         unmix = previous and old.music and not levels.music and old.game and levels.game
         if unmix:
             n = first - index(start - BLOCK_MS)
             if old.game == 1:
-                self.clean_tail = (previous[:n] + (silence,) * (n-len(previous)))[-2:]
+                self.clean_tail = (previous[:n] + (silence,) * (n-len(previous)))[-3:]
             elif self.tail_job:
                 job, self.tail_job = self.tail_job, None
                 job.levels = Levels(0, old.game_db, True, False)
@@ -321,7 +321,7 @@ class Mixer:
         if camera_mix:
             self.cue = game, results.get("camera")
         if unmix and old.game != 1:
-            self.clean_tail = (results.get("tail") or ())[-2:]
+            self.clean_tail = (results.get("tail") or ())[-3:]
         frames = results.get("bed") if levels.music else (silence,) * count
         self.ready = frames is not None
         if not self.ready:
@@ -347,7 +347,12 @@ class Mixer:
     def continuation(self, tail):
         if self.clean_tail is None:
             return b"".join(raw for _, raw in tail)
-        return b"".join(packet(AUDIO, ms, body) for (ms, _), body in zip(tail, self.clean_tail))
+        # The 30 Hz overlap may also contain the preceding protected video.
+        count = sum(raw[0] == AUDIO for _, raw in tail)
+        require(0 < count <= len(self.clean_tail))
+        audio = iter(self.clean_tail[-count:])
+        return b"".join(packet(AUDIO, ms, next(audio)) if raw[0] == AUDIO else raw
+                        for ms, raw in tail)
 
     def fallback(self, ms):
         # Invert the rounded FLV timestamp, not the presentation order.
