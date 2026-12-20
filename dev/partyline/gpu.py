@@ -170,6 +170,34 @@ class Program:
         require(hashlib.sha256(payload).digest() == digest)
         return json.loads(payload[:meta], object_pairs_hook=pvp.unique_fields), bytes(payload[meta:])
 
+    def _check_framing(self, blocks, check):
+        # Before any connection, confirm the transport accepts the actual
+        # resident tags. Four GOPs span all 375 AAC packets and every cut
+        # phase. No camera, mixer or extra encoding is involved.
+        from copy import copy
+        from .worker import packets
+        clock = copy(self.mux)
+        clock.cadence, clock.mix = self.cadence, None
+        held = []
+        for position, block in enumerate(blocks):
+            if check is not None:
+                check()
+            groups, tail = clock.groups30(block, position)
+            for group in groups:
+                tags = tuple(raw for _, raw in group)
+                require(packets(b"".join(tags)) == tags)
+            opening = groups[0]
+            if held:
+                tags = tuple(raw for _, raw in held + opening)
+                require(packets(b"".join(tags)) == tags)
+            for _, tag in tail:  # Muted discontinuities send individual tags.
+                require(packets(tag) == (tag,))
+            held = tail
+        # Wrap on the *next* 8 s boundary, never reset timestamps at a join.
+        opening, _ = clock.groups30(blocks[0], len(blocks))
+        tags = tuple(raw for _, raw in held + opening[0])
+        require(packets(b"".join(tags)) == tags)
+
     def _loop(self, check=None):
         # Reuse the original verified silent AAC. Pin the *actual* sequence
         # header and four new IDRs made from the hash-pinned resident artwork.
@@ -183,6 +211,8 @@ class Program:
             require(config is None or config == headers)
             config = headers
             blocks.append(mux.Block(tuple(video), ()))
+        if self.cadence is mux.Cadence.HD30:
+            self._check_framing(blocks, check)
         return config, tuple(blocks)
 
     def _picture(self, check=None):
