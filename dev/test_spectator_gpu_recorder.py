@@ -42,12 +42,14 @@ class OffscreenRecorderTest(unittest.TestCase):
         wine_inf.write_text("synthetic installed Wine initialization recipe")
         return wine_inf
 
-    def launcher(self, *options, session="aw-synthetic", observed=True):
+    def launcher(self, *options, session="aw-synthetic", observed=True, display="offscreen"):
         argv = [str(self.package / "record_view.py"), "Nvenc", "20001", "10001", session,
-                "offscreen", "127.0.0.52", *options]
+                display, "127.0.0.52", *options]
         if observed:
             argv += ["--observed-packets", str(self.root / "synthetic-source.ndjson")]
         env = {"WB_VIEWER_TEMPLATE": str(self.root / "template"), "WB_PROTON": str(self.root / "proton/proton")}
+        if display == "desktop":
+            env["DISPLAY"] = ":212"
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", argv):
             return runpy.run_path(str(self.package / "record_view.py"))
 
@@ -103,7 +105,7 @@ class OffscreenRecorderTest(unittest.TestCase):
             (b"buddy session ch", b"anged", "feed_ended"),
             (b"invalid obs", b"erved packet", "feed_ended"),
             (b"observed source session ended with", b"out a terminal packet record", "feed_ended"),
-            (b"2026/12/20 18:", b"01:00 observed local viewer disconnected", "viewer_disconnected"),
+            (b"2026/12/20 18:", b"01:00 observed local viewer disconnected\n", "viewer_disconnected"),
         ):
             with self.subTest(before=before):
                 recorder = self.launcher()
@@ -118,6 +120,55 @@ class OffscreenRecorderTest(unittest.TestCase):
                 with self.assertRaises(recorder["RecordingEnded"]) as end:
                     check(path)
                 self.assertEqual(end.exception.fields["reason"], reason)
+
+    def test_stop_scan_waits_for_the_rest_of_a_possible_packet_failure(self):
+        path = self.root / "observer.log"
+        prefix = "observed source session ended"
+        for suffix in (" without a terminal packet record", " with an incomplete packet prefix"):
+            with self.subTest(suffix=suffix):
+                recorder = self.launcher()
+                recorder["children"]["observer"] = Mock(poll=Mock(return_value=None))
+                path.write_text("2026/12/20 18:01:00 " + prefix)
+                recorder["check_stop"](path)
+                with path.open("a") as stream:
+                    stream.write(suffix)
+                with self.assertRaises(recorder["RecordingEnded"]) as end:
+                    recorder["check_stop"](path)
+                self.assertEqual(end.exception.fields, {"reason": "feed_ended", "detail": prefix + suffix})
+
+    def test_stop_scan_confirms_unterminated_final_record_on_observer_exit(self):
+        path = self.root / "observer.log"
+        for marker, reason in (("observed source session ended", "observed_source_ended"),
+                               ("observed local viewer disconnected", "viewer_disconnected")):
+            with self.subTest(marker=marker):
+                recorder = self.launcher()
+                recorder["children"]["observer"] = Mock(poll=Mock(side_effect=[None, 0]))
+                path.write_text(marker)
+                recorder["check_stop"](path)
+                with self.assertRaises(recorder["RecordingEnded"]) as end:
+                    recorder["check_stop"](path)
+                self.assertEqual(end.exception.fields["reason"], reason)
+
+    def test_stop_scan_retains_source_end_across_recoverable_desktop_exit(self):
+        path = self.root / "observer.log"
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                recorder = self.launcher("--record-desktop", display="desktop")
+                children = recorder["children"]
+                children.update(observer=Mock(poll=Mock(return_value=0)), renderer=Mock(poll=Mock(return_value=None)),
+                                desktop_capture=Mock(poll=Mock(return_value=0)))
+                path.write_text("observed source session ended\n")
+                with self.assertRaises(recorder["RecordingEnded"]) as first:
+                    recorder["check_stop"](path)
+                self.assertEqual(first.exception.fields["reason"], "viewer_window_closed")
+                self.assertTrue(recorder["desktop_recording_child_failed"](first.exception))
+                del children["desktop_capture"]
+                if failure:
+                    with path.open("a") as stream:
+                        stream.write("buddy session changed\n")
+                with self.assertRaises(recorder["RecordingEnded"]) as second:
+                    recorder["check_stop"](path)
+                self.assertEqual(second.exception.fields["reason"], "feed_ended" if failure else "observed_source_ended")
 
     def test_stop_scan_rejects_lost_or_ambiguous_history(self):
         path = self.root / "observer.log"

@@ -334,11 +334,15 @@ observation_clock = ObservationClock() if args.observation_only else None
 class PlaybackLog:
     """Follow the one observer's output from byte zero for this recording."""
 
+    terminal_line = re.compile(r"(?m)^(?:[0-9/]+ [0-9:]+ )?"
+                               r"(observed source session ended|observed local viewer disconnected)$")
+
     def __init__(self):
         self.previous = None
         self.boundary = b""
         self.decoder = codecs.getincrementaldecoder("utf-8")()
         self.partial = ""
+        self.terminal = None
 
     @staticmethod
     def check_append(old, new):
@@ -365,7 +369,10 @@ class PlaybackLog:
             offset = self.previous.st_size if self.previous else 0
             start = offset - len(self.boundary)
             data = os.pread(stream.fileno(), current.st_size - start, start)
-            self.check_append(current, path.lstat())
+            after = path.lstat()
+            self.check_append(current, after)
+            if final and after.st_size != current.st_size:
+                raise ValueError
             if len(data) != current.st_size - start or not data.startswith(self.boundary):
                 raise ValueError
 
@@ -375,10 +382,18 @@ class PlaybackLog:
         text = self.decoder.decode(added, final=final)
         self.previous = current
         self.boundary = data[-current.st_blksize:]
-        if not text:
+        if not text and not final:
             return ""
         log = self.partial + text.replace("\r\n", "\n").replace("\r", "\n")
-        self.partial = log[log.rfind("\n") + 1:]
+        complete = log.rfind("\n") + 1
+        # A live partial "observed source session ended" can still grow into
+        # either packet failure. An observer exit settles even an unchanged
+        # tail. Retain the first terminal across recoverable desktop exits.
+        if self.terminal is None and args.observed_packets is not None:
+            match = self.terminal_line.search(log, 0, len(log) if final else complete)
+            if match:
+                self.terminal = match[1]
+        self.partial = log[complete:]
         if len(self.partial) > current.st_blksize:
             # A long unfinished line must not become a second growing log.
             # Collapse only the optional date/time at the true line start.
@@ -400,7 +415,7 @@ def check_stop(logfile=None):
         request["exitedChildren"] = exited
     if PRIVATE and "display" in exited:
         raise RecordingEnded("display_exit", child="display", returncode=exited["display"], **request)
-    observed_terminal = None
+    detail = None
     if observation_clock is not None and logfile is not None and not logfile.is_file():
         raise RecordingEnded("feed_ended", detail="missing observation evidence", **request)
     if logfile is not None:
@@ -428,12 +443,10 @@ def check_stop(logfile=None):
                 "observed capture record ",
                 "invalid observed ",
             )
-            observed_terminal = re.search(r"(?m)^(?:[0-9/]+ [0-9:]+ )?"
-                                          r"(observed source session ended|observed local viewer disconnected)$", log)
+            detail = playback_log.terminal
         for message in failures:
             if message in log:
                 raise RecordingEnded("feed_ended", detail=message, **request)
-    detail = observed_terminal[1] if observed_terminal else None
     if detail == "observed local viewer disconnected" and exited.get("observer", 0) == 0:
         raise RecordingEnded("viewer_disconnected", detail=detail, **request)
     for role, returncode in exited.items():
