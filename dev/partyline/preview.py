@@ -11,6 +11,7 @@ import socket
 import threading
 import time
 import uuid
+import weakref
 
 from . import cli, gpu, mux, pvp, release, sender, terminal
 from .mux import require
@@ -41,7 +42,9 @@ def change(host, lane, directory, remove):
 
 def registered(host, lanes):
     folder = cli.private(slots(host))
-    result = dict.fromkeys(lanes)
+    # A default with no override is distinct from an explicitly enabled
+    # sealed slot. Even a re-add of the same path gets a new file identity.
+    result = dict.fromkeys(lanes, (None, None))
     for path in folder.iterdir():
         if path.name.startswith("."):
             continue
@@ -55,12 +58,51 @@ def registered(host, lanes):
                 result.pop(lane, None)
             elif text:
                 require(Path(text).is_absolute() and Path(text).is_relative_to(host.home))
-                result[lane] = Path(text)
+                result[lane] = Path(text), version
             else:
-                result[lane] = None
+                result[lane] = None, version
         except (OSError, ValueError, cli.Problem):
             result.pop(lane, None)
     return result
+
+
+class VisibleControls:
+    """One composite owns this latch for its whole queue, playout and AAC tail."""
+    def __init__(self, host, registrations):
+        folder = cli.private(slots(host))
+        self.expected = {folder / lane: stamp for lane, stamp in registrations.items()}
+        self.revoked = False
+        fd = ctypes.CDLL(None).inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        require(fd >= 0)
+        weakref.finalize(self, os.close, fd)
+        # Arm before matching the worker stamps. Also catch a hold during
+        # the last local scan, even if it has already been lifted.
+        self.changed = terminal._stop_latch(
+            fd, [*self.expected, host.state / "runs" / "STANDBY"], watch_writes=True)
+
+    def current(self):
+        # Recheck exact names, including a default with no file. A directory
+        # enumeration alone cannot prove absence while other slots change.
+        try:
+            for path, version in self.expected.items():
+                try:
+                    stamp = list(cli.stamp(path))
+                except FileNotFoundError:
+                    stamp = None
+                if stamp != version:
+                    self.revoked = True
+                    break
+        except (OSError, cli.Problem):
+            self.revoked = True
+        return self.intact()
+
+    def intact(self):
+        if not self.revoked:
+            try:
+                self.revoked = self.changed()
+            except OSError:
+                self.revoked = True
+        return not self.revoked
 
 
 class Sparse:
@@ -209,6 +251,7 @@ class Local:
 def run(host, standby, lanes, dual):
     folder = cli.create(host.state / "preview")
     controls = cli.create(slots(host))
+    runs = cli.create(host.state / "runs")
     marker = folder / "STOP"
     require(not os.path.lexists(marker))
     path = folder / "watch.sock"
@@ -216,16 +259,25 @@ def run(host, standby, lanes, dual):
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, lambda *_: cancelled.set())
     paths = [marker, *host.stops()]
-    initial = folder.lstat()
+    initial = [(path, path.lstat()) for path in (folder, runs, controls)]
+
     def clear():
-        return os.path.samestat(initial, cli.private(folder).lstat()) and terminal._clear(paths)
+        return (all(os.path.samestat(info, terminal._directory(path)) for path, info in initial)
+                and terminal._clear(paths))
+
+    def hold():
+        return not terminal._clear((runs / "STANDBY",))
+
+    def control_version():
+        # A global hold invalidates queued media even if it is brief.
+        # Edits inside slots/ affect only the pictures pinned to those names.
+        return folder.lstat().st_ctime_ns, runs.lstat().st_ctime_ns
 
     def event(*args):
         print(f"{time.time():.3f}", *args, flush=True)
 
     window = sender.Window(None, None, clear, cancelled=cancelled.is_set, local_clear=clear,
-                           control_version=lambda: (folder.lstat().st_ctime_ns, controls.lstat().st_ctime_ns),
-                           private=True)
+                           control_version=control_version, private=True)
     program = gpu.Program(host, lanes, dual, event, private=True)
     with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as listener:
         listener.bind(os.fspath(path))
@@ -240,7 +292,7 @@ def run(host, standby, lanes, dual):
                 window.stopped = terminal._stop_latch(fd, paths)
                 window.check()
                 program.prime(standby, None, window.check)
-                sender.preview(standby, program, window, event, Local(listener))
+                sender.preview(standby, program, window, event, Local(listener), hold=hold)
             finally:
                 os.close(fd)
         finally:

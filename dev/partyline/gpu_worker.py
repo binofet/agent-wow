@@ -1,5 +1,5 @@
 """Keyless, one-clock Party Line production. No network input or output."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import hashlib
 from io import BytesIO
@@ -26,6 +26,7 @@ class Cut:
     frames: tuple
     pcm: bytes
     first_ns: int | None = None
+    registration: tuple | None = None
 
     def valid(self):
         return self.pin.current(time.time())
@@ -33,7 +34,7 @@ class Cut:
     def row(self, lane):
         pin = self.pin
         return [lane, pin.version, pin.identity, pin.sequence,
-                self.first_ns, pin.muted]
+                self.first_ns, self.registration, pin.muted]
 
 
 def planes(frame):
@@ -56,10 +57,11 @@ class Lane:
         threading.Thread(target=self.run, daemon=True).start()
 
     def read(self):
-        if self.registration:
+        directory, _ = self.registration
+        if directory is not None:
             from partyline.preview import Sparse
             if self.sparse is None:
-                self.sparse = Sparse(self.registration, self.lane)
+                self.sparse = Sparse(directory, self.lane)
             return self.sparse.picture(self.av, planes, Cut)
         camera = cli.Camera(self.host, self.lane)
         root, identity, _, origin, until = camera.args
@@ -128,7 +130,7 @@ class Selector:
         self.refresh()
 
     def refresh(self):
-        mapping = dict.fromkeys(self.defaults)
+        mapping = dict.fromkeys(self.defaults, (None, None))
         if self.private:
             from partyline.preview import registered
             mapping = registered(self.host, self.defaults)
@@ -147,7 +149,9 @@ class Selector:
         for lane, source in self.inputs.items():
             cut = source.ready
             if cut and cut.pin.sequence > self.high.get(cut.pin.stream, 0) and cut.valid():
-                available[lane] = cut
+                # Keep the actual registration used to decode the cut, even
+                # across a registry refresh while the encoder is working.
+                available[lane] = replace(cut, registration=source.registration[1])
         if self.current in order:
             first = order.index(self.current) + int(self.played >= director.SHOT_SECONDS)
             order = order[first:] + order[:first]
@@ -169,22 +173,27 @@ def strip(av, selected, ready):
     draw = ImageDraw.Draw(image)
     font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 15)
     primary = next(iter(selected), None)
-    slots = list(names)
-    for i, key in enumerate(selected):
-        if key not in slots:
-            slots[i] = key
+    # Lead with the visible sources in screen order. A custom secondary
+    # must never overwrite the primary or displace a team's status.
+    slots = [*selected, *(key for key in names if key not in selected)]
+    width = image.width // len(slots)
+    stacked = len(slots) > len(names)
     for i, key in enumerate(slots):
-        title = names.get(key, "Camera " + key[:12])
+        title = names.get(key, "Camera " + key)
+        if draw.textlength(title, font=font) > width - 48:
+            suffix = hashlib.sha256(key.encode()).hexdigest()[:8]
+            title = key[:8] + "…" + suffix
         if key in selected:
             status = "Main view" if key == primary else "Second view"
             if key != primary or selected[key].pin.muted:
                 status += "  /  Muted"
         else:
             status = "Ready" if key in ready else "Picture unavailable"
-        x = 16 + i * 422
+        x = 12 + i * width
         draw.ellipse((x, 14, x + 8, 22), fill="#54e0b4" if key in selected else "#899bb5")
-        draw.text((x + 18, 18), title, font=font, fill="#edf5ff", anchor="lm")
-        draw.text((x + 215, 18), status, font=font, fill="#bad1ec", anchor="lm")
+        draw.text((x + 18, 9 if stacked else 18), title, font=font, fill="#edf5ff", anchor="lm")
+        label = (x + 18, 26) if stacked else (x + 215, 18)
+        draw.text(label, status, font=font, fill="#bad1ec", anchor="lm")
     frame = av.VideoFrame(1280, 36, "rgb24")
     frame.planes[0].update(image.tobytes())
     result = frame.reformat(format="yuv420p")

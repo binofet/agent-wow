@@ -27,16 +27,19 @@ class Picture(sender.Verified):
     pins: tuple
     lanes: tuple
     prepared: float
+    controls: object = None
 
     @property
     def stream(self):
         return tuple((lane, pin.stream) for lane, pin in zip(self.lanes, self.pins))
 
     def current(self, now):
-        return all(p.current(now) for p in self.pins)
+        return (all(p.current(now) for p in self.pins)
+                and (self.controls is None or self.controls.current()))
 
     def intact(self, now):
-        return all(p.intact(now) for p in self.pins)
+        return (all(p.intact(now) for p in self.pins)
+                and (self.controls is None or self.controls.intact()))
 
 
 class ProgramFeed(sender.Feed):
@@ -181,12 +184,17 @@ class Program:
         from .cli import Camera, Problem
         meta, raw = self._record(check)
         rows, ready = meta["pins"], meta["ready"]
-        mapping = dict.fromkeys(self.lanes)
-        if self.private:
-            from .preview import registered, Sparse
-            mapping = registered(self.host, self.lanes)
         require(type(rows) is list and len(rows) <= (2 if self.dual else 1)
                 and type(ready) is list and all(isinstance(k, str) for k in ready))
+        controls = None
+        mapping = dict.fromkeys(self.lanes, (None, None))
+        if self.private:
+            from .preview import registered, Sparse, VisibleControls
+            if rows:
+                for row in rows:
+                    pvp.content_for(row[0])
+                controls = VisibleControls(self.host, {row[0]: row[-2] for row in rows})
+            mapping = registered(self.host, self.lanes)
         status = tuple(k for k in mapping if k in ready)
         if self.status != status:
             self.status = status
@@ -196,17 +204,20 @@ class Program:
             require(not raw)
             return None
         lanes, pins = [], []
-        for lane, version, identity, seq, first_ns, muted in rows:
+        for lane, version, identity, seq, first_ns, registration, muted in rows:
             if lane not in mapping:
+                return None
+            directory, stamp = mapping[lane]
+            if registration != (list(stamp) if stamp is not None else None):
                 return None
             require(lane not in lanes and type(seq) is int
                     and seq >= 2 and type(muted) is bool)
             try:
                 if first_ns is not None:
                     require(self.private and muted)
-                    if mapping[lane] is None:
+                    if directory is None:
                         return None
-                    source = Sparse(mapping[lane], lane)
+                    source = Sparse(directory, lane)
                     pin = source.pin(first_ns, seq)
                     if (tuple(version) != source.version or tuple(identity) != source.identity
                             or not pin.current(time.time())):
@@ -214,7 +225,7 @@ class Program:
                     lanes.append(lane)
                     pins.append(pin)
                     continue
-                if mapping[lane] is not None:
+                if directory is not None:
                     return None
                 camera = Camera(self.host, lane)
                 root, pair, _, origin, until = camera.args
@@ -237,7 +248,7 @@ class Program:
         require(type(meta["prepared"]) in (float, int) and 0 < meta["prepared"] <= sender.boot())
         return Picture(pins[0].sequence, max(p.captured for p in pins), raw,
                        min(p.oldest for p in pins), pins=tuple(pins), lanes=tuple(lanes),
-                       prepared=meta["prepared"], muted=pins[0].muted)
+                       prepared=meta["prepared"], muted=pins[0].muted, controls=controls)
 
     def prime(self, standby, mix, check):
         self.mux = mux.Splicer(standby, mix)

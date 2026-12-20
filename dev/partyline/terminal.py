@@ -134,7 +134,7 @@ def _directory(path):
     return info
 
 
-def _stop_latch(fd, paths):
+def _stop_latch(fd, paths, *, watch_writes=False):
     """Latch changes to the exact stop names across a multi-path scan.
 
     The sending thread consumes these notifications inline. No service,
@@ -146,6 +146,8 @@ def _stop_latch(fd, paths):
     # linux/inotify.h: ONLYDIR, DONT_FOLLOW, DELETE_SELF, MOVE_SELF,
     # CREATE, DELETE, MOVED_FROM, MOVED_TO and ATTRIB.
     mask = 0x01000000 | 0x02000000 | 0x400 | 0x800 | 0x100 | 0x200 | 0x40 | 0x80 | 0x04
+    if watch_writes:
+        mask |= 0x02 | 0x08  # MODIFY, CLOSE_WRITE on existing preview registrations.
     for path in set(paths):
         target = path
         while True:

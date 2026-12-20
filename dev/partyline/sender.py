@@ -378,11 +378,11 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
     return _playout(secret, standby, reader, window, event, connect, hold, mix)
 
 
-def preview(standby, reader, window, event, sink):
+def preview(standby, reader, window, event, sink, *, hold):
     from .preview import Local
-    if not window.private or not reader.private or type(sink) is not Local:
+    if not window.private or not reader.private or type(sink) is not Local or not callable(hold):
         raise ValueError("expected a private program")
-    return _playout(None, standby, reader, window, event, sink, lambda: False, None)
+    return _playout(None, standby, reader, window, event, sink, hold, None)
 
 
 def _playout(secret, standby, reader, window, event, connect, hold, mix):
