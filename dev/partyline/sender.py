@@ -10,6 +10,7 @@ from .link import Link
 from .mux import BLOCK_MS, FRAME_MS, Block, Splicer
 
 _TAG_TICK = .001  # FLV timestamps advance in milliseconds.
+_FLV_CLOCK_MS = 1 << 32
 
 
 def boot():
@@ -22,13 +23,20 @@ class Ended(Exception):
 
 class Window:
     def __init__(self, until, allowance, permitted, *, local_clear=lambda: True,
-                 control_version=lambda: None, clock=boot, wall=time.time, sleep=time.sleep):
-        if (not math.isfinite(until) or until <= wall() or type(allowance) is not int
-                or allowance <= 0 or not callable(permitted)):
+                 control_version=lambda: None, youtube_ongoing=False,
+                 clock=boot, wall=time.time, sleep=time.sleep):
+        if not callable(permitted) or type(youtube_ongoing) is not bool:
+            raise ValueError("invalid broadcast authority")
+        if youtube_ongoing:
+            if until is not None or allowance is not None:
+                raise ValueError("unexpected limits for ongoing YouTube session")
+        elif (until is None or not math.isfinite(until) or until <= wall()
+              or type(allowance) is not int or allowance <= 0):
             raise ValueError("invalid broadcast window")
         self.clock, self.wall, self.sleep = clock, wall, sleep
-        self.deadline = clock() + (until-wall())
+        self.deadline = None if youtube_ongoing else clock() + (until-wall())
         self.until, self.remaining, self.permitted = until, allowance, permitted
+        self.attempted = 0
         self.local_clear = local_clear
         self.control_version = control_version
         self.ended = False
@@ -37,7 +45,8 @@ class Window:
         self.charge(cost)
 
     def _check_time(self):
-        if self.ended or self.wall() >= self.until or self.clock() >= self.deadline:
+        if self.ended or (self.until is not None and
+                          (self.wall() >= self.until or self.clock() >= self.deadline)):
             raise Ended
 
     def _check_local(self):
@@ -76,7 +85,8 @@ class Window:
     def charge(self, cost, *, current=None):
         try:
             self._check_local()
-            if not 0 <= cost <= self.remaining:
+            if (type(cost) is not int or cost < 0
+                    or (self.remaining is not None and cost > self.remaining)):
                 raise Ended
             # STOP can arrive during the owner check. Conversely, a slow
             # local lookup can miss a revocation or an earlier STOP path.
@@ -102,7 +112,9 @@ class Window:
         if not ready:
             return False
         # Charge attempted bytes even if the following socket operation fails.
-        self.remaining -= cost
+        self.attempted += cost
+        if self.remaining is not None:
+            self.remaining -= cost
         return True
 
     def wait(self, target):
@@ -370,6 +382,10 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     return True
 
                 while True:
+                    # A fresh connection resets the 32-bit FLV timestamp,
+                    # never the ongoing session's attempted-byte count.
+                    if window.until is None and (position + 1)*BLOCK_MS > _FLV_CLOCK_MS:
+                        break
                     window.wait(start + position*BLOCK_MS/1000)
                     if window.snapshot() != version:
                         discard()
