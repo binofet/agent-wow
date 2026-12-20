@@ -1,0 +1,225 @@
+"""Warsong triage through the real Lua encounter, using invented patients."""
+import copy
+import unittest
+
+import test_encounter_kite as kite
+
+
+def patient(o, who='5', hp=310, yards=12, carrier=False):
+    me = o['players']['4']
+    o['players'][who] = dict(kite.player(who, me['x'] + yards, 1), health=hp, mapId=o['mapId'])
+    o['healing']['patients'].append(dict(guid=who, health=hp, maxHealth=500, distance=yards))
+    auras = [dict(spellId=23335)] if carrier else []
+    o['support']['playerAuras'].append(dict(targetGuid=who, complete=True, auras=auras))
+
+
+def sample(cls=5, moving=False, hp=310, yards=12, casting=False, area=489):
+    o = kite.observation(True)
+    me = o['players']['4']
+    o.update(mapId=area, hostilePlayers={})
+    o.pop('targetMovement')
+    me.update(classId=cls, level=19, mapId=area, power=300, moving=moving)
+    o['spells'] = {}
+    h = o['healing']
+    h.update(spells=[], caster=dict(guid='4', ready=not moving and not casting, mana=300))
+    direct = [(2050, 51, 59, 1500, 1), (2054, 318, 117, 3000, 16)]
+    family, ranks, cost = 139, [139, 6074], 63
+    if cls == 11:
+        direct = [(5185, 44, 56, 1500, 1), (5187, 219, 93, 2500, 14)]
+        family, ranks, cost = 774, [774, 1058, 1430], 60
+    for spell, amount, mana, cast, level in direct:
+        rank = 3 if spell == 5187 else 1
+        h['spells'].append(dict(spellId=spell, cost=mana, amount=amount, minRange=0, maxRange=40,
+                                castMs=cast, level=level, rank=rank))
+        o['spells'][str(spell)] = dict(known=True, ready=h['caster']['ready'], available=True,
+                                       capability='heal', metadataKnown=True, castTimeMs=cast,
+                                       targetRule='ally', minRange=0, maxRange=40)
+    for rank, spell in enumerate(ranks, 1):
+        o['spells'][str(spell)] = dict(known=True, ready=False, available=True, metadataKnown=True,
+                                       capability='generic', rank=rank, familyId=family,
+                                       cost=str(cost), powerType=0, castTimeMs=0, globalCooldownMs=1500,
+                                       minRange=0, maxRange=40, selfCastSupported=True,
+                                       auraEffects=[dict(kind=6, aura=8, a=21, b=0)])
+    if casting:
+        me['casting'] = dict(spellId=direct[-1][0], targetGuid='5', remainingMs=1250)
+    patient(o, hp=hp, yards=yards)
+    return o
+
+
+@unittest.skipUnless(kite.BINARY, 'requires luapolicy')
+class Triage(unittest.TestCase):
+    setUpClass = classmethod(kite.Kite.setUpClass.__func__)
+    play = kite.Kite.play
+
+    def decide(self, o, **kw):
+        return self.play(o, role='healer', engage=False, **kw)[0]
+
+    def test_finish_a_useful_cast_then_reassess(self):
+        for cls, spell in ((5, 2054), (11, 5187)):
+            o = sample(cls, casting=True)
+            n = sample(cls)
+            held = [kite.pending(1, 'heal')]
+            first, next_turn = self.play(o, dict(now=1400, obs=n, reload=True),
+                                         pending=held, role='healer', engage=False)
+            self.assertNotIn('action', first)
+            self.assertEqual(first['healingCast']['spellId'], spell)
+            self.assertEqual(first['retainedUnknownActions'], held)
+            self.assertEqual(next_turn['action']['spellId'], spell)
+
+    def test_new_emergency_and_unrelated_or_expired_cast(self):
+        o = sample(casting=True)
+        patient(o, '6', hp=75)
+        for status in ('unknown', 'pending'):
+            r = self.decide(o, pending=[kite.pending(2, 'heal', status)])
+            self.assertEqual((r['action']['targetGuid'], r['action']['spellId']), ('6', 2054))
+        for change in (dict(remainingMs=0), dict(spellId=585), dict(targetGuid='8')):
+            o = sample(casting=True)
+            o['players']['4']['casting'].update(change)
+            self.assertEqual(self.decide(o)['action']['capability'], 'heal')
+        o = sample(casting=True, hp=70)
+        self.assertEqual(self.decide(o)['action']['targetGuid'], '5')
+
+    def test_moving_healer_and_no_direct_rank(self):
+        for cls, instant in ((5, 6074), (11, 1430)):
+            o = sample(cls, moving=True)
+            for direct in (True, False):
+                if not direct:
+                    o['healing']['spells'] = []
+                a = self.decide(o)['action']
+                self.assertEqual((a['capability'], a['spellId'], a['targets']),
+                                 ('cast_spell', instant, dict(mask=2, objectGuid='5')))
+            o['support']['playerAuras'][-1]['auras'] = [dict(spellId=instant, durationKnown=True,
+                                                              remainingMs=0)]
+            self.assertEqual(self.decide(o)['action']['spellId'], instant)
+
+    def test_known_aura_range_rank_and_mana(self):
+        o = sample(moving=True)
+        for change in (dict(complete=False), dict(auras=[dict(spellId=139, casterGuid='3')])):
+            n = copy.deepcopy(o)
+            n['support']['playerAuras'][-1].update(change)
+            self.assertEqual(self.decide(n)['action']['capability'], 'heal')
+        o['spells']['6074']['known'] = False
+        self.assertEqual(self.decide(o)['action']['spellId'], 139)
+        for change in (dict(cost='301'), dict(available=False), dict(metadataKnown=False),
+                       dict(auraEffects=[]), dict(castTimeMs=1500), dict(maxRange=10)):
+            n = copy.deepcopy(o)
+            n['spells']['139'].update(change)
+            self.assertEqual(self.decide(n)['action']['capability'], 'heal')
+        o = sample(moving=True, yards=44)
+        self.assertEqual(self.decide(o)['action']['capability'], 'approach_target')
+        self.assertEqual(self.decide(sample(moving=True, area=429))['action']['capability'], 'heal')
+        self.assertEqual(self.decide(sample(casting=True, area=429))['action']['capability'], 'heal')
+
+    def test_carrier_with_equal_need_and_an_emergency_elsewhere(self):
+        o = sample()
+        patient(o, '6', hp=310, carrier=True)
+        self.assertEqual(self.decide(o)['action']['targetGuid'], '6')
+        patient(o, '7', hp=60)
+        self.assertEqual(self.decide(o)['action']['targetGuid'], '7')
+        o = sample(hp=55)
+        patient(o, '6', hp=160, carrier=True)
+        self.assertEqual(self.decide(o)['action']['targetGuid'], '5')
+
+    def test_unlearned_aura_rank_and_missing_direct_list(self):
+        o = sample(11, moving=True)
+        o['spells'].pop('1430')
+        o['support'].update(auraSpells={'1430': dict(metadataKnown=True, familyId=774)})
+        o['support']['playerAuras'][-1]['auras'] = [dict(spellId=1430, casterGuid='7')]
+        self.assertEqual(self.decide(o)['action']['capability'], 'heal')
+        o['support']['playerAuras'][-1]['auras'] = []
+        o['healing'].pop('spells')
+        self.assertEqual(self.decide(o)['action']['spellId'], 1058)
+        o['healing']['caster']['mana'] = 0
+        self.assertNotIn('action', self.decide(o))
+
+    def test_paid_cast_and_last_known_range(self):
+        o = sample(casting=True)
+        o['healing']['spells'] = []
+        o['healing']['caster']['mana'] = 0
+        self.assertEqual(self.decide(o)['healingCast']['spellId'], 2054)
+        for yards in (None, 45):
+            n = sample(casting=True)
+            n['healing']['patients'][0]['distance'] = yards
+            r = self.decide(n)
+            self.assertNotIn('healingCast', r)
+            self.assertEqual(r['action']['capability'], 'heal' if yards is None else 'approach_target')
+
+    def test_fresh_progress_and_frozen_cast_after_reload(self):
+        start = sample(11, hp=325, yards=30, casting=True)
+        later = copy.deepcopy(start)
+        later['players']['4']['casting']['remainingMs'] = 1000
+        a, b, c = self.play(start, dict(now=350, obs=later), dict(now=600, obs=later, reload=True),
+                            role='healer', engage=False)
+        self.assertEqual([r['healingCast']['remainingMs'] for r in (a, b)], [1250, 1000])
+        self.assertEqual(c['action']['spellId'], 5187)
+
+    def test_rapid_change_and_manual_press_remain_possible(self):
+        a = sample(11, hp=400, casting=True)
+        b = sample(11, hp=295, casting=True)
+        c = sample(11, hp=290, casting=True)
+        command = dict(task='cast_spell', id='chosen-now', spellId=1058, targets=dict(mask=2, objectGuid='5'))
+        start, falling, manual = self.play(a, dict(now=350, obs=b, reload=True),
+                                           dict(now=600, obs=c, command=command),
+                                           role='healer', engage=False)
+        self.assertEqual(start['healingCast']['spellId'], 5187)
+        self.assertEqual(falling['action']['capability'], 'heal')
+        self.assertEqual(manual['action']['spellId'], 1058)
+
+    def test_busy_is_not_a_cast_or_a_veto(self):
+        o = sample(hp=260)
+        o['healing']['caster']['ready'] = False
+        o['healing']['reason'] = 'healing_caster_busy'
+        held = kite.pending(21, 'heal')
+        held['action'].update(spellId=2054, targetGuid='5')
+        pending = kite.pending(22, 'heal', 'transport_accepted')
+        pending['action'].update(spellId=2054, targetGuid='5')
+        manual = dict(task='cast_spell', id='renew-now', spellId=6074, targets=dict(mask=2, objectGuid='5'))
+        a, b, c = self.play(o, dict(now=350, obs=o, pending=[held, pending], reload=True),
+                            dict(now=600, obs=sample(casting=True), pending=[held], command=manual),
+                            pending=[held], role='healer', engage=False)
+        self.assertEqual([r['action']['spellId'] for r in (a, b, c)], [2054, 2054, 6074])
+        self.assertEqual(c['actionRequestId'], 'spell:cast:renew-now')
+        self.assertEqual(len({r['action']['observationSequence'] for r in (a, b, c)}), 3)
+        for r in (a, b, c):
+            self.assertEqual(r['retainedUnknownActions'], [held])
+
+    def test_new_patients_and_range_edges(self):
+        moving = sample(11, moving=True, hp=350, yards=40)
+        moving['healing']['spells'] = []
+        self.assertEqual(self.decide(moving)['action']['spellId'], 1430)
+        for distance in (None, 41):
+            n = copy.deepcopy(moving)
+            n['healing']['patients'][0]['distance'] = distance
+            self.assertNotIn('action', self.decide(n))
+        o = sample(hp=395, casting=True)
+        patient(o, '7', hp=170, yards=18)
+        self.assertEqual(self.decide(o)['action']['targetGuid'], '7')
+        o = sample(hp=420, yards=22)
+        self.assertEqual(self.decide(o)['action']['spellId'], 2050)
+        o = sample(moving=True, hp=380)
+        o['healing']['patients'][0].update(guid='4', distance=0)
+        o['players']['4']['health'] = 380
+        self.assertEqual(self.decide(o)['action']['targets'], dict(mask=2, objectGuid='4'))
+
+    def test_second_patient_while_escorting(self):
+        # Different injuries and distances from the single-patient cases.
+        for cls, direct, periodic in ((5, 2054, 6074), (11, 5187, 1430)):
+            with self.subTest(cls=cls):
+                start = sample(cls, hp=273, yards=32, casting=True)
+                patient(start, '8', hp=362, yards=7, carrier=True)
+                changed = copy.deepcopy(start)
+                changed['players']['8']['health'] = changed['healing']['patients'][1]['health'] = 111
+                changed['players']['4']['casting']['remainingMs'] = 900
+                moving = copy.deepcopy(changed)
+                moving['players']['4'].pop('casting')
+                moving['players']['4']['moving'] = True
+                covered = copy.deepcopy(moving)
+                covered['support']['playerAuras'][-1]['auras'].append(dict(spellId=periodic))
+                first, urgent, mobile, overlap = self.play(
+                    start, dict(now=450, obs=changed, reload=True),
+                    dict(now=800, obs=moving), dict(now=1150, obs=covered, reload=True),
+                    role='healer', engage=False)
+                self.assertEqual(first['healingCast']['targetGuid'], '5')
+                self.assertEqual([(r['action']['targetGuid'], r['action']['spellId'])
+                                  for r in (urgent, mobile, overlap)],
+                                 [('8', direct), ('8', periodic), ('8', direct)])

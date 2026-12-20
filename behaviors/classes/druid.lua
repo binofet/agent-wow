@@ -7,6 +7,7 @@ M.cloth_caster=false
 M.prefer_behind=false
 M.gear={}
 M.spells={mana_reserve_fraction=.15}
+M.wsg_periodic_heal=774 -- Rejuvenation
 M.buffs={}
 M.consumables={}
 return M

@@ -509,6 +509,10 @@ healing_input = function(obs)
         copy.underAttack=attacked[patient.guid]==true
         view.patients[#view.patients+1]=copy
     end
+    local class=obs.mapId==489 and classes.for_player(self)
+    if class and class.wsg_periodic_heal and healing.warsong_input then
+        healing.warsong_input(view,obs,self,class.wsg_periodic_heal,spells)
+    end
     return view
 end
 
@@ -902,11 +906,21 @@ local function decide_encounter(frame)
         local result = healing.decide({session_id=frame.session_id, cursor=frame.cursor, pending=frame.pending, clock=frame.clock,
             input={kind="healing", observationSequence=state.healingSequence,stationary=task_view and task_view.stationary}})
         support = result.action
+        out.healingCast = result.healingCast
     end
     healer_offense_hold = intent.role=="healer" and healing and healing.offense_hold and
         healing.offense_hold(type(frame.clock)=="table" and frame.clock.monotonicMs or nil) or nil
     out.healerOffenseHold = healer_offense_hold
     local active_melee = guid(obs.activeMeleeTargetGuid)
+    local patient = out.healingCast and out.healingCast.targetGuid or support and support.targetGuid
+    if guid(patient) and members[patient]~=false and alive(players[patient]) and same_map(players[patient],obs.mapId) then
+        if out.healingCast then task_support_action=true;return out end
+        if support.capability=="cast_spell" and support.sessionId==obs.sessionId and support.selfGuid==obs.selfGuid then
+            support.visitId,support.observationSequence=obs.visitId,state.sequence
+            out.action=support;task_support_action=true;return out
+        end
+    end
+    out.healingCast=nil
     if support and support.capability == "heal" and support.sessionId == obs.sessionId and
        support.selfGuid == obs.selfGuid and guid(support.targetGuid) and members[support.targetGuid] ~= false and
        alive(players[support.targetGuid]) and same_map(players[support.targetGuid], obs.mapId) and
@@ -1291,6 +1305,9 @@ local function stationary_instant_buff(obs,action)
 end
 
 local function decide_policy(frame,out)
+    -- Preserve the in-flight heal through this observation. Reassess the
+    -- patient and the remaining cast on every turn, including outside combat.
+    if out.healingCast then return out end
     if out.encounterOwnership and movement and policy_observation and not out.followFormation and
        not out.focusGuid and not (task_view and task_view.hold) and #frame.pending == 0 and
        (not out.action or out.action==optional_buff_action) then
@@ -2171,6 +2188,7 @@ local idle_decide_ms={stationary=1000,following=500}
 local function empty(t) return type(t)~="table" or next(t)==nil end
 local function decide_interval(frame,o,out)
     if type(o)~="table" then return nil,"no_observation" end
+    if out.healingCast then return nil,"finishing_heal" end
     if out.action then return nil,"action" end
     if not empty(frame.pending) then return nil,"pending_press" end
     -- An expired accepted row waits only for a late result; it does not keep
