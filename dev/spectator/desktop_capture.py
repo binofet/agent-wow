@@ -26,11 +26,13 @@ BAD_WINDOW = 3
 BAD_MATCH = 8
 PICT_OP_SRC = 1
 PICT_STANDARD_RGB24 = 1
+FOCUS_OUT = 10
 DESTROY_NOTIFY = 17
 UNMAP_NOTIFY = 18
 MAP_NOTIFY = 19
 CONFIGURE_NOTIFY = 22
 STRUCTURE_NOTIFY_MASK = 1 << 17
+FOCUS_CHANGE_MASK = 1 << 21
 
 Display = ct.c_void_p
 XID = ct.c_ulong
@@ -135,6 +137,7 @@ class Connection:
         if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", display):
             raise CaptureError("desktop capture requires a local X11 display")
         self.display_name = display
+        self.focus_window = None
         self.x11 = load_library("libX11.so.6", (
             ("XOpenDisplay", Display, (ct.c_char_p,)),
             ("XCloseDisplay", ct.c_int, (Display,)),
@@ -148,6 +151,8 @@ class Connection:
             ("XFreePixmap", ct.c_int, (Display, XID)),
             ("XSync", ct.c_int, (Display, ct.c_int)),
             ("XSelectInput", ct.c_int, (Display, XID, ct.c_long)),
+            ("XGetInputFocus", ct.c_int, (Display, XIDPtr, IntPtr)),
+            ("XSetInputFocus", ct.c_int, (Display, XID, ct.c_int, XID)),
             ("XPending", ct.c_int, (Display,)),
             ("XNextEvent", ct.c_int, (Display, ct.POINTER(XEvent))),
             ("XGetImage", ImagePtr, (Display, XID, ct.c_int, ct.c_int, ct.c_uint, ct.c_uint, ct.c_ulong, ct.c_int)),
@@ -226,18 +231,28 @@ class Connection:
             if values:
                 self.res.XResClientIdsDestroy(count.value, values)
 
-    def select_structure_events(self, window):
+    def select_structure_events(self, window, *, focus=False):
         self.error_code = 0
-        self.x11.XSelectInput(self.display, window, STRUCTURE_NOTIFY_MASK)
+        self.focus_window = window if focus else None
+        mask = STRUCTURE_NOTIFY_MASK | (FOCUS_CHANGE_MASK if focus else 0)
+        self.x11.XSelectInput(self.display, window, mask)
         self.x11.XSync(self.display, 0)
         if self.error_code:
             raise CaptureError(f"could not monitor owned viewer window changes (X11 error {self.error_code})")
 
-    def check_structure_events(self, width, height, border, *, allow_resize=False):
+    def check_structure_events(self, width, height, border, *, allow_resize=False, on_event=None):
+        if self.focus_window is not None:
+            focus, revert = XID(), ct.c_int()
+            if (not self.x11.XGetInputFocus(self.display, ct.byref(focus), ct.byref(revert))
+                    or focus.value != self.focus_window):
+                raise CaptureError("private viewer lost focus")
         event = XEvent()
         replaced = False
         while self.x11.XPending(self.display):
             self.x11.XNextEvent(self.display, ct.byref(event))
+            # Querying current focus alone misses a loss followed by a return.
+            if event.type == FOCUS_OUT:
+                raise CaptureError("private viewer lost focus")
             if event.type == DESTROY_NOTIFY:
                 raise WindowClosed("owned viewer window closed")
             if event.type in (UNMAP_NOTIFY, MAP_NOTIFY):
@@ -252,6 +267,8 @@ class Connection:
                     require_size(width, height, changed.width, changed.height)
                     if changed.border_width != border:
                         raise CaptureError("owned viewer window changed border width")
+            elif on_event is not None:
+                on_event(event)
         return replaced
 
     def redirect_window(self, window):
@@ -333,62 +350,103 @@ def find_owned_window(display: str, work: Path) -> str | None:
         return match
 
 
-def private_paints(conn, window, work, size, wait_for, logfile):
-    """Wait for fresh drawing on one private viewer without reading any pixels."""
-    damage = load_library("libXdamage.so.1", (
-        ("XDamageQueryExtension", ct.c_int, (Display, IntPtr, IntPtr)),
-        ("XDamageCreate", XID, (Display, XID, ct.c_int)),
-        ("XDamageSubtract", None, (Display, XID, XID, XID)),
-    ))
-    event_base, error_base = ct.c_int(), ct.c_int()
-    if not damage.XDamageQueryExtension(conn.display, ct.byref(event_base), ct.byref(error_base)):
-        raise CaptureError("private viewer requires XDamage for entry")
-    owner = owned_process(conn.owner_pid(window), work)
-    if not owner or conn.title(window) != WOW_TITLE or window == conn.root:
-        raise CaptureError("private entry requires the copied viewer")
-    attrs = require_window(conn, window, *size)
-    conn.select_structure_events(window)
-    # NonEmpty coalesces rectangles until we acknowledge the paint. Discard
-    # the initial notification, which can precede the first application draw.
-    handle = damage.XDamageCreate(conn.display, window, 3)
-    conn.x11.XSync(conn.display, 0)
-    if not handle or conn.error_code:
-        raise CaptureError("could not monitor private viewer paints")
+class PrivateViewer:
+    """Keep one event subscription from initial focus through the last frame."""
 
-    def painted():
-        event = XEvent()
-        while conn.x11.XPending(conn.display):
-            conn.x11.XNextEvent(conn.display, ct.byref(event))
-            if event.type in (DESTROY_NOTIFY, UNMAP_NOTIFY, MAP_NOTIFY):
-                raise CaptureError("private viewer remapped before entry")
-            if event.type == CONFIGURE_NOTIFY:
-                require_size(*size, event.configure.width, event.configure.height)
-            if event.type == event_base.value and not event.configure.send_event:
-                damage.XDamageSubtract(conn.display, handle, 0, 0)
+    def __init__(self, conn, window, work, size):
+        self.conn, self.window, self.work, self.size = conn, window, work, size
+        self.owner = owned_process(conn.owner_pid(window), work)
+        if not self.owner or conn.title(window) != WOW_TITLE or window == conn.root:
+            raise CaptureError("private entry requires the copied viewer")
+        self.border = require_window(conn, window, *size).border_width
+        conn.select_structure_events(window)
+        self.damage = load_library("libXdamage.so.1", (
+            ("XDamageQueryExtension", ct.c_int, (Display, IntPtr, IntPtr)),
+            ("XDamageCreate", XID, (Display, XID, ct.c_int)),
+            ("XDamageSubtract", None, (Display, XID, XID, XID)),
+        ))
+        event_base, error_base = ct.c_int(), ct.c_int()
+        if not self.damage.XDamageQueryExtension(conn.display, ct.byref(event_base), ct.byref(error_base)):
+            raise CaptureError("private viewer requires XDamage for entry")
+        self.damage_event = event_base.value
+        self.painted = False
+        # NonEmpty coalesces rectangles until acknowledged. The connection
+        # owns this handle and releases it on close.
+        self.handle = self.damage.XDamageCreate(conn.display, window, 3)
+        conn.x11.XSync(conn.display, 0)
+        if not self.handle or conn.error_code:
+            raise CaptureError("could not monitor private viewer paints")
+
+    def _event(self, event):
+        if event.type == self.damage_event and not event.configure.send_event:
+            self.painted = True
+
+    def verify(self):
+        conn = self.conn
+        attrs = require_window(conn, self.window, *self.size)
+        if (attrs.border_width != self.border or conn.title(self.window) != WOW_TITLE
+                or owned_process(conn.owner_pid(self.window), self.work) != self.owner):
+            raise CaptureError("private viewer changed")
+        conn.check_structure_events(*self.size, self.border, on_event=self._event)
+
+    def wait_paints(self, count, wait):
+        for _ in range(count):
+            # Discard initial damage and any draw preceding this checkpoint.
+            self.verify()
+            self.painted = False
+            self.damage.XDamageSubtract(self.conn.display, self.handle, 0, 0)
+            self.conn.x11.XSync(self.conn.display, 0)
+            if self.conn.error_code:
+                raise CaptureError("lost private viewer drawing surface")
+            wait(lambda: self.painted)
+        self.verify()
+
+    def acquire_focus(self):
+        conn = self.conn
+        if conn.focus_window is not None:
+            raise CaptureError("private focus already acquired")
+        self.verify()
+        # Queue the subscription just after acquisition, so focus transitions
+        # from the initial pointer root do not count as losing our focus.
+        conn.x11.XSetInputFocus(conn.display, self.window, 1, 0)
+        conn.select_structure_events(self.window, focus=True)
+        self.verify()
+
+    def type_keys(self, names, check_stop):
+        # Run in the launcher so its SIGINT/SIGTERM latch and STOP marker
+        # apply to every press. Never reacquire focus or repeat a key.
+        conn = self.conn
+        if conn.focus_window != self.window:
+            raise CaptureError("private focus has not been acquired")
+        keys = load_library("libX11.so.6", (
+            ("XStringToKeysym", XID, (ct.c_char_p,)),
+            ("XKeysymToKeycode", ct.c_ubyte, (Display, XID)),
+        ))
+        fake = load_library("libXtst.so.6", (
+            ("XTestFakeKeyEvent", ct.c_int, (Display, ct.c_uint, ct.c_int, ct.c_ulong)),
+        )).XTestFakeKeyEvent
+        for name in names:
+            code = keys.XKeysymToKeycode(conn.display, keys.XStringToKeysym(name.encode("ascii")))
+            if not code:
+                raise CaptureError("private viewer key unavailable")
+            self.verify()
+            check_stop()
+            if not fake(conn.display, code, 1, 0):
+                raise CaptureError("private viewer key press refused")
+            try:
                 conn.x11.XSync(conn.display, 0)
                 if conn.error_code:
-                    raise CaptureError("lost private viewer drawing surface")
-                return True
-        return False
-
-    def verify(draws=0):
-        conn.check_structure_events(*size, attrs.border_width)
-        if draws:
-            damage.XDamageSubtract(conn.display, handle, 0, 0)
-            conn.x11.XSync(conn.display, 0)
-            if conn.error_code:
-                raise CaptureError("could not acknowledge private viewer paints")
-            for _ in range(draws):
-                wait_for(painted, None, "waiting for private viewer paints", logfile)
-            conn.check_structure_events(*size, attrs.border_width)
-        require_window(conn, window, *size)
-        if conn.title(window) != WOW_TITLE or owned_process(conn.owner_pid(window), work) != owner:
-            raise CaptureError("private viewer changed during entry")
-
-    # Match the maintained GPU entry helper's 30 initial presentations.
-    # This counts actual draws, never elapsed time or a title match.
-    verify(30)
-    return verify
+                    raise CaptureError("private viewer key press uncertain")
+                time.sleep(.025)  # Match isolated_input.py's key cadence.
+            finally:
+                # A stop or loss after key-down still owes exactly one up.
+                released = fake(conn.display, code, 0, 0)
+                conn.x11.XSync(conn.display, 0)
+                if not released or conn.error_code:
+                    raise CaptureError("private viewer key release uncertain")
+            check_stop()
+            time.sleep(.025)
+        self.verify()
 
 
 def write_all(fd, data):
@@ -671,7 +729,7 @@ class ScaledWindow:
 
 
 def capture(display, work, window, width, height, fps, output_fd, *,
-            timestamped=False, one_frame=False, output_size=None, frame_clock=None):
+            timestamped=False, one_frame=False, output_size=None, frame_clock=None, require_focus=False):
     with Connection(display) as conn:
         if window <= 0 or window == conn.root or conn.title(window) != WOW_TITLE:
             raise CaptureError("selected X11 window is not the copied WoW viewer")
@@ -686,7 +744,9 @@ def capture(display, work, window, width, height, fps, output_fd, *,
         attrs = require_window(conn, window, width, height, allow_resize=scaled)
         validate_visual(attrs)
         border, depth = attrs.border_width, attrs.depth
-        conn.select_structure_events(window)
+        conn.select_structure_events(window, focus=require_focus)
+        if require_focus:
+            conn.check_structure_events(width, height, border)
         composite = conn.redirect_window(window)
         if scaled:
             scaler = ScaledWindow(conn, window, output_size, composite)
@@ -776,6 +836,7 @@ def main():
     mode.add_argument("--find-window", action="store_true", help="print the unique owned XID, if present")
     mode.add_argument("--timestamped", action="store_true", help="stream BGR0 frames in Matroska with capture-clock PTS")
     mode.add_argument("--one-frame", action="store_true", help="write one verified BGR0 frame")
+    parser.add_argument("--require-focus", action="store_true", help="stop on any loss of private viewer focus")
     parser.add_argument("--frame-clock", action="store_true",
                         help="require consecutive slots and record readback UTC ns, PTS ms and measured elapsed ns")
     parser.add_argument("--output-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
@@ -808,7 +869,8 @@ def main():
             signal.signal(signal.SIGTERM, interrupt_capture)
             with ((args.work / "frame-clock.csv").open("x") if args.frame_clock else nullcontext()) as clock:
                 capture(args.display, args.work, *capture_args, sys.stdout.fileno(), timestamped=args.timestamped,
-                        one_frame=args.one_frame, output_size=args.output_size, frame_clock=clock)
+                        one_frame=args.one_frame, output_size=args.output_size, frame_clock=clock,
+                        require_focus=args.require_focus)
     except WindowClosed as error:
         print(f"desktop capture: {error}", file=sys.stderr)
     except (KeyboardInterrupt, BrokenPipeError):

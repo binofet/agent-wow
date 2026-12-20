@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from spectator import desktop_capture as capture
 
@@ -74,6 +74,27 @@ class DesktopCaptureTest(unittest.TestCase):
     def test_rejects_nonlocal_display_without_opening_x(self):
         with self.assertRaisesRegex(capture.CaptureError, "local X11"):
             capture.find_owned_window("other-computer:0", Path("/fixture"))
+
+    def test_private_input_stop_releases_key_without_sending_return(self):
+        conn = Mock(focus_window=7, error_code=0)
+        viewer = Mock(conn=conn, window=7)
+        events = []
+
+        def send(display, code, down, delay):
+            events.append((code, down))
+            return True
+
+        def stop_after_down():
+            if events:
+                raise InterruptedError("launcher stopped")
+
+        with (patch.object(capture, "load_library") as library, patch.object(capture.time, "sleep"),
+              self.assertRaises(InterruptedError)):
+            library.return_value.XKeysymToKeycode.return_value = 23
+            library.return_value.XTestFakeKeyEvent.side_effect = send
+            capture.PrivateViewer.type_keys(viewer, ["Tab", "Return"], stop_after_down)
+        self.assertEqual(events, [(23, 1), (23, 0)])
+        conn.x11.XSetInputFocus.assert_not_called()
 
     def test_accepts_only_expected_packed_bgr0_image(self):
         storage = ct.create_string_buffer(b"\x12\x34\x56\x00" * 2)
@@ -194,6 +215,18 @@ class DesktopCaptureX11Test(unittest.TestCase):
     def command(self, process, command):
         process.stdin.write(command + b"\n")
         process.stdin.flush()
+
+    def test_private_capture_rejects_focus_loss_even_after_focus_returns(self):
+        _, resource = self.painter(self.work, "c00000")
+        window = int(resource, 16)
+        with patch.dict(os.environ, self.env, clear=True), capture.Connection(self.display) as conn:
+            conn.x11.XSetInputFocus(conn.display, window, 1, 0)
+            conn.select_structure_events(window, focus=True)
+            conn.check_structure_events(64, 48, 0)
+            conn.x11.XSetInputFocus(conn.display, conn.root, 1, 0)
+            conn.x11.XSetInputFocus(conn.display, window, 1, 0)
+            with self.assertRaisesRegex(capture.CaptureError, "lost focus"):
+                conn.check_structure_events(64, 48, 0)
 
     def test_named_pixmap_excludes_foreign_overlay_and_stops_on_structure_change(self):
         owner, window = self.painter(self.work, "c00000")
