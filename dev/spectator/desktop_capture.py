@@ -476,12 +476,44 @@ def uint_element(element_id, value):
     return element(element_id, unsigned_bytes(value))
 
 
+def capture_slot(fps, elapsed_ns, utc_delta_ns):
+    """Convert both measured clocks to the same global presentation slot."""
+    slot = (elapsed_ns * fps + 500_000_000) // 1_000_000_000
+    if slot != (utc_delta_ns * fps + 500_000_000) // 1_000_000_000:
+        raise CaptureError("readback clocks disagree on the capture slot")
+    return slot
+
+
+class CoveredSlots:
+    """Track only complete writes covered by a subsequent verified scene."""
+
+    def __init__(self, fps):
+        self.fps = fps
+        self.first = 0
+        self.last = -1
+        self.missed = 0
+
+    def confirm(self, elapsed_ns, utc_delta_ns, pts):
+        slot = capture_slot(self.fps, elapsed_ns, utc_delta_ns)
+        if (slot <= self.last or self.last < 0 and slot != 0
+                or pts != (slot * 1000 + self.fps // 2) // self.fps):
+            raise CaptureError("invalid confirmed capture slot")
+        if slot > self.last + 1:
+            self.missed += slot - self.last - 1
+            self.first = slot
+        self.last = slot
+        return dict(firstContinuousSlot=self.first, lastCoveredSlot=self.last, missedSlots=self.missed)
+
+
 class TimestampedFrames:
     """Stream uncompressed BGR0 with capture-clock PTS through one video pipe."""
 
-    def __init__(self, fd, width, height, fps):
+    def __init__(self, fd, width, height, fps, *, recover_gaps=False):
         self.fd = fd
         self.fps = fps
+        self.recover_gaps = recover_gaps
+        self.last_utc_ns = 0
+        self.last_elapsed_ns = -1
         self.next_slot = 0
         self.origin_ns = None
         self.last_timestamp_ms = -1
@@ -508,13 +540,23 @@ class TimestampedFrames:
     def write_frame(self, pixels, captured_ns, *, frame_clock=None, utc_ns=None):
         if self.origin_ns is None:
             self.origin_ns = captured_ns
+            self.origin_utc_ns = utc_ns
         elapsed_ns = captured_ns - self.origin_ns
         if frame_clock is not None:
-            # Map measured readbacks to their nearest presentation slots before
-            # rounding to Matroska milliseconds. A gap or collision ends the take.
-            slot = (elapsed_ns * self.fps + 500_000_000) // 1_000_000_000
-            if slot != self.next_slot:
-                raise CaptureError(f"expected capture slot {self.next_slot}, got {slot}")
+            if self.recover_gaps:
+                if utc_ns <= self.last_utc_ns or elapsed_ns <= self.last_elapsed_ns:
+                    raise CaptureError("readback clock did not advance")
+                self.last_utc_ns, self.last_elapsed_ns = utc_ns, elapsed_ns
+                slot = capture_slot(self.fps, elapsed_ns, utc_ns - self.origin_utc_ns)
+                if slot < self.next_slot:
+                    return False  # Already wrote this slot. Never write a duplicate.
+                if slot > self.next_slot:
+                    print(f"capture gap: missing slots [{self.next_slot},{slot})", file=sys.stderr, flush=True)
+            else:
+                slot = (elapsed_ns * self.fps + 500_000_000) // 1_000_000_000
+                if slot != self.next_slot:
+                    raise CaptureError(f"expected capture slot {self.next_slot}, got {slot}")
+            # Never renumber a late picture to hide the missing time.
             self.last_timestamp_ms = (slot * 1000 + self.fps // 2) // self.fps
         else:
             # Ordinary desktop recordings retain sparse capture-clock PTS.
@@ -527,7 +569,8 @@ class TimestampedFrames:
         if frame_clock is not None:
             # Only complete writes count. Keep both measured clocks distinct from PTS.
             print(f"{utc_ns},{self.last_timestamp_ms},{elapsed_ns}", file=frame_clock, flush=True)
-            self.next_slot += 1
+            self.next_slot = slot + 1
+        return True
 
 
 class CaptureHealth:
@@ -729,7 +772,10 @@ class ScaledWindow:
 
 
 def capture(display, work, window, width, height, fps, output_fd, *,
-            timestamped=False, one_frame=False, output_size=None, frame_clock=None, require_focus=False):
+            timestamped=False, one_frame=False, output_size=None, frame_clock=None, require_focus=False,
+            recover_gaps=False):
+    if recover_gaps and not (timestamped and require_focus and frame_clock is not None):
+        raise CaptureError("gap recovery requires focused timestamped capture and a frame clock")
     with Connection(display) as conn:
         if window <= 0 or window == conn.root or conn.title(window) != WOW_TITLE:
             raise CaptureError("selected X11 window is not the copied WoW viewer")
@@ -759,7 +805,8 @@ def capture(display, work, window, width, height, fps, output_fd, *,
         health = CaptureHealth()
         health.source_size = attrs.width, attrs.height
         try:
-            stream = TimestampedFrames(output_fd, frame_width, frame_height, fps) if timestamped else None
+            stream = (TimestampedFrames(output_fd, frame_width, frame_height, fps, recover_gaps=recover_gaps)
+                      if timestamped else None)
             interval = 1.0 / fps
             deadline = time.monotonic()
             while True:
@@ -802,10 +849,11 @@ def capture(display, work, window, width, height, fps, output_fd, *,
                             pipe_started_ns = time.monotonic_ns()
                             try:
                                 if stream is not None:
-                                    stream.write_frame(pixels, captured_ns, frame_clock=frame_clock, utc_ns=utc_ns)
+                                    if stream.write_frame(pixels, captured_ns, frame_clock=frame_clock, utc_ns=utc_ns):
+                                        health.frames += 1
                                 else:
                                     write_all(output_fd, pixels)
-                                health.frames += 1
+                                    health.frames += 1
                             finally:
                                 health.pipe_ns += time.monotonic_ns() - pipe_started_ns
                     finally:
@@ -837,6 +885,8 @@ def main():
     mode.add_argument("--timestamped", action="store_true", help="stream BGR0 frames in Matroska with capture-clock PTS")
     mode.add_argument("--one-frame", action="store_true", help="write one verified BGR0 frame")
     parser.add_argument("--require-focus", action="store_true", help="stop on any loss of private viewer focus")
+    parser.add_argument("--recover-gaps", action="store_true",
+                        help="keep actual global slots after a missed readback on a focused private viewer")
     parser.add_argument("--frame-clock", action="store_true",
                         help="require consecutive slots and record readback UTC ns, PTS ms and measured elapsed ns")
     parser.add_argument("--output-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
@@ -851,6 +901,8 @@ def main():
     capture_args = (args.window, args.width, args.height, args.fps)
     if args.frame_clock and not args.timestamped:
         parser.error("--frame-clock requires --timestamped")
+    if args.recover_gaps and not (args.frame_clock and args.require_focus):
+        parser.error("--recover-gaps requires --frame-clock and --require-focus")
     if args.output_size is not None and (args.find_window or
             not all(2 <= value <= 16384 and value % 2 == 0 for value in args.output_size)):
         parser.error("--output-size requires capture and even dimensions from 2 to 16384")
@@ -870,7 +922,7 @@ def main():
             with ((args.work / "frame-clock.csv").open("x") if args.frame_clock else nullcontext()) as clock:
                 capture(args.display, args.work, *capture_args, sys.stdout.fileno(), timestamped=args.timestamped,
                         one_frame=args.one_frame, output_size=args.output_size, frame_clock=clock,
-                        require_focus=args.require_focus)
+                        require_focus=args.require_focus, recover_gaps=args.recover_gaps)
     except WindowClosed as error:
         print(f"desktop capture: {error}", file=sys.stderr)
     except (KeyboardInterrupt, BrokenPipeError):

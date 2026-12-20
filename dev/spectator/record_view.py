@@ -292,6 +292,7 @@ class ObservationClock:
     def __init__(self):
         self.offset = 0
         self.viewer = None
+        self.slots = None
         self.verified_ns = 0
         self.last_pts = -1
         self.last_elapsed_ns = -1
@@ -319,6 +320,10 @@ class ObservationClock:
                 if utc > self.verified_ns:
                     break  # Revisit this frame only after another verified scene.
                 self.fields.setdefault("firstFrameUtcNs", utc)
+                if self.slots is not None:
+                    # The row count is never a slot number after a gap. Only
+                    # whole aligned cuts within a continuous range can qualify.
+                    self.fields.update(self.slots.confirm(elapsed_ns, utc - self.fields["firstFrameUtcNs"], pts))
                 self.fields["viewerThroughUtcNs"] = utc
                 self.fields["firstUncoveredFrame"] += 1
                 self.last_pts = pts
@@ -1108,6 +1113,9 @@ def record(env):
         verify_package()
         from video_settings import apply_video_settings
         video = apply_video_settings(args, TEMPLATE, DESKTOP)
+        if args.select_observation:
+            from desktop_capture import CoveredSlots
+            observation_clock.slots = CoveredSlots(video.record_fps)
         if PRIVATE:
             DISPLAY, display_pid = start_private_display(env, video)
             env["DISPLAY"] = DISPLAY
@@ -1327,7 +1335,7 @@ def start_encoder(window, outfile, env, audio, video, *, desktop_size=None):
             output_width, output_height = desktop_encoder_size(width, height, video.record_width)
             capture = spawn("desktop_capture", [sys.executable, PACKAGE / "desktop_capture.py", "--timestamped",
                                                   *(["--frame-clock"] if args.observation_only else []),
-                                                  *(["--require-focus"] if args.select_observation else []),
+                                                  *(["--require-focus", "--recover-gaps"] if args.select_observation else []),
                                                   "--output-size", str(output_width), str(output_height),
                                                   DISPLAY, WORK, window, str(width), str(height), fps],
                             "desktop-capture.log", env, stdout_pipe=True)
@@ -1367,6 +1375,11 @@ def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_
     if observation_only:
         # Four two-second Party Line blocks are the shortest whole number
         # that also fits complete 1024-sample AAC packets at 48 kHz (375).
+        if args.select_observation:
+            # A GOP based on frame count alone stays offset after a miss.
+            # Force the first real picture at each cut boundary to be a key
+            # frame. A short or late cut stays ineligible, even when closed.
+            command.extend(["-force_key_frames:v", "expr:gte(t,n_forced*8)"])
         command.extend(["-segment_time", "8", "-segment_list_type", "csv",
                         "-segment_list", str(outfile.parent / "closed-segments.csv")])
     else:

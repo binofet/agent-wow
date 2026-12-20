@@ -75,6 +75,34 @@ class DesktopCaptureTest(unittest.TestCase):
         with self.assertRaisesRegex(capture.CaptureError, "local X11"):
             capture.find_owned_window("other-computer:0", Path("/fixture"))
 
+    def test_gap_keeps_true_slots_and_only_complete_writes(self):
+        zero = 1_000_000_000
+        for resumed in (12, 9):
+            with (self.subTest(resumed=resumed), patch.object(capture, "write_all") as write,
+                  redirect_stderr(StringIO())):
+                stream = capture.TimestampedFrames(1, 2, 2, 30, recover_gaps=True)
+                clock = StringIO()
+                covered = capture.CoveredSlots(30)
+                write.reset_mock()
+                for slot in (0, resumed, resumed + 1):
+                    delta = (slot * zero + 15) // 30
+                    self.assertTrue(stream.write_frame(b"picture", delta, frame_clock=clock, utc_ns=zero+delta))
+                    self.assertFalse(stream.write_frame(b"extra", delta+1, frame_clock=clock, utc_ns=zero+delta+1))
+                self.assertEqual(write.call_count, 6)  # Three clusters and their payloads.
+                rows = [tuple(map(int, line.split(","))) for line in clock.getvalue().splitlines()]
+                self.assertEqual(len(rows), 3)
+                for slot, (utc, pts, elapsed) in zip((0, resumed, resumed + 1), rows):
+                    self.assertEqual((utc-zero, elapsed, pts),
+                                     ((slot*zero+15)//30, (slot*zero+15)//30, (slot*1000+15)//30))
+                    confirmed = covered.confirm(elapsed, utc-zero, pts)
+                self.assertEqual(confirmed, dict(firstContinuousSlot=resumed, lastCoveredSlot=resumed+1,
+                                                 missedSlots=resumed-1))
+                with self.assertRaises(capture.CaptureError):
+                    covered.confirm(elapsed, utc-zero, pts)
+                with self.assertRaises(capture.CaptureError):
+                    stream.write_frame(b"wrong clock", zero, frame_clock=clock, utc_ns=3*zero)
+                self.assertEqual(write.call_count, 6)
+
     def test_private_input_stop_releases_key_without_sending_return(self):
         conn = Mock(focus_window=7, error_code=0)
         viewer = Mock(conn=conn, window=7)
