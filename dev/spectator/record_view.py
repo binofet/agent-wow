@@ -248,9 +248,10 @@ def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=Fal
     with (WORK / logname).open("wb") as file:
         if role == "observer" and observation_clock is None:
             # Pin the empty file before the first child write can race a rename.
-            playback_log.previous = os.fstat(file.fileno())
-            if playback_log.previous.st_size:
+            initial = os.fstat(file.fileno())
+            if initial.st_size:
                 raise RecordingEnded("feed_ended", detail="unexpected observer log data")
+            playback_log.previous = playback_log.observed = initial
         process = subprocess.Popen([str(x) for x in args], cwd=WORK, env=env,
                                    stdin=stdin, stdout=subprocess.PIPE if stdout_pipe else file,
                                    stderr=file, start_new_session=True, pass_fds=pass_fds)

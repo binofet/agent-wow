@@ -60,6 +60,34 @@ class OffscreenRecorderTest(unittest.TestCase):
                     self.launcher("--party-chat", observed=observed, session=session)
         self.assertFalse(list(self.package.glob("view-*")))
 
+    def test_first_stop_scan_uses_the_file_given_to_the_observer(self):
+        for rotate in (False, True):
+            with self.subTest(rotate=rotate):
+                recorder = self.launcher()
+                work = recorder["WORK"]
+                work.mkdir(exist_ok=True)
+                path = work / ".viewer-playback.log"
+                child = Mock(poll=Mock(return_value=None))
+                with patch.object(subprocess, "Popen", return_value=child):
+                    recorder["spawn"]("observer", [self.observer], path.name, {})
+                if rotate:
+                    path.rename(work / "original.log")
+                    path.write_bytes(b"frame\n")
+                    with self.assertRaises(recorder["RecordingEnded"]) as end:
+                        recorder["check_stop"](path)
+                    self.assertEqual(end.exception.fields, {
+                        "reason": "feed_ended", "detail": "unverifiable observer log",
+                        "observerLogCheck": "replaced"})
+                else:
+                    with path.open("ab") as stream:
+                        stream.write(b"frame\n")
+                    recorder["check_stop"](path)
+                    with path.open("ab") as stream:
+                        stream.write(b"buddy session changed\n")
+                    with self.assertRaises(recorder["RecordingEnded"]) as end:
+                        recorder["check_stop"](path)
+                    self.assertEqual(end.exception.fields, {"reason": "feed_ended", "detail": "buddy session changed"})
+
     def test_stop_scan_starts_at_zero_then_reads_only_boundary_and_append(self):
         recorder = self.launcher()
         check = recorder["check_stop"]
