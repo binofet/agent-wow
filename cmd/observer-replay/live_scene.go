@@ -14,35 +14,55 @@ import (
 // is selected from an entry ID or substituted when appearance is unavailable.
 type liveObservedUnit struct {
 	ViewPose
-	GUID                                       uint64 `json:"guid,string"`
-	Present, MapKnown, PositionKnown           bool
-	RaceID, ClassID, Level                     uint32
-	Entry                                      uint32
-	HealthKnown                                bool
-	Health, MaxHealth                          uint32
-	PowerKnown                                 bool
-	Power, MaxPower, PowerType                 uint32
-	FactionTemplate                            uint32
-	UnitFlagsKnown, DynamicFlagsKnown          bool
-	UnitFlags, DynamicFlags                    uint32
-	Appearance                                 *liveAppearance
-	DisplayID, NativeDisplayID, MountDisplayID *uint32
-	Scale                                      *float32
-	UnitBytes1                                 *uint32 `json:"unitBytes1"`
+	GUID              uint64          `json:"guid,string"`
+	Present           bool            `json:"present,omitempty"`
+	MapKnown          bool            `json:"mapKnown,omitempty"`
+	PositionKnown     bool            `json:"positionKnown,omitempty"`
+	RaceID            uint32          `json:"raceId,omitempty"`
+	ClassID           uint32          `json:"classId,omitempty"`
+	Level             uint32          `json:"level,omitempty"`
+	Entry             uint32          `json:"entry,omitempty"`
+	HealthKnown       bool            `json:"healthKnown,omitempty"`
+	Health            uint32          `json:"health,omitempty"`
+	MaxHealth         uint32          `json:"maxHealth,omitempty"`
+	PowerKnown        bool            `json:"powerKnown,omitempty"`
+	Power             uint32          `json:"power,omitempty"`
+	MaxPower          uint32          `json:"maxPower,omitempty"`
+	PowerType         uint32          `json:"powerType,omitempty"`
+	FactionTemplate   uint32          `json:"factionTemplate,omitempty"`
+	UnitFlagsKnown    bool            `json:"unitFlagsKnown,omitempty"`
+	DynamicFlagsKnown bool            `json:"dynamicFlagsKnown,omitempty"`
+	UnitFlags         uint32          `json:"unitFlags,omitempty"`
+	DynamicFlags      uint32          `json:"dynamicFlags,omitempty"`
+	Appearance        *liveAppearance `json:"appearance,omitempty"`
+	DisplayID         *uint32         `json:"displayId,omitempty"`
+	NativeDisplayID   *uint32         `json:"nativeDisplayId,omitempty"`
+	MountDisplayID    *uint32         `json:"mountDisplayId,omitempty"`
+	Scale             *float32        `json:"scale,omitempty"`
+	UnitBytes1        *uint32         `json:"unitBytes1,omitempty"`
 }
 
 type liveVisibleItem struct {
-	Slot              uint32
-	EntryID           *uint32
-	PackedEnchantment *uint32
+	Slot              uint32  `json:"slot,omitempty"`
+	EntryID           *uint32 `json:"entryId,omitempty"`
+	PackedEnchantment *uint32 `json:"packedEnchantment,omitempty"`
 }
 
 type liveAppearance struct {
-	PlayerFlags                                        *uint32
-	VisibleItems                                       []liveVisibleItem
-	GenderKnown, MountDisplayKnown, CustomizationKnown bool
-	Gender, DisplayID, NativeDisplayID, MountDisplayID uint32
-	Skin, Face, HairStyle, HairColor, FacialHair       uint8
+	PlayerFlags        *uint32           `json:"playerFlags,omitempty"`
+	VisibleItems       []liveVisibleItem `json:"visibleItems,omitempty"`
+	GenderKnown        bool              `json:"genderKnown,omitempty"`
+	MountDisplayKnown  bool              `json:"mountDisplayKnown,omitempty"`
+	CustomizationKnown bool              `json:"customizationKnown,omitempty"`
+	Gender             uint32            `json:"gender,omitempty"`
+	DisplayID          uint32            `json:"displayId,omitempty"`
+	NativeDisplayID    uint32            `json:"nativeDisplayId,omitempty"`
+	MountDisplayID     uint32            `json:"mountDisplayId,omitempty"`
+	Skin               uint8             `json:"skin,omitempty"`
+	Face               uint8             `json:"face,omitempty"`
+	HairStyle          uint8             `json:"hairStyle,omitempty"`
+	HairColor          uint8             `json:"hairColor,omitempty"`
+	FacialHair         uint8             `json:"facialHair,omitempty"`
 }
 
 type liveSceneUnit struct {
@@ -56,34 +76,33 @@ type liveSceneUnit struct {
 	bytes1                                *uint32
 }
 
+func (p liveObservedUnit) visibleOn(mapID uint32, self uint64, player bool) bool {
+	if p.GUID == self || p.GUID == 0 || !p.Present || !p.MapKnown || !p.PositionKnown || p.MapID != mapID || liveWorldPosition(p.ViewPose) == nil {
+		return false
+	}
+	if !player {
+		return p.GUID>>48 == 0xf130 && p.DisplayID != nil && *p.DisplayID != 0
+	}
+	return p.GUID>>48 == 0 && p.Appearance != nil && p.Appearance.GenderKnown && p.Appearance.Gender <= 1 &&
+		p.RaceID > 0 && p.RaceID <= 255 && p.ClassID > 0 && p.ClassID <= 255
+}
+
 func (s liveSnapshot) scene(mapID uint32, self uint64) map[uint64]liveSceneUnit {
 	result := make(map[uint64]liveSceneUnit)
 	add := func(p liveObservedUnit, player bool) {
-		if p.GUID == self || p.GUID == 0 || !p.Present || !p.MapKnown || !p.PositionKnown || p.MapID != mapID || liveWorldPosition(p.ViewPose) == nil {
-			return
-		}
-		if player && p.GUID>>48 != 0 || !player && p.GUID>>48 != 0xf130 {
+		if !p.visibleOn(mapID, self, player) {
 			return
 		}
 		c := ViewCharacter{GUID: p.GUID, Race: uint8(p.RaceID), Class: uint8(p.ClassID), Level: uint8(min(p.Level, 255)), Health: p.Health, MaxHealth: p.MaxHealth, Power: p.Power, MaxPower: p.MaxPower, PowerType: p.PowerType, PowerKnown: p.PowerKnown, Faction: p.FactionTemplate}
 		if player {
 			a := p.Appearance
-			if a == nil || !a.GenderKnown || a.Gender > 1 || p.RaceID > 255 || p.ClassID > 255 {
-				return
-			}
 			c.Gender, c.GenderKnown = uint8(a.Gender), true
 			c.DisplayID, c.NativeDisplayID = a.DisplayID, a.NativeDisplayID
 			c.MountDisplayID, c.MountDisplayKnown = a.MountDisplayID, a.MountDisplayKnown
 			c.CustomizationKnown = a.CustomizationKnown
 			c.Skin, c.Face, c.HairStyle, c.HairColor, c.FacialHair = a.Skin, a.Face, a.HairStyle, a.HairColor, a.FacialHair
 			c = withObservedVisibleItems(c, a)
-			if !validViewerCharacter(c) {
-				return
-			}
 		} else {
-			if p.DisplayID == nil || *p.DisplayID == 0 {
-				return
-			}
 			c.DisplayID = *p.DisplayID
 			if p.NativeDisplayID != nil {
 				c.NativeDisplayID = *p.NativeDisplayID

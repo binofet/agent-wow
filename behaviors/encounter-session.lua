@@ -79,6 +79,47 @@ local function goal_child_kind(command)
     if command.task=="cast_spell" and spell_invocation then return "spell" end
     if transient_tasks and transient_tasks.supports and transient_tasks.supports(command.task) then return "task" end
 end
+-- Only automatic Warsong unit casts use these request IDs. The transport
+-- supplies the action ID for later server results, which omit the request ID.
+-- Do not infer a match from the spell or patient of a different press.
+local function warsong_unit_event(event)
+    local w=state.wsgUnits
+    if not w then return end
+    if event.kind=="encounter_observation" then
+        local o=event.value
+        if o.mapId~=489 or w.session~=o.sessionId or w.body~=o.selfGuid or w.visit~=o.visitId then
+            state.wsgUnits=nil
+        end
+        return
+    end
+    local r=event.receipt
+    if not r or not guid(r.action_id) then return end
+    local p=r.payload or {}
+    local target=p.target_guid
+    if p.capability=="approach_target" and r.outcome=="settled_unverified" and
+       p.self_guid==w.body and p.visit_id==w.visit and p.native_movement_phase=="in_position" and
+       guid(target) and p.policy_request_id and w.recheck[target]==p.policy_request_id then
+        w.recheck[target]=nil
+    end
+    local key=p.policy_request_id or r.action_id
+    local press=w.pending[key]
+    if not press then return end
+    if p.capability~=press.capability or target~=press.target or p.spell_id~=press.spell then
+        if r.outcome=="not_dispatched" then w.pending[key]=nil end
+        return
+    end
+    w.pending[key]=nil
+    if r.outcome=="transport_accepted" or r.outcome=="unknown" then
+        w.pending[r.action_id]=press
+    elseif r.outcome=="failed" and target~=w.body and p.server_failure_known and not p.correlation_ambiguous and
+           not p.transport_outcome_unknown and (p.server_failure==47 or p.server_failure==97) then
+        w.recheck[target]=true
+    end
+    -- These server replies have an exact request and a known failure code.
+    -- The shared movement fallback treats every failed direct heal as spatial.
+    return p.capability=="heal" and r.outcome=="failed" and p.server_failure_known
+end
+
 local function on_event(event)
     -- Enemy players join the targets before any module reads the observation,
     -- so every module sees one picture (Tyrande, 16 Dec).
@@ -98,7 +139,8 @@ local function on_event(event)
     end
     if not classes.on_event(event) then return false end
     if spell_invocation and not spell_invocation.on_event(event) then return false end
-    if movement and not movement.on_event(event) then return false end
+    local handled_position=warsong_unit_event(event)
+    if movement and not handled_position and not movement.on_event(event) then return false end
     if commands and not commands.on_event(event,observation) then return false end
     if transient_tasks and not transient_tasks.on_event(event) then return false end
     if party_water then party_water.on_event(event,state.partyWater) end
@@ -370,8 +412,29 @@ local function heal_clearance_fallback(obs, frame, support)
     return {reason="walk_to_clear_reach",to=H.walkTo,id=wid}
 end
 local function proposal(obs, kind, target, spell)
-    return {capability=kind, sessionId=obs.sessionId, selfGuid=obs.selfGuid,
+    local action = {capability=kind, sessionId=obs.sessionId, selfGuid=obs.selfGuid,
             targetGuid=target, spellId=spell, visitId=obs.visitId, observationSequence=state.sequence}
+    if kind=="offense" and obs.mapId==489 and (obs.hostilePlayers or {})[target] and
+       ((obs.spells or {})[tostring(spell)] or {}).capability=="generic" then
+        action.capability="cast_spell"
+        action.targets={mask=2,objectGuid=target}
+    end
+    return action
+end
+
+-- An accepted heal still awaiting its result does not own movement. Keep
+-- the observed range decision even when such a receipt is outstanding.
+local function only_heal_receipts(obs,frame)
+    if frame.pending_truncated then return false end
+    for _,row in ipairs(frame.pending) do
+        local a=row.action or {}
+        local press=state.wsgUnits and state.wsgUnits.pending[row.action_id]
+        local periodic=a.capability=="cast_spell" and press and press.periodic and
+            press.spell==a.spellId and press.target==a.targetGuid
+        if row.outcome~="transport_accepted" or not (a.capability=="heal" or periodic) or
+           a.sessionId~=obs.sessionId or a.selfGuid~=obs.selfGuid or a.visitId~=obs.visitId then return false end
+    end
+    return true
 end
 
 local function known_runner(target)
@@ -429,10 +492,29 @@ local function damage_spell(obs, target, options)
     end
     local radius=target and pulse_radius(obs,tostring(target.guid))
     if radius then options.ranged_only=true;options.minimum_max_range=radius end
+    if obs.mapId==489 and target and target.player and not options.genericDamageFamily then
+        local class=classes.for_player((obs.players or {})[obs.selfGuid])
+        if class then options.genericDamageFamily=class.wsg_damage_family end
+    end
     if ranged_config and target and target.entry==ranged_config.creatureEntry then
         options.ranged_only=true;options.minimum_max_range=ranged_config.minRangeYards+2*ranged_config.clearanceYards
     end
+    -- The positioning pass scores even out-of-reach attacks. Use a ready
+    -- Hunter attack here first, before closing for a stronger melee rank.
+    if obs.mapId==489 and target and target.player and options.genericDamageFamily and
+       options.require_ready==false then
+        options.require_ready=true
+        local ready=spells.damage_spell(obs,target,obs.damage or intent.damage,options)
+        options.require_ready=false
+        if ready then return ready end
+    end
     return spells.damage_spell(obs, target, obs.damage or intent.damage, options)
+end
+
+local function warsong_unit_spell(class,spell)
+    return class and spell and spell.known and spell.metadataKnown and spell.capability=="generic" and
+        spell.familyId and (spell.familyId==class.wsg_damage_family or
+        healing and spell.familyId==class.wsg_periodic_heal)
 end
 
 local function owns_current_observation(obs, frame, self)
@@ -444,8 +526,10 @@ local function owns_current_observation(obs, frame, self)
     if (nav.groundMount or {}).ready == true then return true end
     if spell_invocation and spell_invocation.pending() then return true end
     if classes.control_kinds and classes.control_kinds(obs) then return true end
+    local class=obs.mapId==489 and classes.for_player(self)
     for _, spell in pairs(obs.spells or {}) do
         if spell.known == true and (spell.capability == "offense" or healing and spell.capability == "heal" or
+            warsong_unit_spell(class,spell) or
             (spell.groundMountSpeedPercent or 0)>0 and movement and (nav.following==true or
              movement.follow_owner_by_default==true and nav.followRevision=="0")) then return true end
     end
@@ -508,6 +592,10 @@ healing_input = function(obs)
         for key,value in pairs(patient) do copy[key]=value end
         copy.underAttack=attacked[patient.guid]==true
         view.patients[#view.patients+1]=copy
+    end
+    local class=obs.mapId==489 and classes.for_player(self)
+    if class and class.wsg_periodic_heal and healing.warsong_input then
+        healing.warsong_input(view,obs,self,class.wsg_periodic_heal,spells)
     end
     return view
 end
@@ -856,6 +944,7 @@ local function decide_encounter(frame)
             return
         end
         options = options or {}
+        if state.wsgUnits and state.wsgUnits.recheck[target] then options.recheck=true end
         if rank.requiresBehind == true then options.behind = true end
         if ranged_config and commands.ranged_options then
             if (obs.targets or {})[target] and obs.targets[target].entry==ranged_config.creatureEntry then options.rangeYards=rank.maxRange-ranged_config.clearanceYards end
@@ -870,9 +959,10 @@ local function decide_encounter(frame)
         return result.action, result.ready
     end
     -- A queued owner request gets one available turn before automatic help.
-    -- Pending/native uncertainty above remains fenced; final outer arbitration
-    -- alone commits the winner, so a close/release/roll cannot lose this task.
-    if spell_invocation and not pending_custody then
+    -- A Warsong instant needs no movement ownership. Only final arbitration
+    -- commits the request, preserving earlier preparations and receipts.
+    if spell_invocation and (not pending_custody or
+       spell_invocation.instant_requested and spell_invocation.instant_requested(obs)) then
         local requested,status=spell_invocation.propose(frame,obs,state.sequence,{movement=movement,ranged=ranged_config and function(current,target,options)
             return commands and commands.ranged_options and commands.ranged_options(current,ranged_config,target,options)
         end})
@@ -894,6 +984,12 @@ local function decide_encounter(frame)
         out.action = interrupt
         return out
     end
+    -- Self-defense can matter on flag duty even without a selected enemy.
+    local class=obs.mapId==489 and classes.for_player(self)
+    if class and class.wsg_defense and encounter_kite and encounter_kite.under_melee_pressure then
+        local defense=class.wsg_defense(obs,self,state.sequence,encounter_kite.under_melee_pressure,classes.control_kinds,spells)
+        if defense then out.action=defense;task_support_action=true;return out end
+    end
     local support
     local heal_sequence = obs.healingSequence
     if obs.worldObservationRevision and obs.healing then heal_sequence = state.sequence end
@@ -902,23 +998,40 @@ local function decide_encounter(frame)
         local result = healing.decide({session_id=frame.session_id, cursor=frame.cursor, pending=frame.pending, clock=frame.clock,
             input={kind="healing", observationSequence=state.healingSequence,stationary=task_view and task_view.stationary}})
         support = result.action
+        out.healingCast = result.healingCast
     end
     healer_offense_hold = intent.role=="healer" and healing and healing.offense_hold and
         healing.offense_hold(type(frame.clock)=="table" and frame.clock.monotonicMs or nil) or nil
     out.healerOffenseHold = healer_offense_hold
     local active_melee = guid(obs.activeMeleeTargetGuid)
+    local patient = out.healingCast and out.healingCast.targetGuid or support and support.targetGuid
+    local recheck = state.wsgUnits and state.wsgUnits.recheck[patient] and
+        not (task_view and (task_view.stationary or task_view.hold))
+    if guid(patient) and members[patient]~=false and alive(players[patient]) and same_map(players[patient],obs.mapId) then
+        if out.healingCast then task_support_action=true;return out end
+        if support.capability=="cast_spell" and support.sessionId==obs.sessionId and support.selfGuid==obs.selfGuid then
+            if recheck and (not pending_custody or only_heal_receipts(obs,frame)) then
+                out.action=position_for(patient,support.spellId)
+                if out.action then task_support_action=true;return out end
+            end
+            support.visitId,support.observationSequence=obs.visitId,state.sequence
+            out.action=support;task_support_action=true;return out
+        end
+    end
+    out.healingCast=nil
     if support and support.capability == "heal" and support.sessionId == obs.sessionId and
        support.selfGuid == obs.selfGuid and guid(support.targetGuid) and members[support.targetGuid] ~= false and
        alive(players[support.targetGuid]) and same_map(players[support.targetGuid], obs.mapId) and
        usable_spell(obs, support.spellId, "heal") then
         task_support_action=true
-        if pending_custody then
+        if pending_custody and not (obs.mapId==489 and (support.needsApproach or recheck) and
+           not active_melee and only_heal_receipts(obs,frame)) then
             out.action = proposal(obs, "heal", support.targetGuid, support.spellId)
         elseif active_melee then
             out.action = proposal(obs, "melee_stop", active_melee)
         else
             local needs_position = support.targetGuid ~= obs.selfGuid and
-                (support.needsApproach or not support.rangeUnknown and movement and movement.needs_position(support.targetGuid))
+                (support.needsApproach or recheck or not support.rangeUnknown and movement and movement.needs_position(support.targetGuid))
             local ready = true
             -- Khadgar, 16 Dec (pull-back rule): a body holding for the
             -- leader's pull steps toward an out-of-reach patient only inside
@@ -1091,7 +1204,13 @@ local function decide_encounter(frame)
             end
             local strike = damage_spell(obs, obs.targets[active_melee], {instant_only=true})
             local rank = strike and (obs.spells or {})[tostring(strike)]
-            if rank and rank.weaponStrike == true then
+            if obs.mapId==489 and (obs.hostilePlayers or {})[active_melee] and
+               warsong_unit_spell(classes.for_player(self),rank) then
+                -- The current enemy can leave melee while our swing remains
+                -- selected. Use the same rank and position check as at range.
+                local approach=position_for(active_melee,strike)
+                out.action=approach or proposal(obs,"offense",active_melee,strike)
+            elseif rank and rank.weaponStrike == true then
                 -- An eligible instant strike already passed current range,
                 -- facing and behind facts. Keep running/swinging; only a
                 -- rejected cast requires spatial revalidation.
@@ -1291,6 +1410,9 @@ local function stationary_instant_buff(obs,action)
 end
 
 local function decide_policy(frame,out)
+    -- Preserve the in-flight heal through this observation. Reassess the
+    -- patient and the remaining cast on every turn, including outside combat.
+    if out.healingCast then return out end
     if out.encounterOwnership and movement and policy_observation and not out.followFormation and
        not out.focusGuid and not (task_view and task_view.hold) and #frame.pending == 0 and
        (not out.action or out.action==optional_buff_action) then
@@ -1942,7 +2064,7 @@ local function decide_core(frame)
     prior_intent=nil
     prior_requested_spell=nil
     if commands and commands.ranged_stance and observation then ranged_config,ranged_status=commands.ranged_stance(observation,frame) end
-    if spell_invocation then spell_invocation.capture(frame) end
+    if spell_invocation then spell_invocation.capture(frame,observation) end
     local out=decide_encounter(frame)
     out.patrolMonitor=patrol_monitor(frame,policy_observation or observation)
     if transient_tasks and transient_tasks.withholds_assistance and transient_tasks.withholds_assistance() then
@@ -2129,6 +2251,24 @@ local function decide_core(frame)
             spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active(),prior_intent)
     end
     if movement and movement.commit_cloud then out.actionRequestId=movement.commit_cloud(out.action) or out.actionRequestId end
+    local a=out.action
+    if a and current and current.mapId==489 and a.targetGuid then
+        local profile=classes.for_player((current.players or {})[current.selfGuid])
+        local generic=a.capability=="cast_spell" and a.targets and a.targets.mask==2 and
+            a.targets.objectGuid==a.targetGuid and warsong_unit_spell(profile,(current.spells or {})[tostring(a.spellId)])
+        local direct=a.capability=="heal" and profile and profile.wsg_periodic_heal
+        if not out.actionRequestId and (generic or direct) then
+            state.wsgUnits=state.wsgUnits or {session=current.sessionId,body=current.selfGuid,
+                visit=current.visitId,pending={},recheck={}}
+            out.actionRequestId="wsg:unit:"..current.visitId..":"..state.sequence
+            state.wsgUnits.pending[out.actionRequestId]={target=a.targetGuid,spell=a.spellId,
+                capability=a.capability,periodic=generic and profile.wsg_periodic_heal~=nil}
+        elseif a.capability=="approach_target" and a.requireLos and not out.actionRequestId and
+               state.wsgUnits and state.wsgUnits.recheck[a.targetGuid] then
+            out.actionRequestId="wsg:position:"..current.visitId..":"..a.observationSequence
+            state.wsgUnits.recheck[a.targetGuid]=out.actionRequestId
+        end
+    end
     return out
 end
 
@@ -2171,6 +2311,7 @@ local idle_decide_ms={stationary=1000,following=500}
 local function empty(t) return type(t)~="table" or next(t)==nil end
 local function decide_interval(frame,o,out)
     if type(o)~="table" then return nil,"no_observation" end
+    if out.healingCast then return nil,"finishing_heal" end
     if out.action then return nil,"action" end
     if not empty(frame.pending) then return nil,"pending_press" end
     -- An expired accepted row waits only for a late result; it does not keep

@@ -20,6 +20,7 @@ import stat
 import threading
 import time
 
+from . import pvp, release
 from .mux import BLOCK_MS
 from .terminal import _clear, _directory
 
@@ -32,14 +33,17 @@ def _stops(target):
             for mark in ("STOP_RECORDING", "STOP_VIEWERS", "STOP", "PAUSE")]
 
 
+def _running(until):
+    return until == release.OWNER_STOP or time.time() < until
+
+
 def _owner(reservation):
     keys = ("operator", "run", "validator", "source", "take")
     if (not isinstance(reservation, dict)
             or not all(isinstance(reservation.get(k), str) and reservation[k] for k in keys)
             or reservation["source"] != "PVP"
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", reservation["take"])
-            or type(reservation.get("stop")) is not int
-            or not 0 < reservation["stop"] < 2**63):
+            or not release.covers(reservation.get("stop"), 1)):
         raise ValueError("invalid Warsong reservation")
     return {k: reservation[k] for k in (*keys, "stop")}
 
@@ -56,18 +60,38 @@ def _check(fd, path):
         raise ValueError("private directory replaced")
 
 
+def _stamp(info, *, disabled=False):
+    # Rename changes ctime. Revocation additionally clears the permission bits.
+    mode = stat.S_IFMT(info.st_mode) if disabled else info.st_mode
+    identity = (info.st_dev, info.st_ino, info.st_uid, mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns)
+    return identity, info.st_ctime_ns
+
+
 def _version(info):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
         raise ValueError("expected private single-link file")
-    return info.st_dev, info.st_ino, info.st_ctime_ns
+    return _stamp(info)
 
 
-def _current(folder):
+def _matches(info, version):
+    # A pending rename or chmod has no observed post-operation ctime yet.
+    # The open descriptor prevents inode reuse during reconciliation.
+    identity, ctime = version
+    return _stamp(info)[0] == identity and (ctime is None or info.st_ctime_ns == ctime)
+
+
+def _lookup(folder, name):
     try:
-        return _version(os.stat(_SOURCE, dir_fd=folder, follow_symlinks=False))
+        return os.stat(name, dir_fd=folder, follow_symlinks=False)
     except FileNotFoundError:
         return None
+
+
+def _current(folder, name=_SOURCE):
+    info = _lookup(folder, name)
+    return None if info is None else _version(info)
 
 
 @contextmanager
@@ -89,7 +113,7 @@ def _unique_fields(pairs):
     return fields
 
 
-def _verify_zero(directory, take, origin):
+def _verify_zero(directory, take, origin, until):
     # process() has already validated the A/V. Bind to its committed timestamp,
     # never the process start, spool origin or arrival time.
     fd = os.open("000000.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -101,40 +125,126 @@ def _verify_zero(directory, take, origin):
                 or row["source"] != "PVP" or row["take"] != take
                 or type(row["sequence"]) is not int or row["sequence"] != 0
                 or row["startUtc"] != time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(origin))
-                or row["privacyCleared"] is not True or row["gameAudio"] is not True
+                or row["privacyCleared"] is not True
                 or row["live"] is not True or row["recorded"] is not False):
+            raise ValueError("unexpected Warsong sequence zero")
+        if "sceneCovered" in row:
+            pvp.scene_muted(row, "PVP", until)
+        elif row["gameAudio"] is not True or "until" in row or until == release.OWNER_STOP:
             raise ValueError("unexpected Warsong sequence zero")
 
 
 class _Handoff:
-    def __init__(self, folder):
+    def __init__(self, folder, name=_SOURCE):
         self.folder = folder
-        self.previous = _current(folder)
+        self.name = name
+        # flock serializes separate opens. Serialize use of our own directory
+        # descriptor too, but let loss revoke the pin even *during* rename.
+        self.lock = threading.RLock()
+        self._withdrawals = threading.RLock()
+        self.previous = _current(folder, name)
         self.published = None
+        self.disabled = None
         self.retired = False
 
-    def withdraw(self):
-        if self.published is None:
-            return
-        self.retired = True
-        fd, version = self.published
-        self.published = None
-        try:
-            with _locked(self.folder):
-                if _current(self.folder) == version:
-                    os.unlink(_SOURCE, dir_fd=self.folder)
-                    os.fsync(self.folder)
-        finally:
+    def _release_pin(self):
+        if self.published is not None:
+            fd, _ = self.published
+            self.published = None
+            self.disabled = None
             os.close(fd)
+
+    def close(self):
+        # Final exit owns the last attempt. Surface a persistent failure, but
+        # never leave a descriptor to be closed again after its number is reused.
+        try:
+            self.withdraw()
+        finally:
+            with self._withdrawals, self.lock:
+                self._release_pin()
+
+    def _disable(self):
+        # Readers require mode 0600. Invalidate the pinned control before
+        # waiting for either lane's directory lock, even on normal exit.
+        if self.published is None or self.disabled is not None:
+            return
+        fd, version = self.published
+        info = os.fstat(fd)
+        if _matches(info, version) and stat.S_IMODE(info.st_mode) == 0o600:
+            # Either the chmod or the following stat may report an error
+            # after the change. Remember both possible versions, never replay.
+            self.disabled = _stamp(info, disabled=True)[0], None
+            os.fchmod(fd, 0)
+            current = os.fstat(fd)
+            # A concurrent rename may still change ctime. In that case
+            # reconcile under the directory lock after the rename finishes.
+            if version[1] is not None and _matches(current, self.disabled):
+                self.disabled = _stamp(current)
+
+    def _remove(self):
+        with _locked(self.folder):
+            current = _lookup(self.folder, self.name)
+            if current is None:
+                return False
+            if self.disabled is not None and _matches(current, self.disabled):
+                self.disabled = _stamp(current)
+            elif not _matches(current, self.published[1]):
+                return False  # A different version belongs to its new owner.
+            os.unlink(self.name, dir_fd=self.folder)
+            return True
+
+    def withdraw(self):
+        self.retired = True
+        removed = False
+        try:
+            # Only withdrawal can release the pin. The writer never waits for
+            # this lock and can finish a competing rename while we revoke it.
+            with self._withdrawals:
+                try:
+                    self._disable()
+                finally:
+                    with self.lock:
+                        if self.published is not None:
+                            # A failed removal retains the pin until close().
+                            removed = self._remove()
+                            self._release_pin()
+        finally:
+            if removed:
+                os.fsync(self.folder)
+
+    @contextmanager
+    def _publication(self, allowed):
+        # A clearance callback can stall. Never hold up another source's
+        # withdrawal while it runs. If the directory is busy, wait for the
+        # other writer and obtain fresh clearance before attempting a rename.
+        while not self.retired and allowed():
+            with self.lock:
+                if self.retired:
+                    break
+                try:
+                    fcntl.flock(self.folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    with _locked(self.folder):
+                        pass
+                    continue
+                try:
+                    yield not self.retired
+                finally:
+                    fcntl.flock(self.folder, fcntl.LOCK_UN)
+                return
+        yield False
 
     def update(self, binding, allowed):
         if self.retired:
             return
         if not allowed():
-            self.withdraw()
+            # Warsong can still be waiting for its initial clearance.
+            if self.published is not None:
+                self.withdraw()
             return
-        if self.published is not None:
-            if _current(self.folder) != self.published[1]:
+        published = self.published
+        if published is not None:
+            if _current(self.folder, self.name) != published[1]:
                 self.withdraw()
             return
 
@@ -146,29 +256,56 @@ class _Handoff:
                 file.write(json.dumps(binding).encode())
                 file.flush()
                 os.fsync(fd)
-            with _locked(self.folder):
-                if not allowed() or _current(self.folder) not in (None, self.previous):
+            with self._publication(allowed) as cleared:
+                if not cleared or _current(self.folder, self.name) not in (None, self.previous):
                     self.retired = True
                     return
-                if _version(os.fstat(fd)) != _version(os.stat(
-                        tmp, dir_fd=self.folder, follow_symlinks=False)):
+                staged = _version(os.fstat(fd))
+                if staged != _version(os.stat(tmp, dir_fd=self.folder, follow_symlinks=False)):
                     raise ValueError("staged binding replaced")
-                os.replace(tmp, _SOURCE, src_dir_fd=self.folder, dst_dir_fd=self.folder)
-                tmp = None
-                # Retain the inode even if another generation replaces the path.
-                # Neither inode reuse nor byte-identical contents prove ownership.
-                self.published = fd, _version(os.fstat(fd))
-                os.fsync(self.folder)
-        finally:
-            if self.published is None:
+                # Even a failed rename may have installed the file. Give
+                # withdrawal the pin before the first potentially visible write.
+                pin, fd = fd, None
+                pending = staged[0], None
+                self.published = pin, pending
+                # If withdrawal saw no pin, it set retired before this check.
+                # Otherwise it can disable the pinned inode across the rename.
+                if self.retired:
+                    self._discard(tmp, pin)
+                    return
                 try:
-                    if tmp is not None and os.path.samestat(os.fstat(fd), os.stat(
-                            tmp, dir_fd=self.folder, follow_symlinks=False)):
-                        os.unlink(tmp, dir_fd=self.folder)
+                    os.replace(tmp, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
+                    installed = _version(os.fstat(pin))
+                    if installed[0] != staged[0]:
+                        raise ValueError("binding changed during rename")
+                except BaseException:
+                    self.retired = True
+                    # Recover the exact ctime under the same lock when the
+                    # post-rename descriptor check itself failed.
+                    try:
+                        current = _lookup(self.folder, self.name)
+                        if current is not None and _matches(current, pending):
+                            self.published = pin, _stamp(current)
+                    finally:
+                        self._discard(tmp, pin)
+                    raise
+                self.published = pin, installed
+            # Readers already see the binding. Let this or any other source
+            # revoke it during durability work and the subsequent observation.
+            os.fsync(self.folder)
+        finally:
+            if fd is not None:
+                try:
+                    self._discard(tmp, fd)
                 finally:
                     os.close(fd)
         if not allowed():
             self.withdraw()
+
+    def _discard(self, tmp, fd):
+        info = _lookup(self.folder, tmp)
+        if info is not None and os.path.samestat(os.fstat(fd), info):
+            os.unlink(tmp, dir_fd=self.folder)
 
 
 @contextmanager
@@ -202,7 +339,7 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
     if target != root / take or type(spec["start"]) is not int:
         raise ValueError("wrong Warsong target or media clock")
     stops = _stops(target)
-    if guard() is False or time.time() >= until or not _clear(stops):
+    if guard() is False or not _running(until) or not _clear(stops):
         return
     for parent in (root.parent.parent, root.parent, root):
         _directory(parent)
@@ -226,7 +363,7 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
         if first < 0:
             raise ValueError("no complete Warsong start pair")
         origin = spec["start"] + first * _SECONDS
-        if origin <= 0 or time.time() >= until or (admitted is None and origin > time.time()):
+        if origin <= 0 or (admitted is None and origin > time.time()) or not _running(until):
             raise ValueError("invalid Warsong media origin")
         binding = dict(take=take, device=info.st_dev, inode=info.st_ino,
                        origin=origin, until=until)
@@ -236,7 +373,7 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
                 return False
             _check(directory, target)
             _check(folder, assets)
-            return _clear(stops) and not stopping.is_set() and time.time() < until
+            return _clear(stops) and not stopping.is_set() and _running(until)
 
         def allowed():
             if not active():
@@ -244,16 +381,18 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
             current = cleared()
             return current is not None and _owner(current) == owner and active()
 
-        stack.callback(handoff.withdraw)
+        stack.callback(handoff.close)
         i = 0
         while active():
             k = first + i
-            if admitted is not None and origin + (i + 1) * _SECONDS > until:
+            if admitted is not None and not release.covers(until, origin + (i + 1) * _SECONDS):
                 return
             # Original delivery loop's late-input check and closed.csv cadence.
             if time.time() > origin + _SECONDS * i + 12:
                 raise RuntimeError("late closed input")
-            if i:
+            # For a match, zero anchors the clock. The rotating reader needs
+            # two more complete intervals before it can select this source.
+            if i >= (1 if admitted is None else 3):
                 handoff.update(binding, allowed)
                 if admitted is not None and handoff.retired:
                     raise PermissionError("Warsong release withdrawn")
@@ -264,7 +403,7 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
                 break
             process(k, i)
             if i == 0:
-                _verify_zero(directory, take, origin)
+                _verify_zero(directory, take, origin, until)
             i += 1
 
 
@@ -288,7 +427,7 @@ class MatchSeries:
 
     def __init__(self, *, session, body, start, stop):
         if (not isinstance(session, str) or not session or type(start) is not int
-                or type(stop) is not int or not 0 < start < stop):
+                or not 0 < start < 2**63 or not release.covers(stop, start + 1)):
             raise ValueError("invalid Warsong source")
         self.session, self.body = session, _positive(body)
         self.start, self.stop = start, stop
@@ -351,7 +490,8 @@ class MatchSeries:
         """Use the existing owner's validator and atomic publish(name, bytes).
 
         validate(k, i, start) returns the checked MKV bytes and observed
-        panel/audio/privacy attestations for that interval. cleared() supplies
+        panel/audio/privacy attestations for that interval. An open-ended or
+        muted take requires explicit continuous scene coverage. cleared() supplies
         the owner's exact reservation. qualified(take, zero_digest) checks the
         separate production verdict for these bytes. None means still pending.
         """
@@ -366,7 +506,7 @@ class MatchSeries:
         stops = _stops(target)
 
         def guard():
-            if safe() is not True or time.time() >= self.stop or not _clear(stops):
+            if safe() is not True or not _running(self.stop) or not _clear(stops):
                 raise PermissionError("Warsong source held")
             return True
 
@@ -383,38 +523,45 @@ class MatchSeries:
         def clearance():
             current = cleared()
             if current is None:
-                check()
                 return None
             if _owner(current) != owner:
                 raise PermissionError("different Warsong clearance")
             verdict = qualified(owner["take"], zero)
             if verdict is None:
-                check()
                 return None
             if verdict is not True:
                 raise PermissionError("Warsong input disqualified")
-            check()
             return current
 
         def process(k, i):
             nonlocal zero
             start = self.start + k * _SECONDS
-            check()
+            if start + _SECONDS > time.time():
+                raise ValueError("incomplete Warsong interval")
             raw, proof = validate(k, i, start)
+            audio_source = proof.get("audioSource")
+            game_audio = audio_source == "PVP"
+            covered = proof.get("sceneCovered") is True
             if (not isinstance(raw, bytes) or not raw or proof.get("privacyCleared") is not True
-                    or proof.get("gameAudio") is not True or proof.get("panel") != "PVP"
-                    or proof.get("audioSource") != "PVP"):
+                    or proof.get("take", owner["take"]) != owner["take"]
+                    or proof.get("source", "PVP") != "PVP" or proof.get("panel") != "PVP"
+                    or audio_source not in ("PVP", "muted") or proof.get("gameAudio") is not game_audio
+                    or proof.get("until", self.stop) != self.stop
+                    or (not covered and ("sceneCovered" in proof or not game_audio or self.stop == release.OWNER_STOP))):
                 raise PermissionError("unverified Warsong picture or sound")
+            if not game_audio:
+                # Do not even stage a purportedly silent block with audible PCM.
+                pvp._probe(raw, covered=True, muted=True)
             digest = hashlib.sha256(raw).hexdigest()
-            row = dict(source="PVP", panel="PVP", audioSource="PVP", take=owner["take"],
-                       sequence=i, content="Warsong camera", audio="game-only stereo 48000 Hz PCM",
-                       startUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)),
-                       endUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start + _SECONDS)),
-                       durationMs=BLOCK_MS, sha256=digest, privacyCleared=True, gameAudio=True,
+            row = dict(source="PVP", panel="PVP", audioSource=audio_source, take=owner["take"],
+                       sequence=i, content=pvp.CONTENT["PVP"], audio=pvp.GAME_AUDIO if game_audio else pvp.MUTED,
+                       startUtc=pvp._utc(start), endUtc=pvp._utc(start + _SECONDS),
+                       durationMs=BLOCK_MS, sha256=digest, privacyCleared=True, gameAudio=game_audio,
                        recorded=False, live=True)
-            check()
+            if covered:
+                row.update(sceneCovered=True, until=self.stop)
             for ext, data in (("mkv", raw), ("json", json.dumps(row).encode())):
-                guard()
+                check()
                 name = f"{i:06d}.{ext}"
                 if publish(name, data) is False:
                     raise ValueError("Warsong publish failed")
@@ -427,10 +574,10 @@ class MatchSeries:
 
         try:
             deliver(target, {"start": self.start}, owner, closed=closed, process=process,
-                    guard=guard, cleared=clearance, admitted=admitted)
+                    guard=check, cleared=clearance, admitted=admitted)
         except _MatchEnded:
             guard()
-            if os.path.lexists(Path.home() / ".local/share/party-line" / _SOURCE):
+            if not _clear([Path.home() / ".local/share/party-line" / _SOURCE]):
                 raise PermissionError("Warsong boundary held")
             self.held = False
             return "match_ended"

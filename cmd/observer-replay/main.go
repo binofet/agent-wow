@@ -23,6 +23,12 @@ import (
 const observerAccount = "OBSERVER"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "observation-input" {
+		if err := serveObservationInput(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	capturePath := flag.String("capture", "", "path to an observer packet recording (a readable partial capture can also play)")
 	follow := flag.Bool("follow-capture", false, "follow a private session-start world stream written by char play --observer-live-capture")
 	wireCapturePath := flag.String("capture-viewer-wire", "", "save the live spectator's public synthetic world packets to a new local replay file")
@@ -136,6 +142,9 @@ func run(ctx context.Context, path string, buddyPort int, expectedSessionID stri
 		}
 		if expectedSessionID != "" && buddy.session != expectedSessionID {
 			return errors.New("live buddy session does not match --buddy-session")
+		}
+		if buddy.observationOnly && (expectedSessionID == "" || partyChat || eventFeed || wireCapturePath != "") {
+			return errors.New("observation input requires --buddy-session and a scene-only viewer")
 		}
 		buddy.presentation = presentation
 		buddy.partyChat = partyChat

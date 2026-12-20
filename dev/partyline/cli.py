@@ -28,7 +28,7 @@ if __name__ == "__main__":
         shutil.copyfile(module, package / module.name)
     sys.path.insert(0, snapshot.name)
 
-from partyline import mux, output, sender, terminal
+from partyline import music, mux, output, release, sender, terminal
 
 
 class Problem(Exception):
@@ -52,12 +52,18 @@ def write(path, data):
         os.fsync(f.fileno())
 
 
-def stamp(path):
-    s = path.lstat()
+def file_stamp(path, s):
     if (not stat.S_ISREG(s.st_mode) or stat.S_IMODE(s.st_mode) != 0o600
-            or s.st_uid != os.getuid() or s.st_nlink != 1 or s.st_size > 4096):
+            or s.st_uid != os.getuid() or s.st_nlink != 1):
         raise Problem(f"Expected a private 0600 file at {path}")
     return s.st_dev, s.st_ino, s.st_ctime_ns
+
+
+def stamp(path):
+    s = path.lstat()
+    if s.st_size > 4096:
+        raise Problem(f"Oversized control file at {path}")
+    return file_stamp(path, s)
 
 
 @dataclass(frozen=True)
@@ -141,15 +147,19 @@ class BoundShot(sender.Verified):
     revocable = True
     control: Path
     version: tuple
-    until: int
+    until: int | str
     directory: Path
     identity: tuple
     original: sender.Verified
 
+    @property
+    def stream(self):
+        return self.directory, self.identity
+
     def current(self, now):
         try:
             info = self.directory.lstat()
-            return (self.oldest is not None and now + mux.BLOCK_MS / 1000 <= self.until
+            return (self.oldest is not None and release.covers(self.until, now + mux.BLOCK_MS / 1000)
                     and (info.st_dev, info.st_ino) == self.identity
                     and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
                     and self.original.current(now) and stamp(self.control) == self.version)
@@ -157,22 +167,31 @@ class BoundShot(sender.Verified):
             return False
 
 
+# Each source owner can publish and revoke independently. Do not search
+# the incoming tree or accept a path or a display label from a descriptor.
+CONTROLS = {"WORLD": "source-WORLD.json", "INSTANCE": "source-INSTANCE.json", "PVP": "source.json"}
+
+
 class Camera:
     """Bind only the camera owner's explicit handoff. Never pick the newest file."""
-    def __init__(self, host):
+    def __init__(self, host, lane="PVP"):
         from partyline import pvp
         self.pvp = pvp
-        self.control = host.assets / "source.json"
+        self.lane = lane
+        self.control = private(host.assets) / CONTROLS[lane]
         self.version = stamp(self.control)
         data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
+        now = time.time()
         if (stamp(self.control) != self.version or not isinstance(data, dict)
                 or set(data) != {"take", "device", "inode", "origin", "until"}
                 or not isinstance(data["take"], str)
                 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", data["take"])
-                or any(type(data[k]) is not int or data[k] <= 0 for k in data if k != "take")
-                or not data["origin"] <= time.time() < data["until"] < 2**63):
+                or any(type(data[k]) is not int or data[k] <= 0 for k in ("device", "inode", "origin"))
+                or data["origin"] > now
+                or not (type(data["until"]) is int and now < data["until"] < 2**63
+                        or data["until"] == release.OWNER_STOP)):
             raise Problem("Invalid or expired camera binding")
-        root = host.home / ".local/share/atlas-fleet/incoming/party-line-goo35/PVP" / data["take"]
+        root = host.home / ".local/share/atlas-fleet/incoming/party-line-goo35" / lane / data["take"]
         ds = private(root).lstat()
         identity = (ds.st_dev, ds.st_ino)
         if identity != (data["device"], data["inode"]):
@@ -185,7 +204,7 @@ class Camera:
         start = int((time.time() - origin - 30) // 2) - 2
         splicer = mux.Splicer(slate)
         for n in (start, start + 1):
-            item = self.pvp.prepare(*self.args, n)
+            item = self.pvp.prepare(*self.args, n, lane=self.lane)
             splicer.program(item.flv)
             if not self.bound(item).current(time.time()):
                 raise Problem("Camera withdrawn or stale")
@@ -193,20 +212,26 @@ class Camera:
     def bind(self, run):
         # The isolated worker only receives a pinned literal tuple. It has
         # neither a stream key nor any executable supplied by the operator.
-        adapter = run / "approved_reader.py"
         code = ("from partyline.pvp import serve\n\ndef stream():\n    serve(*"
-                + repr(self.args) + ")\n").encode()
+                + repr(self.args) + f", lane={self.lane!r})\n").encode()
+        digest = hashlib.sha256(code).hexdigest()
+        adapter = run / (digest + ".py")
         write(adapter, code)
-        self.reader = self.pvp.Reader(adapter, hashlib.sha256(code).hexdigest(),
-                                      until=self.args[-1])
+        self.reader = self.pvp.Reader(adapter, digest, until=self.args[-1])
 
     def bound(self, item):
-        return BoundShot(item.sequence, item.captured, item.flv, item.oldest,
+        return BoundShot(item.sequence, item.captured, item.flv, item.oldest, muted=item.muted,
                          control=self.control, version=self.version, until=self.args[-1],
                          directory=Path(self.args[0]), identity=self.args[1], original=item)
 
+    def active(self):
+        try:
+            return stamp(self.control) == self.version
+        except (OSError, Problem):
+            return False
+
     def __call__(self):
-        if stamp(self.control) != self.version:
+        if not self.active():
             return
         for item in self.reader():
             shot = self.bound(item)
@@ -218,41 +243,58 @@ class Camera:
         self.reader.cancel()
 
 
-def camera(host, *, quiet=False):
+def camera(host, lane="PVP", *, quiet=False):
     try:
-        return Camera(host)
+        return Camera(host, lane)
     except ImportError:
         message = "This checkout lacks the PvP reader."
     except FileNotFoundError:
-        message = "Waiting for the owner's source.json and camera directory."
+        message = f"Waiting for {CONTROLS[lane]} and camera directory."
     except (OSError, ValueError, Problem, TypeError, RecursionError) as exc:
         message = f"Camera binding unavailable ({type(exc).__name__})."
     if not quiet:
-        print("Standby only.", message)
+        print(lane, "unavailable.", message)
     return None
 
 
 class Input:
-    """The owner can release a take after launch. Never retarget a bound run."""
-    def __init__(self, host, run, source, event):
-        self.host, self.folder = host, create(run / "input")
-        self.source, self.event = source, event
-        self.cancelled = threading.Event()
+    """One independently renewable camera. Never carry a queue across a release."""
+    def __init__(self, host, folder, lane, event):
+        self.host, self.folder, self.lane = host, folder, lane
+        self.event, self.cancelled = event, threading.Event()
+        self.source = None
+        self.takes = {}
 
     def __call__(self):
-        while self.source is None and not self.cancelled.wait(.5):
-            self.source = camera(self.host, quiet=True)
-        if self.cancelled.is_set():
+        # An EOF returns to Feed.pump, invalidating this lane's current and
+        # queued pictures before waiting for a new release. No cross-lane lock.
+        while not self.cancelled.is_set():
+            source = camera(self.host, self.lane, quiet=True)
+            if source is None:
+                self.cancelled.wait(.25)
+                continue
+            # Re-publication of the same take cannot change its origin, extend
+            # the hard stop, or un-latch its monotonic cutoff on a clock rollback.
+            key = source.args[:3]
+            prior = self.takes.get(key)
+            if prior is None:
+                source.bind(self.folder)
+                self.takes[key] = source
+            elif prior.args == source.args:
+                source.reader = prior.reader
+            else:
+                raise Problem("Changed camera clock")
+            self.source = source
+            source.reader.active = source.active
+            if self.cancelled.is_set():
+                return
+            self.event("camera bound", self.lane, source.args[2])
+            yield from source()
             return
-        if self.source.reader is None:
-            self.source.bind(self.folder)
-            self.event("camera bound", self.source.args[2])
-        if not self.cancelled.is_set():
-            yield from self.source()
 
     def cancel(self):
         self.cancelled.set()
-        if self.source and self.source.reader:
+        if self.source is not None:
             self.source.cancel()
 
 
@@ -312,9 +354,56 @@ def control(host, stop):
             print("No transport event recorded.")
 
 
-def start(host, slate, source):
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise Problem("Run ./connect in a local terminal. Use ./connect check for a keyless test.")
+def program_mix(host):
+    """An explicit private mix. No auto-discovery, retargeting or file watcher."""
+    import wave
+
+    root = private(host.assets)
+    path = root / "mix.json"
+
+    def read():
+        before = stamp(path)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            if file_stamp(path, os.fstat(f.fileno())) != before:
+                raise Problem("Mix controls changed")
+            cfg = json.loads(f.read(4097), object_pairs_hook=unique_fields)
+        if (before != stamp(path) or not isinstance(cfg, dict)
+                or set(cfg) != {"music", "musicDb", "gameDb", "muteMusic", "muteGame"}
+                or type(cfg["music"]) is not bool):
+            raise Problem("Invalid private mix.json")
+        return cfg["music"], music.Levels(cfg["musicDb"], cfg["gameDb"],
+                                          cfg["muteMusic"], cfg["muteGame"])
+
+    enabled, _ = read()
+    pcm = b"\0\0"
+    track = root / "music.wav"
+    if enabled:
+        with os.fdopen(os.open(track, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            version = file_stamp(track, os.fstat(f.fileno()))
+            with wave.open(f, "rb") as source:
+                if (source.getnchannels(), source.getsampwidth(), source.getframerate()) != (1, 2, 48000):
+                    raise Problem("Expected 48 kHz mono 16-bit PCM music.wav")
+                pcm = source.readframes(source.getnframes())
+                if len(pcm) != 2 * source.getnframes() or version != file_stamp(track, track.lstat()):
+                    raise Problem("Incomplete or changed music.wav")
+
+    def controls():
+        try:
+            private(root)
+            active, levels = read()
+            if active == enabled and (not enabled or version == file_stamp(track, track.lstat())):
+                if enabled:
+                    return levels
+                return music.Levels(0, levels.game_db, True, levels.mute_game)
+        except (OSError, ValueError, Problem, TypeError, OverflowError, RecursionError):
+            pass
+        # Withdrawal, a partial edit or a different asset never unmutes a bus.
+        return music.Levels(0, 0, True, True)
+
+    return music.Mixer(pcm, controls)
+
+
+def start(host, slate, mix=None):
     runs = create(host.state / "runs")
     run = runs / ("run-" + uuid.uuid4().hex)
     run.mkdir(mode=0o700)
@@ -323,19 +412,21 @@ def start(host, slate, source):
     fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_sender(host, runs, run, slate, source)
+        run_sender(host, runs, run, slate, mix)
     finally:
         os.close(fd)
 
 
-def run_sender(host, runs, run, slate, source):
+def run_sender(host, runs, run, slate, mix=None):
     write(run / "status.log", b"")
     pointer = run / "pointer"
     write(pointer, run.name.encode())
     pointer.replace(host.state / "current")
     lock = threading.Lock()
-    began = time.time()
-    used = None
+    receipt = dict(began=time.time(), attemptedBytes=None)
+
+    def report_attempted(total):
+        receipt["attemptedBytes"] = total
 
     def event(*args):
         with lock:
@@ -344,52 +435,80 @@ def run_sender(host, runs, run, slate, source):
                 print(f"{time.time():.3f}", line, file=f)
             print(line, flush=True)
 
-    print("Recombobulating plays first. Leave this terminal open. Ctrl+C stops this run.", flush=True)
+    print("YouTube can go live immediately. Recombobulating plays first. "
+          "Ctrl+C or ./connect stop ends this run.", flush=True)
     try:
-        feed = Input(host, run, source, event)
+        folder = create(run / "input")
+        feed = {lane: Input(host, folder, lane, event) for lane in CONTROLS}
         identity = host.state.stat()
-        used = terminal.run(runs, run.name, None, None,
-                            lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
-                            event, stops=host.stops(), youtube_ongoing=True)
+        terminal.run(runs, run.name, None, None,
+                     lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
+                     event, stops=host.stops(), youtube_ongoing=True,
+                     login_home=host.home, mix=mix, report_attempted=report_attempted)
     except sender.Ended:
         print("Cancelled before broadcast.")
     finally:
-        receipt = dict(began=began, ended=time.time(), attemptedBytes=used,
-                       senderStarted=(run / "sender.started").exists())
+        receipt.update(ended=time.time(), senderStarted=(run / "sender.started").exists())
         write(run / "ended.json", json.dumps(receipt).encode())
 
 
 def main():
     parser = argparse.ArgumentParser(
-        prog="./connect", description="Party Line on YouTube. Run with no arguments in a terminal.",
-        epilog="check verifies standby and probes the pinned live camera offline. "
+        prog="./connect",
+        description="Party Line on YouTube. Running with no arguments can go live immediately "
+                    "using your private ~/.config/yt/.key (0400 or 0600), even without a terminal. "
+                    "Only a missing file allows hidden entry in a local terminal.",
+        epilog="check verifies standby and probes each released camera offline. "
                "Standby plays until an approved camera is ready. Ctrl+C or stop ends just this run. "
-               "Run ./connect again to restart. No keys in arguments or files. See docs/party-line.md.")
+               "check, status, stop and help never read the key.")
     parser.add_argument("command", choices=("check", "status", "stop"), nargs="?")
+    parser.add_argument("--mix", action="store_true", help=(
+        "Opt into private mix.json beside the standby clip. Set music (true loads a private "
+        "48 kHz mono PCM16 music.wav), musicDb and gameDb (dB up to 0), muteMusic and muteGame "
+        "(booleans). Atomically replace this 0600 file for level and mute changes at block boundaries."))
     args = parser.parse_args()
     host = Host(Path.home())
     if args.command in ("status", "stop"):
         return control(host, args.command == "stop")
     with ownership(host, args.command == "check"):
         slate = host.check()
+        mix = program_mix(host) if args.mix else None
         if args.command is None:
-            return start(host, slate, camera(host))
+            return start(host, slate, mix)
+        if mix:
+            try:
+                silence = mux.Splicer(slate).silence
+                mix.prepare(0, silence)
+                mix.program(0, (silence,) * music.index(mux.BLOCK_MS))
+                print("Private program mix verified.")
+            finally:
+                mix.close()
     # Don't hold the sender lock while doing the optional offline decode.
     print("Sender ready. Standby verified. No key read or YouTube connection.")
-    source = camera(host)
-    if source:
+    ready = failed = False
+    for lane in CONTROLS:
+        source = camera(host, lane)
+        if source is None:
+            continue
         try:
             source.probe(slate)
         except Exception as exc:
-            raise Problem(f"Standby only. Camera probe failed ({type(exc).__name__}).") from None
-        print("Two delayed gameplay blocks verified for", source.args[2])
+            print(lane, f"camera probe failed ({type(exc).__name__}).")
+            failed = True
+        else:
+            print("Two delayed gameplay blocks verified for", lane, source.args[2])
+            ready = True
+    if not ready:
+        print("Standby only.")
+        if failed:
+            raise Problem("No released camera passed the probe.")
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     try:
         main()
-    except Problem as exc:
+    except (Problem, terminal.KeyProblem) as exc:
         sys.exit(f"Party Line: {exc}")
     except Exception as exc:
         # Avoid echoing library errors in a credential-bearing process.

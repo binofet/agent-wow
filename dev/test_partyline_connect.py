@@ -1,4 +1,4 @@
-"""Exercise the existing one-shot terminal with and without both limits."""
+"""Exercise one-use starts, key selection and accounting with fake output."""
 import fcntl
 import hashlib
 import os
@@ -51,9 +51,10 @@ class Connect(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
 
-    def launch(self, until=None, allowance=None, ongoing=True):
+    def launch(self, until=None, allowance=None, ongoing=True, *, login_home=None):
         return terminal.run(self.root, self.session.name, until, allowance, self.permitted,
-                            SLATE, None, Mock(), stops=[self.stop], youtube_ongoing=ongoing)
+                            SLATE, None, Mock(), stops=[self.stop], youtube_ongoing=ongoing,
+                            login_home=login_home)
 
     def test_legacy_and_mixed_modes_cannot_remove_limits(self):
         for args in [(None, None, False), (5, None, False), (None, 50, False), (0, 50, False),
@@ -88,26 +89,47 @@ class Connect(unittest.TestCase):
                 window.check(20)
         self.assertEqual(window.attempted, 2**65+13)
 
-    def test_existing_stops_permission_and_exclusive_ownership_precede_prompt(self):
+    @patch.object(terminal, "_saved_key")
+    def test_stops_permission_and_exclusive_ownership_precede_key_lookup(self, saved):
         for stop in (self.stop, self.root/"STOP", self.session/"STOP"):
             stop.touch()
             with self.assertRaises(sender.Ended):
-                self.launch()
+                self.launch(login_home=self.root)
             stop.unlink()
         self.permitted.return_value = False
         with self.assertRaises(sender.Ended):
-            self.launch()
+            self.launch(login_home=self.root)
         self.permitted.return_value = True
         fd = os.open(self.root, os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(BlockingIOError):
-                self.launch()
+                self.launch(login_home=self.root)
         finally:
             os.close(fd)
+        with patch.object(terminal, "Splicer", side_effect=ValueError), self.assertRaises(ValueError):
+            self.launch(login_home=self.root)
+        self.assertFalse(self.marker.exists())
+        self.marker.touch()
+        with self.assertRaises(FileExistsError):
+            self.launch(login_home=self.root)
+        saved.assert_not_called()
         self.read.assert_not_called()
         self.sink.assert_not_called()
+        self.assertEqual(self.marker.read_bytes(), b"")
+
+    def test_late_stop_wipes_saved_key_before_marker_or_worker(self):
+        def acquire(home, check):
+            terminal.secure_process.assert_called_once()
+            self.stop.touch()
+            return self.key
+
+        with patch.object(terminal, "_saved_key", acquire), self.assertRaises(sender.Ended):
+            self.launch(login_home=self.root)
+        self.assertFalse(any(self.key))
         self.assertFalse(self.marker.exists())
+        self.read.assert_not_called()
+        self.sink.assert_not_called()
 
     def test_standby_first_and_stop_preserve_the_existing_one_use_boundary(self):
         (self.root/"STANDBY").touch()
@@ -126,7 +148,9 @@ class Connect(unittest.TestCase):
         self.read.assert_called_once()
         self.sink.assert_called_once()
 
-    def test_failed_connection_and_write_count_once_each(self):
+    @patch.object(terminal, "_saved_key")
+    def test_failed_connection_and_write_count_once_each(self, saved):
+        saved.return_value = self.key
         link = self.sink.return_value
         self.sink.side_effect = [ConnectionResetError, link]
 
@@ -138,21 +162,131 @@ class Connect(unittest.TestCase):
             raise BrokenPipeError
 
         link.put.side_effect = fail
-        cost = self.launch()
+        cost = self.launch(login_home=self.root)
+        saved.assert_called_once()
+        self.read.assert_not_called()
+        self.assertFalse(any(self.key))
         self.assertEqual(self.sink.call_count, 2)
         self.assertEqual(self.attempts, [mux.Splicer(SLATE).header])
         self.assertEqual(cost, 2*65536 + len(self.attempts[0]))
         link.close.assert_called_once()
 
-    def test_rollover_preserves_session_and_accounting(self):
+    @patch.object(terminal, "_saved_key")
+    def test_rollover_preserves_session_and_accounting(self, saved):
         self.permitted.side_effect = lambda: self.clock() < 7
         with patch.object(sender, "_FLV_CLOCK_MS", 6296):
             cost = self.launch()
         self.read.assert_called_once()
+        saved.assert_not_called()
         self.assertEqual(self.sink.call_count, 2)
         self.assertEqual(self.sink.return_value.close.call_count, 2)
         self.assertEqual(self.attempts.count(mux.Splicer(SLATE).header), 2)
         self.assertEqual(cost, 2*65536 + sum(map(len, self.attempts)))
+
+
+class SavedKey(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.path = self.home / ".config/yt/.key"
+        self.path.parent.parent.mkdir(mode=0o700)
+        self.path.parent.mkdir(mode=0o700)
+        self.path.touch(mode=0o600)
+        self.path.write_bytes(secret())
+
+    def read(self):
+        return terminal._saved_key(self.home, lambda: None)
+
+    def test_single_line_and_length_boundaries(self):
+        for key in (b"x"*12, b"A9_-"*32):
+            for ending in (b"", b"\n", b"\r\n"):
+                with self.subTest(size=len(key), ending=ending):
+                    self.path.write_bytes(key + ending)
+                    result = self.read()
+                    self.assertIsInstance(result, bytearray)
+                    self.assertEqual(result, key)
+        for data in (b"", b"\n", b"x"*11, b"x"*129, b"x"*131, secret()+b"\r",
+                     secret()+b" ", b"\t"+secret(), secret()+b"\x00", secret()+b"\xff",
+                     secret()+b"\n\n", secret()+b"\n"+secret()):
+            self.path.write_bytes(data)
+            with self.assertRaises(terminal.KeyProblem):
+                self.read()
+
+    def test_unsafe_files_never_read_or_fall_back(self):
+        with patch.object(os, "readv") as read:
+            for mode in (0, 0o200, 0o640, 0o604, 0o700, 0o4600):
+                self.path.chmod(mode)
+                with self.assertRaises(terminal.KeyProblem):
+                    self.read()
+            self.path.chmod(0o600)
+            fstat = os.fstat
+
+            def wrong_owner(fd):
+                info = fstat(fd)
+                if os.path.samestat(self.path.stat(), info):
+                    return os.stat_result((*info[:4], info.st_uid+1, *info[5:]))
+                return info
+
+            with patch.object(os, "fstat", wrong_owner), self.assertRaises(terminal.KeyProblem):
+                self.read()
+            other = self.home / "other"
+            os.link(self.path, other)
+            with self.assertRaises(terminal.KeyProblem):
+                self.read()
+            self.path.unlink()
+            self.path.symlink_to(other)
+            with self.assertRaises(terminal.KeyProblem):
+                self.read()
+            other.unlink()
+            with self.assertRaises(terminal.KeyProblem):
+                self.read()
+            self.path.unlink()
+            self.assertIsNone(self.read())
+            self.path.mkdir()
+            with self.assertRaises(terminal.KeyProblem):
+                self.read()
+            read.assert_not_called()
+
+    def test_unsafe_parents_cannot_redirect_or_prompt(self):
+        self.path.parent.chmod(0o770)
+        with self.assertRaises(terminal.KeyProblem):
+            self.read()
+        self.path.parent.chmod(0o700)
+        for folder in (self.path.parent, self.path.parent.parent):
+            other = folder.rename(folder.with_suffix(".moved"))
+            folder.symlink_to(other)
+            with self.assertRaises(terminal.KeyProblem):
+                self.read()
+            folder.unlink()
+            other.rename(folder)
+
+    def test_bounded_read_scrubbed_on_success_error_cancellation_and_replacement(self):
+        read = os.readv
+        for result in ("valid", "unreadable", "cancel", "replace", "short"):
+            def inject(fd, buffers):
+                self.buffer, = buffers
+                size = read(fd, buffers)
+                if result == "unreadable":
+                    raise PermissionError("private error")
+                if result == "replace":
+                    self.path.unlink()
+                    self.path.touch(mode=0o600)
+                    self.path.write_bytes(secret())
+                return size - 1 if result == "short" else size
+
+            with self.subTest(result=result), patch.object(os, "readv", inject):
+                if result == "valid":
+                    self.assertEqual(self.read(), secret())
+                elif result == "cancel":
+                    with self.assertRaises(sender.Ended):
+                        terminal._saved_key(self.home, Mock(side_effect=[None, sender.Ended]))
+                else:
+                    with self.assertRaises(terminal.KeyProblem) as caught:
+                        self.read()
+                    self.assertNotIn("private error", str(caught.exception))
+                self.assertEqual(len(self.buffer), 131)
+                self.assertFalse(any(self.buffer))
 
 
 if __name__ == "__main__":

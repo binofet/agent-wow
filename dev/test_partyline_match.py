@@ -2,12 +2,14 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
-from partyline import warsong
+from partyline import cli, pvp, release, warsong
+import test_partyline_pvp
 from test_partyline_warsong import private
 
 
@@ -15,7 +17,7 @@ class Matches(unittest.TestCase):
     def setUp(self):
         self.fixture()
 
-    def fixture(self):
+    def fixture(self, *, stop=1700000097):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name).resolve()
@@ -26,7 +28,7 @@ class Matches(unittest.TestCase):
             p.mkdir(mode=0o700, parents=True)
         self.release = share / "party-line/source.json"
         self.base = 1700000000
-        self.stop = 1700000097
+        self.stop = stop
         self.now = self.base + 5.5
         self.enterContext(patch.object(time, "time", side_effect=lambda: self.now))
         self.enterContext(patch.object(time, "sleep", side_effect=self.advance))
@@ -186,10 +188,100 @@ class Matches(unittest.TestCase):
         self.assertTrue(self.series.held)
 
     def test_no_match_can_extend_the_source_limit(self):
-        self.reserve["stop"] += 1
-        with self.assertRaisesRegex(ValueError, "stop"):
+        for stop in (self.stop + 1, release.OWNER_STOP):
+            with self.subTest(stop=stop):
+                self.reserve["stop"] = stop
+                with self.assertRaisesRegex(ValueError, "stop"):
+                    self.run_take()
+                self.assertFalse(self.target.exists())
+                self.fixture()
+
+    def test_exit_before_first_closed_input_needs_no_media(self):
+        with patch.object(time, "sleep", side_effect=lambda _: self.end_match()):
+            self.assertEqual(self.run_take(), "match_ended")
+        self.assertEqual(self.verified, [])
+        self.assertFalse(self.series.held)
+
+    def test_lost_visit_between_media_and_manifest_leaves_no_seal(self):
+        write = self.publish
+
+        def lose(name, data):
+            write(name, data)
+            self.world["visitId"] = "4"
+
+        self.publish = lose
+        with self.assertRaisesRegex(ValueError, "identity"):
             self.run_take()
-        self.assertFalse(self.target.exists())
+        self.assertEqual([p.name for p in self.target.iterdir()], ["000000.mkv"])
+        self.assertTrue(self.series.held)
+
+    def test_ongoing_requires_coverage_for_every_interval(self):
+        for covered in (None, False, 1):
+            self.fixture(stop=release.OWNER_STOP)
+            self.proof["sceneCovered"] = True
+
+            def lose():
+                self.proof.pop("sceneCovered")
+                if covered is not None:
+                    self.proof["sceneCovered"] = covered
+
+            self.transition = lose
+            with self.subTest(covered=covered), self.assertRaises(PermissionError):
+                self.run_take()
+            self.assertEqual(len(self.written), 18)
+            self.assertTrue(self.series.held)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_ongoing_seals_prime_rotating_reader_and_withdraw_on_exit(self):
+        self.fixture(stop=release.OWNER_STOP)
+        self.approved, self.qualified = self.reserve.copy(), True
+        self.proof.update(sceneCovered=True)
+        codec = test_partyline_pvp.Codec()
+        video = "drawtext=text='Party Line   PvP   Warsong Gulch':x=24:y=24:fontsize=24"
+        tone = codec.pair("testsrc2", "sine=sample_rate=48000", "-vf", video)
+        quiet = codec.pair("testsrc2", "anullsrc=r=48000", "-vf", "hue=h=90," + video)
+        shots = []
+
+        def validate(k, i, start):
+            self.assertFalse(self.release.exists())
+            if i == 2:
+                return quiet, dict(self.proof, gameAudio=False, audioSource="muted")
+            return tone, self.proof
+
+        def read(_):
+            if not self.written:
+                self.now = self.base + 12  # First three complete source intervals.
+                return
+            self.assertEqual(len(self.written), 3)
+            self.now = self.base + 6 + 36  # Two reader intervals at the 32/30 s delays.
+            camera = cli.Camera(cli.Host(Path.home()))
+            self.assertEqual(camera.args[-1], release.OWNER_STOP)
+            for n in (1, 2):
+                shots.append(camera.bound(pvp.prepare(*camera.args, n, lane="PVP")))
+            self.assertEqual([s.muted for s in shots], [False, True])
+            self.assertTrue(all(s.current(self.now) for s in shots))
+            self.end_match()
+
+        self.validate = validate
+        with patch.object(time, "sleep", side_effect=read):
+            self.assertEqual(self.run_take(), "match_ended")
+        self.assertEqual([s.sequence for s in shots], [1, 2])
+        self.assertFalse(any(s.current(self.now) for s in shots))
+        self.next_match()
+        self.validate = lambda *_: (tone, dict(self.proof, gameAudio=False, audioSource="muted"))
+        with self.assertRaises(ValueError):
+            self.run_take()
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_conflicting_proof_is_not_relabelled(self):
+        for change in (dict(source="WORLD"), dict(take="retired"), dict(until=release.OWNER_STOP),
+                       dict(sceneCovered=False), dict(gameAudio=False), dict(audioSource="muted"),
+                       dict(gameAudio=False, audioSource="muted")):
+            self.proof.update(change)
+            with self.subTest(change=change), self.assertRaises(PermissionError):
+                self.run_take()
+            self.assertEqual(list(self.target.iterdir()), [])
+            self.fixture()
 
     def test_missing_panel_audio_or_privacy_rejected_before_write(self):
         for k in self.proof.copy():

@@ -1,4 +1,4 @@
-"""Run the real ./connect in two clean copies, with a fake destination only."""
+"""Run two disposable checkouts with a synthetic login and fake output only."""
 from contextlib import contextmanager
 import hashlib
 import json
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -20,16 +21,17 @@ from test_partyline_mux import clip
 # Only injected into a disposable checkout. Nothing in the production command
 # selects a synthetic transport. Exercise the real terminal, IPC and sender.
 DESTINATION = """
-import os
+import os, sys
 from pathlib import Path
-os.environ["HOME"] = {home!r}
+login = Path({home!r})
+assert "fake-checkout-input" not in repr((sys.argv, dict(os.environ)))
 def _AV():
-    pass
+    assert Path.home() == login
 class Stream:
     def __init__(self, key):
         assert bytes(key) == b"fake-checkout-input"
     def __enter__(self):
-        self.sink = (Path.home() / "sent.flv").open("ab")
+        self.sink = (login / "sent.flv").open("ab")
         return self
     def put(self, packet):
         self.sink.write(packet)
@@ -49,13 +51,15 @@ class Reader(release.Reader):
     def __init__(self, *args, until):
         super().__init__(*args)
 
-def prepare(root, identity, take, origin, until, n):
+def prepare(root, identity, take, origin, until, n, *, lane):
     return sender.Verified(n, origin + 2*n + 2, {flv!r}, origin + 2*n)
 
-def serve(root, identity, take, origin, until):
-    start = int((time.time() - origin - 30) // 2) - 2
+def serve(root, identity, take, origin, until, *, lane):
+    # Reopening this take offers the very same two blocks. A moving clock
+    # would occasionally supply two NEW blocks at the next cut.
+    start = 33
     for n in [start, start+1]:
-        item = prepare(root, identity, take, origin, until, n)
+        item = prepare(root, identity, take, origin, until, n, lane=lane)
         data = release._OLDEST.pack(item.oldest) + item.flv
         sys.stdout.buffer.write(release._RECORD.pack(
             n, item.captured, len(item.flv) | release._HAS_OLDEST, hashlib.sha256(data).digest()))
@@ -71,6 +75,9 @@ class Checkout(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
         self.home = self.base / "login"
+        self.home.mkdir(mode=0o700)
+        self.env = {"HOME": str(self.base / "unrelated"), "PATH": "/usr/bin:/bin"}
+        self.key = self.home / ".config/yt/.key"
         self.host = cli.Host(self.home)
         cli.create(self.host.assets)
         self.slate = clip(160, 375)
@@ -83,56 +90,71 @@ class Checkout(unittest.TestCase):
         root = self.base / name
         target = root / "dev/partyline"
         target.mkdir(parents=True)
-        shutil.copy(repo / "connect", root)
+        # The wrapper deliberately ignores inherited HOME. Substitute the
+        # login lookup before the copy can be executed, even for --help.
+        wrapper = (repo / "connect").read_text()
+        lookup = 'HOME="$(getent passwd "$UID" | cut -d: -f6)"'
+        self.assertEqual(wrapper.count(lookup), 1)
+        launcher = root / "connect"
+        launcher.write_text(wrapper.replace(lookup, "HOME=" + shlex.quote(str(self.home))))
+        launcher.chmod(0o700)
         for path in (repo / "dev/partyline").glob("*.py"):
             if path.name != "output.py":
                 shutil.copy(path, target)
         (target / "output.py").write_text(DESTINATION.format(home=str(self.home)))
         with (target / "mux.py").open("a") as f:
             f.write(f"\nSTANDBY_SHA = {hashlib.sha256(self.slate).hexdigest()!r}\n")
-        return root / "connect"
+        return launcher
 
-    def command(self, launcher, *args, ok=True):
-        proc = subprocess.run([launcher, *args], cwd=self.base, stdin=subprocess.DEVNULL,
+    def command(self, launcher, *args, ok=True, stdin=subprocess.DEVNULL):
+        proc = subprocess.run([launcher, *args], cwd=self.base, env=self.env, stdin=stdin,
+                              start_new_session=True,
                               capture_output=True, text=True, timeout=10)
+        self.assertNotIn("fake-checkout-input", proc.stdout + proc.stderr)
         self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
         return proc.stdout + proc.stderr
 
+    def wait_for(self, fd, buf, text):
+        deadline = time.monotonic() + 10
+        while text not in buf:
+            if time.monotonic() >= deadline:
+                self.fail(f"waiting for {text!r} in {bytes(buf)!r}")
+            if select.select([fd], [], [], .2)[0]:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    data = b""
+                self.assertTrue(data, bytes(buf))
+                buf.extend(data)
+        self.assertNotIn(b"fake-checkout-input", buf)
+
     @contextmanager
-    def terminal(self, launcher):
+    def terminal(self, launcher, *, prompt=True, ok=True):
         pid, fd = pty.fork()
         if not pid:
             try:
                 os.chdir(self.base)
-                os.execv(launcher, [str(launcher)])
+                os.execve(launcher, [str(launcher)], self.env)
             finally:
                 os._exit(97)
         buf = bytearray()
 
         def wait(text):
-            deadline = time.monotonic() + 10
-            while text not in buf:
-                if time.monotonic() >= deadline:
-                    self.fail(f"waiting for {text!r} in {bytes(buf)!r}")
-                if select.select([fd], [], [], .2)[0]:
-                    try:
-                        data = os.read(fd, 4096)
-                    except OSError:
-                        data = b""
-                    self.assertTrue(data, bytes(buf))
-                    buf.extend(data)
-            self.assertNotIn(b"fake-checkout-input", buf)
+            self.wait_for(fd, buf, text)
+            if not prompt:
+                self.assertNotIn(b"Paste the stream key", buf)
 
         done = False
         try:
-            wait(b"Paste the stream key")
+            if prompt:
+                wait(b"Paste the stream key")
             yield fd, wait
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 got, status = os.waitpid(pid, os.WNOHANG)
                 if got:
                     done = True
-                    self.assertEqual(os.waitstatus_to_exitcode(status), 0, bytes(buf))
+                    self.assertEqual(os.waitstatus_to_exitcode(status) == 0, ok, bytes(buf))
                     break
                 time.sleep(.04)
             self.assertTrue(done, "sender did not exit")
@@ -144,6 +166,91 @@ class Checkout(unittest.TestCase):
 
     def session(self):
         return self.host.state / "runs" / (self.host.state / "current").read_text()
+
+    def save(self, data):
+        self.key.parent.parent.mkdir(mode=0o700)
+        self.key.parent.mkdir(mode=0o700)
+        self.key.touch(mode=0o600)
+        self.key.write_bytes(data)
+
+    def assert_unstarted(self):
+        run = self.session()
+        receipt = json.loads((run / "ended.json").read_text())
+        self.assertFalse(receipt["senderStarted"])
+        self.assertIsNone(receipt["attemptedBytes"])
+        self.assertFalse((run / "sender.started").exists())
+        self.assertFalse((self.home / "sent.flv").exists())
+
+    def test_detached_saved_key_with_stop_and_exclusion(self):
+        self.save(b"fake-checkout-input\r\n")
+        self.key.chmod(0o400)
+        before = self.key.stat()
+        buf = bytearray()
+        with subprocess.Popen([self.a], cwd=self.base, env=self.env, start_new_session=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as proc:
+            try:
+                self.wait_for(proc.stdout.fileno(), buf, b"standby 0")
+                run = self.session()
+                self.assertIn("already has an owner", self.command(self.b, ok=False))
+                self.assertEqual(run, self.session())
+                self.assertIn("standby", self.command(self.b, "status"))
+                self.assertIn("Stopped", self.command(self.b, "stop"))
+                buf.extend(proc.communicate()[0])
+                self.assertEqual(proc.returncode, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertNotIn(b"Paste the stream key", buf)
+        self.assertNotIn(b"fake-checkout-input", buf)
+        self.assertIn(b"broadcast ended", buf)
+        self.assertEqual(before.st_ctime_ns, self.key.stat().st_ctime_ns)
+        self.assertEqual(self.key.read_bytes(), b"fake-checkout-input\r\n")
+        receipt = json.loads((run / "ended.json").read_text())
+        self.assertTrue(receipt["senderStarted"])
+        # A stop can interrupt a charged packet before the worker writes it.
+        self.assertGreaterEqual(receipt["attemptedBytes"], 65536 + (self.home / "sent.flv").stat().st_size)
+        for path in self.home.rglob("*"):
+            if path.is_file() and path != self.key:
+                self.assertNotIn(b"fake-checkout-input", path.read_bytes())
+
+    def test_saved_key_takes_precedence_even_at_a_terminal(self):
+        self.save(b"fake-checkout-input")
+        with self.terminal(self.a, prompt=False) as (fd, wait):
+            wait(b"standby 0")
+            os.write(fd, b"\x03")
+            wait(b"broadcast ended")
+        self.assertEqual((self.home / "sent.flv").read_bytes().count(mux.HEADER), 1)
+
+    def test_bad_file_does_not_prompt_or_start(self):
+        self.save(b"fake-checkout-input\n\n")
+        with self.terminal(self.a, prompt=False, ok=False) as (_, wait):
+            wait(b"Invalid key")
+        self.assert_unstarted()
+        self.key.unlink()
+        os.mkfifo(self.key, 0o600)
+        self.assertIn("private regular file", self.command(self.b, ok=False))
+        self.assert_unstarted()
+
+    def test_keyless_commands(self):
+        self.save(b"fake-checkout-input\n")
+        source = self.a.parent / "dev/partyline/terminal.py"
+        with source.open("a") as f:
+            f.write("\ndef _saved_key(*args):\n    raise AssertionError('unexpected lookup')\n")
+        self.assertIn("~/.config/yt/.key", self.command(self.a, "--help"))
+        self.assertIn("Standby verified", self.command(self.a, "check"))
+        for command in ("status", "stop"):
+            self.assertIn("idle", self.command(self.a, command))
+        self.assertFalse(self.host.state.exists())
+
+    def test_missing_key_does_not_consume_piped_input(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream:
+            with os.fdopen(writer, "wb") as out:
+                out.write(b"fake-checkout-input\n")
+            self.assertIn("local terminal", self.command(self.a, stdin=stream, ok=False))
+            self.assertEqual(stream.read(), b"fake-checkout-input\n")
+        self.assert_unstarted()
 
     def test_start_stop_restart_same_checkout(self):
         self.assertIn("Standby verified", self.command(self.a, "check"))
@@ -188,8 +295,7 @@ class Checkout(unittest.TestCase):
             wait(b"Cancelled")
 
     def test_guards(self):
-        self.assertIn("local terminal", self.command(self.a, ok=False))
-        self.assertFalse((self.host.state / "runs").exists())
+        self.save(b"fake-checkout-input\n")
         old = self.host.legacy / "morning"
         cli.create(old)
         with old.joinpath("air-test").open("w") as f:
@@ -199,15 +305,19 @@ class Checkout(unittest.TestCase):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             self.assertIn("already has an owner", self.command(self.a, "check", ok=False))
+            self.assertIn("already has an owner", self.command(self.a, ok=False))
         finally:
             os.close(fd)
         for folder, name in ((old, "STOP"), (self.host.state, "YOUTUBE-HOLD")):
             marker = folder / name
             marker.touch()
             self.assertIn("Operator hold", self.command(self.a, "check", ok=False))
+            self.assertIn("Operator hold", self.command(self.a, ok=False))
             marker.unlink()
         (self.host.assets / "recombobulating.flv").write_bytes(b"bad asset")
         self.assertIn("Wrong standby", self.command(self.a, "check", ok=False))
+        self.assertIn("Wrong standby", self.command(self.a, ok=False))
+        self.assertFalse((self.host.state / "runs").exists())
         self.assertEqual(old.joinpath("air-test").read_text(), "preserve")
 
     def test_diagnostic_cannot_revive_an_orphan(self):
@@ -275,7 +385,7 @@ class Checkout(unittest.TestCase):
             control = Path({str(control)!r})
             {withdraw}
         if packet[0] == 9 and int.from_bytes(packet[4:7], 'big') == 4000:
-            (Path.home() / 'complete').touch()"""))
+            (login / 'complete').touch()"""))
         approved = control.with_suffix(".pending")
         control.rename(approved)
         with self.terminal(self.a) as (fd, wait):

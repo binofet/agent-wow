@@ -7,8 +7,11 @@ import (
 
 // ViewPose is the observed world position delivered to the spectator client.
 type ViewPose struct {
-	MapID                uint32
-	X, Y, Z, Orientation float32
+	MapID       uint32  `json:"mapId,omitempty"`
+	X           float32 `json:"x,omitempty"`
+	Y           float32 `json:"y,omitempty"`
+	Z           float32 `json:"z,omitempty"`
+	Orientation float32 `json:"orientation,omitempty"`
 }
 
 // ViewCharacter holds public character fields needed for the spectator avatar.

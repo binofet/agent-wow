@@ -18,9 +18,18 @@ from .sender import Verified, boot
 # release verifier supplies the capture clock, never the download clock.
 _RECORD = struct.Struct("!QdI32s")
 _MAX = 3 << 20
-# Size bit outside the admitted range. Older readers fail closed.
+# Size bits outside the admitted range. Older readers fail closed.
 _HAS_OLDEST = 1 << 31
+_HAS_MUTE = 1 << 30  # One digest-covered byte after the oldest timestamp.
 _OLDEST = struct.Struct("!d")
+
+# Only an explicit owner decision can omit a scheduled camera stop. Missing,
+# null, malformed and expired stops never become open ended.
+OWNER_STOP = "owner-stop"
+
+
+def covers(until, end):
+    return until == OWNER_STOP or (type(until) is int and end <= until < 2**63)
 
 
 def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
@@ -69,11 +78,11 @@ def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
             previous = index
 
 
-def _read(fd, size, deadline, cancelled):
+def _read(fd, size, deadline, cancelled, active=lambda: True):
     data = bytearray()
     while len(data) < size:
         left = deadline - boot()
-        if left <= 0 or cancelled.is_set():
+        if left <= 0 or cancelled.is_set() or not active():
             raise TimeoutError("release stalled")
         if not select.select([fd], [], [], min(.2, left))[0]:
             continue
@@ -93,6 +102,7 @@ class Reader:
         # operator adapter known to stamp the END can use the old layout.
         self.legacy_end_stamped = legacy_end_stamped is True
         self.cancelled = threading.Event()
+        self.active = lambda: True  # Check withdrawal even while the decoder is blocked.
 
     def cancel(self):
         self.cancelled.set()
@@ -108,16 +118,21 @@ class Reader:
             fd = child.stdout.fileno()
             while not self.cancelled.is_set():
                 deadline = boot()+10
-                header = _read(fd, _RECORD.size, deadline, self.cancelled)
+                header = _read(fd, _RECORD.size, deadline, self.cancelled, self.active)
                 sequence, captured, size, digest = _RECORD.unpack(header)
                 extra = _OLDEST.size if size & _HAS_OLDEST else 0
-                require(extra or self.legacy_end_stamped)
-                size &= ~_HAS_OLDEST
+                has_mute = bool(size & _HAS_MUTE)
+                require(extra or (self.legacy_end_stamped and not has_mute))
+                if has_mute:
+                    extra += 1
+                size &= ~(_HAS_OLDEST | _HAS_MUTE)
                 require(0 < size <= _MAX)
-                data = _read(fd, size + extra, deadline, self.cancelled)
+                data = _read(fd, size + extra, deadline, self.cancelled, self.active)
                 require(hashlib.sha256(data).digest() == digest)
                 oldest = _OLDEST.unpack_from(data)[0] if extra else None
-                yield Verified(sequence, captured, data[extra:], oldest)
+                muted = data[_OLDEST.size] if has_mute else 0
+                require(muted in (0, 1))
+                yield Verified(sequence, captured, data[extra:], oldest, muted=bool(muted))
         finally:
             child.stdout.close()
             if child.poll() is None:

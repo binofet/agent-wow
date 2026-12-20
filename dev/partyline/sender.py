@@ -1,13 +1,15 @@
 """Drive one approved broadcast. Input outages and output failures are independent."""
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import re
 import threading
 import time
 
+from .director import AudioGuard, Director, finish_cut
 from .link import Link
-from .mux import BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
+from .music import Unavailable
+from .mux import AUDIO, BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
 _TAG_TICK = .001  # FLV timestamps advance in milliseconds.
 _FLV_CLOCK_MS = 1 << 32
@@ -132,6 +134,7 @@ class Verified:
     captured: float  # End of the block, for minimum delay.
     flv: bytes
     oldest: float | None = None
+    muted: bool = field(default=False, kw_only=True)
 
     # A live owner can revoke a block even after its first picture.
     revocable = False
@@ -150,6 +153,7 @@ class Selection:
     block: Block
     epoch: int
     continuous: bool
+    lane: str | None = None
 
 
 class Feed:
@@ -159,9 +163,12 @@ class Feed:
         self.lock = threading.Lock()
         self.pending = deque(maxlen=3)
         self.high = -1
+        self.stream = None
+        self.positions = {}
         self.epoch = 0
         self.primed = False
         self.last_selected = -1
+        self.last_muted = False
 
     def withdraw(self, rejected=None):
         with self.lock:
@@ -179,6 +186,14 @@ class Feed:
         with self.lock:
             if epoch != self.epoch:
                 return
+            stream = getattr(item, "stream", None)
+            if stream != self.stream:
+                # Take numbers start over. Remember each retired take's own
+                # high-water mark in case the owner later republishes it.
+                self.positions[self.stream] = self.high
+                self.stream, self.high = stream, self.positions.get(stream, -1)
+                self.pending.clear()
+                self.primed = False
             if item.sequence <= self.high:
                 return  # A re-opened playlist may overlap the last one. Never replay it.
             if item.sequence != self.high+1 or (self.pending and self.clock()-self.pending[-1][0] > 4):
@@ -191,8 +206,12 @@ class Feed:
         selected = self.select()
         return selected.block if selected else None
 
-    def select(self):
+    def select(self, *, entering=False):
         with self.lock:
+            if entering:
+                self.primed = False
+                while len(self.pending) > 2:
+                    self.pending.popleft()
             now, wall = self.clock(), self.wall()
             while self.pending:
                 # A stale second block cannot prime the first one either.
@@ -208,8 +227,12 @@ class Feed:
                 # A fast recovery can prime two new blocks before the next
                 # cut. A queue overrun can also skip a block without a gap
                 # in the received sequence. Neither continues the old audio.
-                continuous = self.primed and item.sequence == self.last_selected + 1
+                # A mute change on the same camera is also an audio cut.
+                # Do not join the held AAC pair to the next picture or mix.
+                continuous = (self.primed and item.sequence == self.last_selected + 1
+                              and item.muted == self.last_muted)
                 self.last_selected = item.sequence
+                self.last_muted = item.muted
                 self.primed = True
                 return Selection(when, item, block, self.epoch, continuous)
             self.primed = False
@@ -272,7 +295,7 @@ class Feed:
             retry = min(4., retry*2)
 
 
-def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lambda: False):
+def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lambda: False, mix=None):
     """Own exactly one in-memory session key. Reader never sees it.
 
     reader() returns an iterator of Verified, after all existing source, privacy,
@@ -285,13 +308,18 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             pass  # An unavailable status display cannot stop media.
 
     stop = threading.Event()
-    thread = None
+    workers = []
     try:
         if not isinstance(secret, bytearray) or not re.fullmatch(rb"[A-Za-z0-9_-]{12,128}", secret):
             raise ValueError("invalid terminal input")
-        mux = Splicer(standby)
+        mux = Splicer(standby, mix)
         window.check()
-        feed = Feed(mux, window.clock, window.wall)
+        rotating = isinstance(reader, dict)
+        if mix and not rotating:
+            raise ValueError("program mix requires guarded cameras")
+        inputs = reader if rotating else {None: reader}
+        feeds = {name: Feed(mux, window.clock, window.wall) for name in inputs}
+        feed = Director(feeds) if rotating else feeds[None]
         # Bind queued media before selection or any worker wait. Only a
         # withdrawal can accept a new version. In particular a short send
         # must finish against the same version as the original attempt.
@@ -311,24 +339,42 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             discard()
             return True
 
-        if reader is not None:
-            thread = threading.Thread(target=feed.pump, args=(reader, stop, report), daemon=True)
+        for name, source in inputs.items():
+            if source is None:
+                continue
+            thread = threading.Thread(target=feeds[name].pump, args=(source, stop, report), daemon=True)
             thread.start()
+            workers.append((thread, source))
         delay = 0.
         while True:
-            window.check(65536)  # reserve handshake traffic on every new connection
             link = None
             try:
+                if mix:
+                    mix.window = window
+                    mix.prepare(0, mux.silence)
+                window.check(65536)  # charge only an actual connection attempt
                 link = connect(secret, window.check)
                 link.put(mux.header, begin=lambda: window.charge(len(mux.header)))
                 report("transport opened")
                 start = window.clock()
+                if mix:
+                    mix.start = start
                 position, slate, previous = 0, 0, None
                 tail = []  # Never carry unsent audio across connections.
                 tail_source = None
+                held_bed = []
 
                 def send(ms, raw, selected=None, prior=None, *, playing=False):
-                    target = start+ms/1000
+                    if (mix and selected is None and raw[0] == AUDIO and mix.held(ms)
+                            and (window.deadline is None or start + (position+1)*BLOCK_MS/1000 < window.deadline)):
+                        # Standby and revoked cuts also have overlapping AAC.
+                        # Resolve them with the next control sample, except
+                        # for a known final block with no next picture.
+                        held_bed.append(ms)
+                        return True
+                    target = start + ms/1000
+                    if mix:
+                        target = max(target, mix.local_ready)
                     window.wait(target)
                     if window.clock()-target > 2:
                         raise TimeoutError("connection fell behind")
@@ -366,19 +412,41 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
 
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 
+                def changed(cut):
+                    nonlocal previous
+                    name = (cut.lane or "program") if cut else "standby"
+                    if name != previous:
+                        if cut and cut.lane:
+                            report("program", position, name)
+                        else:
+                            report(name, position)
+                        previous = name
+
+                def standby_video():
+                    nonlocal slate
+                    block = mux.loop[slate % len(mux.loop)]
+                    slate += 1
+                    return block.video
+
                 def emit(block, selected=None):
                     nonlocal tail, tail_source, previous, slate
                     # Prepare the safe prefix first. A continuous, still-current
                     # tail can replace it only in the same worker write as the
                     # first picture. No wait can separate those decisions.
-                    packets, next_tail = mux.playout(block, position, tail, continuous=False)
+                    try:
+                        packets, next_tail = mux.playout(block, position, tail, continuous=False)
+                    except Unavailable:
+                        report("input unavailable", "camera audio")
+                        return False
                     prefix = len(tail)
                     ms, picture = packets[prefix]
                     committed = False
-                    if prefix and selected and selected.continuous and tail_source.current(window.wall()):
-                        joined = b"".join(raw for _, raw in tail) + picture
+                    if (prefix and selected and selected.continuous and keep_tail
+                            and tail_source.item.current(window.wall())):
+                        audio = mix.continuation(tail) if mix else b"".join(raw for _, raw in tail)
+                        joined = audio + picture
                         if len(joined) <= 1 << 20:  # Respect the worker's existing limit.
-                            committed = send(ms, joined, selected, tail_source)
+                            committed = send(ms, joined, selected, tail_source.item)
                     if not committed:
                         if selected and not feed.still_current(selected):
                             return False
@@ -387,11 +455,23 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                         tail = []  # Never replay the prefix on a late fallback.
                         if not send(ms, picture, selected):
                             return False
-                    live = selected if selected and selected.item.revocable else None
-                    for i in range(prefix+1, len(packets)):
-                        t, raw = packets[i]
-                        if send(t, raw, live, playing=True):
+                    if rotating:
+                        changed(selected)
+                    live = selected if selected and (mix or selected.item.revocable) else None
+                    guarded = rotating and live is not None
+                    # Pass the entire GOP through the guard. Its last two AAC
+                    # tags stay unsent for the existing cross-GOP tail logic.
+                    outgoing = packets + next_tail if guarded else packets
+                    write_tag = AudioGuard(send, mux.bed) if guarded else send
+                    for i in range(prefix+1, len(outgoing)):
+                        t, raw = outgoing[i]
+                        if write_tag(t, raw, live, playing=True):
                             continue
+                        if rotating:
+                            tail, tail_source = [], None
+                            finish_cut(feed, selected, outgoing[i:], send,
+                                       mux, standby_video, changed)
+                            return True
                         # Start the loop at an IDR on the very next video
                         # timestamp. Mute every unsent AAC tag including the
                         # held pair, without resetting the connection clock.
@@ -407,7 +487,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                             send(stamp, packet(kind, stamp, body))
                         return True
                     tail = next_tail
-                    tail_source = selected.item if selected else None
+                    tail_source = selected
                     return True
 
                 while True:
@@ -419,10 +499,28 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if window.snapshot() != version:
                         discard()
                     selected = None if on_hold() or position == 0 else feed.select()
-                    if selected and previous != "program":
-                        report("program", position)
-                        previous = "program"
-                    if not (selected and feed.still_current(selected) and emit(selected.block, selected)):
+                    keep_tail = True
+                    if mix and position:
+                        game = selected.block.audio if selected else ()
+                        previous_audio = (tail_source.block.audio if tail and selected
+                                          and selected.continuous else ())
+                        keep_tail = mix.prepare(position, mux.silence, game, previous_audio)
+                        window.check()
+                        if not mix.ready:
+                            report("input unavailable", "program audio")
+                            discard()
+                            selected = None
+                        for stamp in held_bed:
+                            send(stamp, packet(AUDIO, stamp, mux.bed(stamp)))
+                        held_bed.clear()
+                    skipped = set()
+                    while selected:
+                        if not rotating:
+                            changed(selected)
+                        if feed.still_current(selected) and emit(selected.block, selected):
+                            break
+                        selected = feed.alternate(selected, skipped) if rotating else None
+                    else:
                         block = mux.loop[slate % len(mux.loop)]
                         slate += 1
                         if previous != "standby":
@@ -446,7 +544,10 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         stop.set()
         if isinstance(secret, bytearray):
             secret[:] = bytes(len(secret))
-        if thread is not None and thread.is_alive():
-            if hasattr(reader, "cancel"):
-                reader.cancel()
+        if mix:
+            mix.close()
+        for thread, source in workers:
+            if hasattr(source, "cancel"):
+                source.cancel()
+        for thread, _ in workers:
             thread.join(timeout=1)
