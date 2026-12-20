@@ -62,7 +62,7 @@ func TestLiveBuddyUsesCurrentMovementAndStopsOnSessionChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	buddy, err := openLiveBuddy(t.Context(), port, ViewCharacter{Name: "Arlen", GUID: 1})
+	buddy, err := openLiveBuddy(t.Context(), port, ViewCharacter{Name: "Arlen", GUID: 1}, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
