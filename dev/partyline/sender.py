@@ -119,7 +119,7 @@ class Window:
                 self.slow_resamples += 1
             slow = True
 
-    def charge(self, cost, *, current=None, sampled=None):
+    def charge(self, cost, *, current=None, sampled=None, intact=None):
         try:
             pin = self.until is None or current is not None
             version = self.snapshot() if pin and not self.ended else None
@@ -138,10 +138,13 @@ class Window:
                     return False
                 selected = self.clock()
                 self._scan(version)
+                # Withdrawal can finish during the closing STOP scan or a
+                # prior audio check. Inspect only already pinned state here.
+                retained = intact is None or intact()
                 now = self.clock()
                 # A slow closing scan must not extend a camera decision.
                 # Reject this cut and let the existing fallback take over.
-                if (now >= selected + _TAG_TICK
+                if (not retained or now >= selected + _TAG_TICK
                         or (sampled is not None and now >= sampled + FRAME_MS/1000)):
                     self._check_time()
                     return False
@@ -173,6 +176,9 @@ class Verified:
 
     # A live owner can revoke a block even after its first picture.
     revocable = False
+
+    def intact(self, now):
+        return Verified.current(self, now)
 
     def current(self, now):
         # Legacy approved readers supply just the end of a fixed-length
@@ -280,6 +286,13 @@ class Feed:
         # Five seconds is the queue limit at the first picture. A block that
         # started inside it still checks owner, clocks and epoch on every tag.
         return self._authorized(selected, wait, queued=False)
+
+    def intact(self, selected, prior=None):
+        # The output thread is the only selector. A new producer epoch
+        # invalidates both picture and held audio even if already refilled.
+        now = self.wall()
+        return ((prior is None or prior.intact(now)) and selected.item.intact(now)
+                and self.primed and selected.epoch == self.epoch)
 
     def _authorized(self, selected, wait, *, queued):
         # No control I/O under the producer lock. Once we have our final
@@ -443,7 +456,8 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                                 return False
                             return valid
 
-                        return window.charge(cost, current=ready, sampled=sampled)
+                        return window.charge(cost, current=ready, sampled=sampled,
+                                             intact=lambda: feeds[selected.lane].intact(selected, prior))
 
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 

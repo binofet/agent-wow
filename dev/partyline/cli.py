@@ -1,13 +1,16 @@
 """Run Party Line from a checkout. One private sender per login across checkouts."""
 import argparse
 from contextlib import ExitStack, contextmanager
+import ctypes
 from dataclasses import dataclass
 import fcntl
+from functools import cached_property
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import stat
 import sys
@@ -15,6 +18,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 
 if __name__ == "__main__":
     # Both kinds of worker may restart mid-show. Resolve imports and subprocess
@@ -156,13 +160,44 @@ class BoundShot(sender.Verified):
     def stream(self):
         return self.directory, self.identity
 
+    @cached_property
+    def invalidated(self):
+        # Arm before checking the exact file and directory identities.
+        # Only this shot owns the descriptor. No thread, event consumption
+        # or path lookup in the final check. Any pending event (including
+        # overflow or removal) permanently disqualifies this shot.
+        libc = ctypes.CDLL(None)
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if fd < 0:
+            raise Problem("Cannot pin camera release")
+        weakref.finalize(self, os.close, fd)
+        # linux/inotify.h: DONT_FOLLOW, DELETE_SELF, MOVE_SELF. The producer
+        # adds files to the directory while this block plays. Ignore those.
+        moved = 0x02000000 | 0x400 | 0x800
+        changed = 0x02 | 0x04 | 0x08  # MODIFY, ATTRIB, CLOSE_WRITE
+        for path, mask in ((self.control, moved | changed), (self.directory, moved)):
+            if libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
+                raise Problem("Cannot pin camera release")
+        events = select.poll()
+        events.register(fd, select.POLLIN)
+        return events
+
+    def intact(self, now):
+        try:
+            return (release.covers(self.until, now + mux.BLOCK_MS / 1000)
+                    and self.original.current(now) and not self.invalidated.poll(0))
+        except (OSError, Problem, AttributeError):
+            return False
+
     def current(self, now):
         try:
+            if not self.intact(now):
+                return False
             info = self.directory.lstat()
-            return (self.oldest is not None and release.covers(self.until, now + mux.BLOCK_MS / 1000)
+            return (self.oldest is not None
                     and (info.st_dev, info.st_ino) == self.identity
                     and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
-                    and self.original.current(now) and stamp(self.control) == self.version)
+                    and stamp(self.control) == self.version)
         except (OSError, Problem):
             return False
 

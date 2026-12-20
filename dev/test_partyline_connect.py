@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -266,11 +267,32 @@ class Connect(unittest.TestCase):
                             }[cause])
                             self.assertEqual(self.window.slow_resamples, int(delayed))
 
+    def test_camera_withdrawal_during_closing_scan_or_prior_audio(self):
+        for cause in ("withdraw", "unlink", "replace", "prior_withdraw", "prior_unlink"):
+            for partial in (False, True):
+                for prior in ((True,) if cause.startswith("prior_") else (False, True)):
+                    for delayed in (False, True):
+                        case = cause, partial, prior, delayed
+                        with self.subTest(case=case):
+                            self.race = case
+                            self.session = self.root / "-".join(map(str, case))
+                            self.session.mkdir(mode=0o700)
+                            self.read.return_value = secret()
+                            with patch.object(terminal, "broadcast", self.camera_race):
+                                cost = self.launch()
+                            self.assertEqual(cost, len(self.frame) if partial else 0)
+                            self.assertFalse(self.window.ended)
+                            self.assertEqual(self.window.slow_resamples, int(delayed))
+
     def camera_race(self, key, standby, reader, window, event, **kwargs):
         cause, partial, prior, delayed = self.race
         splicer = mux.Splicer(standby)
         feed = sender.Feed(splicer, self.clock, self.clock)
-        control = self.session / "release"
+        # The real release is outside both STOP directories. Its removal
+        # must invalidate the camera without ending the whole program.
+        external = tempfile.TemporaryDirectory()
+        self.addCleanup(external.cleanup)
+        control = Path(external.name) / "release"
         control.touch(mode=0o600)
         info = self.session.stat()
         for n in (1, 2):
@@ -297,11 +319,30 @@ class Connect(unittest.TestCase):
             wire.extend(data)
             return len(data)
 
+        revoked = False
+        camera_loss = cause not in ("stop", "owner", "signal", "pulse")
+
+        def revoke():
+            nonlocal revoked
+            if cause.endswith("withdraw"):
+                worker = threading.Thread(target=feed.withdraw)
+                worker.start()
+                worker.join()
+            elif cause == "replace":
+                replacement = control.with_suffix(".new")
+                replacement.touch(mode=0o600)
+                replacement.replace(control)
+            else:
+                control.unlink()
+            revoked = True
+
         def check_paths(paths):
             nonlocal scans
             scans += 1
             if delayed and scans in (2, 3):
                 self.clock.sleep(2 * sender._TAG_TICK)
+            if camera_loss and lookups and not revoked:
+                revoke()
             return clear(paths)
 
         def lookup(path):
@@ -309,6 +350,11 @@ class Connect(unittest.TestCase):
             result = stamp(path)
             lookups += 1
             if lookups == 1 + int(prior):
+                if camera_loss:
+                    if cause.startswith("prior_"):
+                        self.clock.sleep(2 * sender._TAG_TICK)
+                        revoke()
+                    return result
                 self.clock.sleep(2 * sender._TAG_TICK)
                 if cause == "stop":
                     (self.session / "STOP").touch()
@@ -328,12 +374,26 @@ class Connect(unittest.TestCase):
             with patch.object(terminal, "_clear", check_paths), patch.object(cli, "stamp", lookup), \
                     patch.object(window, "control_version",
                                  lambda: (version(), cause == "pulse" and lookups > int(prior))):
-                return window.charge(cost, current=current)
+                return window.charge(cost, current=current,
+                                     intact=lambda: feed.intact(selected, first.item if prior else None))
 
         output.sock.send.side_effect = send
-        with patch.object(link.select, "select", side_effect=lambda r, w, *args: (r, w, [])), \
-                self.assertRaises(sender.Ended):
-            output.put(self.frame, begin=lambda: attempt(len(self.frame)), resume=lambda: attempt(0))
+        def submit():
+            return output.put(self.frame, begin=lambda: attempt(len(self.frame)), resume=lambda: attempt(0))
+
+        with patch.object(link.select, "select", side_effect=lambda r, w, *args: (r, w, [])):
+            if camera_loss:
+                if partial:
+                    with self.assertRaises(ConnectionAbortedError):
+                        submit()
+                else:
+                    self.assertFalse(submit())
+                self.assertTrue(revoked)
+                self.assertFalse(feed.still_playing(selected))
+                self.assertTrue(window.charge(0))  # standby can continue
+            else:
+                with self.assertRaises(sender.Ended):
+                    submit()
         self.assertEqual(wire, len(self.frame).to_bytes(4, "big")[:3] if partial else b"")
         self.assertEqual(lookups, 1 + int(prior))
 
