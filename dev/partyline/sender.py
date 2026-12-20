@@ -42,6 +42,16 @@ class Window:
         self.local_clear = local_clear
         self.control_version = control_version
         self.ended = False
+        self.end_reason = None
+        self.slow_resamples = 0
+
+    def end(self, reason):
+        # Only fixed codes go to the receipt. In particular, never serialize
+        # exception text, operator paths or the value returned by a callback.
+        if not self.ended:
+            self.end_reason = reason
+        self.ended = True
+        raise Ended from None
 
     def check(self, cost=0):
         self.charge(cost)
@@ -49,11 +59,11 @@ class Window:
     def _check_time(self):
         if self.ended or (self.until is not None and
                           (self.wall() >= self.until or self.clock() >= self.deadline)):
-            raise Ended
+            self.end("time_limit")
 
     def _check_local(self):
         if self.ended or self.local_clear() is not True:
-            raise Ended
+            self.end("local_stop")
         self._check_time()
 
     def snapshot(self):
@@ -61,8 +71,7 @@ class Window:
             return self.control_version()
         except Exception:
             # Missing control directories also make STOP unverifiable.
-            self.ended = True
-            raise Ended from None
+            self.end("control_unreadable")
 
     def cut_clear(self, hold, sampled, version):
         # Check both sides of the standby read after waiting for the feed.
@@ -86,31 +95,39 @@ class Window:
 
     def charge(self, cost, *, current=None):
         try:
+            version = self.snapshot() if self.until is None and not self.ended else None
             self._check_local()
             if (type(cost) is not int or cost < 0
                     or (self.remaining is not None and cost > self.remaining)):
-                raise Ended
+                self.end("invalid_cost" if type(cost) is not int or cost < 0 else "byte_limit")
             # STOP can arrive during the owner check. Conversely, a slow
             # local lookup can miss a revocation or an earlier STOP path.
             # Cover plain packets and continuations as well as new shots.
-            for _ in range(2):
+            slow = False
+            while True:
                 if self.permitted() is not True:
-                    raise Ended
+                    self.end("owner_revoked")
                 start = self.clock()
                 self._check_local()
+                if slow and version is not None and version != self.snapshot():
+                    self.end("control_changed")
                 if self.clock() < start + _TAG_TICK:
                     break
-            else:
-                # Neither post-permission sample was current. This also
-                # applies to a zero-cost continuation of a partial tag.
-                raise Ended
+                if slow:
+                    # Only an ongoing output with pinned controls can
+                    # resample after two late reads. Nothing is charged or
+                    # written until a fresh check succeeds. This covers
+                    # partial writes too, without replaying any bytes.
+                    if version is None:
+                        self.end("control_stale")
+                    self.slow_resamples += 1
+                slow = True
             # Either the owner check or the feed lock can block. Neither
             # can extend the window, even for a standby replacement.
             ready = current is None or current()
             self._check_time()
         except Exception:
-            self.ended = True
-            raise Ended from None
+            self.end("control_unreadable")
         if not ready:
             return False
         # Charge attempted bytes even if the following socket operation fails.

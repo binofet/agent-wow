@@ -89,6 +89,71 @@ class Connect(unittest.TestCase):
                 window.check(20)
         self.assertEqual(window.attempted, 2**65+13)
 
+    def test_ongoing_resamples_clear_but_late_controls_before_one_write(self):
+        original = terminal._clear
+        checks = 0
+
+        def delayed(paths):
+            nonlocal checks
+            if self.attempts and self.stop in paths:
+                checks += 1
+                # A full tick on successive post-permission scans used to
+                # exit the show even with every stop path verified absent.
+                if checks in (2, 3, 4):
+                    self.clock.sleep(sender._TAG_TICK * 2)
+                    self.assertEqual(len(self.attempts), 1)
+            return original(paths)
+
+        self.permitted.side_effect = lambda: self.clock() < 2
+        with patch.object(terminal, "_clear", side_effect=delayed):
+            cost = self.launch()
+        self.sink.assert_called_once()
+        self.assertEqual(self.window.slow_resamples, 2)
+        self.assertEqual(self.window.end_reason, "owner_revoked")
+        slate = mux.Splicer(SLATE)
+        self.assertEqual(self.attempts, [slate.header] + [raw for _, raw in slate.packets(slate.loop[0], 0)])
+        self.assertEqual(cost, 65536 + sum(map(len, self.attempts)))
+
+    def test_slow_scans_keep_denials_terminal_and_never_double_charge(self):
+        for cause, reason in (("stop", "local_stop"), ("error", "control_unreadable"),
+                              ("owner", "owner_revoked"), ("pulse", "control_changed"),
+                              ("unpinned", "control_stale"), ("healthy", None)):
+            with self.subTest(cause=cause):
+                clock, checks = Clock(), 0
+
+                def local():
+                    nonlocal checks
+                    checks += 1
+                    if checks in (2, 3):
+                        clock.sleep(sender._TAG_TICK * 2)
+                    if checks >= 4 and cause == "error":
+                        raise PermissionError("private exception")
+                    return checks < 4 or cause != "stop"
+
+                def version():
+                    if cause != "unpinned":
+                        return (1, int(cause == "pulse" and checks >= 3))
+
+                window = sender.Window(None, None, lambda: checks < 3 or cause != "owner",
+                                       local_clear=local, control_version=version,
+                                       clock=clock, wall=clock, youtube_ongoing=True)
+                selected = Mock(return_value=True)
+                if reason:
+                    with self.assertRaises(sender.Ended):
+                        window.charge(21, current=selected)
+                    selected.assert_not_called()
+                    window.local_clear = window.permitted = lambda: True
+                    with self.assertRaises(sender.Ended):
+                        window.check()
+                    self.assertEqual(window.end_reason, reason)
+                    self.assertEqual(window.attempted, 0)
+                else:
+                    self.assertTrue(window.charge(21, current=selected))
+                    selected.assert_called_once()
+                    checks = 0
+                    self.assertTrue(window.charge(0))
+                    self.assertEqual(window.attempted, 21)
+
     @patch.object(terminal, "_saved_key")
     def test_stops_permission_and_exclusive_ownership_precede_key_lookup(self, saved):
         for stop in (self.stop, self.root/"STOP", self.session/"STOP"):

@@ -131,7 +131,8 @@ def _directory(path):
 
 
 def run(root, session, until, allowance, permitted, standby, reader, event, *,
-        stops=(), youtube_ongoing=False, login_home=None, mix=None, report_attempted=None):
+        stops=(), youtube_ongoing=False, login_home=None, mix=None, report_attempted=None,
+        report_end=None):
     """Only an explicitly ongoing YouTube session can omit both limits.
 
     root is shared across runs. session is a fresh private child directory.
@@ -148,10 +149,16 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
     cancelled = threading.Event()
 
     def local_clear():
-        return (not cancelled.is_set()
-                and os.path.samestat(original[0], root.lstat())
-                and os.path.samestat(original[1], run_dir.lstat())
-                and _clear(paths) and not cancelled.is_set())
+        if cancelled.is_set():
+            window.end("signal")
+        if (not os.path.samestat(original[0], root.lstat())
+                or not os.path.samestat(original[1], run_dir.lstat())):
+            window.end("directory_replaced")
+        if not _clear(paths):
+            window.end("stop_marker")
+        if cancelled.is_set():
+            window.end("signal")
+        return True
 
     def hold():
         return not _clear((root / "STANDBY", run_dir / "STANDBY"))
@@ -215,4 +222,6 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
         os.close(locked)
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
+        if report_end is not None:
+            report_end(window.end_reason, window.slow_resamples)
     return window.attempted

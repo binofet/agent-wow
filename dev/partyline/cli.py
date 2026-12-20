@@ -425,6 +425,11 @@ def run_sender(host, runs, run, slate, mix=None):
     def report_attempted(total):
         receipt["attemptedBytes"] = total
 
+    def report_end(reason, resamples):
+        if reason is not None:
+            receipt["endReason"] = reason
+        receipt["slowControlResamples"] = resamples
+
     def event(*args):
         with lock:
             line = " ".join(map(str, args))
@@ -441,7 +446,8 @@ def run_sender(host, runs, run, slate, mix=None):
         terminal.run(runs, run.name, None, None,
                      lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
                      event, stops=host.stops(), youtube_ongoing=True,
-                     login_home=host.home, mix=mix, report_attempted=report_attempted)
+                     login_home=host.home, mix=mix, report_attempted=report_attempted,
+                     report_end=report_end)
     except sender.Ended:
         print("Cancelled before broadcast.")
     finally:
