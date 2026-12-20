@@ -9,10 +9,13 @@ import time
 from .director import AudioGuard, Director, finish_cut
 from .link import Link
 from .music import Unavailable
+from .mux import MAX_CAMERA_AGE_SECONDS, PROGRAM_DELAY_SECONDS
 from .mux import AUDIO, BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
 _TAG_TICK = .001  # Existing finite-session sampling rule. Never bounds ongoing YouTube.
 _FLV_CLOCK_MS = 1 << 32
+QUEUE_SECONDS = 5  # Existing maximum age of a queued picture at its first tag.
+CONTROL_INTERVAL = .1  # Existing Window.wait sampling cadence.
 
 
 def boot():
@@ -26,18 +29,21 @@ class Ended(Exception):
 class Window:
     def __init__(self, until, allowance, permitted, *, local_clear=lambda: True,
                  control_version=lambda: None, cancelled=lambda: False, stopped=lambda: False,
-                 youtube_ongoing=False,
+                 youtube_ongoing=False, private=False,
                  clock=boot, wall=time.time, sleep=time.sleep):
         if not callable(permitted) or type(youtube_ongoing) is not bool:
             raise ValueError("invalid broadcast authority")
-        if youtube_ongoing:
+        self.private = private
+        if type(private) is not bool or (private and youtube_ongoing):
+            raise ValueError("invalid preview mode")
+        if private or youtube_ongoing:
             if until is not None or allowance is not None:
                 raise ValueError("unexpected limits for ongoing YouTube session")
         elif (until is None or not math.isfinite(until) or until <= wall()
               or type(allowance) is not int or allowance <= 0):
             raise ValueError("invalid broadcast window")
         self.clock, self.wall, self.sleep = clock, wall, sleep
-        self.deadline = None if youtube_ongoing else clock() + (until-wall())
+        self.deadline = None if private or youtube_ongoing else clock() + (until-wall())
         self.until, self.remaining, self.permitted = until, allowance, permitted
         self.attempted = 0
         self.local_clear = local_clear
@@ -179,7 +185,7 @@ class Window:
             left = target-self.clock()
             if left <= 0:
                 return
-            self.sleep(min(left, .1))
+            self.sleep(min(left, CONTROL_INTERVAL))
 
 
 @dataclass(frozen=True)
@@ -200,7 +206,7 @@ class Verified:
         # Legacy approved readers supply just the end of a fixed-length
         # block. A cut ledger can show that it actually took longer.
         start = self.captured - BLOCK_MS/1000 if self.oldest is None else self.oldest
-        return 30 <= now - self.captured <= now - start < 70
+        return PROGRAM_DELAY_SECONDS <= now - self.captured <= now - start < MAX_CAMERA_AGE_SECONDS
 
 
 @dataclass(frozen=True)
@@ -272,7 +278,7 @@ class Feed:
             now, wall = self.clock(), self.wall()
             while self.pending:
                 # A stale second block cannot prime the first one either.
-                if not all(0 <= now-when <= 5 and item.current(wall)
+                if not all(0 <= now-when <= QUEUE_SECONDS and item.current(wall)
                            for when, item, _ in self.pending):
                     self.primed = False
                     self.pending.popleft()
@@ -318,7 +324,7 @@ class Feed:
             return False
         try:
             if (self.primed and selected.epoch == self.epoch
-                    and (not queued or 0 <= self.clock() - selected.when <= 5)
+                    and (not queued or 0 <= self.clock() - selected.when <= QUEUE_SECONDS)
                     and selected.item.current(self.wall())):
                 return True
             self.primed = False
@@ -365,6 +371,21 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
     reader() returns an iterator of Verified, after all existing source, privacy,
     seal and release checks. Only the isolated worker touches the YouTube socket.
     """
+    if window.private or not isinstance(secret, bytearray) or not re.fullmatch(rb"[A-Za-z0-9_-]{12,128}", secret):
+        if isinstance(secret, bytearray):
+            secret[:] = bytes(len(secret))
+        raise ValueError("invalid terminal input")
+    return _playout(secret, standby, reader, window, event, connect, hold, mix)
+
+
+def preview(standby, reader, window, event, sink, *, hold):
+    from .preview import Local
+    if not window.private or not reader.private or type(sink) is not Local or not callable(hold):
+        raise ValueError("expected a private program")
+    return _playout(None, standby, reader, window, event, sink, hold, None)
+
+
+def _playout(secret, standby, reader, window, event, connect, hold, mix):
     def report(*args):
         try:
             event(*args)
@@ -374,15 +395,20 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
     stop = threading.Event()
     workers = []
     try:
-        if not isinstance(secret, bytearray) or not re.fullmatch(rb"[A-Za-z0-9_-]{12,128}", secret):
-            raise ValueError("invalid terminal input")
-        mux = Splicer(standby, mix)
+        if window.private != (secret is None) or getattr(reader, "private", False) != window.private:
+            raise ValueError("wrong program destination")
+        from .gpu import PROGRAM, Program, ProgramFeed
+        program = isinstance(reader, Program)
+        mux = reader.mux if program else Splicer(standby, mix)
         window.check()
+        if program:
+            reader = {PROGRAM: reader}
         rotating = isinstance(reader, dict)
         if mix and not rotating:
             raise ValueError("program mix requires guarded cameras")
         inputs = reader if rotating else {None: reader}
-        feeds = {name: Feed(mux, window.clock, window.wall) for name in inputs}
+        factory = ProgramFeed if program else Feed
+        feeds = {name: factory(mux, window.clock, window.wall) for name in inputs}
         feed = Director(feeds) if rotating else feeds[None]
         # Bind queued media before selection or any worker wait. Only a
         # withdrawal can accept a new version. In particular a short send
@@ -480,6 +506,12 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                 def changed(cut):
                     nonlocal previous
                     name = (cut.lane or "program") if cut else "standby"
+                    if program and cut:
+                        name = "+".join(cut.item.lanes)
+                        report("selected", name, "sequence", cut.item.sequence, "end_age_s",
+                               round(window.wall() - cut.item.captured, 3), "oldest_age_s",
+                               round(window.wall() - cut.item.oldest, 3),
+                               "muted" if cut.item.muted else "game")
                     if name != previous:
                         if cut and cut.lane:
                             report("program", position, name)

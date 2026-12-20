@@ -134,7 +134,7 @@ def _directory(path):
     return info
 
 
-def _stop_latch(fd, paths):
+def _stop_latch(fd, paths, *, watch_writes=False):
     """Latch changes to the exact stop names across a multi-path scan.
 
     The sending thread consumes these notifications inline. No service,
@@ -146,6 +146,8 @@ def _stop_latch(fd, paths):
     # linux/inotify.h: ONLYDIR, DONT_FOLLOW, DELETE_SELF, MOVE_SELF,
     # CREATE, DELETE, MOVED_FROM, MOVED_TO and ATTRIB.
     mask = 0x01000000 | 0x02000000 | 0x400 | 0x800 | 0x100 | 0x200 | 0x40 | 0x80 | 0x04
+    if watch_writes:
+        mask |= 0x02 | 0x08  # MODIFY, CLOSE_WRITE on existing preview registrations.
     for path in set(paths):
         target = path
         while True:
@@ -185,7 +187,7 @@ def _stop_latch(fd, paths):
 
 def run(root, session, until, allowance, permitted, standby, reader, event, *,
         stops=(), youtube_ongoing=False, login_home=None, mix=None, report_attempted=None,
-        report_end=None):
+        report_end=None, recovery=None):
     """Only an explicitly ongoing YouTube session can omit both limits.
 
     root is shared across runs. session is a fresh private child directory.
@@ -238,10 +240,24 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
         used = run_dir / "sender.started"
         if os.path.lexists(used):
             raise FileExistsError("broadcast session already used")
+        from .gpu import Program
+        if isinstance(reader, Program):
+            if reader.private or not youtube_ongoing or login_home is None:
+                raise ValueError("GPU program requires the ongoing operator launcher")
+            reader.prime(standby, mix, window.check)
+            window.check()
+        # Confirm the public destination again after all local preflight,
+        # before a recovery can enter the saved-key path.
+        if recovery is not None:
+            window.check()
+            recovery.before_launch(run_dir, locked)
+            window.check()
         # Only the checkout launcher opts in. Other callers remain prompt-only.
         if login_home is not None:
             secret = _saved_key(login_home, window.check)
         if secret is None:
+            if recovery is not None:
+                raise KeyProblem("Recovery requires the saved key.")
             if login_home is not None:
                 window.check()
                 if not (os.isatty(0) and os.isatty(1)):
@@ -275,11 +291,23 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
     finally:
         if secret is not None:
             secret[:] = bytes(len(secret))
-        if markers >= 0:
-            os.close(markers)
-        os.close(locked)
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
+        # A sender exception can unwind through cleanup without another
+        # window check. Preserve any earlier decision and sample both latches
+        # before publishing positive stop clearance to the exit receipt.
+        reason = window.end_reason
+        try:
+            if report_end is not None and reason is None:
+                # Drain last so even a transient hold during the scan wins.
+                if markers < 0 or not _clear(paths) or window.stopped():
+                    reason = "stop_marker"
+        except OSError:
+            reason = "control_unreadable"
+        finally:
+            if markers >= 0:
+                os.close(markers)
+            os.close(locked)
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
         if report_end is not None:
-            report_end(window.end_reason)
+            report_end(reason or ("signal" if cancelled.is_set() else None))
     return window.attempted
