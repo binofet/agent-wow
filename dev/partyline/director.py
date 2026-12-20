@@ -1,6 +1,7 @@
 """Cut between independently warmed feeds on the single outgoing FLV clock."""
 from dataclasses import replace
 
+from .music import Unavailable
 from .mux import AUDIO, BLOCK_MS, VIDEO, packet
 
 SHOT_SECONDS = 12
@@ -62,13 +63,13 @@ class AudioGuard:
     Only the third-from-last is safe to commit before the next picture. The
     other two use the existing atomic two-AAC-plus-video worker message.
     """
-    def __init__(self, send, silence):
-        self.send, self.silence = send, silence
+    def __init__(self, send, bed):
+        self.send, self.bed = send, bed
         self.pending = []
 
     def mute(self):
         for stamp, _ in self.pending:
-            self.send(stamp, packet(AUDIO, stamp, self.silence))
+            self.send(stamp, packet(AUDIO, stamp, self.bed(stamp)))
         self.pending.clear()
 
     def __call__(self, stamp, tag, cut=None, *, playing=False):
@@ -100,10 +101,10 @@ def finish_cut(director, rejected, remaining, send, mux, standby, changed):
     """Revoke mid-GOP. Join another IDR at the next video tick, never its P frames.
 
     Consume only a prefix of the replacement block on the existing timestamps.
-    Silence before the first IDR and across the outgoing AAC overlap prevents
+    Bed only before the first IDR and across the outgoing AAC overlap prevents
     audio from crossing cameras. Recheck the new owner's authority on every tag.
     """
-    send = AudioGuard(send, mux.silence)
+    send = AudioGuard(send, mux.bed)
     skip = set()
     cut = director.alternate(rejected, skip)
     video = audio = None
@@ -113,7 +114,12 @@ def finish_cut(director, rejected, remaining, send, mux, standby, changed):
             while cut is not None:
                 first = video is None
                 if first:
-                    video, audio = iter(cut.block.video), iter(cut.block.audio)
+                    try:
+                        audio = iter(mux.soundtrack(cut.block, stamp))
+                    except Unavailable:
+                        cut = director.alternate(cut, skip)
+                        continue
+                    video = iter(cut.block.video)
                 if send(stamp, packet(VIDEO, stamp, next(video)), cut, playing=not first):
                     if first:
                         changed(cut)
@@ -128,9 +134,9 @@ def finish_cut(director, rejected, remaining, send, mux, standby, changed):
                 send(stamp, packet(VIDEO, stamp, next(video)))
         else:
             if cut is not None and audio is not None and i < len(remaining)-2:
-                tag = packet(AUDIO, stamp, next(audio, mux.silence))
+                tag = packet(AUDIO, stamp, next(audio, mux.bed(stamp)))
                 if send(stamp, tag, cut, playing=True):
                     continue
                 cut = director.alternate(cut, skip)
                 video = audio = None
-            send(stamp, packet(AUDIO, stamp, mux.silence))
+            send(stamp, packet(AUDIO, stamp, mux.bed(stamp)))

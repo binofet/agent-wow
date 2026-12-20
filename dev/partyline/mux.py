@@ -106,10 +106,11 @@ class Block:
 
 
 class Splicer:
-    def __init__(self, standby):
+    def __init__(self, standby, mix=None):
         require(hashlib.sha256(standby).hexdigest() == STANDBY_SHA)
         self.config, v, a = parse(standby, 4)
         self.header = HEADER + b"".join(packet(k, 0, self.config[k]) for k in (VIDEO, AUDIO))
+        self.mix = mix
         self.silence = a[-1]
         self.loop = tuple(Block(tuple(v[i*40:(i+1)*40]), ())
                           for i in range(4))
@@ -119,6 +120,14 @@ class Splicer:
         require(config == self.config)
         return Block(tuple(video), tuple(audio))
 
+    def bed(self, ms):
+        return self.mix.fallback(ms) if self.mix else self.silence
+
+    def soundtrack(self, block, ms):
+        if self.mix and block.audio:
+            return self.mix.program(ms, block.audio)
+        return block.audio
+
     def packets(self, block, position):
         """Start each connection at IDR zero, keep the same clock across every cut."""
         first = position * BLOCK_MS
@@ -127,8 +136,9 @@ class Splicer:
         # most one extra packet is omitted or filled with encoded silence.
         lo = (position * 375 + 3) // 4
         hi = ((position+1) * 375 + 3) // 4
-        audio = ((audio_ms(i), AUDIO, block.audio[i-lo] if i-lo < len(block.audio)
-                  else self.silence) for i in range(lo, hi))
+        track = self.soundtrack(block, first)
+        audio = ((audio_ms(i), AUDIO, track[i-lo] if i-lo < len(track)
+                  else self.bed(audio_ms(i))) for i in range(lo, hi))
         for ms, k, body in sorted((*video, *audio), key=lambda tag: tag[0]):
             yield ms, packet(k, ms, body)
 
@@ -139,7 +149,7 @@ class Splicer:
         # every phase both start AFTER the last video frame at 1950 ms.
         packets = list(self.packets(block, position))
         if not continuous or not block.audio:
-            tail = [(ms, packet(AUDIO, ms, self.silence)) for ms, _ in tail]
+            tail = [(ms, packet(AUDIO, ms, self.bed(ms))) for ms, _ in tail]
         if block.audio:
             require(all(raw[0] == AUDIO for _, raw in packets[-2:]))
             return tail + packets[:-2], packets[-2:]
