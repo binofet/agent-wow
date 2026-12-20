@@ -169,6 +169,7 @@ def body(guid, x=0., health=1000, **more):
 class MatchEndpoint(Endpoint):
     """Adds the fight a body observes. Presses change nothing unless a test changes it."""
     visit = '5'
+    map_id = 489
     wave = None
     bg_session = None
 
@@ -189,7 +190,7 @@ class MatchEndpoint(Endpoint):
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-actions.encounter_observation':
-            out = dict(sessionId=self.sid, selfGuid=self.guid, visitId=self.visit, mapId=489, players=copy.deepcopy(self.players),
+            out = dict(sessionId=self.sid, selfGuid=self.guid, visitId=self.visit, mapId=self.map_id, players=copy.deepcopy(self.players),
                        spells=self.spells, support=dict(playerAuras=copy.deepcopy(self.auras)), recovery=dict(self.recovery))
             if self.hostile: out['hostilePlayers'] = copy.deepcopy(self.hostile)
             if self.healing_enabled: out['healing'] = self.healing_view()
@@ -515,6 +516,60 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.tick(runner)
         self.assertEqual(self.hate(runner)['streak'], 0)
         self.assertEqual(self.engaged()[-1], '202')
+
+    def test_exit_between_engage_decision_and_reservation(self):
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.rpc.revision = 40
+        self.rpc.board = dict(known=True, ended=True, observedRevision='40')
+        runner = self.runner()
+        request = runner.request
+
+        def interrupt(action, **kwargs):
+            if action['method'] == 'session.send_event':
+                raise host.Error('task_stopped_or_deadline')
+            return request(action, **kwargs)
+
+        with patch.object(runner, 'request', side_effect=interrupt):
+            with self.assertRaisesRegex(host.Error, 'task_stopped_or_deadline'):
+                runner.tick()
+        runner = self.reload_runner(runner)
+        waiting = runner.data['memory']['stack'][-1]['waiting']
+        self.assertEqual(waiting['method'], 'session.send_event')
+        self.assertFalse(runner.data['attempts'])
+        self.assertEqual(self.tick(runner)['phase'], 'waiting_for_call_result')
+        self.rpc.set_slot(None)
+        self.rpc.board['observedRevision'] = '41'
+        self.assertEqual(self.tick(runner)['phase'], 'waiting_for_call_result')  # Same visit.
+        self.rpc.visit, self.rpc.map_id = '6', 1
+        self.rpc.board['observedRevision'] = '40'
+        self.assertEqual(self.tick(runner)['phase'], 'waiting_for_call_result')  # Stale board.
+        self.rpc.board['observedRevision'] = '41'
+        self.rpc.bg_session = 'another-session'
+        self.assertEqual(self.tick(runner)['phase'], 'waiting_for_call_result')
+        self.rpc.bg_session = None
+        self.assertEqual(self.tick(runner)['phase'], 'queueing')
+        frame = runner.data['memory']['stack'][-1]
+        self.assertEqual(frame['data']['matches'], 1)
+        self.assertEqual(frame['data']['retiredEngagement']['id'], waiting['id'])
+        self.assertNotEqual(frame['waiting']['id'], waiting['id'])
+        self.assertEqual([row['method'] for row in runner.data['attempts']], ['buddy-battleground.queue_join'])
+        self.assertFalse(self.events())
+
+    def test_ended_match_keeps_reserved_event_in_the_pending_resolution_path(self):
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.rpc.fail = 'session.send_event'
+        runner = self.runner()
+        self.tick(runner)
+        pending, = runner.data['pending']
+        self.rpc.set_slot(None)
+        self.rpc.board = dict(known=True, ended=True, observedRevision=str(self.rpc.revision))
+        self.rpc.visit, self.rpc.map_id = '6', 1
+        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
+        old, = runner.data['attempts']
+        self.assertEqual(old['id'], pending['id'])
+        self.assertEqual(old['resolution']['outcome'], 'outcome_unknown_not_replayed')
+        self.assertNotIn('retiredEngagement', runner.data['memory']['stack'][-1]['data'])
+        self.assertEqual(len(self.events()), 1)
 
     def test_hate_unknown_engage_is_not_replayed_or_confused_with_handback(self):
         runner = self.grudge()

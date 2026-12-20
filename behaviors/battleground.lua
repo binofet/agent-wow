@@ -1089,6 +1089,26 @@ local function match(context, frame, d, enc, bg, now, p, t)
     return tasks.await(context, "in_match")
 end
 
+-- A controller can exit after saving the Lua decision but before reserving
+-- the event. No receipt can then arrive. Retire only an engagement from a
+-- finished visit, without manufacturing a reply or sending the event again.
+local function engagement_ended(context, frame, bg)
+    local state, d = context.state, frame.data
+    local waiting, held = frame.waiting, d.engaged
+    if not d.inMatch or d.pressKind or d.matchPress ~= "event" or type(held) ~= "table" or
+       waiting.method ~= "session.send_event" or waiting.id ~= state.goal.id .. ":" .. tostring(context.memory.serial) or
+       #(state.pending or {}) > 0 or (state.last and state.last.id == waiting.id) then return false end
+
+    local board, enc, body = bg.scoreboard, context.observations.enc, state.body
+    return type(board) == "table" and board.known == true and board.ended == true and
+        positive_id(board.observedRevision) and positive_id(bg.revision) and not newer(board.observedRevision, bg.revision) and
+        (d.leftBoard == nil or positive_id(d.leftBoard) and newer(board.observedRevision, d.leftBoard)) and
+        type(enc) == "table" and body and positive_id(body.selfGuid) and enc.selfGuid == body.selfGuid and
+        bg.sessionId ~= "" and body.sessionId == bg.sessionId and held.session == bg.sessionId and enc.sessionId == bg.sessionId and
+        positive_id(held.visit) and positive_id(enc.visitId) and newer(enc.visitId, held.visit) and
+        number(enc.mapId) and enc.mapId ~= 489
+end
+
 local function handler(context, frame)
     local p, t = context.state.goal.params or {}, M.tuning
     local bg, now = context.observations.bg, context.state.now
@@ -1107,6 +1127,12 @@ local function handler(context, frame)
     local status = slot and slot.status
     if d.guideRequest and (status ~= "IN_PROGRESS" or
         not guide_context(context.state.body, context.observations.enc, bg)) then d.guideRequest = nil end
+
+    if frame.waiting and not status and engagement_ended(context, frame, bg) then
+        d.retiredEngagement = {id = frame.waiting.id, visit = d.engaged.visit,
+                               board = bg.scoreboard.observedRevision, outcome = "match_ended_without_receipt"}
+        frame.waiting, d.engaged, d.matchPress = nil, nil, nil
+    end
 
     if frame.waiting then
         -- An unconfirmed write is never replayed. It is retired only by the
