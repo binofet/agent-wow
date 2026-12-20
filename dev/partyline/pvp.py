@@ -321,7 +321,7 @@ def serve(root, identity, take, origin, until, *, lane=None):
     width = 5 if camera is not None else 1
     pending = deque()
     n = int((time.time() - origin - 30) // SECONDS) - 2
-    with ThreadPoolExecutor(max_workers=width) as pool:
+    with open(os.devnull, "wb") as sink, ThreadPoolExecutor(max_workers=width) as pool:
         try:
             while release.covers(until, time.time() + SECONDS):
                 while len(pending) < width:
@@ -337,9 +337,11 @@ def serve(root, identity, take, origin, until, *, lane=None):
                 require(pin is None or pin.current(time.time()))
                 _send(out, item, lane)
         finally:
-            # Reap before EOF (the parent can kill us on EOF). Close the
-            # stream before the pool joins any remaining file/CPU work.
+            # The parent can kill us on EOF, so reap our children first.
+            # CPython's stdout wrapper leaves fd 1 open on close. Release
+            # the actual pipe before joining any outstanding file reads.
             jobs.cancel()
+            os.dup2(sink.fileno(), out.fileno(), inheritable=False)
             out.close()
             for future in pending:
                 future.cancel()
