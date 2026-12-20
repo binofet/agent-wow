@@ -198,7 +198,7 @@ class OffscreenRecorderTest(unittest.TestCase):
     def test_stop_scan_checks_entire_prefix_when_append_metadata_precedes_size(self):
         path = self.root / "observer.log"
         history = b"frame\n" * self.root.stat().st_blksize + b"buddy session ch"
-        for change in ("append", "delayed", "rewrite", "after_tail", "exit"):
+        for change in ("append", "delayed", "rewrite", "truncate_append", "exit"):
             with self.subTest(change=change):
                 recorder = self.launcher()
                 check = recorder["check_stop"]
@@ -226,15 +226,7 @@ class OffscreenRecorderTest(unittest.TestCase):
 
                 def snapshot():
                     yield during_write()
-                    grown = path.stat()
-                    yield grown
-                    if change == "after_tail":
-                        # A second change after the verified tail is ambiguous.
-                        yield SimpleNamespace(st_mode=grown.st_mode, st_size=grown.st_size,
-                                              st_dev=grown.st_dev, st_ino=grown.st_ino,
-                                              st_mtime_ns=grown.st_mtime_ns + 1, st_ctime_ns=grown.st_ctime_ns)
-                    else:
-                        yield path.stat()
+                    yield path.stat()
 
                 pread = os.pread
 
@@ -248,15 +240,24 @@ class OffscreenRecorderTest(unittest.TestCase):
                     return block
 
                 with patch.object(Path, "lstat", side_effect=snapshot()), \
-                        patch.object(os, "pread", side_effect=read_block), \
-                        self.assertRaises(recorder["RecordingEnded"]) as end:
-                    check(path)
+                        patch.object(os, "pread", side_effect=read_block):
+                    if change in ("rewrite", "exit"):
+                        with self.assertRaises(recorder["RecordingEnded"]) as end:
+                            check(path)
+                    else:
+                        check(path)
+                if change not in ("rewrite", "exit"):
+                    self.assertEqual(recorder["playback_log"].partial, "buddy session ch")
+                    if change == "truncate_append":
+                        os.truncate(path, len(history))
+                    with self.assertRaises(recorder["RecordingEnded"]) as end:
+                        check(path)
                 fields = end.exception.fields
                 self.assertEqual(fields["reason"], "feed_ended")
                 if change in ("append", "delayed"):
                     self.assertEqual(fields["detail"], "buddy session changed")
-                elif change == "after_tail":
-                    self.assertEqual(fields["observerLogCheck"], "metadata_after_tail")
+                elif change == "truncate_append":
+                    self.assertEqual(fields["observerLogCheck"], "shortened")
                 else:
                     self.assertEqual(fields["observerLogCheck"],
                                      "prefix_changed" if change == "rewrite" else "growth_after_exit")
@@ -264,7 +265,7 @@ class OffscreenRecorderTest(unittest.TestCase):
     def test_stop_scan_accepts_verified_identical_history_without_replaying_a_partial(self):
         path = self.root / "observer.log"
         history = b"frame\n" * self.root.stat().st_blksize + b"buddy session ch"
-        for change in ("timestamp", "rewrite", "append_after_tail"):
+        for change in ("timestamp", "rewrite"):
             with self.subTest(change=change):
                 recorder = self.launcher()
                 check = recorder["check_stop"]
@@ -281,24 +282,12 @@ class OffscreenRecorderTest(unittest.TestCase):
 
                 os.utime(path, None)
 
-                def finish_line():
-                    with path.open("ab") as file:
-                        file.write(b"anged\n")
-
-                def snapshot():
-                    yield path.stat()
-                    yield path.stat()
-                    if change == "append_after_tail":
-                        finish_line()
-                    yield path.stat()
-
-                with patch.object(Path, "lstat", side_effect=snapshot()):
-                    check(path)
+                check(path)
                 scan = recorder["playback_log"]
                 self.assertEqual(scan.history.digest(), sha256(history).digest())
                 self.assertEqual(scan.partial, "buddy session ch")
-                if change == "timestamp":
-                    finish_line()
+                with path.open("ab") as file:
+                    file.write(b"anged\n")
                 with self.assertRaises(recorder["RecordingEnded"]) as end:
                     check(path)
                 self.assertEqual(end.exception.fields, {"reason": "feed_ended", "detail": "buddy session changed"})

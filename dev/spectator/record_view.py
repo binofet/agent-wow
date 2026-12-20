@@ -361,6 +361,7 @@ class PlaybackLog:
 
     def __init__(self):
         self.previous = None
+        self.observed = None
         self.boundary = b""
         self.history = sha256()
         self.decoder = codecs.getincrementaldecoder("utf-8")()
@@ -398,22 +399,17 @@ class PlaybackLog:
             pos += size
         if previous.digest() != self.history.digest():
             raise PlaybackLogError("prefix_changed")
-        grown = path.lstat()
-        if self.check_append(after, grown):
-            raise PlaybackLogError("metadata_during_prefix")
-        if final and grown.st_size != after.st_size:
-            raise PlaybackLogError("growth_after_exit")
-        tail = os.pread(fd, grown.st_size - offset, offset)
-        if len(tail) != grown.st_size - offset or not tail.startswith(added):
+        if added and os.pread(fd, len(added), offset) != added:
             raise PlaybackLogError("append_changed")
-        # An append beyond this snapshot belongs to the next live read.
-        # Still reject changes during verification that leave no stable proof.
+        # Do not extend this read to chase a growing file. Keep the highest
+        # observed size separately so a subsequent truncation cannot hide
+        # between the consumed offset and the end of the concurrent append.
         latest = path.lstat()
-        if self.check_append(grown, latest):
-            raise PlaybackLogError("metadata_after_tail")
-        if final and latest.st_size != grown.st_size:
+        if self.check_append(after, latest):
+            raise PlaybackLogError("unstable_verification")
+        if final and latest.st_size != after.st_size:
             raise PlaybackLogError("growth_after_exit")
-        return grown, tail
+        return latest
 
     def read(self, path, *, final=False):
         # The observer inherits a single sequential output file. Never follow a
@@ -423,7 +419,7 @@ class PlaybackLog:
 
         with open(path, "rb", buffering=0, opener=regular_file) as stream:
             current = os.fstat(stream.fileno())
-            changed = self.check_append(self.previous, current)
+            changed = self.check_append(self.observed, current)
             offset = self.previous.st_size if self.previous else 0
             start = offset - len(self.boundary)
             data = os.pread(stream.fileno(), current.st_size - start, start)
@@ -437,12 +433,13 @@ class PlaybackLog:
                 raise PlaybackLogError("boundary_changed")
             added = data[len(self.boundary):]
             if changed:
-                current, added = self.verify_content(path, stream.fileno(), after, offset, added, final=final)
+                after = self.verify_content(path, stream.fileno(), after, offset, added, final=final)
 
         # Only new bytes enter the decoder, including on a verified append.
         text = self.decoder.decode(added, final=final)
         self.history.update(added)
         self.previous = current
+        self.observed = after
         self.boundary = (self.boundary + added)[-current.st_blksize:]
         if not text and not final:
             return ""
