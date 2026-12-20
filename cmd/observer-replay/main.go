@@ -33,6 +33,7 @@ func main() {
 	follow := flag.Bool("follow-capture", false, "follow a private session-start world stream written by char play --observer-live-capture")
 	wireCapturePath := flag.String("capture-viewer-wire", "", "save the live spectator's public synthetic world packets to a new local replay file")
 	buddyPort := flag.Int("buddy-rpc-port", 0, "read-only live source on the given loopback buddy RPC port")
+	observationOnly := flag.Bool("observation-only", false, "require a filtered observation input with an explicit session and player GUID")
 	buddyName := flag.String("buddy-name", "", "character name to show for the live source")
 	buddyGUID := flag.Uint64("buddy-guid", 1, "expected character GUID at the live source")
 	buddySessionID := flag.String("buddy-session", "", "require this exact live buddy session at startup")
@@ -49,6 +50,15 @@ func main() {
 	eventFeed := flag.Bool("event-feed", false, "show the watched character's chat, whispers, system messages, loot rolls, loot and money in the viewer chat frame")
 	navigation := registerNavigationFlags()
 	flag.Parse()
+	if *observationOnly {
+		var explicitGUID bool
+		flag.Visit(func(f *flag.Flag) { explicitGUID = explicitGUID || f.Name == "buddy-guid" })
+		if !explicitGUID || *buddyPort == 0 || *buddySessionID == "" || *buddySessionID == "auto" ||
+			strings.TrimSpace(*buddySessionID) != *buddySessionID || *partyChat || *eventFeed ||
+			*capturePath != "" || *follow || *wireCapturePath != "" || navigation.requested() {
+			log.Fatal("--observation-only requires a filtered port, explicit session and GUID, without feeds or captures")
+		}
+	}
 	presentation, err := loadPresentation(*gear, *enchants, *presentationPath)
 	if err != nil {
 		log.Fatal(err)
@@ -127,23 +137,20 @@ func main() {
 		}
 		return
 	}
-	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat, *eventFeed, *wireCapturePath); err != nil {
+	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, *observationOnly, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat, *eventFeed, *wireCapturePath); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation viewPresentation, partyChat, eventFeed bool, wireCapturePath string) error {
+func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, observationOnly bool, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation viewPresentation, partyChat, eventFeed bool, wireCapturePath string) error {
 	var scene observerScene
 	realmName := "Buddy Playback"
 	if buddyPort != 0 {
-		buddy, err := openLiveBuddy(ctx, buddyPort, profile)
+		buddy, err := openLiveBuddy(ctx, buddyPort, profile, expectedSessionID, observationOnly)
 		if err != nil {
 			return fmt.Errorf("bind live buddy: %w", err)
 		}
-		if expectedSessionID != "" && buddy.session != expectedSessionID {
-			return errors.New("live buddy session does not match --buddy-session")
-		}
-		if buddy.observationOnly && (expectedSessionID == "" || partyChat || eventFeed || wireCapturePath != "") {
+		if buddy.observationOnly && (partyChat || eventFeed || wireCapturePath != "") {
 			return errors.New("observation input requires --buddy-session and a scene-only viewer")
 		}
 		buddy.presentation = presentation
