@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 // follows a capture, or selects a replacement source.
 func serveObservationInput(args []string) error {
 	flags := flag.NewFlagSet("observation-input", flag.ContinueOnError)
+	owner := flags.Bool("owner-release", false, "require private owner confirmation and manage source.json in the working directory")
 	port := flags.Int("port", 0, "loopback port for the scene-only viewer (default allocated locally)")
 	source := flags.Int("source-port", 0, "one local Buddy RPC port")
 	session := flags.String("session", "", "exact expected source session")
@@ -37,6 +39,12 @@ func serveObservationInput(args []string) error {
 	input, err := newObservationInput(*source, *session, *guid)
 	if err != nil {
 		return err
+	}
+	if *owner {
+		if *port != 0 {
+			return errors.New("owner release requires a fresh allocated port")
+		}
+		return serveOwnerRelease(input)
 	}
 	listener, err := listenLocal(*port)
 	if err != nil {
@@ -56,6 +64,7 @@ type observationInput struct {
 	// source fails, no concurrent response may deliver an earlier frame.
 	mu    sync.Mutex
 	ended bool
+	onEnd func()
 }
 
 func newObservationInput(port int, session string, guid uint64) (*observationInput, error) {
@@ -82,7 +91,10 @@ type observationScene struct {
 
 func (in *observationInput) identity(ctx context.Context) (buddySession, error) {
 	id, err := in.source.describe(ctx)
-	if err != nil || id.SessionID != in.source.session || id.ObservationOnly {
+	if err != nil {
+		return buddySession{}, err
+	}
+	if id.SessionID != in.source.session || id.ObservationOnly {
 		return buddySession{}, errBuddySessionChanged
 	}
 	id.ObservationOnly = true
@@ -172,27 +184,38 @@ func (in *observationInput) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if !in.ended {
-		reply := in.reply(r.Context(), req.Method)
+		reply, reason := in.reply(r.Context(), req.Method)
 		if reply != nil {
 			if _, err := w.Write(reply); err != nil {
-				in.end()
+				in.end("delivery")
 			}
 			return
 		}
-		in.end()
+		in.end(reason)
 	}
 	_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Observation input ended"}}`)
 }
 
-func (in *observationInput) end() {
+func (in *observationInput) end(reason string) {
 	in.ended = true
 	in.source.client.CloseIdleConnections()
+	if in.onEnd != nil {
+		in.onEnd()
+	}
+	log.Printf("observation input ended (%s)", reason)
 }
 
-func (in *observationInput) reply(ctx context.Context, method string) []byte {
+func (in *observationInput) reply(ctx context.Context, method string) ([]byte, string) {
 	result, err := in.observe(ctx, method)
-	if err != nil || ctx.Err() != nil {
-		return nil
+	switch {
+	case ctx.Err() != nil:
+		return nil, "request canceled"
+	case errors.Is(err, errBuddySessionChanged):
+		return nil, "identity"
+	case errors.Is(err, errMissingPose):
+		return nil, "pose"
+	case err != nil:
+		return nil, "source read"
 	}
 	reply, err := json.Marshal(struct {
 		Version string `json:"jsonrpc"`
@@ -200,7 +223,7 @@ func (in *observationInput) reply(ctx context.Context, method string) []byte {
 		Result  any    `json:"result"`
 	}{"2.0", 1, result})
 	if err != nil || len(reply) > maxSnapshotBytes {
-		return nil
+		return nil, "encoding or size"
 	}
-	return reply
+	return reply, ""
 }
