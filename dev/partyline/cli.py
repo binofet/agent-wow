@@ -237,7 +237,8 @@ class Camera:
         from partyline import pvp
         self.pvp = pvp
         self.lane = lane
-        self.control = private(host.assets) / CONTROLS[lane]
+        pvp.content_for(lane)
+        self.control = private(host.assets) / CONTROLS.get(lane, f"source-{lane}.json")
         self.version = stamp(self.control)
         data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
         now = time.time()
@@ -260,7 +261,7 @@ class Camera:
 
     def probe(self, slate):
         _, _, _, origin, _ = self.args
-        start = mux.latest_eligible(origin, time.time()) - 1
+        start = mux.first_playable(origin, time.time())
         splicer = mux.Splicer(slate)
         for n in (start, start + 1):
             item = self.pvp.prepare(*self.args, n, lane=self.lane)

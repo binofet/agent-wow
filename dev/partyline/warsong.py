@@ -18,12 +18,17 @@ import stat
 import threading
 import time
 
-from . import pvp, release
+from . import mux, pvp, release
 from .mux import BLOCK_MS
 from .terminal import _clear, _directory
 
 _SECONDS = BLOCK_MS // 1000
 _SOURCE = "source.json"
+
+
+def prime_start(origin):
+    """Shared by the owner's delayed seal check and retained-pair selection."""
+    return mux.first_playable(origin, time.time())
 
 
 def _owner(reservation):

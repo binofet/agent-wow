@@ -26,6 +26,11 @@ def latest_eligible(origin, now):
     return int((now - origin - PROGRAM_DELAY_SECONDS) // (BLOCK_MS // 1000)) - 1
 
 
+def first_playable(origin, now):
+    """First of the current positive pair. Zero is the original clock anchor."""
+    return max(1, latest_eligible(origin, now) - 1)
+
+
 def packet(kind, ms, data):
     require(0 < len(data) <= 1048561 and 0 <= ms < 2**32)
     stamp = ms.to_bytes(4, "big")
