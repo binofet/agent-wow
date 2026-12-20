@@ -8,6 +8,10 @@ HEADER = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
 FRAME_MS = 50
 FRAMES = 40
 BLOCK_MS = FRAMES * FRAME_MS
+# Joel's December 20 program delay, measured from the real capture clock.
+# The separate maximum age is the original Party Line withdrawal rule.
+PROGRAM_DELAY_SECONDS = 15
+MAX_CAMERA_AGE_SECONDS = 70
 VIDEO, AUDIO = 9, 8
 STANDBY_SHA = "c4c2fa16c042d768e390470673452d7635011b376da13897e7a635151abe3e00"
 
@@ -17,6 +21,16 @@ def require(ok):
         raise ValueError("invalid Party Line fragment")
 
 
+def latest_eligible(origin, now):
+    """Index of the last complete block whose newest frame is delayed."""
+    return int((now - origin - PROGRAM_DELAY_SECONDS) // (BLOCK_MS // 1000)) - 1
+
+
+def first_playable(origin, now):
+    """First of the current positive pair. Zero is the original clock anchor."""
+    return max(1, latest_eligible(origin, now) - 1)
+
+
 def packet(kind, ms, data):
     require(0 < len(data) <= 1048561 and 0 <= ms < 2**32)
     stamp = ms.to_bytes(4, "big")
@@ -24,8 +38,8 @@ def packet(kind, ms, data):
             + b"\0\0\0" + data + (len(data) + 11).to_bytes(4, "big"))
 
 
-def tags(raw):
-    require(raw.startswith(HEADER))
+def tags(raw, *, flags=5):
+    require(flags in (4, 5) and raw.startswith(HEADER[:4] + bytes([flags]) + HEADER[5:]))
     pos = len(HEADER)
     while pos < len(raw):
         head = raw[pos:pos+11]

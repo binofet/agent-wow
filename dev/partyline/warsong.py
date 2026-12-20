@@ -22,7 +22,7 @@ import stat
 import threading
 import time
 
-from . import pvp, release
+from . import mux, pvp, release
 from .mux import BLOCK_MS
 from .terminal import _clear, _directory, _stop_latch
 
@@ -501,9 +501,7 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
         seals = {}
 
         def first_playable():
-            # pvp.serve starts at the newest pair whose last frame has the
-            # required 30 s delay. Before that, verify the first positive pair.
-            return max(1, int((time.time() - origin - 30) // _SECONDS) - 2)
+            return mux.first_playable(origin, time.time())
 
         def stopped():
             return not _running(until) or stopping.is_set()
