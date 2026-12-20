@@ -198,7 +198,7 @@ class OffscreenRecorderTest(unittest.TestCase):
     def test_stop_scan_checks_entire_prefix_when_append_metadata_precedes_size(self):
         path = self.root / "observer.log"
         history = b"frame\n" * self.root.stat().st_blksize + b"buddy session ch"
-        for change in ("append", "rewrite", "metadata", "exit"):
+        for change in ("append", "delayed", "rewrite", "metadata", "after_tail", "exit"):
             with self.subTest(change=change):
                 recorder = self.launcher()
                 check = recorder["check_stop"]
@@ -214,7 +214,7 @@ class OffscreenRecorderTest(unittest.TestCase):
                     if change == "rewrite":
                         with path.open("r+b") as file:
                             file.write(b"other\n")  # Before the boundary block.
-                    if change == "metadata":
+                    if change in ("metadata", "delayed"):
                         os.utime(path, None)
                     else:
                         with path.open("ab") as file:
@@ -226,15 +226,37 @@ class OffscreenRecorderTest(unittest.TestCase):
 
                 def snapshot():
                     yield during_write()
-                    yield path.stat()
-                    yield path.stat()
+                    grown = path.stat()
+                    yield grown
+                    if change == "after_tail":
+                        # A second change after the verified tail is ambiguous.
+                        yield SimpleNamespace(st_mode=grown.st_mode, st_size=grown.st_size,
+                                              st_dev=grown.st_dev, st_ino=grown.st_ino,
+                                              st_mtime_ns=grown.st_mtime_ns + 1, st_ctime_ns=grown.st_ctime_ns)
+                    else:
+                        yield path.stat()
 
-                with patch.object(Path, "lstat", side_effect=snapshot()), self.assertRaises(recorder["RecordingEnded"]) as end:
+                pread = os.pread
+
+                def read_block(fd, size, pos):
+                    block = pread(fd, size, pos)
+                    if change == "delayed" and pos == 0:
+                        # The original boundary read starts well beyond byte 0.
+                        # Size becomes visible only during prefix validation.
+                        with path.open("ab") as file:
+                            file.write(b"anged\n")
+                    return block
+
+                with patch.object(Path, "lstat", side_effect=snapshot()), \
+                        patch.object(os, "pread", side_effect=read_block), \
+                        self.assertRaises(recorder["RecordingEnded"]) as end:
                     check(path)
                 fields = end.exception.fields
                 self.assertEqual(fields["reason"], "feed_ended")
-                if change == "append":
+                if change in ("append", "delayed"):
                     self.assertEqual(fields["detail"], "buddy session changed")
+                elif change == "after_tail":
+                    self.assertEqual(fields["observerLogCheck"], "metadata_after_tail")
                 else:
                     self.assertEqual(fields["observerLogCheck"],
                                      "prefix_changed" if change == "rewrite" else "metadata_only")

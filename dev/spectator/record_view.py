@@ -387,13 +387,13 @@ class PlaybackLog:
         # A stat during a write can see the timestamp before the new size.
         # Only resolve this ambiguity with positive growth and an exact
         # prefix check. A stable metadata-only change still ends the feed.
-        grown = path.lstat()
-        if self.check_append(after, grown) or grown.st_size <= offset + len(added):
-            raise PlaybackLogError("metadata_only")
+        # Check the prefix through the pinned descriptor first. An immediate
+        # second stat can still be inside the same append, before its size
+        # is visible. Do not sleep or keep polling an ambiguous source.
         previous = sha256()
         pos = 0
         while pos < offset:
-            size = min(grown.st_blksize, offset - pos)
+            size = min(self.previous.st_blksize, offset - pos)
             block = os.pread(fd, size, pos)
             if len(block) != size:
                 raise PlaybackLogError("short_read")
@@ -401,11 +401,14 @@ class PlaybackLog:
             pos += size
         if previous.digest() != self.history.digest():
             raise PlaybackLogError("prefix_changed")
+        grown = path.lstat()
+        if self.check_append(after, grown) or grown.st_size <= offset + len(added):
+            raise PlaybackLogError("metadata_only")
         tail = os.pread(fd, grown.st_size - offset, offset)
         if len(tail) != grown.st_size - offset or not tail.startswith(added):
             raise PlaybackLogError("append_changed")
         if self.check_append(grown, path.lstat()):
-            raise PlaybackLogError("metadata_only")
+            raise PlaybackLogError("metadata_after_tail")
         return grown, tail
 
     def read(self, path, *, final=False):
