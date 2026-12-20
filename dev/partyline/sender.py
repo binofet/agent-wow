@@ -216,6 +216,14 @@ class Feed:
             return None
 
     def still_current(self, selected, *, wait=True):
+        return self._authorized(selected, wait, queued=True)
+
+    def still_playing(self, selected, *, wait=True):
+        # Five seconds is the queue limit at the first picture. A block that
+        # started inside it still checks owner, clocks and epoch on every tag.
+        return self._authorized(selected, wait, queued=False)
+
+    def _authorized(self, selected, wait, *, queued):
         # No control I/O under the producer lock. Once we have our final
         # local sample, contention must invalidate it, never delay its use.
         if not self.lock.acquire(blocking=wait):
@@ -223,7 +231,7 @@ class Feed:
             return False
         try:
             if (self.primed and selected.epoch == self.epoch
-                    and 0 <= self.clock() - selected.when <= 5
+                    and (not queued or 0 <= self.clock() - selected.when <= 5)
                     and selected.item.current(self.wall())):
                 return True
             self.primed = False
@@ -319,7 +327,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                 tail = []  # Never carry unsent audio across connections.
                 tail_source = None
 
-                def send(ms, raw, selected=None, prior=None):
+                def send(ms, raw, selected=None, prior=None, *, playing=False):
                     target = start+ms/1000
                     window.wait(target)
                     if window.clock()-target > 2:
@@ -342,11 +350,12 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                             window.check()
                             # Wait for the producer before the final scan.
                             # Never block on the producer after that scan.
-                            current = feed.still_current(selected)
+                            check = feed.still_playing if playing else feed.still_current
+                            current = check(selected)
                             if not window.cut_clear(on_hold, sampled, version):
                                 discard()
                                 return False
-                            valid = (current and feed.still_current(selected, wait=False)
+                            valid = (current and check(selected, wait=False)
                                      and (prior is None or prior.current(window.wall())))
                             if window.clock() >= sampled + FRAME_MS/1000:
                                 discard()
@@ -381,7 +390,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     live = selected if selected and selected.item.revocable else None
                     for i in range(prefix+1, len(packets)):
                         t, raw = packets[i]
-                        if send(t, raw, live):
+                        if send(t, raw, live, playing=True):
                             continue
                         # Start the loop at an IDR on the very next video
                         # timestamp. Mute every unsent AAC tag including the
