@@ -18,6 +18,41 @@ M.reward_leather=true
 M.reward_weapon_dps_weight=4
 M.reward_stats={[1]=.01,[3]=4,[4]=2,[7]=2,[13]=1,[16]=3,[19]=3,[28]=3,[31]=3,[32]=3,[36]=3,[37]=3,[38]=2,[44]=2,[46]=1}
 M.quest_rewards={[18]=2224,[21]=2186,[33]=6070}
+
+-- Answer a burst of witnessed melee once, even if the server result remains
+-- unknown. Leave the swing, enemy focus and flag task intact on later turns.
+local evasion, proposed
+function M.wsg_defense(obs,me,sequence,pressure,control,spells)
+    proposed=nil
+    if not pressure(obs,me) then evasion=nil;return end
+    if evasion and evasion.sessionId==obs.sessionId and evasion.selfGuid==obs.selfGuid and
+       evasion.visitId==obs.visitId then return end
+    if control(obs) or not obs.spellbookKnown then return end
+    local id=spells.highest_rank(obs,"generic",5277,{instant_only=true,require_metadata=true})
+    local s=id and obs.spells[tostring(id)]
+    if s and s.available==true and s.selfCastSupported==true and s.selfAuraKnown==true and not s.selfAuraActive then
+        proposed={capability="cast_spell",sessionId=obs.sessionId,selfGuid=obs.selfGuid,
+            visitId=obs.visitId,observationSequence=sequence,spellId=id,targetGuid=obs.selfGuid,targets={}}
+        return proposed
+    end
+end
+
+function M.commit(action)
+    if proposed and action==proposed then
+        evasion={sessionId=action.sessionId,selfGuid=action.selfGuid,visitId=action.visitId}
+    end
+    proposed=nil
+end
+function M.export_state() return {version=1,evasion=evasion} end
+function M.import_state(saved)
+    if type(saved)~="table" or saved.version~=1 then return false end
+    local e=saved.evasion
+    if e and (type(e)~="table" or type(e.sessionId)~="string" or
+              type(e.selfGuid)~="string" or type(e.visitId)~="string") then return false end
+    evasion,proposed=saved.evasion,nil
+    return true
+end
+
 function M.weapon_choice(obs,target,self,override,tools)
     local spells=tools.spells
     local offense_mechanics,orientation,boolean,uint,decimal,guid,scalar=tools.offense_mechanics,tools.orientation,tools.boolean,tools.uint,tools.decimal,tools.guid,tools.scalar
