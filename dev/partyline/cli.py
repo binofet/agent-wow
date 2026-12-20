@@ -1,20 +1,26 @@
 """Run Party Line from a checkout. One private sender per login across checkouts."""
 import argparse
 from contextlib import ExitStack, contextmanager
+import ctypes
 from dataclasses import dataclass
 import fcntl
+from functools import cached_property
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import threading
 import time
 import uuid
+import weakref
 
 if __name__ == "__main__":
     # Both kinds of worker may restart mid-show. Resolve imports and subprocess
@@ -156,13 +162,66 @@ class BoundShot(sender.Verified):
     def stream(self):
         return self.directory, self.identity
 
+    @cached_property
+    def invalidated(self):
+        # Arm before checking the exact file and directory identities.
+        # Only this shot owns the descriptor. The final check needs no
+        # thread, blocking reads or further path lookups.
+        libc = ctypes.CDLL(None)
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if fd < 0:
+            raise Problem("Cannot pin camera release")
+        weakref.finalize(self, os.close, fd)
+        # linux/inotify.h: DONT_FOLLOW, DELETE_SELF, MOVE_SELF, ATTRIB.
+        common = 0x02000000 | 0x400 | 0x800 | 0x04
+        written = 0x02 | 0x08  # MODIFY, CLOSE_WRITE
+        for path, mask in ((self.control, common | written), (self.directory, common)):
+            if libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
+                raise Problem("Cannot pin camera release")
+        events = select.poll()
+        events.register(fd, select.POLLIN)
+        header = struct.Struct("iIII")  # struct inotify_event
+        revoked = False
+
+        def changed():
+            nonlocal revoked
+            if revoked:
+                return True
+            while events.poll(0):
+                # Latch even on an error, a truncated record, or overflow.
+                # Named events are children (e.g. a new segment's chmod).
+                # A change to either pinned object itself has no name.
+                revoked = True
+                data = os.read(fd, io.DEFAULT_BUFFER_SIZE)
+                pos = 0
+                while pos + header.size <= len(data):
+                    size = header.unpack_from(data, pos)[3]
+                    if not size:
+                        return True
+                    pos += header.size + size
+                if not pos or pos != len(data):
+                    return True
+                revoked = False
+            return False
+
+        return changed
+
+    def intact(self, now):
+        try:
+            return (release.covers(self.until, now + mux.BLOCK_MS / 1000)
+                    and self.original.current(now) and not self.invalidated())
+        except (OSError, Problem, AttributeError):
+            return False
+
     def current(self, now):
         try:
+            if not self.intact(now):
+                return False
             info = self.directory.lstat()
-            return (self.oldest is not None and release.covers(self.until, now + mux.BLOCK_MS / 1000)
+            return (self.oldest is not None
                     and (info.st_dev, info.st_ino) == self.identity
                     and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
-                    and self.original.current(now) and stamp(self.control) == self.version)
+                    and stamp(self.control) == self.version)
         except (OSError, Problem):
             return False
 
@@ -428,6 +487,10 @@ def run_sender(host, runs, run, slate, mix=None):
     def report_attempted(total):
         receipt["attemptedBytes"] = total
 
+    def report_end(reason):
+        if reason is not None:
+            receipt["endReason"] = reason
+
     def event(*args):
         with lock:
             line = " ".join(map(str, args))
@@ -444,9 +507,15 @@ def run_sender(host, runs, run, slate, mix=None):
         terminal.run(runs, run.name, None, None,
                      lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
                      event, stops=host.stops(), youtube_ongoing=True,
-                     login_home=host.home, mix=mix, report_attempted=report_attempted)
+                     login_home=host.home, mix=mix, report_attempted=report_attempted,
+                     report_end=report_end)
     except sender.Ended:
         print("Cancelled before broadcast.")
+    except BaseException:
+        # Preserve the exception and any specific control decision. Never
+        # copy an arbitrary exception message into the accounting receipt.
+        receipt.setdefault("endReason", "sender_failure")
+        raise
     finally:
         receipt.update(ended=time.time(), senderStarted=(run / "sender.started").exists())
         write(run / "ended.json", json.dumps(receipt).encode())
