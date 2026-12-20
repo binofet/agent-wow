@@ -9,7 +9,7 @@ import time
 from .director import AudioGuard, Director, finish_cut
 from .link import Link
 from .music import Unavailable
-from .mux import BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
+from .mux import AUDIO, BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
 _TAG_TICK = .001  # FLV timestamps advance in milliseconds.
 _FLV_CLOCK_MS = 1 << 32
@@ -341,22 +341,34 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             workers.append((thread, source))
         delay = 0.
         while True:
-            window.check(65536)  # reserve handshake traffic on every new connection
             link = None
             try:
                 if mix:
+                    mix.window = window
                     mix.prepare(0, mux.silence)
-                    window.check()
+                window.check(65536)  # charge only an actual connection attempt
                 link = connect(secret, window.check)
                 link.put(mux.header, begin=lambda: window.charge(len(mux.header)))
                 report("transport opened")
                 start = window.clock()
+                if mix:
+                    mix.start = start
                 position, slate, previous = 0, 0, None
                 tail = []  # Never carry unsent audio across connections.
                 tail_source = None
+                held_bed = []
 
                 def send(ms, raw, selected=None, prior=None, *, playing=False):
-                    target = start+ms/1000
+                    if (mix and selected is None and raw[0] == AUDIO and mix.held(ms)
+                            and (window.deadline is None or start + (position+1)*BLOCK_MS/1000 < window.deadline)):
+                        # Standby and revoked cuts also have overlapping AAC.
+                        # Resolve them with the next control sample, except
+                        # for a known final block with no next picture.
+                        held_bed.append(ms)
+                        return True
+                    target = start + ms/1000
+                    if mix:
+                        target = max(target, mix.local_ready)
                     window.wait(target)
                     if window.clock()-target > 2:
                         raise TimeoutError("connection fell behind")
@@ -477,16 +489,21 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if window.until is None and (position + 1)*BLOCK_MS > _FLV_CLOCK_MS:
                         break
                     window.wait(start + position*BLOCK_MS/1000)
+                    if window.snapshot() != version:
+                        discard()
+                    selected = None if on_hold() or position == 0 else feed.select()
                     levels_changed = False
                     if mix and position:
-                        levels_changed = mix.prepare(position, mux.silence)
+                        game = selected.block.audio if selected else ()
+                        levels_changed = mix.prepare(position, mux.silence, game)
                         window.check()
                         if not mix.ready:
                             report("input unavailable", "program audio")
                             discard()
-                    if window.snapshot() != version:
-                        discard()
-                    selected = None if on_hold() or not position or (mix and not mix.ready) else feed.select()
+                            selected = None
+                        for stamp in held_bed:
+                            send(stamp, packet(AUDIO, stamp, mux.bed(stamp)))
+                        held_bed.clear()
                     skipped = set()
                     while selected:
                         if not rotating:

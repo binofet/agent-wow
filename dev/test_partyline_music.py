@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 import wave
@@ -113,8 +114,8 @@ class Program(unittest.TestCase):
         cls.media = {k: clip(i) for i, k in enumerate(TONE, 1)}
         cls.pcm = score()
 
-    def output(self, plan, seconds, levels=lambda: NORMAL, hold=lambda t: False):
-        clock = Clock()
+    def output(self, plan, seconds, levels=lambda: NORMAL, hold=lambda t: False, clock=None):
+        clock = clock or Clock()
         window = clock.window(seconds, allowance=20_000_000)
         lanes = dict.fromkeys(cli.CONTROLS)
         data, events, opens = bytearray(), [], []
@@ -263,9 +264,112 @@ class Program(unittest.TestCase):
         with patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()):
             sender.broadcast(key, self.slate, {}, window, lambda *a: None, mix=mix, connect=sink)
         sink.assert_not_called()
+        self.assertEqual(window.attempted, 0)
         self.assertFalse(any(key))
         self.assertIsNone(mix.game_job)
         self.assertIsNone(mix.bed_job)
+
+    def test_failed_preflight_has_no_attempted_bytes(self):
+        clock, key, sink = Clock(), secret(), Mock()
+        window = clock.window()
+        mix = music.Mixer(self.pcm, lambda: NORMAL)
+        with patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()), \
+                patch.object(music, "Encoder", side_effect=OSError):
+            with self.assertRaises(music.Unavailable):
+                sender.broadcast(key, self.slate, {}, window, lambda *a: None, mix=mix, connect=sink)
+        sink.assert_not_called()
+        self.assertEqual(window.attempted, 0)
+        self.assertFalse(any(key))
+
+    def test_stop_while_encoder_cannot_return(self):
+        entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+
+        def stall(job, *args):
+            try:
+                entered.set()
+                release.wait()
+            finally:
+                job.close()
+                exited.set()
+
+        clock, key, sink = Clock(), secret(), Mock()
+        window = clock.window(guard=lambda: not entered.is_set())
+        mix = music.Mixer(self.pcm, lambda: NORMAL)
+        try:
+            with patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()), \
+                    patch.object(music.Encoder, "finish", stall):
+                sender.broadcast(key, self.slate, {}, window, lambda *a: None, mix=mix, connect=sink)
+            self.assertTrue(entered.is_set())
+            sink.assert_not_called()
+            self.assertEqual(window.attempted, 0)
+        finally:
+            release.set()
+            if entered.is_set():
+                exited.wait()
+
+    def test_local_stall_never_replaces_a_healthy_output(self):
+        finish = music.Encoder.finish
+        for camera in (False, True):
+            clock = Clock()
+            stalled = []
+
+            def late(job, count, bed=None, game=()):
+                if not stalled and clock() >= 2 and bool(game) == camera:
+                    job.close()
+                    stalled.append(True)
+                    clock.now += mux.BLOCK_MS/1000 + sender._TAG_TICK
+                    raise OSError
+                return finish(job, count, bed, game)
+
+            with self.subTest(camera=camera), patch.object(music.Encoder, "finish", late):
+                pcm, pictures, _ = self.output([(1, "WORLD", "WORLD", 100)], 8, clock=clock)
+                self.assertTrue(stalled)
+                self.assertEqual(pictures[40][1], mux.parse(self.slate, 4)[1][40])
+                self.assertTrue(any(pcm[6*HZ:]))
+
+    def test_mute_has_no_decoded_overlap_at_any_block_phase(self):
+        for cut in (2, 4, 6, 8, 10):
+            for active in (False, True):
+                if cut == 2 and active:
+                    continue  # First picture is always standby.
+                with self.subTest(cut=cut, active=active):
+                    clock = Clock()
+                    plan = [(cut-3, "WORLD", "WORLD", 100)] if active else []
+
+                    def controls():
+                        return NORMAL if clock() < cut else music.Levels(0, 0, True, True)
+
+                    pcm, _, _ = self.output(plan, cut+2, levels=controls, clock=clock)
+                    self.assertTrue(any(pcm[(cut-1)*HZ:cut*HZ]))
+                    self.assertFalse(any(pcm[cut*HZ:]))
+
+    def test_malformed_update_mutes_both_tracks_at_the_picture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = cli.Host(Path(tmp).resolve())
+            root = cli.create(host.assets)
+            path = root / "mix.json"
+            path.write_text(json.dumps(dict(music=True, musicDb=0, gameDb=0,
+                                            muteMusic=False, muteGame=False)))
+            path.chmod(0o600)
+            track = root / "music.wav"
+            with wave.open(str(track), "wb") as f:
+                f.setparams((1, 2, HZ, 0, "NONE", ""))
+                f.writeframes(self.pcm)
+            track.chmod(0o600)
+            mix = cli.program_mix(host)
+            clock = Clock()
+
+            def controls():
+                if clock() == 4:
+                    new = root / "new"
+                    new.write_text("{}")
+                    new.chmod(0o600)
+                    new.replace(path)
+                return mix.controls()
+
+            pcm, _, _ = self.output([(1, "WORLD", "WORLD", 100)], 6, controls, clock=clock)
+            self.assertGreater(tone_level(pcm[3*HZ:4*HZ], TONE["WORLD"]), 2500)
+            self.assertFalse(any(pcm[4*HZ:]))
 
     def test_failed_camera_mix_cuts_both_tracks_without_a_link_retry(self):
         finish = music.Encoder.finish
