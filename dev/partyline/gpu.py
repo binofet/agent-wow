@@ -257,17 +257,8 @@ class Program:
         self.mux.config, self.mux.loop = headers, loop
         self.mux.header = mux.HEADER + b"".join(mux.packet(k, 0, headers[k])
                                                  for k in (mux.VIDEO, mux.AUDIO))
-        if self.private:
-            return
-        # A controlled transition needs real gameplay through the complete
-        # private path before key access. Never replay the preflight block.
-        while True:
-            item = self._picture(check)
-            if item is not None:
-                self.mux.program(item.flv)
-                if item.current(time.time()):
-                    self.event("GPU program ready", *item.lanes)
-                    return
+        # The verified resident loop is sufficient for startup. Real inputs
+        # join through _picture and ProgramFeed under the usual cut guards.
 
     def __call__(self):
         try:

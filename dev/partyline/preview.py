@@ -191,6 +191,8 @@ class Local:
         self.clients = set()
         self.header = None
         self.waiting = set()
+        # These viewers have their HTTP/FLV header, but still need an IDR.
+        self.needs_idr = set()
 
     def __call__(self, secret, check):
         require(secret is None)
@@ -202,6 +204,7 @@ class Local:
             client.close()
         self.clients.clear()
         self.waiting.clear()
+        self.needs_idr.clear()
 
     def put(self, data, *, begin, resume=None):
         if data.startswith(mux.HEADER):
@@ -216,18 +219,19 @@ class Local:
             pass
         # A continuous program cut may prepend two held AAC packets.
         # A new viewer needs its first picture without the prior sound.
-        first = packets(data)[-1] if self.waiting else data
+        first = packets(data)[-1] if self.waiting or self.needs_idr else data
         idr = first[0] == mux.VIDEO and first[11:13] == b"\x17\x01"
         # Never buffer a slow viewer in the program path. It may reconnect
         # for the next cleared IDR without influencing any other viewer.
         if not begin():
             return False
+        served = set()
         for client in tuple(self.clients | self.waiting):
             try:
-                joining = client in self.waiting
-                if joining:
-                    if not idr:
-                        continue
+                joining = client in self.waiting or client in self.needs_idr
+                if joining and not idr:
+                    continue
+                if client in self.waiting:
                     request = client.recv(8192, socket.MSG_PEEK)
                     if not request or not request.startswith(b"GET /program.flv HTTP/1."):
                         raise ConnectionError
@@ -238,12 +242,22 @@ class Local:
                                    b"Cache-Control: no-store\r\nConnection: close\r\n\r\n" + self.header)
                     self.waiting.remove(client)
                     self.clients.add(client)
+                    self.needs_idr.add(client)
                 if resume and not resume():
-                    raise ConnectionError
+                    # Revocation is not a socket failure. Refuse the write
+                    # so playout can fall back unless media already went out.
+                    # In that case never send it twice, and never give a
+                    # skipped viewer pictures that depend on a missed IDR.
+                    if served:
+                        self.needs_idr.update(self.clients - served)
+                    return bool(served)
                 client.sendall(first if joining else data)
+                served.add(client)
+                self.needs_idr.discard(client)
             except OSError:
                 self.clients.discard(client)
                 self.waiting.discard(client)
+                self.needs_idr.discard(client)
                 client.close()
         return True
 

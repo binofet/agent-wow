@@ -549,7 +549,7 @@ def main():
         "(booleans). Atomically replace this 0600 file for level and mute changes at block boundaries."))
     parser.add_argument("--gpu", action="store_true", help=(
         "Use one persistent CUDA compositor and NVENC video encoder. Verify the resident "
-        "fallback and a current game cut before accessing the saved key."))
+        "fallback before accessing the saved key. Cleared game feeds can join later."))
     parser.add_argument("--camera", action="append", default=[], metavar="SLOT",
                         help="Enable another explicitly assigned source slot with --gpu.")
     parser.add_argument("--dual", action="store_true",
