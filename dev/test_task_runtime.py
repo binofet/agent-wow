@@ -868,6 +868,52 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(m.lookup(value, ['rows', '0', 'missing']), (False, None))
         self.assertNotIn('extra', json.dumps(value))
 
+    def test_pure_observations_bind_each_fresh_read_without_rewriting_controller_state(self):
+        with m.Store(self.folder) as store:
+            runner = self.runner(store)
+            runner.persist()
+            before = store.load()
+            with patch.object(store, 'save', wraps=store.save) as save:
+                for count in range(2):
+                    self.rpc.count = count
+                    reply = runner.request(dict(id=f'observation:1:read{count}', method='vendor.state', params={}),
+                                           observation=True, select=['count'])
+                    self.assertEqual(reply, {'count': count})
+                save.assert_not_called()
+            self.assertEqual([method for method, _ in self.rpc.calls],
+                             ['buddy-actions.status', 'vendor.state', 'buddy-actions.status'] * 2)
+            self.assertEqual(store.load(), before)
+            self.assertEqual(runner.data, before)
+
+    def test_pure_observation_still_rejects_body_change_and_stop_before_lua(self):
+        for step in ('before', 'during', 'stop'):
+            with self.subTest(step=step), m.Store(self.folder / step) as store:
+                self.rpc = FakeRPC()
+                stopped = False
+                def change(method, _):
+                    nonlocal stopped
+                    if step == 'during' and method == 'vendor.state':
+                        self.rpc.sid = 'aw-replaced'
+                    if step == 'stop' and method == 'buddy-actions.status':
+                        stopped = True
+                self.rpc.hook = change
+                runner = self.runner(store, stopped=lambda: stopped)
+                if step == 'before':
+                    self.rpc.sid = 'aw-replaced'
+                with self.assertRaisesRegex(m.Error, 'task_stopped_or_deadline' if step == 'stop' else 'body_changed'):
+                    runner.request(dict(id='observation:1:stock', method='vendor.state', params={}),
+                                   observation=True, select=['count'])
+                self.assertEqual([m for m, _ in self.rpc.calls].count('vendor.state'), int(step == 'during'))
+                self.assertEqual(runner.data['attempts'], [])
+                self.assertIsNone(runner.data['last'])
+
+    def test_read_as_an_action_still_saves_its_receipt(self):
+        with m.Store(self.folder) as store:
+            runner = self.runner(store)
+            response = runner.request(dict(id='check-stock', method='vendor.state', params={}))
+            self.assertEqual(store.load()['last'], dict(id='check-stock', method='vendor.state',
+                                                       effect='read', response=response))
+
     def test_actual_large_read_and_query_observation_are_projected_before_policy_receipt_bound(self):
         raw=dict(count=7,items=[dict(entry=4498)],unselected='x'*56091)
         original=self.rpc.call
