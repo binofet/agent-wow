@@ -391,7 +391,10 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
                 return False
             _check(directory, target)
             _check(folder, assets)
-            return _clear(stops) and not stopping.is_set() and _running(until)
+            # The final observation can itself withdraw this take, even
+            # during private staging when there is no binding to recheck.
+            return (_clear(stops) and not stopping.is_set() and _running(until)
+                    and (admitted is None or not handoff.retired))
 
         def allowed():
             if not active():
@@ -418,9 +421,11 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
                     or stopping.is_set()):
                 raise PermissionError("Warsong release withdrawn")
 
-        stack.callback(handoff.close)
-        if approvals is not None:
+        if admitted is not None:
             stack.enter_context(approvals._bound(handoff))
+        # Close before unbinding, so a concurrent withdrawal can still
+        # disable the pinned release throughout final cleanup.
+        stack.callback(handoff.close)
         i = 0
         while active():
             k = first + i
