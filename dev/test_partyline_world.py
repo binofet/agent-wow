@@ -1,0 +1,369 @@
+"""Generated pictures and tones, disposable home and memory sink only."""
+from array import array
+import ast
+from contextlib import closing
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from partyline import cli, mux, pvp, sender, world
+from test_partyline import Clock, secret
+from test_partyline_music import ffmpeg, tone_level
+
+
+def record(hue=0, frequency=1000):
+    # Exercise the recorder's real encoder settings with lavfi in place of
+    # BOTH devices. EOF flushes 48 good frames plus 15 clones into file two.
+    source = Path(__file__).with_name("spectator") / "record_view.py"
+    function = next(n for n in ast.parse(source.read_bytes()).body
+                    if isinstance(n, ast.FunctionDef) and n.name == "encode_video")
+
+    def encode(role, command, *args, **kwargs):
+        assert role == "encoder"
+        subprocess.run(command, check=True)
+
+    scope = {"spawn": encode}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), scope)
+    command = [
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        f"testsrc2=s=1280x720:r=30:d=9.6,hue=h={hue},drawbox=0:640:iw:80:black:t=fill,"
+        "drawbox=500:200:100:100:color=red:t=fill:enable='lt(n,120)',"
+        "drawbox=500:200:100:100:color=blue:t=fill:enable='gte(n,120)',tpad=stop_mode=clone:stop=15",
+        "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000:duration=9.6,apad=pad_len=24000",
+        "-map", "0:v:0", "-map", "1:a:0", "-ac", "2", "-c:a", "aac", "-b:a", "160k", "-threads", "3"
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        scope["encode_video"](command, root / "%03d.mkv", None, SimpleNamespace(record_fps=30),
+                              None, (), desktop_recording=True)
+        return (root / "000.mkv").read_bytes(), (root / "001.mkv").read_bytes()
+
+
+def standby():
+    # CI has no operator assets. For a local probe the real slate is supplied
+    # explicitly and goes through the original digest check without a patch.
+    if path := os.environ.get("PARTYLINE_TEST_STANDBY"):
+        return Path(path).read_bytes()
+    return ffmpeg("-f", "lavfi", "-i", "color=c=navy:s=1280x720:r=20:d=8",
+                  "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=8",
+                  "-vf", "setsar=0", "-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency",
+                  "-threads", "3", "-crf", "21", "-maxrate", "1350k", "-bufsize", "1500k",
+                  "-pix_fmt", "yuv420p", "-profile:v", "main", "-level:v", "3.1", "-g", "40",
+                  "-sc_threshold", "0", "-flags", "+cgop", "-c:a", "aac", "-b:a", "96k",
+                  "-bsf:a", r"noise=drop=lt(pts\,0)", "-f", "flv", "pipe:1")
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.host = cli.Host(self.home)
+        cli.create(self.host.assets)
+        self.control = self.host.assets / "source-WORLD.json"
+        self.root = self.home / ".local/share/atlas-fleet/incoming/party-line-goo35/WORLD"
+        for path in (self.root.parent.parent, self.root.parent, self.root):
+            path.mkdir(mode=0o700, parents=True)
+        self.clock = Clock()
+        self.origin = 1700000000
+        # Camera.probe's delayed pair is 1,2. Stop at the fixture's oldest-age boundary.
+        base = self.origin + 36
+        self.now = lambda: base + self.clock()
+        self.enterContext(patch.object(time, "time", self.now))
+        self.take = world.Take("first", "synthetic-a", 10, self.origin, self.origin + 70)
+        self.current = self.take
+        self.through = self.origin + 8
+        self.status = dict(phase="recording", kind="observed-scene-spectator-video", encoderPid=10,
+                           video=dict(trackReady=True), audio=dict(mode="game", trackReady=True,
+                                                                   source="wb_game.monitor"))
+
+    def observe(self):
+        return self.current, self.through, self.status
+
+    def segment(self, raw):
+        return world.Segment(self.take, self.take.origin, self.take.origin+8,
+                             hashlib.sha256(raw).hexdigest(), True, True, True)
+
+    def delivery(self):
+        return world.delivery(self.host, self.take, observe=self.observe)
+
+    def delivery_for_new_take(self):
+        self.current = self.take = replace(self.take, name="replacement", generation="synthetic-b")
+        return self.delivery()
+
+
+class Delivery(Fixture):
+    def test_refuse_mismatched_receipts_missing_coverage_and_incomplete_inputs_before_encoding(self):
+        raw = b"untrusted input"
+        with patch.object(world, "_compose") as compose:
+            for i, change in enumerate((dict(complete=False), dict(masked=False), dict(game_only=1),
+                                        dict(sha256="wrong"), dict(start=self.origin+2),
+                                        dict(take=replace(self.take, generation="old")),
+                                        dict(end=self.through+2), dict(end=self.origin+7))):
+                self.current = self.take = replace(self.take, name=f"bad{i}")
+                with self.subTest(change=change), self.delivery() as producer:
+                    with self.assertRaises(ValueError):
+                        producer.receive(replace(self.segment(raw), **change), raw)
+                    with self.assertRaises(ValueError):
+                        producer.receive(self.segment(raw), raw)
+                    self.assertEqual(list(producer.target.iterdir()), [])
+                    self.assertFalse(self.control.exists())
+            compose.assert_not_called()
+
+    def test_owner_stop_identity_and_recorder_outcomes_latch(self):
+        for i, change in enumerate((dict(phase="starting_encoder"), dict(phase="stopping"),
+                                    dict(phase="stopped"), dict(phase="failed", reason="feed_ended"),
+                                    dict(encoderPid=11), dict(video=dict(trackReady=True, recordingError="failed")),
+                                    dict(audio=dict(mode="game", trackReady=False)), dict(reason="feed_ended"))):
+            self.current = self.take = replace(self.take, name=f"bad{i}")
+            with self.subTest(change=change), self.delivery() as producer:
+                before = self.status
+                self.status = dict(before, **change)
+                with self.assertRaises(ValueError):
+                    producer.check()
+                self.status = before
+                with self.assertRaises(ValueError):
+                    producer.check()
+        with self.delivery_for_new_take() as producer:
+            (self.root / "STOP_RECORDING").touch()
+            with self.assertRaises(ValueError):
+                producer.check()
+        self.assertFalse(self.control.exists())
+
+    def test_segment_validation_and_revocation_during_commit(self):
+        # Isolate the commit path. The pipeline tests below use the actual codec.
+        raw = b"input"
+
+        def compose(raw, folder, start, sequence, count):
+            for i in range(count):
+                (folder / f"{i:06d}.mkv").write_bytes(bytes([i]))
+
+        with patch.object(world, "_compose", compose), patch.object(pvp, "encode") as encode:
+            with self.delivery() as producer:
+                encode.side_effect = [None, None, None, ValueError("bad final block")]
+                with self.assertRaisesRegex(ValueError, "bad final block"):
+                    producer.receive(self.segment(raw), raw)
+                self.assertEqual(list(producer.target.iterdir()), [])
+                self.assertFalse(self.control.exists())
+            encode.side_effect = None
+            with self.delivery_for_new_take() as producer:
+                def during_commit():
+                    if (producer.target / "000002.mkv").exists():
+                        return None
+                    return self.observe()
+                producer.observe = during_commit
+                with self.assertRaises(ValueError):
+                    producer.receive(self.segment(raw), raw)
+                self.assertFalse((producer.target / "000002.json").exists())
+                self.assertFalse(self.control.exists())
+
+    def test_no_replacement_or_withdrawal_of_another_binding(self):
+        with self.delivery() as producer:
+            self.control.write_bytes(b"new owner")
+            self.control.chmod(0o600)
+            with self.assertRaises(ValueError):
+                producer.check()
+        self.assertEqual(self.control.read_bytes(), b"new owner")
+
+    def test_preserve_prior_control_and_reject_unknown_or_extended_stop(self):
+        self.control.write_bytes(b"earlier owner")
+        self.control.chmod(0o600)
+        with self.assertRaises(ValueError), self.delivery():
+            self.fail("unexpected takeover")
+        self.assertEqual(self.control.read_bytes(), b"earlier owner")
+        for until in (None, True, 0, self.origin):
+            with self.assertRaises(ValueError):
+                replace(self.take, until=until)
+        self.control.unlink()
+        with self.delivery() as producer:
+            self.current = replace(self.take, until=self.take.until+1)
+            with self.assertRaises(ValueError):
+                producer.check()
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+class Pipeline(Fixture):
+    @classmethod
+    def setUpClass(cls):
+        cls.good, cls.tail = record()
+        cls.slate = standby()
+        if not os.environ.get("PARTYLINE_TEST_STANDBY"):
+            cls.enterClassContext(patch.object(mux, "STANDBY_SHA", hashlib.sha256(cls.slate).hexdigest()))
+
+    def test_flushed_final_and_full_length_loss_overlap_are_not_committed(self):
+        count = ffmpeg("-f", "matroska", "-i", "pipe:0", "-an", "-vf", "scale=160:90,format=gray",
+                       "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1", data=self.tail)
+        self.assertEqual(len(count), 63*160*90)
+        with self.delivery() as producer:
+            self.status.update(phase="failed", reason="feed_ended")
+            with self.assertRaises(ValueError):
+                producer.receive(self.segment(self.tail), self.tail)
+            self.assertFalse(self.control.exists())
+            self.assertEqual(list(producer.target.iterdir()), [])
+        self.status.pop("reason")
+        self.status["phase"] = "recording"
+        with self.delivery_for_new_take() as producer:
+            # A closure flag alone cannot turn a flushed extra tail into one complete block.
+            tail = replace(self.segment(self.tail), end=self.origin+2)
+            with self.assertRaises(ValueError):
+                producer.receive(tail, self.tail)
+            self.assertEqual(list(producer.target.iterdir()), [])
+        self.current = self.take = replace(self.take, name="overlap")
+        # Even a cut that fits the codec contract still crosses the last
+        # verified picture. 48 good frames followed by 12 repeated frames.
+        overlap = ffmpeg("-i", "pipe:0", "-t", "2", "-c", "copy", "-f", "matroska",
+                         "pipe:1", data=self.tail)
+        world._clocks(overlap, 60)
+        self.through = self.origin + 48/30
+        with self.delivery() as producer, patch.object(world, "_compose") as compose:
+            with self.assertRaises(ValueError):
+                producer.receive(replace(self.segment(overlap), end=self.origin+2), overlap)
+            compose.assert_not_called()
+            self.assertEqual(list(producer.target.iterdir()), [])
+            self.assertFalse(self.control.exists())
+
+    def read_pair(self, camera):
+        # Use the real isolated reader, with the same synthetic clock as probe.
+        camera.bind(self.home)
+        code = b"import time\ntime.time = lambda: %r\n" % self.now() + camera.reader.adapter.read_bytes()
+        adapter = self.home / (self.take.name + ".py")
+        cli.write(adapter, code)
+        camera.reader = pvp.Reader(adapter, hashlib.sha256(code).hexdigest(), until=self.take.until)
+        camera.reader.active = camera.active
+        with closing(camera()) as shots:
+            return next(shots), next(shots)
+
+    def check_media(self, target):
+        panels = []
+        for n in (1, 2):
+            base = target / f"{n:06d}"
+            row = json.loads(base.with_suffix(".json").read_bytes())
+            raw = base.with_suffix(".mkv").read_bytes()
+            self.assertEqual([row[k] for k in ("source", "audioSource", "panel")], ["WORLD"]*3)
+            self.assertEqual(row["startUtc"], pvp._utc(self.origin+n*2))
+            self.assertEqual(row["sha256"], hashlib.sha256(raw).hexdigest())
+            pvp._probe(raw)
+            pcm = array("h", ffmpeg("-i", "pipe:0", "-vn", "-f", "s16le", "pipe:1", data=raw))
+            self.assertEqual(len(pcm), 2*96000)
+            for channel in (pcm[0::2], pcm[1::2]):
+                self.assertGreater(tone_level(channel, 1000), 1000)
+            rgb = ffmpeg("-i", "pipe:0", "-frames:v", "1", "-pix_fmt", "rgb24",
+                         "-f", "rawvideo", "pipe:1", data=raw)
+            # Coded red then blue center mark, the bottom mask stays black.
+            pos = (1280*250+550)*3
+            self.assertGreater(rgb[pos + (0 if n == 1 else 2)], 220)
+            self.assertLess(max(rgb[1280*660*3:]), 10)
+            # Both the World label and the offline team strip are visible.
+            panel = rgb[:1280*64*3]
+            for x, width in ((24, 90), (175, 400), (795, 175), (1010, 145)):
+                self.assertTrue(any(max(panel[(y*1280+x)*3:(y*1280+x+width)*3]) > 160
+                                    for y in range(19, 42)))
+            panels.append(panel)
+        self.assertNotEqual(*panels)
+
+    def test_probe_queue_loss_silent_standby_and_fresh_pair(self):
+        splicer = mux.Splicer(self.slate)
+        feed = sender.Feed(splicer, self.clock, self.now)
+        other = self.host.assets / "source-INSTANCE.json"
+        other.write_bytes(b"untouched")
+        with self.delivery() as producer:
+            producer.receive(self.segment(self.good), self.good)
+            self.check_media(producer.target)
+            camera = cli.Camera(self.host, "WORLD")
+            camera.probe(self.slate)
+            first, second = self.read_pair(camera)
+            self.assertEqual((first.sequence, second.sequence), (1, 2))
+            self.assertNotEqual(first.flv, second.flv)
+            feed.offer(first, feed.epoch)
+            self.assertIsNone(feed.select())
+            feed.offer(second, feed.epoch)
+            self.check_loss(producer, feed, splicer)
+            self.assertFalse(camera.active())
+            self.assertFalse(second.current(self.now()))
+            self.assertIsNone(cli.camera(self.host, "WORLD", quiet=True))
+            self.current = self.take
+            with self.assertRaises(ValueError):
+                producer.check()
+            self.assertFalse(self.control.exists())
+        self.assertEqual(other.read_bytes(), b"untouched")
+        with self.assertRaises(FileExistsError), self.delivery():
+            self.fail("old take was reopened")
+        self.origin += int(self.clock())
+        self.through = self.origin+8
+        self.take = replace(self.take, origin=self.origin)
+        with self.delivery_for_new_take() as replacement:
+            fresh, final = record(hue=90, frequency=1600)
+            replacement.receive(self.segment(fresh), fresh)
+            self.assertFalse(first.current(self.now()))
+            self.assertFalse(second.current(self.now()))
+            camera = cli.Camera(self.host, "WORLD")
+            a, b = self.read_pair(camera)
+            feed.offer(a, feed.epoch)
+            self.assertIsNone(feed.select())
+            feed.offer(b, feed.epoch)
+            cut = feed.select()
+            self.assertEqual(cut.item.stream, a.stream)
+            self.assertFalse(cut.continuous)
+            self.assertNotEqual(cut.item.flv, first.flv)
+            sound = array("h", ffmpeg("-i", "pipe:0", "-vn", "-f", "s16le", "pipe:1", data=a.flv))
+            self.assertGreater(tone_level(sound, 1600), 1000)
+            self.assertLess(tone_level(sound, 1000), 10)
+            self.through = self.origin+10
+            self.status.update(phase="failed", reason="feed_ended")
+            with self.assertRaises(ValueError):
+                replacement.receive(replace(self.segment(final), start=self.origin+8, end=self.origin+10),
+                                    final)
+            self.assertFalse(camera.active())
+            self.assertFalse(feed.still_playing(cut))
+            self.assertIsNone(feed.select())
+            self.assertFalse((replacement.target / "000004.json").exists())
+
+    def check_loss(self, producer, feed, splicer):
+        output = bytearray()
+        events = []
+        test = self
+
+        class Sink:
+            def __init__(self, *_):
+                self.lost = False
+
+            def put(self, raw, *, begin, resume=None):
+                if not self.lost and test.clock() >= 3:
+                    self.lost = True
+                    test.assertEqual(len(feed.pending), 1)
+                    test.current = replace(test.take, generation="different body")
+                    with test.assertRaises(ValueError):
+                        producer.check()
+                    test.assertFalse(test.control.exists())
+                if not begin():
+                    return False
+                output.extend(raw)
+                return True
+
+            def close(self):
+                pass
+
+        with patch.object(sender, "Feed", return_value=feed):
+            sender.broadcast(secret(), self.slate, {"WORLD": None}, self.clock.window(6),
+                             lambda *args: events.append(args), connect=Sink)
+        self.assertIn(("program", 1, "WORLD"), events)
+        self.assertFalse(feed.pending)
+        rows = [(k, ms, b) for k, ms, b in mux.tags(bytes(output)) if b[1] == 1]
+        video = [b for k, ms, b in rows if k == mux.VIDEO and ms >= 3000]
+        self.assertEqual(video, list(splicer.loop[1].video[:20] + splicer.loop[2].video))
+        self.assertEqual({b for k, ms, b in rows if k == mux.AUDIO and ms >= 3000}, {splicer.silence})
+        pcm = array("h", ffmpeg("-i", "pipe:0", "-vn", "-f", "s16le", "pipe:1", data=bytes(output)))
+        self.assertGreater(tone_level(pcm[105600:134400], 1000), 1000)
+        self.assertTrue(len(pcm) >= 6*48000)
+        self.assertFalse(any(pcm[3*48000:]))
+
+
+if __name__ == "__main__":
+    unittest.main()

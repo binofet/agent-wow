@@ -1,0 +1,263 @@
+"""World camera's single-writer handoff. No launcher, source discovery or polling.
+
+The source owner supplies an exact, cleared take and a positive observation
+of continuous coverage on its media clock. A closed file, recorder status,
+wall clock or advancing pixels alone cannot attest to that coverage. Call
+check() on source events even when there is no media, withdraw() immediately
+on disconnect, and leave the context on any exit. Recovery needs a new take.
+"""
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+import threading
+import time
+
+from . import cli, mux, pvp, terminal, warsong
+from .mux import require
+
+
+@dataclass(frozen=True)
+class Take:
+    name: str
+    generation: str  # Owner's private identity for this run, session, body and viewer.
+    encoder_pid: int
+    origin: int      # UTC of the first picture, never recordingStartedAt.
+    until: int       # Original owner stop. No inferred duration or renewal.
+
+    def __post_init__(self):
+        require(type(self.name) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", self.name)
+                and type(self.generation) is str and self.generation
+                and type(self.encoder_pid) is int and self.encoder_pid > 0
+                and type(self.origin) is type(self.until) is int and 0 < self.origin < self.until < 2**63)
+
+
+@dataclass(frozen=True)
+class Segment:
+    """Owner validation of the exact closed, already masked game-only input."""
+    take: Take
+    start: int
+    end: int
+    sha256: str
+    complete: bool
+    masked: bool
+    game_only: bool
+
+
+def _clocks(raw, frames):
+    # Inspect the original clocks before any filters. No fps repair, resampling
+    # or silence padding. Private record_view uses H.264 and 48 kHz stereo AAC.
+    fields = ("stream=codec_name,width,height,time_base,sample_rate,channels:"
+              "frame=stream_index,pts,nb_samples,key_frame")
+    result = subprocess.run([
+        "ffprobe", "-v", "error", "-protocol_whitelist", "pipe", "-f", "matroska",
+        "-show_entries", fields, "-of", "json", "pipe:0"
+    ], input=raw, capture_output=True, check=True)
+    require(not result.stderr)
+    info = json.loads(result.stdout)
+    video, audio = info["streams"]
+    require(video["codec_name"] == "h264" and (video["width"], video["height"]) == (1280, 720)
+            and audio["codec_name"] == "aac" and audio["channels"] == 2
+            and audio["sample_rate"] == "48000" and video["time_base"] == audio["time_base"] == "1/1000")
+    v = [f for f in info["frames"] if f["stream_index"] == 0]
+    a = [f for f in info["frames"] if f["stream_index"] == 1]
+    require(len(v) == frames and v[0]["key_frame"] and a)
+    zero = v[0]["pts"]
+    require(all(f["pts"] == zero + round(i*1000/30) for i, f in enumerate(v)))
+    # Segment muxing may shift *both* tracks by one AAC priming packet.
+    # Align on the actual first picture. Only the last AAC frame may overhang.
+    skip = 0 if a[0]["pts"] == zero else 1024
+    require(len(a) > skip//1024 and a[skip//1024]["pts"] == zero)
+    for i, f in enumerate(a):
+        require(f["nb_samples"] == 1024 and abs(f["pts"] - zero - (i*1024-skip)/48) < 1)
+    require(0 <= len(a)*1024 - skip - frames*1600 < 1024)
+    return skip
+
+
+def _panel(start, sequence, count):
+    # Static within a block, so the panel cannot supply motion for a still.
+    # Only formatted numbers and fixed public labels go into the filter.
+    filters = ["drawbox=0:0:iw:64:0x08151e:t=fill",
+               "drawtext=text='WORLD':x=24:y=19:fontsize=26:fontcolor=0x62e8ce",
+               "drawtext=text='INSTANCE OFFLINE     PVP OFFLINE':x=795:y=21:fontsize=22:fontcolor=0xc5ced5"]
+    for i in range(count):
+        stamp = time.strftime("%Y-%m-%d  %H%M%S UTC", time.gmtime(start + i*pvp.SECONDS))
+        filters.append(f"drawtext=text='{stamp}    #{sequence+i:06d}':x=175:y=20:fontsize=24:"
+                       f"fontcolor=white:enable='between(n,{60*i},{60*i+59})'")
+    return ",".join(filters)
+
+
+def _compose(raw, folder, start, sequence, count):
+    skip = _clocks(raw, count*60)
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
+        "-filter_threads", "2", "-threads", "3", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:v:0", "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
+        "-vf", "setpts=PTS-STARTPTS," + _panel(start, sequence, count),
+        "-fps_mode:v", "passthrough", "-enc_time_base:v", "1:30", "-c:v", "libx264",
+        "-preset", "veryfast", "-tune", "zerolatency", "-threads", "3", "-pix_fmt", "yuv420p",
+        "-g", "60", "-sc_threshold", "0", "-flags", "+cgop",
+        "-af", f"atrim=start_sample={skip}:end_sample={skip+count*96000},asetpts=PTS-STARTPTS,"
+               "asetnsamples=n=960:p=0",
+        "-c:a", "pcm_s16le", "-f", "segment", "-segment_time", str(pvp.SECONDS),
+        "-reset_timestamps", "1", str(folder / "%06d.mkv")
+    ], input=raw, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+    require(len(list(folder.iterdir())) == count)
+
+
+def _commit(directory, name, data, check):
+    # Publish complete bytes only, never replace an existing sequence.
+    tmp = ".world-" + secrets.token_hex(16)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as file:
+        try:
+            file.write(data)
+            file.flush()
+            os.fsync(fd)
+            check()
+            require(pvp._version(os.fstat(fd)) == pvp._version(os.stat(
+                tmp, dir_fd=directory, follow_symlinks=False)))
+            os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        finally:
+            if os.path.samestat(os.fstat(fd), os.stat(tmp, dir_fd=directory, follow_symlinks=False)):
+                os.unlink(tmp, dir_fd=directory)
+        os.fsync(directory)
+        require(pvp._read(directory, name)[0] == data)
+
+
+class _Producer:
+    def __init__(self, host, take, observe, stack):
+        self.take, self.observe = take, observe
+        self.lock = threading.RLock()
+        self.writing = threading.Lock()
+        self.retired = False
+        self.sequence = 0
+        self.through = take.origin
+        self.cutoff = pvp.Cutoff(take.until)
+        self.assets = host.assets
+        root = host.home / ".local/share/atlas-fleet/incoming/party-line-goo35/WORLD"
+        self.target = root / take.name
+        self.stops = host.stops() + [p / name for p in (root, self.target)
+                                     for name in ("STOP", "PAUSE", "STOP_RECORDING", "STOP_VIEWERS")]
+        for path in (root.parent.parent, root.parent, root):
+            terminal._directory(path)
+        require(terminal._clear(self.stops))
+        folder = warsong._pin(stack, self.assets)
+        self.handoff = warsong._Handoff(folder, cli.CONTROLS["WORLD"])
+        require(self.handoff.previous is None)
+        self.target.mkdir(mode=0o700)
+        self.directory = warsong._pin(stack, self.target)
+        info = os.fstat(self.directory)
+        self.binding = dict(take=take.name, origin=take.origin, until=take.until,
+                            device=info.st_dev, inode=info.st_ino)
+        stack.callback(self.withdraw)
+        self.check()
+
+    def withdraw(self):
+        # Latch before waiting for an in-progress file commit. No late
+        # converter or restored observation can rearm this take.
+        self.retired = True
+        with self.lock:
+            self.handoff.withdraw()
+
+    def _allowed(self):
+        # observe() returns None on any lost authority, or the owner's exact
+        # take, continuously verified end UTC and matching record_view status.
+        sample = self.observe()
+        if sample is None:
+            return False
+        current, through, status = sample
+        now = time.time()
+        warsong._check(self.directory, self.target)
+        warsong._check(self.handoff.folder, self.assets)
+        return (not self.retired and not self.handoff.retired
+                and current == self.take and type(through) in (int, float)
+                and self.through <= through <= now and self.cutoff.allows(now)
+                and status["phase"] == "recording" and status["kind"] == "observed-scene-spectator-video"
+                and type(status["encoderPid"]) is int and status["encoderPid"] == self.take.encoder_pid
+                and not {"reason", "error", "exitedChildren", "exitedBeforeCleanup"} & status.keys()
+                and status["video"]["trackReady"] is True
+                and not {"recordingError", "recordingEnded"} & status["video"].keys()
+                and status["audio"]["mode"] == "game" and status["audio"]["trackReady"] is True
+                and status["audio"]["source"] == "wb_game.monitor"
+                and terminal._clear(self.stops))
+
+    def check(self):
+        with self.lock:
+            try:
+                require(not self.retired and self._allowed())
+                published = self.handoff.published
+                require(warsong._current(self.handoff.folder, self.handoff.name)
+                        == (published[1] if published else None))
+            except BaseException:
+                self.withdraw()
+                raise
+
+    def receive(self, segment, raw):
+        """Single writer. Never wait for another file to learn about loss."""
+        try:
+            require(self.writing.acquire(blocking=False))
+            try:
+                self._receive(segment, raw)
+            finally:
+                self.writing.release()
+        except BaseException:
+            self.withdraw()
+            raise
+
+    def _receive(self, segment, raw):
+        require(segment.take == self.take and segment.complete is True and segment.masked is True
+                and segment.game_only is True and type(raw) is bytes
+                and type(segment.start) is type(segment.end) is int and segment.start == self.through
+                and segment.start < segment.end <= self.take.until
+                and (segment.end-segment.start) % pvp.SECONDS == 0
+                and segment.sha256 == hashlib.sha256(raw).hexdigest())
+        with self.lock:
+            self.through = segment.end
+            self.check()
+        count = (segment.end-segment.start)//pvp.SECONDS
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _compose(raw, folder, segment.start, self.sequence, count)
+            # Validate every block before making even the first manifest
+            # visible. A short or undecodable tail invalidates the segment.
+            verified = []
+            for i in range(count):
+                self.check()
+                path = folder / f"{i:06d}.mkv"
+                media = path.read_bytes()
+                pvp.encode(media)  # Same packet, motion and downmix checks as the reader.
+                verified.append((path, hashlib.sha256(media).hexdigest()))
+            for path, digest in verified:
+                media = path.read_bytes()
+                require(hashlib.sha256(media).hexdigest() == digest)
+                n = self.sequence
+                start = self.take.origin + n*pvp.SECONDS
+                row = dict(source="WORLD", panel="WORLD", audioSource="WORLD", take=self.take.name,
+                           sequence=n, startUtc=pvp._utc(start), endUtc=pvp._utc(start+pvp.SECONDS),
+                           durationMs=mux.BLOCK_MS, sha256=digest,
+                           privacyCleared=True, gameAudio=True, live=True, recorded=False,
+                           content=pvp.CONTENT["WORLD"], audio="game-only stereo 48000 Hz PCM")
+                with self.lock:
+                    self.check()
+                    _commit(self.directory, f"{n:06d}.mkv", media, self.check)
+                    _commit(self.directory, f"{n:06d}.json", json.dumps(row).encode(), self.check)
+                    self.sequence += 1
+                    # Zero fixes the media origin. Only 1 and 2 can prime the reader.
+                    if n == 2:
+                        self.handoff.update(self.binding, self._allowed)
+                        require(self.handoff.published is not None)
+                    self.check()
+
+
+@contextmanager
+def delivery(host, take, *, observe):
+    """Use an explicit private Host and fresh take. Never adopt a prior release."""
+    with ExitStack() as stack:
+        yield _Producer(host, take, observe, stack)

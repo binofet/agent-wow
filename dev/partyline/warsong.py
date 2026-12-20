@@ -56,9 +56,9 @@ def _version(info):
     return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def _current(folder):
+def _current(folder, name=_SOURCE):
     try:
-        return _version(os.stat(_SOURCE, dir_fd=folder, follow_symlinks=False))
+        return _version(os.stat(name, dir_fd=folder, follow_symlinks=False))
     except FileNotFoundError:
         return None
 
@@ -100,9 +100,10 @@ def _verify_zero(directory, take, origin):
 
 
 class _Handoff:
-    def __init__(self, folder):
+    def __init__(self, folder, name=_SOURCE):
         self.folder = folder
-        self.previous = _current(folder)
+        self.name = name
+        self.previous = _current(folder, name)
         self.published = None
         self.retired = False
 
@@ -114,8 +115,8 @@ class _Handoff:
         self.published = None
         try:
             with _locked(self.folder):
-                if _current(self.folder) == version:
-                    os.unlink(_SOURCE, dir_fd=self.folder)
+                if _current(self.folder, self.name) == version:
+                    os.unlink(self.name, dir_fd=self.folder)
                     os.fsync(self.folder)
         finally:
             os.close(fd)
@@ -127,7 +128,7 @@ class _Handoff:
             self.withdraw()
             return
         if self.published is not None:
-            if _current(self.folder) != self.published[1]:
+            if _current(self.folder, self.name) != self.published[1]:
                 self.withdraw()
             return
 
@@ -140,13 +141,13 @@ class _Handoff:
                 file.flush()
                 os.fsync(fd)
             with _locked(self.folder):
-                if not allowed() or _current(self.folder) not in (None, self.previous):
+                if not allowed() or _current(self.folder, self.name) not in (None, self.previous):
                     self.retired = True
                     return
                 if _version(os.fstat(fd)) != _version(os.stat(
                         tmp, dir_fd=self.folder, follow_symlinks=False)):
                     raise ValueError("staged binding replaced")
-                os.replace(tmp, _SOURCE, src_dir_fd=self.folder, dst_dir_fd=self.folder)
+                os.replace(tmp, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
                 tmp = None
                 # Retain the inode even if another generation replaces the path.
                 # Neither inode reuse nor byte-identical contents prove ownership.
