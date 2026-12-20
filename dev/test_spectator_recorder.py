@@ -381,6 +381,84 @@ class SpectatorPackageTest(unittest.TestCase):
                     self.assertEqual(phases[-1][1], loss)
                     self.assertEqual(phases.count(("recording", None)), int(step == "health"))
 
+    def test_private_submission_checks_after_typing_and_before_selection(self):
+        for loss in ("typing", "selection", "connection", "stop", None):
+            with self.subTest(loss=loss):
+                r = self.run_launcher("World", "127.0.0.2", "--observation-only", "--select-observation",
+                                      display="private", session="world")
+                enter = r["select_observation"]
+                env = {"DISPLAY": ":123", "XAUTHORITY": str(r["WORK"] / "capture.xauth")}
+                log = Mock()
+                log.read_text.return_value = "Account OBSERVER, one-run password " + "A" * 16
+                actions, active = [], {}
+                viewer = Mock()
+                viewer.verify.return_value = True
+                connection = Mock(return_value="original")
+
+                def command(op, *_):
+                    if op in (b"type", b"login", b"selection"):
+                        actions.append(op)
+                    if op == b"login":
+                        log.read_text.return_value += "\nSMSG_AUTH_CHALLENGE\nSMSG_CHAR_ENUM\n"
+                    if op == b"selection":
+                        log.read_text.return_value += ("\nCMSG_PLAYER_LOGIN\nViewer attached live to World in fixture\n"
+                                                       "CMSG_TIME_SYNC_RESP\nObservation verified 1\n")
+                    return b"ok"
+
+                def bind():
+                    if loss == "typing" and actions == [b"type"]:
+                        return "changed"
+                    if active.get("privateEntry", {}).get("selection") == "unknown" and b"selection" not in actions:
+                        if loss == "selection":
+                            return "changed"
+                        if loss == "connection":
+                            connection.return_value = "replacement"
+                        if loss == "stop":
+                            enter.__globals__["stop_signum"] = 15
+                    return "world"
+
+                viewer.ask.side_effect = command
+                overrides = dict(DISPLAY=env["DISPLAY"], status=Mock(), desktop_window=Mock(return_value="0x7"),
+                                 PrivateWatch=Mock(return_value=viewer), bind_viewer_session=bind,
+                                 playback_connection=connection)
+                with patch.dict(enter.__globals__, overrides):
+                    if loss is None:
+                        self.assertEqual(enter(log, env, active, Mock()), "0x7")
+                        self.assertEqual(actions, [b"type", b"login", b"selection"])
+                        self.assertEqual(active["privateEntry"]["selection"], "confirmed")
+                    else:
+                        with self.assertRaises((RuntimeError, r["RecordingEnded"])):
+                            enter(log, env, active, Mock())
+                        self.assertEqual(actions, [b"type"] if loss == "typing" else [b"type", b"login"])
+                        pending = "login" if loss == "typing" else "selection"
+                        self.assertEqual(active["privateEntry"][pending], "unknown")
+
+    def test_display_worker_eof_preserves_withdrawal_and_cleanup(self):
+        r = self.run_launcher("World", "127.0.0.2", "--observation-only", "--select-observation",
+                              display="private", session="world")
+        record = r["record"]
+        watch = r["PrivateWatch"].__new__(r["PrivateWatch"])
+        watch.channel = Mock()
+        watch.channel.recv.return_value = b""
+        r["observation_clock"].viewer = watch
+        ended = Mock(poll=Mock(return_value=1))
+        observer = Mock(poll=Mock(return_value=None), wait=Mock(return_value=0))
+        r["children"].update(observer=observer, private_watch=ended)
+        phases = []
+
+        def status(phase, **fields):
+            if phase == "stopping":
+                watch.channel.close.assert_not_called()
+                self.assertEqual(fields["reason"], "private_viewer_watch_failed")
+            phases.append(phase)
+
+        with patch.dict(record.__globals__, dict(status=status, check_stop=watch.verify)):
+            self.assertEqual(record({"XAUTHORITY": "fixture"}), 1)
+        self.assertEqual(phases, ["starting", "stopping", "failed"])
+        watch.channel.sendall.assert_called_once_with(b"verify")
+        watch.channel.close.assert_called_once()
+        observer.wait.assert_called_once()
+
     def test_display_exit_takes_precedence_over_capture_exit(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
         recorder["children"].update(display=Mock(poll=Mock(return_value=-9)),
