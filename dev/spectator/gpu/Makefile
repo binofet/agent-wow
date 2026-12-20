@@ -46,6 +46,8 @@ $(BUILD)/mux-test: $(ROOT)/interop/mux-test/mux_test.cpp $(ROOT)/interop/host_en
 $(BUILD)/control-test: $(ROOT)/interop/mux-test/control_test.cpp $(ROOT)/layer/capture_control.h $(ROOT)/interop/host_encoder.cpp $(ROOT)/interop/host_encoder.h $(VULKAN_HEADERS) $(CODEC_HEADERS) $(ROOT)/Makefile | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wno-subobject-linkage -ffunction-sections -fdata-sections -Wl,--gc-sections,-z,defs -o "$@" "$<" $(FFMPEG_LIBS) -ldl
 
+$(BUILD)/libwb_gpu_capture.so $(BUILD)/d3d9.dll $(BUILD)/control-test: $(ROOT)/frame_timing.h
+
 # Builds both bridges, but runs only the local-media software mux/decoder tests.
 # No Wine, game client, display, CUDA or NVIDIA driver is needed for this target.
 test: all $(BUILD)/mux-test $(BUILD)/control-test

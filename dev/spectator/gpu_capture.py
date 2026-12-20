@@ -23,6 +23,10 @@ DEVICE = "NVIDIA GeForce RTX 4090"
 # text separately. Only these exact prefixes may share a frame line.
 FRAME = re.compile(r"(?:ALSA lib pcm\.c:[0-9]+:\(snd_pcm_recover\) (?:\[error\.pcm\] )?)?"
                    r"WB_GPU_FRAME sequence=(\d+) monotonic_us=(\d+) submit_to_write_ms=([0-9.]+)")
+STAGES = ("present_interval", "game", "previous_present", "lock", "pace", "flush", "queue",
+          "layer", "fence", "commands")
+TIMING = re.compile(r"WB_GPU_TIMING sequence=([0-9]{1,20})" +
+                    "".join(rf" {stage}_us=(-1|[0-9]{{1,19}})" for stage in STAGES))
 ORIGIN = re.compile(r"WB GPU capture initialized native_bits=64 size=(\d+)x(\d+).*"
                     r"container=matroska.*origin_monotonic_us=(\d+) "
                     r"origin_wall_before_us=(\d+) origin_wall_after_us=(\d+)")
@@ -325,6 +329,52 @@ def copied_profile_is_private(work):
             raise ValueError("copied addon path reaches the legacy Windows limit; choose a shorter --output-root")
 
 
+class NativeCadence:
+    """Summarize actual frame intervals ending in the last 10 s of source PTS.
+
+    This is the camera H reporting interval. It never gates frame delivery.
+    Keep gaps crossing the window boundary, even one longer than the window.
+    """
+    window_us = 10_000_000
+
+    def __init__(self):
+        self.intervals = deque()
+        self.max_gap = 0
+
+    def frame(self, sequence, pts, previous):
+        if previous is None:
+            return
+        gap = pts - previous
+        self.max_gap = max(self.max_gap, gap)
+        while self.intervals and self.intervals[0][1] <= pts - self.window_us:
+            self.intervals.popleft()
+        self.intervals.append((sequence, pts, gap, {}))
+
+    def timing(self, match):
+        # Diagnostic lines can be missing or split across reads. They must
+        # never count as frames or attach to a different sequence.
+        if self.intervals and int(match[1]) == self.intervals[-1][0]:
+            values = self.intervals[-1][3]
+            for stage, value in zip(STAGES, match.groups()[1:]):
+                if value != "-1":
+                    values[stage] = int(value)
+
+    def summary(self, elapsed_us):
+        span = min(elapsed_us, self.window_us)
+        sample = {"endPtsUs": self.intervals[-1][1], "spanUs": span,
+                  "intervals": len(self.intervals), "fps": len(self.intervals) * 1_000_000 / span,
+                  "gapMsMax": max(row[2] for row in self.intervals) / 1000}
+        totals, counts = {}, {}
+        for _, _, _, values in self.intervals:
+            for key, value in values.items():
+                totals[key] = totals.get(key, 0) + value
+                counts[key] = counts.get(key, 0) + 1
+        if totals:
+            sample["meanUs"] = {key: total / counts[key] for key, total in totals.items()}
+            sample["samples"] = counts
+        return sample
+
+
 class GpuCapture:
     def __init__(self, work, package, name, ffmpeg, device=DEVICE, spool=None, shared_prefix=None):
         self.work, self.package, self.ffmpeg, self.device = work, package, ffmpeg, device
@@ -338,6 +388,7 @@ class GpuCapture:
         self.count, self.first_pts, self.last_pts = 0, None, None
         self.copy_sum, self.copy_max = 0.0, 0.0
         self.recent = deque(maxlen=240)
+        self.cadence = NativeCadence()
 
     def stage(self, proton, *, private_input=False):
         layer = self.work / ".gpu"
@@ -396,12 +447,15 @@ class GpuCapture:
                         continue
                     self.count = sequence
                     self.first_pts = pts if self.first_pts is None else self.first_pts
+                    self.cadence.frame(sequence, pts, self.last_pts)
                     self.last_pts = pts
                     self.copy_sum += latency
                     self.copy_max = max(self.copy_max, latency)
                     self.recent.append((sequence, pts))
                     if on_frame is not None:
                         on_frame(sequence, pts)
+                if match := TIMING.fullmatch(line):
+                    self.cadence.timing(match)
                 if match := CLOSED.search(line):
                     self.closed = {"frames": int(match[1]), "outputClosed": True, "reason": "stop_requested"}
         return self.health()
@@ -412,6 +466,8 @@ class GpuCapture:
         if self.count > 1:
             elapsed = (self.last_pts - self.first_pts) / 1_000_000
             result.update(elapsedFrameSeconds=elapsed, effectiveFps=(self.count - 1) / elapsed,
+                          nativeGapMsMax=self.cadence.max_gap / 1000,
+                          nativeRolling=self.cadence.summary(self.last_pts - self.first_pts),
                           submitToWriteMsMean=self.copy_sum / self.count, submitToWriteMsMax=self.copy_max)
         if self.origin is not None and self.last_pts is not None:
             result["lastFrameAgeSeconds"] = (time.monotonic_ns() // 1000 - self.origin["originMonotonicUs"] - self.last_pts) / 1_000_000

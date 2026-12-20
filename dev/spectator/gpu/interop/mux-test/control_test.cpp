@@ -1,6 +1,7 @@
 // These checks exercise production capture controls without constructing a GPU encoder.
 #include "../host_encoder.cpp"
 #include "../../layer/capture_control.h"
+#include "../../frame_timing.h"
 
 #include <filesystem>
 #include <functional>
@@ -43,6 +44,25 @@ void modes() {
     refuses([&]{capture_frame_limit(info);},"API unknown mode was accepted");
     info.capture_mode=WB_HOST_ENCODER_BOUNDED;info.frame_limit=108001;
     refuses([&]{capture_frame_limit(info);},"API oversized bounded limit was accepted");
+}
+
+void frame_timing() {
+    using namespace wb_capture;
+    const PreviousPresent empty{};
+    require(empty.next(1,80,10).game==-1,"invented time before first Present");
+    const PreviousPresent previous{6,100,180,200};
+    auto timing=previous.next(7,500,10'000'000);
+    require(timing.interval==40 && timing.native==2 && timing.game==30,"incorrect Present attribution");
+    require(previous.next(8,500,10'000'000).interval==-1,"combined nonadjacent Presents");
+    require(elapsed_us(500,300,10)==-1 && elapsed_us(-1,300,10)==-1,"invalid sample was counted");
+    require(elapsed_us(100,379237380,10'000'000)==37'923'728,"long gap truncated");
+    timing.lock=4;timing.pace=0;timing.flush=37'923'728;timing.queue=3;
+    char text[192]{};
+    PresentTiming parsed;
+    require(timing.format(text,sizeof(text))>0 && parsed.parse(text),"timing marker round trip failed");
+    require(parsed.interval==40 && parsed.game==30 && parsed.native==2 && parsed.lock==4 &&
+            parsed.pace==0 && parsed.flush==37'923'728 && parsed.queue==3,"timing fields shifted");
+    require(!parsed.parse(":1:2:3:4:5:6") && !parsed.parse(":1:2:3:4:5:6:7:8"),"wrong timing field count");
 }
 
 void frame_indices() {
@@ -135,7 +155,7 @@ void stop_files() {
 
 int main() {
     try {
-        modes();frame_indices();stop_files();
+        modes();frame_indices();frame_timing();stop_files();
         require(!cleanup_failed,"private control-test cleanup failed");
         std::puts("Capture controls PASS: modes, stop-file custody, sequence and NVENC index limits");
         return 0;
