@@ -1,5 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from math import ceil
 import os
@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from spectator.audio_capture import GameAudio
-from spectator.desktop_capture import TimestampedFrames
+from spectator.desktop_capture import CaptureError, TimestampedFrames
 from spectator.package_recorder import stage
 from spectator.ui_profile import import_ui_profile, lua_literal, read_recount_settings
 
@@ -66,10 +66,12 @@ class SpectatorPackageTest(unittest.TestCase):
         self.instance = self.root / "instance"
         stage(self.observer, self.instance)
 
-    def run_launcher(self, name, address, *options, display="231", session="auto", run_name=None):
+    def run_launcher(self, name, address, *options, display="231", session="auto", run_name=None,
+                     port="27841", guid="9001"):
         launcher = self.instance / "record_view.py"
-        argv = [str(launcher), name, "27841", "9001", session, display, address, *options]
+        argv = [str(launcher), name, port, guid, session, display, address, *options]
         env = {
+            "HOME": str(self.root),
             "DISPLAY": ":212",
             "WB_VIEWER_TEMPLATE": str(self.root / "prepared-viewer"),
             "WB_STEAM_ROOT": str(self.root / "steam"),
@@ -150,6 +152,234 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertFalse({"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"} & env.keys())
         self.assertEqual(env["XAUTHORITY"], str(self.instance / "view-joel" / "capture.xauth"))
         recorder["verify_package"]()
+
+    def test_observation_only_rejects_ambiguous_or_private_inputs_before_launch(self):
+        for overrides in ({"session": "auto"}, {"session": ""}, {"session": " world"}, {"guid": "0"},
+                          {"guid": "01"}, {"guid": str(1 << 48)}, {"port": "0"}, {"port": "65536"},
+                          {"display": "desktop"}, {"display": "231"}):
+            with self.subTest(overrides=overrides), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.run_launcher("World", "127.0.0.2", "--observation-only",
+                                  **({"display": "private", "session": "world"} | overrides))
+        for options in (["--party-chat"], ["--event-feed"], ["--observed-packets", "input"],
+                        ["--capture-viewer-wire", "output"], ["--ui-source", "ui"], ["--listen-game-audio"]):
+            with self.subTest(options=options), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.run_launcher("World", "127.0.0.2", "--observation-only", *options,
+                                  display="private", session="world")
+
+    def test_observation_only_requires_both_filtered_identity_reads(self):
+        recorder = self.run_launcher("World", "127.0.0.2", "--observation-only", "--audio", "game",
+                                     display="private", session="world")
+        bind = recorder["bind_viewer_session"]
+        expected = {"characterGuid": "9001", "sessionId": "world", "observationOnly": True}
+
+        def reply(data):
+            return BytesIO(json.dumps({"jsonrpc": "2.0", "id": 1, "result": data}).encode())
+
+        with patch.dict(bind.__globals__, {"build_opener": Mock()}) as scope:
+            opener = scope["build_opener"].return_value
+            opener.open.side_effect = [reply(expected), reply(expected)]
+            self.assertEqual(bind(), "world")
+            self.assertEqual(len(opener.open.call_args_list), 2)
+            for call in opener.open.call_args_list:
+                request = call.args[0]
+                self.assertEqual(request.full_url, "http://127.0.0.1:27841/rpc")
+                self.assertEqual(json.loads(request.data), {"jsonrpc": "2.0", "id": 1,
+                                                            "method": "session.describe", "params": {}})
+            for bad in ({"sessionId": "world", "characterGuid": "9001"}, expected | {"observationOnly": 1},
+                        expected | {"observationOnly": False}, expected | {"sessionId": "west"},
+                        expected | {"characterGuid": "9002"}):
+                for first in (False, True):
+                    opener.open.side_effect = [reply(bad)] if first else [reply(expected), reply(bad)]
+                    with self.subTest(first=first, bad=bad), self.assertRaises(RuntimeError):
+                        bind()
+            opener.open.side_effect = [BytesIO(b'{"id":1,"id":1}')]
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+                bind()
+        self.assertEqual(recorder["observer_command"](), [
+            self.instance / "observer-replay", "-trace", "--keep-open", "--listen-ip", "127.0.0.2",
+            "--buddy-name", "World", "--buddy-guid", "9001", "--observation-only",
+            "--buddy-session", "world", "--buddy-rpc-port", "27841", "--buddy-gender", "male",
+        ])
+        legacy = self.run_launcher("World", "127.0.0.2", display="private")["bind_viewer_session"]
+        opener = Mock()
+        opener.open.return_value = reply(expected)
+        with patch.dict(legacy.__globals__, {"build_opener": Mock(return_value=opener)}):
+            with self.assertRaisesRegex(RuntimeError, "observation-only"):
+                legacy()
+
+    def test_private_observation_windows_have_separate_game_monitors(self):
+        servers = set()
+        for name, address in (("World", "127.0.0.2"), ("West", "127.0.0.3")):
+            recorder = self.run_launcher(name, address, "--audio", "game", "--observation-only",
+                                         display="private", session=name.lower())
+            env = recorder["launcher_environment"]({"PULSE_SERVER": "caller", "PIPEWIRE_REMOTE": "caller"})
+            audio = GameAudio(env)
+            self.addCleanup(audio.release, {})
+            renderer = audio.renderer_environment(recorder["renderer_environment"](env))
+            self.assertEqual(renderer["PULSE_SERVER"], "unix:" + str(audio.pulse))
+            self.assertEqual(renderer["PULSE_SINK"], "wb_game")
+            self.assertEqual(renderer["PULSE_SOURCE"], "wb_game.monitor")
+            self.assertEqual(renderer["PIPEWIRE_RUNTIME_DIR"], str(audio.root))
+            self.assertEqual(renderer["PIPEWIRE_REMOTE"], "pipewire-0")
+            monitor = Mock()
+            audio.monitor(monitor)
+            self.assertIn("wb_game", monitor.call_args.args[1])
+            self.assertEqual(monitor.call_args.args[3]["PIPEWIRE_RUNTIME_DIR"], str(audio.root))
+            servers.add(renderer["PULSE_SERVER"])
+        self.assertEqual(len(servers), 2)
+
+    def test_observation_clock_withholds_unconfirmed_tail_and_never_uses_file_time(self):
+        r = self.run_launcher("West", "127.0.0.3", "--observation-only", "--audio", "none",
+                              display="private", session="fixture-west")
+        work = r["WORK"]
+        work.mkdir()
+        log = work / ".viewer-playback.log"
+        first = 1700000000123456789
+        # The last eight pictures have no successful scene observation.
+        with (work / "frame-clock.csv").open("x") as clock, tempfile.TemporaryFile() as frames:
+            stream = TimestampedFrames(frames.fileno(), 2, 2, 30)
+            for i in range(60):
+                at = round(i * 1e9 / 30)
+                stream.write_frame(bytes(16), at, frame_clock=clock, utc_ns=first + at)
+        self.assertEqual(stream.last_timestamp_ms, 1967)
+        log.write_text(f"Observation verified {first}\n")
+        r["check_stop"](log)
+        self.assertEqual(r["observation_clock"].fields["firstUncoveredFrame"], 1)
+        last = first + 1700000000
+        log.write_text(f"Observation verified {last}\nlive buddy feed stopped\n"
+                       f"Observation verified {first + 2000000000}\n")
+        with self.assertRaises(r["RecordingEnded"]) as failure:
+            r["check_stop"](log)
+        self.assertEqual(failure.exception.fields["reason"], "feed_ended")
+        with redirect_stdout(StringIO()):
+            r["status"]("failed", **failure.exception.fields)
+        status = json.loads((work / "recording-status.json").read_text())
+        self.assertIs(status["observationOnly"], True)
+        self.assertEqual(status["firstFrameUtcNs"], first)
+        self.assertEqual(status["viewerThroughUtcNs"], last)
+        self.assertEqual(status["firstUncoveredFrame"], 52)
+        self.assertNotIn("fixture-west", json.dumps(status))
+
+    def test_observation_rejects_missing_or_duplicate_slots_before_writing(self):
+        # On either side of the 50 ms midpoint, millisecond rounding alone
+        # cannot distinguish slot 1 from slot 2.
+        for at, slot in ((49_999_999, 1), (83_333_334, 3)):
+            with self.subTest(slot=slot), tempfile.TemporaryFile() as frames:
+                clock = StringIO()
+                stream = TimestampedFrames(frames.fileno(), 2, 2, 30)
+                first = 1700000000123456789
+                for ns in (0, 33_000_000):
+                    stream.write_frame(bytes(16), ns, frame_clock=clock, utc_ns=first + ns)
+                before = frames.tell(), clock.getvalue()
+                with self.assertRaisesRegex(CaptureError, f"expected capture slot 2, got {slot}"):
+                    stream.write_frame(bytes(16), at, frame_clock=clock, utc_ns=first + at)
+                self.assertEqual((frames.tell(), clock.getvalue()), before)
+
+    @unittest.skipUnless(os.environ.get("WB_TEST_FFMPEG"), "set WB_TEST_FFMPEG for the offline FFmpeg fixture")
+    def test_observation_jitter_preserves_measured_clocks_and_exact_encoded_cuts(self):
+        ffmpeg = Path(os.environ["WB_TEST_FFMPEG"])
+        for mode in ("none", "game"):
+            with self.subTest(mode=mode), tempfile.TemporaryFile() as frames, tempfile.TemporaryFile() as sound:
+                out = self.root / mode
+                out.mkdir()
+                r = self.run_launcher("West", "127.0.0.3", "--observation-only", "--audio", mode,
+                                      display="private", session="fixture-west")
+                stream = TimestampedFrames(frames.fileno(), 64, 48, 30)
+                clock = StringIO()
+                first = 1700000000123456789
+                for i in range(540):
+                    ns = 7_997_000_000 if i == 240 else round(i * 1e9 / 30)
+                    stream.write_frame(bytes((i % 256, 40, 90, 0)) * (64 * 48), ns,
+                                       frame_clock=clock, utc_ns=first + ns)
+                self.assertEqual(clock.getvalue().splitlines()[240], f"{first + 7_997_000_000},8000,7997000000")
+                frames.seek(0)
+                sound.write(struct.pack("<hh", 1200, -900) * (18 * 48000))
+                sound.seek(0)
+                audio = Mock(monitor=Mock(return_value=sound)) if mode == "game" else None
+                start = r["start_encoder"]
+                def spawn(role, command, _log, _env, **options):
+                    if role == "desktop_capture":
+                        return SimpleNamespace(stdout=frames)
+                    self.assertEqual(role, "encoder")
+                    subprocess.run(command, stdin=options["stdin"], pass_fds=options["pass_fds"],
+                                   check=True, capture_output=True)
+
+                with patch.dict(start.__globals__, {"spawn": spawn, "FFMPEG": ffmpeg}):
+                    start("0x1", out / "cut-%03d.mkv", {}, audio,
+                          SimpleNamespace(record_fps=30, record_width=None), desktop_size=(64, 48))
+                cuts = sorted(out.glob("cut-*.mkv"))
+                self.assertEqual(len(cuts), 3)
+                for cut, count in zip(cuts, (240, 240, 60)):
+                    probe = subprocess.check_output([ffmpeg.with_name("ffprobe"), "-v", "error", "-show_entries",
+                                                     "frame=stream_index,pts", "-of", "json", cut])
+                    decoded = json.loads(probe)["frames"]
+                    self.assertEqual(any(f["stream_index"] == 1 for f in decoded), mode == "game")
+                    pts = [f["pts"] for f in decoded if f["stream_index"] == 0]
+                    self.assertEqual([t - pts[0] for t in pts], [round(i * 1000 / 30) for i in range(count)])
+
+    def test_muted_observation_uses_closed_segments_and_no_audio_graph(self):
+        r = self.run_launcher("World", "127.0.0.2", "--observation-only", "--audio", "none",
+                              display="private", session="fixture-world")
+        start = r["start_encoder"]
+        with tempfile.TemporaryFile() as frames:
+            spawn = Mock(side_effect=(SimpleNamespace(stdout=frames), None))
+            with patch.dict(start.__globals__, {"spawn": spawn}):
+                start("0x1", self.root / "view-%03d.mkv", {}, None,
+                      SimpleNamespace(record_fps=30, record_width=None), desktop_size=(1280, 720))
+            capture, encoder = spawn.call_args_list
+            self.assertIn("--frame-clock", capture.args[1])
+            cmd = encoder.args[1]
+            self.assertIn("-an", cmd)
+            self.assertNotIn("-segment_times", cmd)
+            self.assertEqual(cmd[cmd.index("-segment_time") + 1], "8")
+            self.assertEqual(cmd[cmd.index("-segment_list") + 1], str(self.root / "closed-segments.csv"))
+            self.assertEqual(encoder.kwargs["pass_fds"], ())
+
+    def test_observation_withdrawal_during_probe_or_health_prevents_positive_status(self):
+        for step in ("probe", "health"):
+            for loss in ("feed_ended", "stop_marker"):
+                with self.subTest(step=step, loss=loss), tempfile.TemporaryDirectory() as tmp:
+                    r = self.run_launcher("World", "127.0.0.2", "--observation-only", "--output-root", tmp,
+                                          display="private", session="fixture-world")
+                    r["WORK"].mkdir()
+                    log = r["WORK"] / ".viewer-playback.log"
+                    log.touch()
+                    phases = []
+
+                    def withdraw():
+                        if loss == "feed_ended":
+                            log.write_text("live buddy feed stopped\n")
+                        else:
+                            (r["ROOT"] / "STOP_RECORDING").touch()
+                        return True
+
+                    def probe(_):
+                        return withdraw() if step == "probe" else True
+
+                    def health(_):
+                        return withdraw() if step == "health" else True
+
+                    def wait_for(predicate, *_):
+                        self.assertTrue(predicate())
+
+                    def spawn(role, *_):
+                        r["children"][role] = Mock(pid=42, poll=Mock(return_value=None))
+
+                    def status(phase, **fields):
+                        phases.append((phase, fields.get("reason")))
+
+                    settings = SimpleNamespace(apply_video_settings=Mock(return_value=Mock(status=Mock(return_value={}))))
+                    overrides = dict(status=status, spawn=spawn, prepare=Mock(), start_private_display=lambda *_: (":1", 1),
+                                     wait_for=wait_for, viewer_in_world=lambda _: True, desktop_window=lambda _: "0x1",
+                                     window_rect=lambda *_: (0, 0, 1280, 720), desktop_framing_checkpoint=Mock(),
+                                     start_encoder=lambda *_args, **_kwargs: spawn("encoder"),
+                                     recorded_video=probe, update_capture_health=health, cleanup=Mock(return_value={}))
+                    log.write_text("Loopback login fixture\n")
+                    with patch.dict(r["record"].__globals__, overrides), patch.dict(sys.modules, {"video_settings": settings}), \
+                            patch.object(r["time"], "sleep", side_effect=AssertionError("missed withdrawal")):
+                        r["record"]({"XAUTHORITY": "fixture"})
+                    self.assertEqual(phases[-1][1], loss)
+                    self.assertEqual(phases.count(("recording", None)), int(step == "health"))
 
     def test_display_exit_takes_precedence_over_capture_exit(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", display="private")

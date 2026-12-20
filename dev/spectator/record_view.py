@@ -16,7 +16,7 @@ import struct
 import subprocess
 import sys
 import time
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 def camera_zoom(value):
@@ -88,6 +88,8 @@ parser.add_argument("--record-desktop", action="store_true",
                     help="record the copied game window while watching it on the caller's desktop")
 parser.add_argument("--detach", action="store_true",
                     help="start a private recorder in the background with a retained launcher log")
+parser.add_argument("--observation-only", action="store_true",
+                    help="private window with a public alias, filtered loopback port, exact GUID and session only")
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
 parser.add_argument("--event-feed", action="store_true",
                     help="show the watched Buddy's whispers, system lines, loot rolls, loot and money in the viewer chat frame")
@@ -144,6 +146,13 @@ OFFSCREEN = DISPLAY_NUMBER == "offscreen"
 OWNED_WINDOW = DESKTOP or PRIVATE
 RECORD_WINDOW = args.record_desktop or PRIVATE
 RECORDING = not DESKTOP or args.record_desktop
+if args.observation_only:
+    if (not PRIVATE or args.party_chat or args.event_feed or args.listen_game_audio or args.ui_source is not None
+            or args.observed_packets is not None or args.capture_viewer_wire is not None):
+        parser.error("--observation-only requires private mode without feeds, captures, UI import or playback")
+    if (not 0 < args.port <= 65535 or SESSION in ("", "auto") or SESSION != SESSION.strip()
+            or not re.fullmatch(r"[1-9][0-9]{0,14}", GUID) or int(GUID) >= 1 << 48):
+        parser.error("--observation-only requires a filtered port, exact session and player GUID")
 if args.camera_zoom_out is None:
     args.camera_zoom_out = 0 if DESKTOP else 10
 if args.render_device is not None and (args.render_backend != "dxvk" or not args.render_device.strip()):
@@ -270,6 +279,51 @@ def exited_children():
     return {role: code for role, process in children.items() if (code := process.poll()) is not None}
 
 
+class ObservationClock:
+    """Intersect completed window writes with successful viewer samples.
+
+    This is a receiver observation only. Neither the source owner's clearance
+    nor the encoded segment's timing and masking can be inferred from it.
+    """
+    def __init__(self):
+        self.offset = 0
+        self.verified_ns = 0
+        self.last_pts = -1
+        self.last_elapsed_ns = -1
+        self.fields = {"firstUncoveredFrame": 0}
+
+    def update(self, log, path):
+        marker = "Observation verified "
+        _, found, tail = log.rpartition(marker)
+        if found and "\n" in tail:
+            sample = int(tail.split("\n", 1)[0])
+            if sample < self.verified_ns:
+                raise RuntimeError("Viewer clock moved backwards")
+            self.verified_ns = sample
+        if not path.exists() and not self.offset:
+            return
+        with path.open("rb") as rows:
+            if os.fstat(rows.fileno()).st_size < self.offset:
+                raise RuntimeError("Frame clock was truncated")
+            rows.seek(self.offset)
+            while (line := rows.readline()).endswith(b"\n"):
+                utc, pts, elapsed_ns = map(int, line.split(b","))
+                if (utc <= self.fields.get("viewerThroughUtcNs", 0) or pts <= self.last_pts
+                        or elapsed_ns <= self.last_elapsed_ns or not self.offset and (pts or elapsed_ns)):
+                    raise RuntimeError("Invalid frame clock")
+                if utc > self.verified_ns:
+                    break  # Revisit this frame only after another verified scene.
+                self.fields.setdefault("firstFrameUtcNs", utc)
+                self.fields["viewerThroughUtcNs"] = utc
+                self.fields["firstUncoveredFrame"] += 1
+                self.last_pts = pts
+                self.last_elapsed_ns = elapsed_ns
+                self.offset = rows.tell()
+
+
+observation_clock = ObservationClock() if args.observation_only else None
+
+
 def check_stop(logfile=None):
     request = operator_request()
     exited = exited_children()
@@ -278,9 +332,17 @@ def check_stop(logfile=None):
     if PRIVATE and "display" in exited:
         raise RecordingEnded("display_exit", child="display", returncode=exited["display"], **request)
     observed_terminal = None
+    if observation_clock is not None and logfile is not None and not logfile.is_file():
+        raise RecordingEnded("feed_ended", detail="missing observation evidence", **request)
     if logfile is not None and logfile.is_file():
         log = logfile.read_text()
         failures = ("live buddy feed stopped", "buddy session changed")
+        if observation_clock is not None:
+            failures += ("Observation map transition",)
+            log_before_loss = log
+            for failure in failures:
+                log_before_loss = log_before_loss.partition(failure)[0]
+            observation_clock.update(log_before_loss, WORK / "frame-clock.csv")
         if args.observed_packets is not None:
             failures += (
                 "observed source session ended with an incomplete packet prefix",
@@ -328,6 +390,8 @@ def status(phase, **fields):
     kind = "observed-packets-offscreen-gpu" if OFFSCREEN else ("observed-scene-spectator-desktop" if DESKTOP else "observed-scene-spectator-video")
     value = {"at": time.time(), "character": NAME, "kind": kind,
              "limitation": "Scene coverage and animation fidelity require native visual verification", "phase": phase, **fields}
+    if observation_clock is not None:
+        value.update(observationOnly=True, **observation_clock.fields)
     temporary = WORK / ".recording-status.json.tmp"
     temporary.write_text(json.dumps(value, indent=2) + "\n")
     temporary.replace(WORK / "recording-status.json")
@@ -439,19 +503,36 @@ def verify_package():
         verify_runtime(manifest, PROTON, WINESERVER)
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise RuntimeError("The local viewer input redirected the binding check")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise RuntimeError("Ambiguous local viewer binding")
+    return fields
+
+
 def bind_viewer_session():
     if not 0 < args.port <= 65535:
         raise RuntimeError("Expected a numeric local Buddy RPC port")
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def read(method, params):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         request = Request(f"http://127.0.0.1:{args.port}/rpc", body, {"Content-Type": "application/json"})
         with opener.open(request, timeout=3) as response:
-            reply = json.loads(response.read(1 << 20))
+            reply = json.loads(response.read(1 << 20), object_pairs_hook=unique_fields)
+        if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0":
+            raise RuntimeError("Invalid local viewer reply")
         result = reply.get("result")
-        if reply.get("id") != 1 or reply.get("error") is not None or not isinstance(result, dict):
+        if (type(reply.get("id")) is not int or reply["id"] != 1
+                or reply.get("error") is not None or not isinstance(result, dict)):
             raise RuntimeError(f"The local Buddy endpoint rejected {method}")
+        if method == "session.describe" and (result.get("observationOnly") is True) != args.observation_only:
+            raise RuntimeError("Filtered input and --observation-only must be used together")
         return result
 
     identity = read("session.describe", {})
@@ -699,11 +780,20 @@ def start_recording(active, env, video, audio, logfile, video_segment, audio_seg
 
         wait_for(track_ready, 12, "encoder did not produce game audio packets", logfile)
     active["recordingStartedAt"] = time.time()
+    report_recording(active, logfile)
+
+
+def report_recording(active, logfile):
+    # An encoder probe or capture health read can finish after withdrawal.
+    if args.observation_only:
+        check_stop(logfile)
     status("recording", **active)
 
 
 def observer_command():
     command = [VIEWER, "-trace", "--keep-open", "--listen-ip", ADDRESS, "--buddy-name", NAME, "--buddy-guid", GUID]
+    if args.observation_only:
+        command.append("--observation-only")
     if args.party_chat:
         command.append("--party-chat")
     if args.event_feed:
@@ -1036,6 +1126,8 @@ def record(env):
             startup_error = "observed packets did not contain a world bootstrap before the startup deadline"
         wait_for(lambda: "Loopback login " in logfile.read_text(), 15, startup_error, logfile)
         spawn("renderer", [RUNTIME, PROTON, "run", WORK / "Wow.exe"], "proton.log", renderer_env)
+        if args.observation_only:
+            active.update(observerPid=children["observer"].pid, rendererPid=children["renderer"].pid)
         if OWNED_WINDOW:
             status("awaiting_login", **active, loginLog=str(logfile), loginAccount="observer")
         else:
@@ -1090,8 +1182,8 @@ def record(env):
                 handle_desktop_recording_exit(active, ending)
             if (RECORD_WINDOW and "recordingStartedAt" in active
                     and not {"recordingError", "recordingEnded"} & active["video"].keys()
-                    and update_capture_health(active["video"])):
-                status("recording", **active)
+                    and (update_capture_health(active["video"]) or args.observation_only)):
+                report_recording(active, logfile)
             time.sleep(1)
     except RecordingEnded as ending:
         terminal = ending.fields
@@ -1204,6 +1296,7 @@ def start_encoder(window, outfile, env, audio, video, *, desktop_size=None):
             width, height = desktop_size
             output_width, output_height = desktop_encoder_size(width, height, video.record_width)
             capture = spawn("desktop_capture", [sys.executable, PACKAGE / "desktop_capture.py", "--timestamped",
+                                                  *(["--frame-clock"] if args.observation_only else []),
                                                   "--output-size", str(output_width), str(output_height),
                                                   DISPLAY, WORK, window, str(width), str(height), fps],
                             "desktop-capture.log", env, stdout_pipe=True)
@@ -1223,10 +1316,11 @@ def start_encoder(window, outfile, env, audio, video, *, desktop_size=None):
                 command.extend(["-probesize", "32", "-analyzeduration", "0"])
             command.extend(["-thread_queue_size", "512", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", audio_url,
                             "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"])
-        encode_video(command, outfile, env, video, input_pipe, pass_fds, desktop_recording=desktop_size is not None)
+        encode_video(command, outfile, env, video, input_pipe, pass_fds, desktop_recording=desktop_size is not None,
+                     observation_only=args.observation_only)
 
 
-def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_recording):
+def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_recording, observation_only=False):
     filters = "format=yuv420p"
     if not desktop_recording:
         scale = (f"scale={video.record_width}:-2:flags=fast_bilinear" if video.record_width is not None
@@ -1238,10 +1332,15 @@ def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_
         command.extend(["-fps_mode:v", "passthrough", "-enc_time_base:v", "1:1000",
                         "-tune", "zerolatency", "-segment_format_options",
                         "flush_packets=1:cluster_time_limit=500"])
-    command.extend([
-                    "-g", str(2 * video.record_fps), "-sc_threshold", "0",
-                    "-f", "segment", "-segment_times", "8,128,248,368,488,608,728,848,968,1088,1208,1328,1448,1568,1688,1808,1928,2048,2168,2288,2408,2528,2648,2768,2888,3008,3128,3248,3368,3488,3608",
-                    "-reset_timestamps", "1", outfile])
+    command.extend(["-g", str(2 * video.record_fps), "-sc_threshold", "0", "-f", "segment"])
+    if observation_only:
+        # Four two-second Party Line blocks are the shortest whole number
+        # that also fits complete 1024-sample AAC packets at 48 kHz (375).
+        command.extend(["-segment_time", "8", "-segment_list_type", "csv",
+                        "-segment_list", str(outfile.parent / "closed-segments.csv")])
+    else:
+        command.extend(["-segment_times", "8,128,248,368,488,608,728,848,968,1088,1208,1328,1448,1568,1688,1808,1928,2048,2168,2288,2408,2528,2648,2768,2888,3008,3128,3248,3368,3488,3608"])
+    command.extend(["-reset_timestamps", "1", outfile])
     spawn("encoder", command, "encoder.log", env, stdin=input_pipe, pass_fds=pass_fds)
 
 
