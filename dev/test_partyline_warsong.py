@@ -229,6 +229,25 @@ class Delivery(unittest.TestCase):
             self.deliver()
         self.assertFalse(self.source.exists())
 
+    def test_duplicate_zero_fields_never_publish(self):
+        cases = (("privacyCleared", False, True), ("privacyCleared", True, False),
+                 ("privacyCleared", True, True), ("take", "other", self.take.name))
+        for n, (key, first, second) in enumerate(cases):
+            with self.subTest(key=key, first=first, second=second):
+                row = json.dumps(dict(self.zero, **{key: second}))
+                raw = "{" + json.dumps(key) + ":" + json.dumps(first) + "," + row[1:]
+
+                def commit(k, i):
+                    self.assertEqual(i, 0)
+                    private(self.take / "000000.json", raw.encode())
+
+                with patch.object(os, "replace", wraps=os.replace) as publish:
+                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                        self.deliver(commit)
+                    publish.assert_not_called()
+                self.assertEqual(list(self.assets.iterdir()), [])
+            self.take.rename(self.root / f"prior-{n}")
+
     def test_swapped_take_cannot_retain_release(self):
         def swap(_):
             self.assertTrue(self.source.exists())

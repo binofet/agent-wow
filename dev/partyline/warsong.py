@@ -74,6 +74,14 @@ def _locked(folder):
         fcntl.flock(folder, fcntl.LOCK_UN)
 
 
+def _unique_fields(pairs):
+    # Never let a later value override a conflicting privacy or identity field.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate Warsong sequence zero field")
+    return fields
+
+
 def _verify_zero(directory, take, origin):
     # process() has already validated the A/V. Bind to its committed timestamp,
     # never the process start, spool origin or arrival time.
@@ -81,7 +89,7 @@ def _verify_zero(directory, take, origin):
                  dir_fd=directory)
     with os.fdopen(fd, "rb") as file:
         before = _version(os.fstat(fd))
-        row = json.load(file)
+        row = json.load(file, object_pairs_hook=_unique_fields)
         if (before != _version(os.stat("000000.json", dir_fd=directory, follow_symlinks=False))
                 or row["source"] != "PVP" or row["take"] != take
                 or type(row["sequence"]) is not int or row["sequence"] != 0
