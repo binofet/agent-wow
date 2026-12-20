@@ -103,32 +103,64 @@ class _Handoff:
     def __init__(self, folder, name=_SOURCE):
         self.folder = folder
         self.name = name
+        # flock serializes separate opens of the directory. A source event
+        # and the writer sharing this same descriptor also need a local lock.
+        self.lock = threading.RLock()
         self.previous = _current(folder, name)
         self.published = None
         self.retired = False
 
     def withdraw(self):
-        if self.published is None:
-            return
         self.retired = True
-        fd, version = self.published
-        self.published = None
+        fd = None
         try:
-            with _locked(self.folder):
-                if _current(self.folder, self.name) == version:
+            with self.lock:
+                if self.published is None:
+                    return
+                fd, version = self.published
+                self.published = None
+                with _locked(self.folder):
+                    if _current(self.folder, self.name) != version:
+                        return
                     os.unlink(self.name, dir_fd=self.folder)
-                    os.fsync(self.folder)
+            os.fsync(self.folder)
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
+
+    @contextmanager
+    def _publication(self, allowed):
+        # A clearance callback can stall. Never hold up another source's
+        # withdrawal while it runs. If the directory is busy, wait for the
+        # other writer and obtain fresh clearance before attempting a rename.
+        while not self.retired and allowed():
+            with self.lock:
+                if self.retired:
+                    break
+                try:
+                    fcntl.flock(self.folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    with _locked(self.folder):
+                        pass
+                    continue
+                try:
+                    yield not self.retired
+                finally:
+                    fcntl.flock(self.folder, fcntl.LOCK_UN)
+                return
+        yield False
 
     def update(self, binding, allowed):
         if self.retired:
             return
         if not allowed():
-            self.withdraw()
+            # Warsong can still be waiting for its initial clearance.
+            if self.published is not None:
+                self.withdraw()
             return
-        if self.published is not None:
-            if _current(self.folder, self.name) != self.published[1]:
+        published = self.published
+        if published is not None:
+            if _current(self.folder, self.name) != published[1]:
                 self.withdraw()
             return
 
@@ -140,8 +172,8 @@ class _Handoff:
                 file.write(json.dumps(binding).encode())
                 file.flush()
                 os.fsync(fd)
-            with _locked(self.folder):
-                if not allowed() or _current(self.folder, self.name) not in (None, self.previous):
+            with self._publication(allowed) as cleared:
+                if not cleared or _current(self.folder, self.name) not in (None, self.previous):
                     self.retired = True
                     return
                 if _version(os.fstat(fd)) != _version(os.stat(
@@ -152,9 +184,12 @@ class _Handoff:
                 # Retain the inode even if another generation replaces the path.
                 # Neither inode reuse nor byte-identical contents prove ownership.
                 self.published = fd, _version(os.fstat(fd))
-                os.fsync(self.folder)
+                fd = None  # Only withdraw owns the descriptor from here on.
+            # Readers already see the binding. Let this or any other source
+            # revoke it during durability work and the subsequent observation.
+            os.fsync(self.folder)
         finally:
-            if self.published is None:
+            if fd is not None:
                 try:
                     if tmp is not None and os.path.samestat(os.fstat(fd), os.stat(
                             tmp, dir_fd=self.folder, follow_symlinks=False)):

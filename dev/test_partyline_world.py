@@ -2,8 +2,9 @@
 from array import array
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, ExitStack
 from dataclasses import replace
+import fcntl
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from partyline import cli, mux, pvp, sender, world
+from partyline import cli, mux, pvp, sender, warsong, world
 from test_partyline import Clock, secret
 from test_partyline_music import ffmpeg, tone_level
 
@@ -102,6 +103,11 @@ class Fixture(unittest.TestCase):
 
 
 class Delivery(Fixture):
+    @staticmethod
+    def compose(raw, folder, start, sequence, count):
+        for i in range(count):
+            (folder / f"{i:06d}.mkv").write_bytes(bytes([i]))
+
     def test_refuse_mismatched_receipts_missing_coverage_and_incomplete_inputs_before_encoding(self):
         raw = b"untrusted input"
         with patch.object(world, "_compose") as compose:
@@ -143,11 +149,7 @@ class Delivery(Fixture):
         # Isolate the commit path. The pipeline tests below use the actual codec.
         raw = b"input"
 
-        def compose(raw, folder, start, sequence, count):
-            for i in range(count):
-                (folder / f"{i:06d}.mkv").write_bytes(bytes([i]))
-
-        with patch.object(world, "_compose", compose), patch.object(pvp, "encode") as encode:
+        with patch.object(world, "_compose", self.compose), patch.object(pvp, "encode") as encode:
             with self.delivery() as producer:
                 encode.side_effect = [None, None, None, ValueError("bad final block")]
                 with self.assertRaisesRegex(ValueError, "bad final block"):
@@ -165,6 +167,63 @@ class Delivery(Fixture):
                     producer.receive(self.segment(raw), raw)
                 self.assertFalse((producer.target / "000002.json").exists())
                 self.assertFalse(self.control.exists())
+
+    def test_withdraw_at_final_manifest_unlink(self):
+        unlink = os.unlink
+        with self.delivery() as producer:
+            manifest = producer.target / "000003.json"
+
+            def drop(name, *, dir_fd=None):
+                if (dir_fd == producer.directory and name.startswith(".world-")
+                        and manifest.exists() and manifest.samefile(producer.target / name)):
+                    self.assertEqual(manifest.stat().st_nlink, 2)
+                    self.assertTrue(self.control.exists())
+                    producer.withdraw()
+                unlink(name, dir_fd=dir_fd)
+
+            with patch.object(world, "_compose", self.compose), patch.object(pvp, "encode"), \
+                    patch.object(os, "unlink", drop), self.assertRaises(ValueError):
+                producer.receive(self.segment(b"input"), b"input")
+            self.assertTrue((producer.target / "000003.mkv").exists())
+            self.assertFalse(manifest.exists())
+            self.assertFalse(list(producer.target.glob(".world-*")))
+            self.assertFalse(self.control.exists())
+
+    def test_world_can_withdraw_inside_warsong_clearance(self):
+        with self.delivery() as producer, ExitStack() as stack:
+            with patch.object(world, "_compose", self.compose), patch.object(pvp, "encode"):
+                producer.receive(self.segment(b"input"), b"input")
+            other = warsong._Handoff(warsong._pin(stack, self.host.assets))
+            stack.callback(other.withdraw)
+            probe = warsong._pin(stack, self.host.assets)
+
+            def cleared():
+                if list(self.host.assets.glob(".source-*")):
+                    self.assertTrue(self.control.exists())
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+                    producer.withdraw()
+                return True
+
+            other.update({"take": "other"}, cleared)
+            self.assertFalse(self.control.exists())
+            self.assertTrue((self.host.assets / "source.json").exists())
+
+    def test_lost_clearance_while_waiting_for_directory_cannot_publish(self):
+        flock = fcntl.flock
+        with self.delivery() as producer:
+            def contend(fd, operation):
+                if fd == producer.handoff.folder and operation & fcntl.LOCK_NB and self.current:
+                    self.current = None
+                    raise BlockingIOError
+                flock(fd, operation)
+
+            with patch.object(fcntl, "flock", contend), patch.object(os, "replace") as publish:
+                producer.handoff.update(producer.binding, producer._allowed)
+            self.assertIsNone(self.current)
+            publish.assert_not_called()
+            self.assertTrue(producer.handoff.retired)
+            self.assertFalse(self.control.exists())
 
     def test_no_replacement_or_withdrawal_of_another_binding(self):
         with self.delivery() as producer:
@@ -218,23 +277,46 @@ class Pipeline(Fixture):
                 self.assertEqual(list(producer.target.iterdir()), [])
 
     def test_withdraw_selected_and_queued_shots_while_media_flush_is_paused(self):
+        self.withdraw_during_flush("media")
+
+    def test_withdraw_during_world_control_flush(self):
+        self.withdraw_during_flush("world")
+
+    def test_withdraw_during_warsong_control_flush(self):
+        self.withdraw_during_flush("warsong")
+
+    def withdraw_during_flush(self, stage):
         paused, resume = threading.Event(), threading.Event()
         fsync = os.fsync
-        with self.delivery() as producer:
+        with self.delivery() as producer, ExitStack() as stack:
+            # Test the directory lock through a distinct open file description.
+            probe = warsong._pin(stack, self.host.assets)
+            work = (producer.receive, self.segment(self.good), self.good)
+            if stage == "warsong":
+                producer.receive(self.segment(self.good), self.good)
+                other = warsong._Handoff(warsong._pin(stack, self.host.assets))
+                stack.callback(other.withdraw)
+                work = (other.update, {"take": "other"}, lambda: True)
+                directory, visible = other.folder, self.host.assets / "source.json"
+            elif stage == "world":
+                directory, visible = producer.handoff.folder, self.control
+            else:
+                directory, visible = producer.directory, producer.target / "000003.mkv"
+
             def flush(fd):
-                if fd == producer.directory and (producer.target / "000003.mkv").exists():
+                if fd == directory and visible.exists() and not paused.is_set():
                     paused.set()
                     resume.wait()
                 fsync(fd)
 
             with patch.object(os, "fsync", flush), ThreadPoolExecutor(max_workers=1) as pool:
-                writer = pool.submit(producer.receive, self.segment(self.good), self.good)
+                writer = pool.submit(*work)
                 writer.add_done_callback(lambda _: paused.set())
                 paused.wait()
                 try:
                     if writer.done():
                         writer.result()
-                        self.fail("missed the media flush")
+                        self.fail(f"missed the {stage} flush")
                     camera = cli.Camera(self.host, "WORLD")
                     first, second = self.read_pair(camera)
                     feed = sender.Feed(mux.Splicer(self.slate), self.clock, self.now)
@@ -247,21 +329,31 @@ class Pipeline(Fixture):
                     # blocked writer still owns the withdrawal lock.
                     self.assertTrue(producer.lock.acquire(blocking=False), "flush blocks withdrawal")
                     producer.lock.release()
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+                    original = self.control.read_bytes()
+                    if stage == "warsong":
+                        other_version = cli.stamp(visible)
                     producer.withdraw()
                     self.assertFalse(camera.active())
                     self.assertFalse(feed.still_playing(cut))
                     self.assertFalse(second.current(self.now()))
                     self.assertIsNone(feed.select())
+                    self.assertIsNone(cli.camera(self.host, "WORLD", quiet=True))
                     self.assertFalse(writer.done())
                     self.assertFalse(self.control.exists())
-                    self.control.write_bytes(b"successor")
+                    self.control.write_bytes(original)
                     self.control.chmod(0o600)
                     version = cli.stamp(self.control)
                 finally:
                     resume.set()
-                with self.assertRaises(ValueError):
+                if stage == "warsong":
                     writer.result()
-            self.assertFalse((producer.target / "000003.json").exists())
+                    self.assertEqual(cli.stamp(visible), other_version)
+                else:
+                    with self.assertRaises(ValueError):
+                        writer.result()
+                    self.assertFalse((producer.target / "000003.json").exists())
         self.assertEqual(cli.stamp(self.control), version)
 
     def test_flushed_final_and_full_length_loss_overlap_are_not_committed(self):

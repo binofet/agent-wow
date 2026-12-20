@@ -135,35 +135,38 @@ def _commit(directory, name, data, check):
     # Publish complete bytes only, never replace an existing sequence.
     tmp = ".world-" + secrets.token_hex(16)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-    with os.fdopen(fd, "wb") as file:
-        try:
-            file.write(data)
-            file.flush()
-            os.fsync(fd)
-            check()
-            require(pvp._version(os.fstat(fd)) == pvp._version(os.stat(
-                tmp, dir_fd=directory, follow_symlinks=False)))
-            os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-            # Both names still exist, so the reader's single-link check
-            # excludes this file. If the source vanished during link, undo
-            # only our own new name before dropping the temporary one.
+    with os.fdopen(fd, "wb") as file, ExitStack() as pending:
+        def discard(path):
             try:
-                check()
-            except BaseException:
-                if os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=directory, follow_symlinks=False)):
-                    os.unlink(name, dir_fd=directory)
-                raise
-        finally:
-            if os.path.samestat(os.fstat(fd), os.stat(tmp, dir_fd=directory, follow_symlinks=False)):
-                os.unlink(tmp, dir_fd=directory)
+                info = os.stat(path, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if os.path.samestat(os.fstat(fd), info):
+                os.unlink(path, dir_fd=directory)
+
+        pending.callback(discard, tmp)
+        file.write(data)
+        file.flush()
+        os.fsync(fd)
+        check()
+        require(pvp._version(os.fstat(fd)) == pvp._version(os.stat(
+            tmp, dir_fd=directory, follow_symlinks=False)))
+        os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        # Unwind the new name first while the reader still sees two links.
+        # Keep its inode pinned for rollback across the final unlink too.
+        pending.callback(discard, name)
+        check()
+        discard(tmp)
+        check()
         os.fsync(directory)
         require(pvp._read(directory, name)[0] == data)
+        check()
+        pending.pop_all()
 
 
 class _Producer:
     def __init__(self, host, take, observe, stack):
         self.take, self.observe = take, observe
-        self.lock = threading.RLock()
         self.writing = threading.Lock()
         self.retired = False
         self.sequence = 0
@@ -179,6 +182,7 @@ class _Producer:
         require(terminal._clear(self.stops))
         folder = warsong._pin(stack, self.assets)
         self.handoff = warsong._Handoff(folder, cli.CONTROLS["WORLD"])
+        self.lock = self.handoff.lock
         require(self.handoff.previous is None)
         self.target.mkdir(mode=0o700)
         self.directory = warsong._pin(stack, self.target)
@@ -192,8 +196,7 @@ class _Producer:
         # The binding is independent of the writer. Never wait for media
         # conversion, flush or readback before invalidating queued shots.
         self.retired = True
-        with self.lock:
-            self.handoff.withdraw()
+        self.handoff.withdraw()
 
     def _allowed(self):
         # observe() returns None on any lost authority, or the owner's exact
@@ -279,10 +282,8 @@ class _Producer:
                 self.sequence += 1
                 # Zero fixes the media origin. Only 1 and 2 can prime the reader.
                 if n == 2:
-                    with self.lock:
-                        require(not self.retired)
-                        self.handoff.update(self.binding, self._allowed)
-                        require(self.handoff.published is not None)
+                    self.handoff.update(self.binding, self._allowed)
+                    require(self.handoff.published is not None)
                 self.check()
 
 
