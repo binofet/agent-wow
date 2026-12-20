@@ -1,6 +1,7 @@
 """Generated pictures and tones, disposable home and memory sink only."""
 from array import array
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 import hashlib
@@ -10,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -196,6 +198,71 @@ class Pipeline(Fixture):
         cls.slate = standby()
         if not os.environ.get("PARTYLINE_TEST_STANDBY"):
             cls.enterClassContext(patch.object(mux, "STANDBY_SHA", hashlib.sha256(cls.slate).hexdigest()))
+
+    def test_original_motion_required_in_every_block_before_composition(self):
+        # Keep tone and exact clocks. Lossless input keeps each textured
+        # freeze identical even though composing the panel can add noise.
+        for n in range(4):
+            self.current = self.take = replace(self.take, name=f"freeze{n}")
+            video = (f"testsrc2=s=1280x720:r=30:d=8,loop=loop=61:size=1:start={60*n},"
+                     "trim=end_frame=240,setpts=N/(30*TB)")
+            raw = ffmpeg("-f", "lavfi", "-i", video, "-f", "lavfi", "-i", "sine=r=48000:d=8",
+                         "-c:a", "aac", "-ac", "2", "-c:v", "libx264", "-threads", "3",
+                         "-preset", "ultrafast", "-qp", "0", "-g", "60", "-sc_threshold", "0",
+                         "-f", "matroska", "pipe:1")
+            with self.subTest(block=n), self.delivery() as producer:
+                world._clocks(raw, 240)
+                with self.assertRaises(ValueError):
+                    producer.receive(self.segment(raw), raw)
+                self.assertFalse(self.control.exists())
+                self.assertEqual(list(producer.target.iterdir()), [])
+
+    def test_withdraw_selected_and_queued_shots_while_media_flush_is_paused(self):
+        paused, resume = threading.Event(), threading.Event()
+        fsync = os.fsync
+        with self.delivery() as producer:
+            def flush(fd):
+                if fd == producer.directory and (producer.target / "000003.mkv").exists():
+                    paused.set()
+                    resume.wait()
+                fsync(fd)
+
+            with patch.object(os, "fsync", flush), ThreadPoolExecutor(max_workers=1) as pool:
+                writer = pool.submit(producer.receive, self.segment(self.good), self.good)
+                writer.add_done_callback(lambda _: paused.set())
+                paused.wait()
+                try:
+                    if writer.done():
+                        writer.result()
+                        self.fail("missed the media flush")
+                    camera = cli.Camera(self.host, "WORLD")
+                    first, second = self.read_pair(camera)
+                    feed = sender.Feed(mux.Splicer(self.slate), self.clock, self.now)
+                    for shot in (first, second):
+                        feed.offer(shot, feed.epoch)
+                    cut = feed.select()
+                    self.assertTrue(feed.still_playing(cut))
+                    self.assertTrue(second.current(self.now()))
+                    # Fail deterministically instead of deadlocking if the
+                    # blocked writer still owns the withdrawal lock.
+                    self.assertTrue(producer.lock.acquire(blocking=False), "flush blocks withdrawal")
+                    producer.lock.release()
+                    producer.withdraw()
+                    self.assertFalse(camera.active())
+                    self.assertFalse(feed.still_playing(cut))
+                    self.assertFalse(second.current(self.now()))
+                    self.assertIsNone(feed.select())
+                    self.assertFalse(writer.done())
+                    self.assertFalse(self.control.exists())
+                    self.control.write_bytes(b"successor")
+                    self.control.chmod(0o600)
+                    version = cli.stamp(self.control)
+                finally:
+                    resume.set()
+                with self.assertRaises(ValueError):
+                    writer.result()
+            self.assertFalse((producer.target / "000003.json").exists())
+        self.assertEqual(cli.stamp(self.control), version)
 
     def test_flushed_final_and_full_length_loss_overlap_are_not_committed(self):
         count = ffmpeg("-f", "matroska", "-i", "pipe:0", "-an", "-vf", "scale=160:90,format=gray",

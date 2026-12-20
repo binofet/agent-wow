@@ -80,8 +80,27 @@ def _clocks(raw, frames):
     return skip
 
 
+def _motion(raw, count):
+    # Match the reader's decoded-pixel criterion on EACH original block.
+    # Even a static panel can introduce differences when compressed again.
+    # Keep the source coverage check as well: some motion cannot prove the
+    # source survived until the end of the block.
+    size = 160 * 90
+    with tempfile.TemporaryFile() as pixels:
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
+            "-threads", "3", "-filter_threads", "1", "-f", "matroska", "-i", "pipe:0",
+            "-map", "0:v:0", "-vf", "scale=160:90,format=gray", "-fps_mode", "passthrough",
+            "-threads", "1", "-f", "rawvideo", "pipe:1"
+        ], input=raw, stdout=pixels, stderr=subprocess.PIPE, check=True)
+        pixels.seek(0)
+        for _ in range(count):
+            block = pixels.read(60*size)
+            require(len(block) == 60*size and block != block[:size]*60)
+        require(not pixels.read(1))
+
+
 def _panel(start, sequence, count):
-    # Static within a block, so the panel cannot supply motion for a still.
     # Only formatted numbers and fixed public labels go into the filter.
     filters = ["drawbox=0:0:iw:64:0x08151e:t=fill",
                "drawtext=text='WORLD':x=24:y=19:fontsize=26:fontcolor=0x62e8ce",
@@ -95,6 +114,7 @@ def _panel(start, sequence, count):
 
 def _compose(raw, folder, start, sequence, count):
     skip = _clocks(raw, count*60)
+    _motion(raw, count)
     subprocess.run([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
         "-filter_threads", "2", "-threads", "3", "-f", "matroska", "-i", "pipe:0",
@@ -124,6 +144,15 @@ def _commit(directory, name, data, check):
             require(pvp._version(os.fstat(fd)) == pvp._version(os.stat(
                 tmp, dir_fd=directory, follow_symlinks=False)))
             os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            # Both names still exist, so the reader's single-link check
+            # excludes this file. If the source vanished during link, undo
+            # only our own new name before dropping the temporary one.
+            try:
+                check()
+            except BaseException:
+                if os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=directory, follow_symlinks=False)):
+                    os.unlink(name, dir_fd=directory)
+                raise
         finally:
             if os.path.samestat(os.fstat(fd), os.stat(tmp, dir_fd=directory, follow_symlinks=False)):
                 os.unlink(tmp, dir_fd=directory)
@@ -160,8 +189,8 @@ class _Producer:
         self.check()
 
     def withdraw(self):
-        # Latch before waiting for an in-progress file commit. No late
-        # converter or restored observation can rearm this take.
+        # The binding is independent of the writer. Never wait for media
+        # conversion, flush or readback before invalidating queued shots.
         self.retired = True
         with self.lock:
             self.handoff.withdraw()
@@ -189,15 +218,15 @@ class _Producer:
                 and terminal._clear(self.stops))
 
     def check(self):
-        with self.lock:
-            try:
-                require(not self.retired and self._allowed())
+        try:
+            require(not self.retired and self._allowed())
+            with self.lock:
                 published = self.handoff.published
-                require(warsong._current(self.handoff.folder, self.handoff.name)
+                require(not self.retired and warsong._current(self.handoff.folder, self.handoff.name)
                         == (published[1] if published else None))
-            except BaseException:
-                self.withdraw()
-                raise
+        except BaseException:
+            self.withdraw()
+            raise
 
     def receive(self, segment, raw):
         """Single writer. Never wait for another file to learn about loss."""
@@ -218,9 +247,8 @@ class _Producer:
                 and segment.start < segment.end <= self.take.until
                 and (segment.end-segment.start) % pvp.SECONDS == 0
                 and segment.sha256 == hashlib.sha256(raw).hexdigest())
-        with self.lock:
-            self.through = segment.end
-            self.check()
+        self.through = segment.end
+        self.check()
         count = (segment.end-segment.start)//pvp.SECONDS
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -244,16 +272,18 @@ class _Producer:
                            durationMs=mux.BLOCK_MS, sha256=digest,
                            privacyCleared=True, gameAudio=True, live=True, recorded=False,
                            content=pvp.CONTENT["WORLD"], audio="game-only stereo 48000 Hz PCM")
-                with self.lock:
-                    self.check()
-                    _commit(self.directory, f"{n:06d}.mkv", media, self.check)
-                    _commit(self.directory, f"{n:06d}.json", json.dumps(row).encode(), self.check)
-                    self.sequence += 1
-                    # Zero fixes the media origin. Only 1 and 2 can prime the reader.
-                    if n == 2:
+                self.check()
+                _commit(self.directory, f"{n:06d}.mkv", media, self.check)
+                self.check()
+                _commit(self.directory, f"{n:06d}.json", json.dumps(row).encode(), self.check)
+                self.sequence += 1
+                # Zero fixes the media origin. Only 1 and 2 can prime the reader.
+                if n == 2:
+                    with self.lock:
+                        require(not self.retired)
                         self.handoff.update(self.binding, self._allowed)
                         require(self.handoff.published is not None)
-                    self.check()
+                self.check()
 
 
 @contextmanager
