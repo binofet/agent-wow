@@ -580,22 +580,27 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertTrue(in_world(f"{attached}\n{ack}"))
 
     def test_packet_follow_distinguishes_complete_from_incomplete_source(self):
-        recorder = self.run_launcher("Mira", "127.0.0.42", "--observed-packets", str(self.root / "source.ndjson"),
+        def launch():
+            return self.run_launcher("Mira", "127.0.0.42", "--observed-packets", str(self.root / "source.ndjson"),
                                      session="fixture-session")
+
         log = self.root / "relay.log"
-        ending = recorder["RecordingEnded"]
         for message, reason in (
             ("observed source session ended", "observed_source_ended"),
             ("observed source session ended with an incomplete packet prefix", "feed_ended"),
             ("invalid observed owner movement record 9", "feed_ended"),
         ):
             with self.subTest(reason=reason):
+                recorder = launch()  # Each ending belongs to a distinct recording.
+                ending = recorder["RecordingEnded"]
                 log.write_text("2026/12/03 13:50:00 " + message + "\n")
                 observer = Mock(poll=Mock(return_value=0 if reason == "observed_source_ended" else 1))
                 with patch.dict(recorder["children"], {"observer": observer}), self.assertRaises(ending) as raised:
                     recorder["check_stop"](log)
                 self.assertEqual(raised.exception.fields["reason"], reason)
 
+        recorder = launch()
+        ending = recorder["RecordingEnded"]
         log.write_text("observed capture has no complete character bootstrap: observed source session ended\n")
         recorder["check_stop"](log)
         observer = Mock(poll=Mock(return_value=0))
