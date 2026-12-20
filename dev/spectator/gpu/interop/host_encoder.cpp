@@ -120,6 +120,19 @@ NV_ENC_BUFFER_FORMAT input_format(VkFormat format) {
     }
 }
 
+// Fixed default viewer layout, in native pixels. Cover the portrait and target,
+// map, chat, and action bar on the encoder's copy only. Never scale this layout.
+struct MaskRegion { size_t x, y, width, height; };
+constexpr MaskRegion SceneMasks[] = {
+    {0, 0, 458, 152}, {1096, 0, 184, 194}, {0, 468, 448, 252}, {144, 650, 1000, 70}
+};
+static_assert([] {
+    for (auto box : SceneMasks)
+        if (!box.width || !box.height || box.x + box.width > 1280 || box.y + box.height > 720)
+            return false;
+    return true;
+}());
+
 struct Cuda {
     Library driver{"libcuda.so.1"};
     tcuGetErrorName* error_name = driver.load<tcuGetErrorName>("cuGetErrorName");
@@ -135,6 +148,9 @@ struct Cuda {
     tcuWaitExternalSemaphoresAsync* wait = driver.load<tcuWaitExternalSemaphoresAsync>("cuWaitExternalSemaphoresAsync");
     tcuSignalExternalSemaphoresAsync* signal = driver.load<tcuSignalExternalSemaphoresAsync>("cuSignalExternalSemaphoresAsync");
     tcuMemcpyDtoDAsync_v2* copy = driver.load<tcuMemcpyDtoDAsync_v2>("cuMemcpyDtoDAsync_v2");
+    // cuMemsetD2D32Async is not declared in the vendored subset of the driver API.
+    typedef CUresult CUDAAPI Fill32(CUdeviceptr, size_t, unsigned int, size_t, size_t, CUstream);
+    Fill32* fill_scene{};
     CUcontext context{};
     CUstream stream{};
     CUexternalMemory external{};
@@ -205,12 +221,29 @@ struct Cuda {
         check(driver.load<tcuMemAlloc_v2>("cuMemAlloc_v2")(&input, frame_bytes), "allocate documented NVENC CUDA input");
     }
 
-    void transfer(size_t frame_bytes) const {
+    void configure_privacy(const WbHostEncoderInfo& info) {
+        const char* profile = std::getenv("WB_GPU_CAPTURE_PRIVACY");
+        if (!profile) return;
+        if (std::strcmp(profile, "filtered-720p-v1") != 0 ||
+            info.width != 1280 || info.height != 720 || info.pitch != 1280 * 4 ||
+            info.output_format != WB_HOST_ENCODER_MATROSKA)
+            throw std::runtime_error("unsupported filtered GPU privacy layout");
+        fill_scene = driver.load<Fill32>("cuMemsetD2D32Async");
+    }
+
+    void transfer(size_t pitch, size_t height) const {
         CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait_info{};
         check(wait(&ready, &wait_info, 1, stream), "wait for producer's Vulkan ready signal");
-        check(copy(input, imported, frame_bytes, stream), "copy RGBA/BGRA between device pointers");
+        check(copy(input, imported, pitch * height, stream), "copy RGBA/BGRA between device pointers");
         CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal_info{};
         check(signal(&returned, &signal_info, 1, stream), "signal producer that its buffer can be reacquired");
+        if (fill_scene) {
+            // Pitch and offsets are bytes. Width counts 32-bit pixels. Opaque black
+            // is the same word for both accepted little-endian formats.
+            for (auto box : SceneMasks)
+                check(fill_scene(input + box.y * pitch + box.x * 4, pitch, 0xff000000u,
+                                 box.width, box.height, stream), "mask private viewer region");
+        }
         check(sync_stream(stream), "synchronize device copy before NVENC consumes its input");
     }
 
@@ -569,6 +602,7 @@ struct WbHostEncoder {
         height = info.height;
         pitch = info.pitch;
         frame_limit = limit;
+        cuda.configure_privacy(info);
         cuda.create_context(info);
         CurrentContext current(cuda);
         cuda.import(info, fds, size_t(pitch) * height);
@@ -615,13 +649,15 @@ extern "C" int wb_host_encoder_encode(WbHostEncoder* consumer, uint64_t sequence
         validate_frame_request(consumer->frames,consumer->frame_limit,consumer->last_sequence,
                                consumer->last_timestamp,sequence,timestamp);
         CurrentContext current(consumer->cuda);
-        consumer->cuda.transfer(size_t(consumer->pitch) * consumer->height);
+        consumer->cuda.transfer(consumer->pitch, consumer->height);
         consumer->encoder.encode(consumer->width, consumer->height, consumer->pitch,
                                  static_cast<uint32_t>(consumer->frames), timestamp, consumer->output);
         current.restore();
         consumer->last_sequence = sequence;
         consumer->last_timestamp = timestamp;
         ++consumer->frames;
+        if (consumer->frames == 1 && consumer->cuda.fill_scene)
+            std::fprintf(stderr, "WB_GPU_PRIVACY filtered-720p-v1\n");
         return consumer->frame_limit && consumer->frames==consumer->frame_limit ? WB_HOST_ENCODER_COMPLETE : WB_HOST_ENCODER_OK;
     } catch (const std::exception& exception) {
         consumer->failed = true;
