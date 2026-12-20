@@ -1,0 +1,295 @@
+"""Private generated PCM and moving H.264. One in-memory FLV, no destination."""
+from array import array
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+import wave
+
+from partyline import cli, music, mux, sender, worker
+from test_partyline import Clock, secret
+import test_partyline_rotation as rotation
+
+HZ = 48000
+# 949 cycles in three seconds. Neither a 2 s shot nor an AAC packet is a loop.
+MUSIC = 949 / 3
+TONE = {"WORLD": 800, "INSTANCE": 1200, "PVP": 1600, "replacement": 2000}
+NORMAL = music.Levels(0, 0, False, False)
+
+
+def score():
+    return array("h", (round(5000 * math.sin(2*math.pi*MUSIC*i/HZ))
+                       for i in range(3*HZ))).tobytes()
+
+
+def ffmpeg(*args, data=None):
+    return subprocess.check_output(["ffmpeg", "-v", "error", "-nostdin", "-xerror",
+                                    "-filter_threads", "1", *args], input=data)
+
+
+def clip(n):
+    freq = list(TONE.values())[n-1] if n else 0
+    tone = f"sine=f={freq}:r=48000" if n else "anullsrc=r=48000:cl=mono"
+    raw = ffmpeg("-f", "lavfi", "-i", f"testsrc2=s=160x90:r=20,hue=h={n*67}",
+                 "-f", "lavfi", "-i", tone, "-t", "2" if n else "8",
+                 "-c:v", "libx264", "-g", "40", "-sc_threshold", "0",
+                 "-tune", "zerolatency", "-threads", "1", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", "-aac_pns", "0", "-b:a", "96k",
+                 "-bsf:a", r"noise=drop=lt(pts\,0)", "-f", "flv", "pipe:1")
+    mux.parse(raw, 1 if n else 4)
+    return raw
+
+
+def amplitude(samples, hz, offset=0):
+    # Signed in-phase projection also detects music skipping or restarting.
+    return 2 * sum(x * math.sin(2*math.pi*hz*(i+offset)/HZ)
+                   for i, x in enumerate(samples)) / len(samples)
+
+
+def tone_level(samples, hz):
+    # Camera phase depends on the first AAC tick at/after its first picture.
+    return math.hypot(amplitude(samples, hz), amplitude(samples, hz, HZ/(4*hz)))
+
+
+class Controls(unittest.TestCase):
+    def test_private_levels_refresh_without_retargeting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = cli.Host(Path(tmp).resolve())
+            root = cli.create(host.assets)
+            track = root / "music.wav"
+            with wave.open(str(track), "wb") as f:
+                f.setparams((1, 2, HZ, 0, "NONE", ""))
+                f.writeframes(score())
+            track.chmod(0o600)
+            path = root / "mix.json"
+            cfg = dict(music=True, musicDb=-7, gameDb=-2, muteMusic=False, muteGame=True)
+
+            def publish(**changes):
+                new = root / "new"
+                new.write_text(json.dumps({**cfg, **changes}))
+                new.chmod(0o600)
+                new.replace(path)
+
+            publish()
+            mix = cli.program_mix(host)
+            self.assertEqual(mix.controls(), music.Levels(-7, -2, False, True))
+            publish(muteGame=False, musicDb=-10)
+            self.assertEqual(mix.controls(), music.Levels(-10, -2, False, False))
+            for bad in (dict(muteGame=0), dict(musicDb=float("nan")), dict(gameDb=True),
+                        dict(gameDb=1), dict(music="path"), dict(extra=True)):
+                publish(**bad)
+                self.assertEqual((mix.controls().game, mix.controls().music), (0, 0))
+                with self.assertRaises((ValueError, cli.Problem)):
+                    cli.program_mix(host)
+            publish()
+            path.chmod(0o644)
+            with self.assertRaises(cli.Problem):
+                cli.program_mix(host)
+            publish()
+            track.rename(root / "other")
+            track.symlink_to(root / "other")
+            self.assertEqual((mix.controls().game, mix.controls().music), (0, 0))
+            with self.assertRaises(OSError):
+                cli.program_mix(host)
+            publish(music=False, muteGame=False)
+            self.assertEqual(cli.program_mix(host).controls(), music.Levels(0, -2, True, False))
+
+    def test_wrap_with_partial_and_multiple_loops(self):
+        self.assertEqual(music.loop(b"abcdef", -1, 8), b"efabcdefabcdefab")
+        with self.assertRaises(ValueError):
+            music.Mixer(b"", lambda: NORMAL)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+class Program(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.slate = clip(0)
+        cls.media = {k: clip(i) for i, k in enumerate(TONE, 1)}
+        cls.pcm = score()
+
+    def output(self, plan, seconds, levels=lambda: NORMAL, hold=lambda t: False):
+        clock = Clock()
+        window = clock.window(seconds, allowance=20_000_000)
+        lanes = dict.fromkeys(cli.CONTROLS)
+        data, events, opens = bytearray(), [], []
+        changes = list(plan)
+        with patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()):
+            splicer = mux.Splicer(self.slate)
+            feeds = {k: sender.Feed(splicer, clock, clock) for k in lanes}
+            media = self.media
+
+            class Sink:
+                def __init__(self, *_):
+                    opens.append(clock())
+
+                def put(self, payload, *, begin, resume=None):
+                    if not begin():
+                        return False
+                    for part in worker.packets(payload):
+                        data.extend(part)
+                    while changes and clock() >= changes[0][0]:
+                        _, lane, take, expiry = changes.pop(0)
+                        feed = feeds[lane]
+                        feed.withdraw()
+                        if take:
+                            for n in (1, 2):
+                                shot = rotation.Shot(n, clock()-35, media[take], stream=take, expires=expiry)
+                                feed.offer(shot, feed.epoch)
+                    return True
+
+                def close(self):
+                    pass
+
+            mix = music.Mixer(self.pcm, levels) if levels else None
+            with patch.object(sender, "Feed", side_effect=feeds.values()):
+                sender.broadcast(secret(), self.slate, lanes, window, lambda *a: events.append(a),
+                                 mix=mix, connect=Sink, hold=lambda: hold(clock()))
+        self.assertEqual(opens, [0])
+        self.assertEqual(window.attempted, len(data) + 65536)
+        self.assertEqual(events[-1], ("broadcast ended",))
+        self.assertFalse(changes)
+        tags = [(k, ms, b) for k, ms, b in mux.tags(data) if b[1]]
+        video = [(t, b) for k, t, b in tags if k == mux.VIDEO]
+        ticks = [t for k, t, _ in tags if k == mux.AUDIO]
+        self.assertEqual([t for t, _ in video], list(range(0, seconds*1000, 50)))
+        self.assertEqual(ticks, [mux.audio_ms(i) for i in range(len(ticks))])
+        pcm = ffmpeg("-f", "flv", "-i", "pipe:0", "-map", "0:a", "-f", "s16le", "pipe:1", data=data)
+        self.assertEqual(len(pcm), len(ticks)*2048)
+        return array("h", pcm), video, data
+
+    def test_motion_loss_alternate_gap_replacement_and_return(self):
+        plan = [(1, "WORLD", "WORLD", 2.75), (1.25, "INSTANCE", "INSTANCE", 3.15),
+                (1.5, "PVP", "PVP", 3.95), (5, "WORLD", "replacement", 7.25)]
+        pcm, video, data = self.output(plan, 8)
+        self.assertEqual(len(pcm), 8*HZ)
+        frames = ffmpeg("-f", "flv", "-i", "pipe:0", "-map", "0:v", "-vf", "scale=80:44,format=gray",
+                        "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1", data=data)
+        size = 80*44
+        self.assertEqual(len(frames), len(video)*size)
+        self.assertTrue(all(frames[i-size:i] != frames[i:i+size] for i in range(size, len(frames), size)))
+        shots = [(0, None), (2000, "WORLD"), (2750, "INSTANCE"), (3150, "PVP"),
+                 (3950, None), (6000, "replacement"), (7250, None)]
+        for (ms, name), (end, _) in zip(shots, shots[1:] + [(8000, None)]):
+            self.assertTrue(mux.idr(video[ms//50][1]))
+            if name:
+                source = mux.parse(self.media[name], 1)[1]
+                self.assertEqual([b for _, b in video[ms//50:end//50]], source[:(end-ms)//50])
+            middle = pcm[(ms+90)*48:(end-90)*48]
+            for lane, hz in TONE.items():
+                value = tone_level(middle, hz)
+                if lane == name:
+                    self.assertGreater(value, 2500, (name, value))
+                else:
+                    self.assertLess(value, 200, (name, lane, value))
+        # First AAC frame has no preceding decoder overlap at cold start.
+        self.assertGreater(amplitude(pcm[:1024], MUSIC), 1000)
+        for i in range(1024, len(pcm) - 480, 480):
+            self.assertGreater(amplitude(pcm[i:i+480], MUSIC, i), 3500, i)
+        # Change only the withdrawn audio. Compare every decoded sample
+        # from the replacement picture onward, including AAC history.
+        for ms, name in shots:
+            if not name:
+                continue
+            end = shots[shots.index((ms, name))+1][0]
+            clean = dict(self.media)
+            other = self.media["WORLD" if name != "WORLD" else "INSTANCE"]
+            clean[name] = rotation.DecodedWithdrawal.replace_audio(
+                self.media[name], mux.parse(other, 1)[2])
+            with patch.object(self, "media", clean):
+                reference = self.output(plan, 8)[0]
+            self.assertNotEqual(reference[ms*48:end*48], pcm[ms*48:end*48])
+            self.assertTrue(reference[end*48:] == pcm[end*48:], name)
+
+    def test_independent_controls_and_silent_default(self):
+        plan = [(1, "WORLD", "WORLD", 100)]
+        default = self.output(plan, 8, levels=None)[0]
+        self.assertFalse(any(default[:2*HZ]))
+        self.assertTrue(any(default[2*HZ:5*HZ]))
+        self.assertFalse(any(default[6*HZ:]))
+        settings = iter([NORMAL, music.Levels(-6, 0, False, False),
+                         music.Levels(0, -6, False, False), music.Levels(0, 0, True, False),
+                         music.Levels(0, 0, False, True), music.Levels(0, 0, True, True),
+                         NORMAL, NORMAL])
+        plan += [(5, "PVP", "PVP", 100), (9, "INSTANCE", "INSTANCE", 100)]
+        pcm = self.output(plan, 16, lambda: next(settings, NORMAL))[0]
+        expected = [(5000, 0), (2500, 4100), (5000, 2050), (0, 4100),
+                    (5000, 0), (0, 0), (5000, 4100), (5000, 0)]
+        for n, (bed, game) in enumerate(expected):
+            start = 2*n*HZ + HZ//2
+            part = pcm[start:start+HZ]
+            self.assertAlmostEqual(amplitude(part, MUSIC, start), bed, delta=350)
+            self.assertAlmostEqual(max(tone_level(part, hz) for hz in TONE.values()),
+                                   game, delta=350)
+
+    def test_launcher_mixing_is_explicit_and_check_has_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "start") as start, \
+                patch.object(cli.Path, "home", return_value=Path(tmp).resolve()), \
+                patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()), \
+                patch.object(cli.output, "_AV"), patch("builtins.print"):
+            host = cli.Host(Path(tmp).resolve())
+            assets = cli.create(host.assets)
+            (assets / "recombobulating.flv").write_bytes(self.slate)
+            path = assets / "mix.json"
+            path.write_text(json.dumps(dict(music=True, musicDb=-7, gameDb=-3,
+                                            muteMusic=False, muteGame=False)))
+            path.chmod(0o600)
+            with patch.object(cli.sys, "argv", ["connect", "check"]):
+                cli.main()  # Never tries to open the absent music track by default.
+            track = assets / "music.wav"
+            with wave.open(str(track), "wb") as f:
+                f.setparams((1, 2, HZ, 0, "NONE", ""))
+                f.writeframes(self.pcm)
+            track.chmod(0o600)
+            with patch.object(cli.sys, "argv", ["connect", "check", "--mix"]):
+                cli.main()
+            start.assert_not_called()
+            self.assertFalse(host.state.exists())
+
+    def test_stop_during_preparation_never_opens_output(self):
+        clock, key, sink = Clock(), secret(), Mock()
+        window = clock.window()
+
+        def controls():
+            window.ended = True
+            return NORMAL
+
+        mix = music.Mixer(self.pcm, controls)
+        with patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()):
+            sender.broadcast(key, self.slate, {}, window, lambda *a: None, mix=mix, connect=sink)
+        sink.assert_not_called()
+        self.assertFalse(any(key))
+        self.assertIsNone(mix.game_job)
+        self.assertIsNone(mix.bed_job)
+
+    def test_failed_camera_mix_cuts_both_tracks_without_a_link_retry(self):
+        finish = music.Encoder.finish
+
+        def reject(job, count, bed=None, game=()):
+            if game:
+                job.close()
+                raise OSError("private encoder failure")
+            return finish(job, count, bed, game)
+
+        with patch.object(music.Encoder, "finish", reject):
+            pcm, pictures, _ = self.output([(1, "WORLD", "WORLD", 100)], 4)
+        clean, standby, _ = self.output([], 4)
+        self.assertTrue(pcm == clean)
+        self.assertTrue(pictures == standby)
+
+    def test_hold_withdraws_game_only(self):
+        plan = [(1, "WORLD", "WORLD", 100)]
+        pcm = self.output(plan, 4, hold=lambda t: t >= 2.55)[0]
+        bed = self.output([], 4)[0]
+        self.assertTrue(any(bed))
+        self.assertNotEqual(pcm[:int(2.55*HZ)], bed[:int(2.55*HZ)])
+        self.assertTrue(pcm[2550*48:] == bed[2550*48:])
+
+
+if __name__ == "__main__":
+    unittest.main()

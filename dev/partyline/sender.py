@@ -8,6 +8,7 @@ import time
 
 from .director import AudioGuard, Director, finish_cut
 from .link import Link
+from .music import Unavailable
 from .mux import BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
 _TAG_TICK = .001  # FLV timestamps advance in milliseconds.
@@ -288,7 +289,7 @@ class Feed:
             retry = min(4., retry*2)
 
 
-def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lambda: False):
+def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lambda: False, mix=None):
     """Own exactly one in-memory session key. Reader never sees it.
 
     reader() returns an iterator of Verified, after all existing source, privacy,
@@ -305,9 +306,11 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
     try:
         if not isinstance(secret, bytearray) or not re.fullmatch(rb"[A-Za-z0-9_-]{12,128}", secret):
             raise ValueError("invalid terminal input")
-        mux = Splicer(standby)
+        mux = Splicer(standby, mix)
         window.check()
         rotating = isinstance(reader, dict)
+        if mix and not rotating:
+            raise ValueError("program mix requires guarded cameras")
         inputs = reader if rotating else {None: reader}
         feeds = {name: Feed(mux, window.clock, window.wall) for name in inputs}
         feed = Director(feeds) if rotating else feeds[None]
@@ -341,6 +344,9 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             window.check(65536)  # reserve handshake traffic on every new connection
             link = None
             try:
+                if mix:
+                    mix.prepare(0, mux.silence)
+                    window.check()
                 link = connect(secret, window.check)
                 link.put(mux.header, begin=lambda: window.charge(len(mux.header)))
                 report("transport opened")
@@ -409,11 +415,16 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     # Prepare the safe prefix first. A continuous, still-current
                     # tail can replace it only in the same worker write as the
                     # first picture. No wait can separate those decisions.
-                    packets, next_tail = mux.playout(block, position, tail, continuous=False)
+                    try:
+                        packets, next_tail = mux.playout(block, position, tail, continuous=False)
+                    except Unavailable:
+                        report("input unavailable", "camera audio")
+                        return False
                     prefix = len(tail)
                     ms, picture = packets[prefix]
                     committed = False
-                    if prefix and selected and selected.continuous and tail_source.current(window.wall()):
+                    if (prefix and selected and selected.continuous and not levels_changed
+                            and tail_source.current(window.wall())):
                         joined = b"".join(raw for _, raw in tail) + picture
                         if len(joined) <= 1 << 20:  # Respect the worker's existing limit.
                             committed = send(ms, joined, selected, tail_source)
@@ -427,12 +438,12 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                             return False
                     if rotating:
                         changed(selected)
-                    live = selected if selected and selected.item.revocable else None
+                    live = selected if selected and (mix or selected.item.revocable) else None
                     guarded = rotating and live is not None
                     # Pass the entire GOP through the guard. Its last two AAC
                     # tags stay unsent for the existing cross-GOP tail logic.
                     outgoing = packets + next_tail if guarded else packets
-                    write_tag = AudioGuard(send, mux.silence) if guarded else send
+                    write_tag = AudioGuard(send, mux.bed) if guarded else send
                     for i in range(prefix+1, len(outgoing)):
                         t, raw = outgoing[i]
                         if write_tag(t, raw, live, playing=True):
@@ -466,9 +477,16 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if window.until is None and (position + 1)*BLOCK_MS > _FLV_CLOCK_MS:
                         break
                     window.wait(start + position*BLOCK_MS/1000)
+                    levels_changed = False
+                    if mix and position:
+                        levels_changed = mix.prepare(position, mux.silence)
+                        window.check()
+                        if not mix.ready:
+                            report("input unavailable", "program audio")
+                            discard()
                     if window.snapshot() != version:
                         discard()
-                    selected = None if on_hold() or position == 0 else feed.select()
+                    selected = None if on_hold() or not position or (mix and not mix.ready) else feed.select()
                     skipped = set()
                     while selected:
                         if not rotating:
@@ -500,6 +518,8 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         stop.set()
         if isinstance(secret, bytearray):
             secret[:] = bytes(len(secret))
+        if mix:
+            mix.close()
         for thread, source in workers:
             if hasattr(source, "cancel"):
                 source.cancel()

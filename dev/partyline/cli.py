@@ -28,7 +28,7 @@ if __name__ == "__main__":
         shutil.copyfile(module, package / module.name)
     sys.path.insert(0, snapshot.name)
 
-from partyline import mux, output, sender, terminal
+from partyline import music, mux, output, sender, terminal
 
 
 class Problem(Exception):
@@ -52,12 +52,18 @@ def write(path, data):
         os.fsync(f.fileno())
 
 
-def stamp(path):
-    s = path.lstat()
+def file_stamp(path, s):
     if (not stat.S_ISREG(s.st_mode) or stat.S_IMODE(s.st_mode) != 0o600
-            or s.st_uid != os.getuid() or s.st_nlink != 1 or s.st_size > 4096):
+            or s.st_uid != os.getuid() or s.st_nlink != 1):
         raise Problem(f"Expected a private 0600 file at {path}")
     return s.st_dev, s.st_ino, s.st_ctime_ns
+
+
+def stamp(path):
+    s = path.lstat()
+    if s.st_size > 4096:
+        raise Problem(f"Oversized control file at {path}")
+    return file_stamp(path, s)
 
 
 @dataclass(frozen=True)
@@ -345,7 +351,56 @@ def control(host, stop):
             print("No transport event recorded.")
 
 
-def start(host, slate):
+def program_mix(host):
+    """An explicit private mix. No auto-discovery, retargeting or file watcher."""
+    import wave
+
+    root = private(host.assets)
+    path = root / "mix.json"
+
+    def read():
+        before = stamp(path)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            if file_stamp(path, os.fstat(f.fileno())) != before:
+                raise Problem("Mix controls changed")
+            cfg = json.loads(f.read(4097), object_pairs_hook=unique_fields)
+        if (before != stamp(path) or not isinstance(cfg, dict)
+                or set(cfg) != {"music", "musicDb", "gameDb", "muteMusic", "muteGame"}
+                or type(cfg["music"]) is not bool):
+            raise Problem("Invalid private mix.json")
+        return cfg["music"], music.Levels(cfg["musicDb"], cfg["gameDb"],
+                                          cfg["muteMusic"], cfg["muteGame"])
+
+    enabled, _ = read()
+    pcm = b"\0\0"
+    track = root / "music.wav"
+    if enabled:
+        with os.fdopen(os.open(track, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            version = file_stamp(track, os.fstat(f.fileno()))
+            with wave.open(f, "rb") as source:
+                if (source.getnchannels(), source.getsampwidth(), source.getframerate()) != (1, 2, 48000):
+                    raise Problem("Expected 48 kHz mono 16-bit PCM music.wav")
+                pcm = source.readframes(source.getnframes())
+                if len(pcm) != 2 * source.getnframes() or version != file_stamp(track, track.lstat()):
+                    raise Problem("Incomplete or changed music.wav")
+
+    def controls():
+        try:
+            private(root)
+            active, levels = read()
+            if active == enabled and (not enabled or version == file_stamp(track, track.lstat())):
+                if enabled:
+                    return levels
+                return music.Levels(0, levels.game_db, True, levels.mute_game)
+        except (OSError, ValueError, Problem, TypeError, OverflowError, RecursionError):
+            pass
+        # Withdrawal, a partial edit or a different asset never unmutes a bus.
+        return music.Levels(0, 0, True, True)
+
+    return music.Mixer(pcm, controls)
+
+
+def start(host, slate, mix=None):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise Problem("Run ./connect in a local terminal. Use ./connect check for a keyless test.")
     runs = create(host.state / "runs")
@@ -356,12 +411,12 @@ def start(host, slate):
     fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_sender(host, runs, run, slate)
+        run_sender(host, runs, run, slate, mix)
     finally:
         os.close(fd)
 
 
-def run_sender(host, runs, run, slate):
+def run_sender(host, runs, run, slate, mix=None):
     write(run / "status.log", b"")
     pointer = run / "pointer"
     write(pointer, run.name.encode())
@@ -384,7 +439,7 @@ def run_sender(host, runs, run, slate):
         identity = host.state.stat()
         used = terminal.run(runs, run.name, None, None,
                             lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
-                            event, stops=host.stops(), youtube_ongoing=True)
+                            event, stops=host.stops(), youtube_ongoing=True, mix=mix)
     except sender.Ended:
         print("Cancelled before broadcast.")
     finally:
@@ -400,14 +455,27 @@ def main():
                "Standby plays until an approved camera is ready. Ctrl+C or stop ends just this run. "
                "Run ./connect again to restart. No keys in arguments or files. See docs/party-line.md.")
     parser.add_argument("command", choices=("check", "status", "stop"), nargs="?")
+    parser.add_argument("--mix", action="store_true", help=(
+        "Opt into private mix.json beside the standby clip. Set music (true loads a private "
+        "48 kHz mono PCM16 music.wav), musicDb and gameDb (dB up to 0), muteMusic and muteGame "
+        "(booleans). Atomically replace this 0600 file for level and mute changes at block boundaries."))
     args = parser.parse_args()
     host = Host(Path.home())
     if args.command in ("status", "stop"):
         return control(host, args.command == "stop")
     with ownership(host, args.command == "check"):
         slate = host.check()
+        mix = program_mix(host) if args.mix else None
         if args.command is None:
-            return start(host, slate)
+            return start(host, slate, mix)
+        if mix:
+            try:
+                silence = mux.Splicer(slate).silence
+                mix.prepare(0, silence)
+                mix.program(0, (silence,) * music.index(mux.BLOCK_MS))
+                print("Private program mix verified.")
+            finally:
+                mix.close()
     # Don't hold the sender lock while doing the optional offline decode.
     print("Sender ready. Standby verified. No key read or YouTube connection.")
     ready = failed = False

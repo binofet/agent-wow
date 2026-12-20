@@ -62,7 +62,7 @@ def _directory(path):
 
 
 def run(root, session, until, allowance, permitted, standby, reader, event, *,
-        stops=(), youtube_ongoing=False):
+        stops=(), youtube_ongoing=False, mix=None):
     """Only an explicitly ongoing YouTube session can omit both limits.
 
     root is shared across runs. session is a fresh private child directory.
@@ -119,7 +119,8 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
             os.fsync(parent)
         finally:
             os.close(parent)
-        broadcast(secret, standby, reader, window, event, hold=hold)
+        options = {"mix": mix} if mix is not None else {}
+        broadcast(secret, standby, reader, window, event, hold=hold, **options)
     finally:
         if secret is not None:
             secret[:] = bytes(len(secret))
