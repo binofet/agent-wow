@@ -43,6 +43,7 @@ class Commentary(music.Mixer):
         self.source = self.decoder = self.press = None
         self.overlap = self.clean = self.bed_only = self.no_game = ZERO
         self.envelope = Duck()
+        self.reserved = {}
 
     def connected(self, report):
         self.report = report
@@ -98,8 +99,20 @@ class Commentary(music.Mixer):
             pcm.append(bytes(mono.planes[0])[:BYTES])
         return b"".join(pcm)
 
+    def speech(self, stamps, source, lag):
+        if not self.reserved:
+            return self.gate.take(len(stamps) * BYTES, lag)
+        # AudioGuard.mute and a refused GOP join both replace the unsent
+        # tags individually, in order. A new press cannot fill an old slot.
+        mux.require(source is None and len(stamps) == 1 and stamps[0] == next(iter(self.reserved)))
+        press, frame = self.reserved.pop(stamps[0])
+        if press is not None and self.gate.current(press):
+            return press, frame
+        self.reserved = dict.fromkeys(self.reserved, (None, None))
+        return None, None
+
     def render(self, raw, selected, prior, due_ms):
-        """Return the proposal, a no-speech substitute and a final hold check."""
+        """Propose a write with separate release and zero-byte refusal paths."""
         # A continuous join contains two tags from the *prior* block and
         # only the picture from the new block. Each has its own AAC context.
         source = prior if prior is not None else (selected.item if selected else None)
@@ -116,7 +129,7 @@ class Commentary(music.Mixer):
             first = (stamps[0] * 48 + music.SAMPLES // 2) // music.SAMPLES
             bed = music.loop(self.pcm, first * music.SAMPLES, len(tags) * music.SAMPLES)
             game = self.game(source, tags)
-            press, voice = self.gate.take(len(bed), due_ms * 48 - first * music.SAMPLES)
+            press, voice = self.speech(stamps, source, due_ms * 48 - first * music.SAMPLES)
             # The music may cross camera cuts. Game may cross a mic release,
             # but a prior press must never supply even the encoder overlap.
             clean = self.clean if self.source is source else self.bed_only
@@ -124,11 +137,11 @@ class Commentary(music.Mixer):
             if self.press is press:
                 overlap = self.overlap if self.source is source else self.no_game
             before = copy(self.envelope)
-            dry = copy(self.envelope)
+            old_press, old_bed, old_voice = self.press, self.bed_only, self.no_game
             mix = self.envelope.mix(bed, game, voice, self.levels, self.voice_db, self.duck_db)
             zero = bytes(len(bed))
-            bed_only = dry.mix(bed, zero, zero if press else None,
-                               self.levels, self.voice_db, self.duck_db)
+            bed_only = copy(before).mix(bed, zero, zero if press else None,
+                                        self.levels, self.voice_db, self.duck_db)
             without_voice = (copy(before).mix(bed, game, zero, self.levels,
                                               self.voice_db, self.duck_db) if press else mix)
             independent = (copy(before).mix(bed, zero, voice, self.levels,
@@ -146,17 +159,35 @@ class Commentary(music.Mixer):
             if prior is not None:
                 self.source = self.decoder = None
                 self.overlap, self.clean = self.no_game, self.bed_only
+
+            def refused():
+                # The worker received no bytes. Undo only this proposal,
+                # including a possible release substitution. Never rewind
+                # the input FIFO or keep the rejected camera's decoder.
+                self.source = self.decoder = None
+                self.envelope = before
+                self.clean = self.bed_only = old_bed
+                held = press is not None and self.press is press and self.gate.current(press)
+                keep = held and old_press is press
+                self.press = press if keep else None
+                self.overlap = self.no_game = old_voice if keep else old_bed
+                self.reserved = {
+                    ms: (press, voice[i * BYTES:(i + 1) * BYTES]) if held else (None, None)
+                    for i, ms in enumerate(stamps)
+                }
+
             if press is None:
-                return proposal, safe, None
+                return proposal, None, None, refused
 
             def released():
                 # No byte has left the sender. Render this same camera sample
                 # once with the release envelope and no speech history.
                 self.press = None
-                self.envelope = before
+                self.reserved = dict.fromkeys(self.reserved, (None, None))
+                self.envelope = copy(before)
                 self.bed_only = copy(before).mix(bed, zero, None, self.levels,
                                                  self.voice_db, self.duck_db)[-BYTES:]
-                regular = before.mix(bed, game, None, self.levels, self.voice_db, self.duck_db)
+                regular = self.envelope.mix(bed, game, None, self.levels, self.voice_db, self.duck_db)
                 self.no_game = self.bed_only
                 self.clean = self.overlap = self.bed_only if prior is not None else regular[-BYTES:]
                 try:
@@ -167,7 +198,7 @@ class Commentary(music.Mixer):
                     pass
                 return safe
 
-            return proposal, released, lambda: self.gate.current(press)
+            return proposal, released, lambda: self.gate.current(press), refused
         except Exception:
             # No raw game bypass on an audio failure. Never expose speech,
             # exception text or another camera. Video keeps its original guard.
@@ -176,4 +207,4 @@ class Commentary(music.Mixer):
                 self.failed = True
                 self.gate.fault()
                 self.report("commentary", "mix unavailable")
-            return safe, safe, None
+            return safe, None, None, None

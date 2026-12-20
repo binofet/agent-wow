@@ -506,28 +506,37 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                                              intact=lambda: feeds[selected.lane].intact(selected, prior))
 
                     resume = (lambda: authorize(0)) if selected is not None else None
-                    if commentary and raw[0] == AUDIO:
-                        raw, released, live = commentary.render(raw, selected, prior, max(ms, position * BLOCK_MS))
-                        if live:
-                            # Link returns False only before the first byte.
-                            # Preserve camera withdrawal and never replay a
-                            # partial or uncertain write on a mic release.
-                            revoked = False
 
-                            def audible():
-                                nonlocal revoked
-                                revoked = not live()
-                                return not revoked
+                    def put(frame):
+                        return link.put(frame, begin=lambda: authorize(len(frame)), resume=resume)
 
-                            # A short write has already been charged. Recheck
-                            # this exact press even on standby. On loss Link
-                            # aborts the incomplete frame without substitution.
-                            sent = link.put(raw, begin=lambda: authorize(len(raw), audible),
-                                            resume=lambda: authorize(0, live))
-                            if not revoked:
-                                return sent
-                            raw = released()
-                    return link.put(raw, begin=lambda: authorize(len(raw)), resume=resume)
+                    if not commentary or raw[0] != AUDIO:
+                        return put(raw)
+
+                    raw, released, live, refused = commentary.render(
+                        raw, selected, prior, max(ms, position * BLOCK_MS))
+                    if live is None:
+                        sent = put(raw)
+                    else:
+                        revoked = False
+
+                        def audible():
+                            nonlocal revoked
+                            revoked = not live()
+                            return not revoked
+
+                        # A short write has already been charged. Recheck
+                        # this exact press even on standby. On loss Link
+                        # aborts the incomplete frame without substitution.
+                        sent = link.put(raw, begin=lambda: authorize(len(raw), audible),
+                                        resume=lambda: authorize(0, live))
+                        if sent is False and revoked:
+                            sent = put(released())
+                    # Only a definitive refusal before byte one reaches
+                    # this branch. A short or uncertain write raises.
+                    if sent is False and refused is not None:
+                        refused()
+                    return sent
 
                 def changed(cut):
                     nonlocal previous
