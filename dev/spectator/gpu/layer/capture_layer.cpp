@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 #include "../interop/host_encoder.h"
+#include "../frame_timing.h"
 #include "capture_control.h"
 
 #include <algorithm>
@@ -21,6 +22,8 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr char Marker[] = "WB_OFFSCREEN_FRAME_V1:";
+constexpr char TimedMarker[] = "WB_OFFSCREEN_FRAME_V2:";
+static_assert(sizeof(Marker)==sizeof(TimedMarker));
 constexpr char LayerName[] = "VK_LAYER_WB_gpu_capture";
 using wb_capture::capture_options;
 void check(VkResult value, const char* operation) {
@@ -61,7 +64,8 @@ struct Capture {
     }
     ~Capture();
     void initialize(uint32_t w,uint32_t h,VkFormat f);
-    bool frame(VkImage image,VkImageLayout layout,uint64_t sequence);
+    bool frame(VkImage image,VkImageLayout layout,uint64_t sequence,
+               Clock::time_point received,const wb_capture::PresentTiming& timing);
     void finish();
 };
 struct Device {
@@ -213,10 +217,14 @@ void Capture::initialize(uint32_t w,uint32_t h,VkFormat f) {
         options.mode==WB_HOST_ENCODER_UNLIMITED?"unlimited":"bounded");
 }
 
-bool Capture::frame(VkImage image,VkImageLayout layout,uint64_t sequence) {
+bool Capture::frame(VkImage image,VkImageLayout layout,uint64_t sequence,
+                    Clock::time_point received,const wb_capture::PresentTiming& timing) {
     auto& d=owner;
     if(sequence!=count+1)throw std::runtime_error("nonconsecutive frame marker");
-    check(d.get<PFN_vkWaitForFences>("vkWaitForFences")(d.device,1,&fence,VK_TRUE,5'000'000'000ull),"wait prior capture fence");
+    const auto wait=d.get<PFN_vkWaitForFences>("vkWaitForFences");
+    const auto before_fence=Clock::now();
+    check(wait(d.device,1,&fence,VK_TRUE,5'000'000'000ull),"wait prior capture fence");
+    const auto after_fence=Clock::now();
     check(d.get<PFN_vkResetFences>("vkResetFences")(d.device,1,&fence),"reset capture fence");
     check(d.get<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(commands,0),"reset capture commands");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -258,9 +266,19 @@ bool Capture::frame(VkImage image,VkImageLayout layout,uint64_t sequence) {
     auto result=wb_host_encoder_encode(encoder,sequence,timestamp,error,sizeof(error));
     if(result==WB_HOST_ENCODER_ERROR)throw std::runtime_error(std::string("encode back buffer: ")+error);
     ++count;
-    std::fprintf(stderr,"WB_GPU_FRAME sequence=%llu monotonic_us=%llu submit_to_write_ms=%.3f\n",
+    // Keep the frame ledger byte-compatible. Stage observations are numeric
+    // only, emitted in the same write, outside the submit-to-write interval.
+    const auto written=Clock::now();
+    auto us=[](Clock::duration dt) -> long long {
+        return std::chrono::duration_cast<std::chrono::microseconds>(dt).count();
+    };
+    std::fprintf(stderr,"WB_GPU_FRAME sequence=%llu monotonic_us=%llu submit_to_write_ms=%.3f\n"
+        "WB_GPU_TIMING sequence=%llu present_interval_us=%lld game_us=%lld previous_present_us=%lld "
+        "lock_us=%lld pace_us=%lld flush_us=%lld queue_us=%lld layer_us=%lld fence_us=%lld commands_us=%lld\n",
         static_cast<unsigned long long>(sequence),static_cast<unsigned long long>(timestamp),
-        std::chrono::duration<double,std::milli>(Clock::now()-now).count());
+        std::chrono::duration<double,std::milli>(written-now).count(),
+        static_cast<unsigned long long>(sequence),timing.interval,timing.game,timing.native,timing.lock,
+        timing.pace,timing.flush,timing.queue,us(before_fence-received),us(after_fence-before_fence),us(now-after_fence));
     return result==WB_HOST_ENCODER_COMPLETE;
 }
 
@@ -384,8 +402,11 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice device,VkImage image,const Vk
     d->get<PFN_vkDestroyImage>("vkDestroyImage")(device,image,allocator);
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkSetDebugUtilsObjectNameEXT(VkDevice device,const VkDebugUtilsObjectNameInfoEXT* name) {
+    const bool timed=name && name->pObjectName && !std::strncmp(name->pObjectName,TimedMarker,sizeof(TimedMarker)-1);
+    const bool frame=timed || (name && name->pObjectName && !std::strncmp(name->pObjectName,Marker,sizeof(Marker)-1));
+    const auto received=frame?Clock::now():Clock::time_point{};
     auto d=device_for(device);if(!d)return VK_ERROR_INITIALIZATION_FAILED;
-    if(!name || !name->pObjectName || std::strncmp(name->pObjectName,Marker,sizeof(Marker)-1)) {
+    if(!frame) {
         auto next=reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(d->gdpa(device,"vkSetDebugUtilsObjectNameEXT"));
         return next?next(device,name):VK_SUCCESS;
     }
@@ -394,8 +415,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkSetDebugUtilsObjectNameEXT(VkDevice device,cons
     if(d->complete)return VK_SUCCESS;
     try {
         unsigned width=0,height=0,format=0,layout=0,family=0,index=0;unsigned long long sequence=0;int end=0;
-        if(name->objectType!=VK_OBJECT_TYPE_IMAGE || std::sscanf(name->pObjectName+sizeof(Marker)-1,"%u:%u:%u:%u:%llu:%u:%u%n",
-            &width,&height,&format,&layout,&sequence,&family,&index,&end)!=7 || name->pObjectName[sizeof(Marker)-1+end])
+        wb_capture::PresentTiming timing;
+        const char* fields=name->pObjectName+sizeof(Marker)-1;
+        if(name->objectType!=VK_OBJECT_TYPE_IMAGE || std::sscanf(fields,"%u:%u:%u:%u:%llu:%u:%u%n",
+            &width,&height,&format,&layout,&sequence,&family,&index,&end)!=7 ||
+            (timed?!timing.parse(fields+end):fields[end]!='\0'))
             throw std::runtime_error("invalid frame marker");
         if(family!=d->family || index!=0)throw std::runtime_error("marker queue does not match the capture queue");
         auto image=reinterpret_cast<VkImage>(static_cast<uintptr_t>(name->objectHandle));
@@ -420,7 +444,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkSetDebugUtilsObjectNameEXT(VkDevice device,cons
         }
         if(width!=d->capture->width || height!=d->capture->height || VkFormat(format)!=d->capture->format)
             throw std::runtime_error("back buffer resize not supported by bounded prototype");
-        if(d->capture->frame(image,VkImageLayout(layout),sequence)) {
+        if(d->capture->frame(image,VkImageLayout(layout),sequence,received,timing)) {
             d->capture->finish();
             d->capture.reset();
             d->complete=true;

@@ -595,6 +595,38 @@ class OffscreenRecorderTest(unittest.TestCase):
                     self.assertNotIn("effectiveFps", health)
                     self.assertEqual(health["frames"], 1 if lead else 0)
 
+    def test_native_cadence_keeps_stalls_and_matches_only_real_frames(self):
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        frames = []
+        def frame(n, pts):
+            return f"WB_GPU_FRAME sequence={n} monotonic_us={pts} submit_to_write_ms=3.418\n"
+        def timing(n):
+            return (f"WB_GPU_TIMING sequence={n} present_interval_us=40000 game_us=31000 "
+                    "previous_present_us=-1 lock_us=2 pace_us=0 flush_us=400 queue_us=60 "
+                    "layer_us=20 fence_us=5 commands_us=80\n")
+
+        gpu.log.write_text(frame(1, 0) + frame(2, 37_923_728) + timing(1) + timing(2)[:25])
+        health = gpu.poll(lambda *row: frames.append(row))
+        rolling = health["nativeRolling"]
+        self.assertNotIn("meanUs", rolling)
+        self.assertEqual(rolling["gapMsMax"], 37_923.728)
+        self.assertEqual(rolling["fps"], 0.1)
+        with gpu.log.open("a") as log:
+            log.write(timing(2)[25:] + frame(3, 37_963_728))
+        rolling = gpu.poll(lambda *row: frames.append(row))["nativeRolling"]
+        self.assertEqual(frames, [(1, 0), (2, 37_923_728), (3, 37_963_728)])
+        self.assertEqual(rolling["samples"]["game"], 1)
+        self.assertNotIn("previous_present", rolling["meanUs"])
+        self.assertEqual(rolling["meanUs"]["game"], 31_000)
+        self.assertEqual(rolling["meanUs"]["fence"], 5)
+        self.assertEqual(rolling["meanUs"]["pace"], 0)
+        with gpu.log.open("a") as log:
+            log.writelines(frame(n, 37_923_728 + (n - 2) * 40_000) for n in range(4, 253))
+        health = gpu.poll()
+        self.assertEqual(health["nativeGapMsMax"], 37_923.728)
+        self.assertEqual(health["nativeRolling"], {"endPtsUs": 47_923_728, "spanUs": 10_000_000,
+                                                   "intervals": 250, "fps": 25, "gapMsMax": 40})
+
     def test_frame_ledger_is_incremental_and_close_count_is_verified(self):
         gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
         origin = "WB GPU capture initialized native_bits=64 size=960x600 container=matroska origin_monotonic_us=1000000 origin_wall_before_us=9000000 origin_wall_after_us=9000002\n"

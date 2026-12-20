@@ -1,4 +1,5 @@
 #include "../dxvk_d3d9_interop.hpp"
+#include "../../frame_timing.h"
 
 #include <atomic>
 #include <bit>
@@ -380,6 +381,12 @@ LONGLONG tickFrequency;
 LONGLONG nextFrame;
 uint64_t sequence;
 thread_local bool forwardingDevicePresent;
+thread_local wb_capture::PreviousPresent previousPresent;
+
+LONGLONG sampleCounter() {
+    LARGE_INTEGER counter{};
+    return QueryPerformanceCounter(&counter) ? counter.QuadPart : -1;
+}
 
 bool waitForFrame() {
     LARGE_INTEGER counter{};
@@ -411,10 +418,13 @@ PFN_vkSetDebugUtilsObjectNameEXT markerFunction(VkDevice device) {
         getProc(device, "vkSetDebugUtilsObjectNameEXT")) : nullptr;
 }
 
-HRESULT captureSwapchain(IDirect3DSwapChain9* swapchain) {
+HRESULT captureSwapchain(IDirect3DSwapChain9* swapchain, LONGLONG entry, uint64_t& frame) {
+    const auto beforeLock = sampleCounter();
     WriteLock lock(frameLock);
+    const auto beforePace = sampleCounter();
     if (!waitForFrame())
         return report("30 Hz QPC frame pacing");
+    const auto afterPace = sampleCounter();
 
     IDirect3DDevice9* rawDevice = nullptr;
     HRESULT result = swapchain->GetDevice(&rawDevice);
@@ -430,7 +440,9 @@ HRESULT captureSwapchain(IDirect3DSwapChain9* swapchain) {
     if (FAILED(result) || !interop)
         return report("device Vulkan interop", FAILED(result) ? result : D3DERR_NOTAVAILABLE);
 
+    const auto beforeFlush = sampleCounter();
     interop->FlushRenderingCommands();
+    const auto afterFlush = sampleCounter();
     IDirect3DSurface9* rawSurface = nullptr;
     result = swapchain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &rawSurface);
     ComPtr<IDirect3DSurface9> surface(rawSurface);
@@ -464,10 +476,15 @@ HRESULT captureSwapchain(IDirect3DSwapChain9* swapchain) {
     if (!setObjectName)
         return report("resolve vkSetDebugUtilsObjectNameEXT");
 
-    char marker[128]{};
-    const int length = std::snprintf(marker, sizeof(marker), "WB_OFFSCREEN_FRAME_V1:%u:%u:%u:%u:%llu:%u:%u",
+    frame = ++sequence;
+    auto timing = previousPresent.next(frame, entry, tickFrequency);
+    timing.lock = wb_capture::elapsed_us(beforeLock, beforePace, tickFrequency);
+    timing.pace = wb_capture::elapsed_us(beforePace, afterPace, tickFrequency);
+    timing.flush = wb_capture::elapsed_us(beforeFlush, afterFlush, tickFrequency);
+    char marker[320]{};
+    const int length = std::snprintf(marker, sizeof(marker), "WB_OFFSCREEN_FRAME_V2:%u:%u:%u:%u:%llu:%u:%u",
         info.extent.width, info.extent.height, static_cast<unsigned>(info.format), static_cast<unsigned>(layout),
-        static_cast<unsigned long long>(++sequence), queueFamily, queueIndex);
+        static_cast<unsigned long long>(frame), queueFamily, queueIndex);
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(marker))
         return report("format frame marker");
 
@@ -478,7 +495,13 @@ HRESULT captureSwapchain(IDirect3DSwapChain9* swapchain) {
     name.pObjectName = marker;
     VkResult markResult;
     {
+        const auto beforeQueue = sampleCounter();
         SubmissionLock submission(*interop);
+        timing.queue = wb_capture::elapsed_us(beforeQueue, sampleCounter(), tickFrequency);
+        const auto space = sizeof(marker) - length;
+        const int written = timing.format(marker + length, space);
+        if (written <= 0 || static_cast<size_t>(written) >= space)
+            return report("format frame timing");
         markResult = setObjectName(vkDevice, &name);
     }
     return markResult == VK_SUCCESS ? D3D_OK : report("publish Vulkan frame marker");
@@ -486,12 +509,18 @@ HRESULT captureSwapchain(IDirect3DSwapChain9* swapchain) {
 
 HRESULT STDMETHODCALLTYPE onSwapchainPresent(IDirect3DSwapChain9* self, const RECT* source, const RECT* destination,
                                              HWND, const RGNDATA* dirty, DWORD flags) {
-    if (!forwardingDevicePresent) {
-        const HRESULT result = captureSwapchain(self);
-        if (FAILED(result))
-            return result;
-    }
-    return swapchainPresentHook.native<decltype(&onSwapchainPresent)>()(self, source, destination, nullptr, dirty, flags);
+    const auto native = swapchainPresentHook.native<decltype(&onSwapchainPresent)>();
+    if (forwardingDevicePresent)
+        return native(self, source, destination, nullptr, dirty, flags);
+    const auto entry = sampleCounter();
+    uint64_t frame{};
+    const HRESULT capture = captureSwapchain(self, entry, frame);
+    if (FAILED(capture))
+        return capture;
+    const auto forward = sampleCounter();
+    const auto result = native(self, source, destination, nullptr, dirty, flags);
+    previousPresent = {frame, entry, forward, sampleCounter()};
+    return result;
 }
 
 bool installImplicitSwapchain(IDirect3DDevice9* device) {
@@ -504,12 +533,14 @@ bool installImplicitSwapchain(IDirect3DDevice9* device) {
 
 HRESULT STDMETHODCALLTYPE onDevicePresent(IDirect3DDevice9* self, const RECT* source, const RECT* destination,
                                           HWND, const RGNDATA* dirty) {
+    const auto entry = sampleCounter();
     IDirect3DSwapChain9* rawSwapchain = nullptr;
     const HRESULT result = self->GetSwapChain(0, &rawSwapchain);
     ComPtr<IDirect3DSwapChain9> swapchain(rawSwapchain);
     if (FAILED(result) || !swapchain)
         return report("device GetSwapChain", FAILED(result) ? result : D3DERR_NOTAVAILABLE);
-    const HRESULT capture = captureSwapchain(swapchain.get());
+    uint64_t frame{};
+    const HRESULT capture = captureSwapchain(swapchain.get(), entry, frame);
     if (FAILED(capture))
         return capture;
 
@@ -517,7 +548,10 @@ HRESULT STDMETHODCALLTYPE onDevicePresent(IDirect3DDevice9* self, const RECT* so
         ForwardDevicePresent() { forwardingDevicePresent = true; }
         ~ForwardDevicePresent() { forwardingDevicePresent = false; }
     } forwarding;
-    return devicePresentHook.native<decltype(&onDevicePresent)>()(self, source, destination, nullptr, dirty);
+    const auto forward = sampleCounter();
+    const auto presented = devicePresentHook.native<decltype(&onDevicePresent)>()(self, source, destination, nullptr, dirty);
+    previousPresent = {frame, entry, forward, sampleCounter()};
+    return presented;
 }
 
 HRESULT STDMETHODCALLTYPE onReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* requested) {
