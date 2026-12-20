@@ -126,6 +126,7 @@ class _Producer(world._Producer):
         self.ends = None
         self.coverage_lock = threading.Lock()
         self.legacy = legacy
+        self.media_cutoff = None
 
         def current():
             sample = observe()
@@ -176,6 +177,14 @@ class _Producer(world._Producer):
             self.ends = ends
         return True
 
+    def fresh(self, now):
+        return self.media_cutoff is None or self.media_cutoff.allows(now)
+
+    def _allowed(self):
+        # Never seal or publish past the release's own age bound. The
+        # original owner cutoff remains in force even between releases.
+        return super()._allowed() and self.fresh(time.time())
+
     def _receive(self, segment, raw):
         require(type(segment) is Segment and segment.take == self.take)
         first = self.take.first_frame + self.sequence * pvp.SECONDS * _FPS
@@ -190,10 +199,10 @@ class _Producer(world._Producer):
             # readback of block one, rounded down, even when we rounded
             # the delay clock up. This never ends the owner's commission.
             until = starts[1] + 70
+            self.media_cutoff = pvp.Cutoff(until)
             if self.take.until != release.OWNER_STOP:
                 until = min(until, self.take.until)
             self.binding["until"] = until
-            self.cutoff = pvp.Cutoff(until)
         super()._receive(receipt, raw, pts=pts, readbacks=starts, motion=self.legacy)
 
 
@@ -264,6 +273,7 @@ class _Lane:
         self.stop = pvp.Cutoff(take.until)
         self.recorder = _RecorderClock()
         self.live = None
+        self.spent = None  # A withdrawn tail still anchors the next capture.
         self.retired = False
         self.writing = threading.Lock()
         self.lock = threading.Lock()
@@ -317,7 +327,12 @@ class _Lane:
             self.checking += 1
         try:
             for writer, _ in snapshot:
-                writer.check()
+                # A spent release loses its binding, never its owner checks.
+                # In particular, a stop or a failed observation at the age
+                # boundary must still withdraw every queued generation.
+                require(writer._source_allowed())
+                if writer is not self.spent:
+                    writer._check_binding()
             return snapshot
         except BaseException:
             self.withdraw()
@@ -339,18 +354,28 @@ class _Lane:
                 if self.checking or self.publishing or tuple(self.queue) != snapshot:
                     return
                 now = time.time()
-                if self.live is not None:
-                    if len(self.queue) == 1 or self._latest(self.live, now) < self.live.sequence:
+                require(self.stop.allows(now))
+                while True:
+                    candidate, resources = self.queue[0]
+                    latest = self._latest(candidate, now)
+                    if candidate.fresh(now):
+                        if len(self.queue) == 1 or latest < candidate.sequence:
+                            break
+                    elif len(self.queue) == 1:
+                        # No successor yet. Keep the pin and the exact next
+                        # frame for renewal, but never reissue this binding.
+                        if self.spent is None:
+                            candidate.withdraw()
+                            self.spent = candidate
+                            self.live = None
                         return
-                    # The next cut belongs to another take. Revoke queued
-                    # media when the reader reaches the hole, even if the
-                    # next pair is still too young to replace it.
-                    _, old = self.queue.pop(0)
-                    old.close()
-                    self.live = None
-                candidate, _ = self.queue[0]
-                latest = self._latest(candidate, now)
-                if latest < 2 or not candidate.sequence or candidate.writing.locked():
+                    # Age or the first missing request ends only this
+                    # release. Fall back until another pair is eligible.
+                    self.queue.pop(0)
+                    resources.close()
+                    self.live = self.spent = None
+                if (self.live is not None or latest < 2 or not candidate.sequence
+                        or candidate.writing.locked()):
                     return
                 require(latest < candidate.sequence)
                 self.live = candidate
@@ -383,6 +408,7 @@ class _Lane:
                         require(take.generation not in self.show.generations)
                         self.show.generations.add(take.generation)
                     writer = self._stage(take, writer)
+                require(writer is not self.spent)
                 writer.receive(segment, raw)
                 self.check()
             finally:

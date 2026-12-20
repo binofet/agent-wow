@@ -246,6 +246,9 @@ class _Producer:
         self.handoff.withdraw()
 
     def _allowed(self):
+        return self._source_allowed() and not self.retired and not self.handoff.retired
+
+    def _source_allowed(self):
         # observe() returns None on any lost authority, or the owner's exact
         # take, continuously verified end UTC and matching record_view status.
         sample = self.observe()
@@ -255,8 +258,7 @@ class _Producer:
         now = time.time()
         warsong._check(self.directory, self.target)
         warsong._check(self.handoff.folder, self.assets)
-        return (not self.retired and not self.handoff.retired
-                and current == self.take and self._covered(through, now) and self.cutoff.allows(now)
+        return (current == self.take and self._covered(through, now) and self.cutoff.allows(now)
                 and status["phase"] == "recording" and status["kind"] == "observed-scene-spectator-video"
                 and type(status["encoderPid"]) is int and status["encoderPid"] == self.take.encoder_pid
                 and not {"reason", "error", "exitedChildren", "exitedBeforeCleanup"} & status.keys()
@@ -269,13 +271,16 @@ class _Producer:
     def _covered(self, through, now):
         return type(through) in (int, float) and self.through <= through <= now
 
+    def _check_binding(self):
+        with self.lock:
+            published = self.handoff.published
+            require(not self.retired and not self.handoff.retired and (self.staged or warsong._current(
+                self.handoff.folder, self.handoff.name) == (published[1] if published else None)))
+
     def check(self):
         try:
             require(not self.retired and self._allowed())
-            with self.lock:
-                published = self.handoff.published
-                require(not self.retired and (self.staged or warsong._current(
-                    self.handoff.folder, self.handoff.name) == (published[1] if published else None)))
+            self._check_binding()
         except BaseException:
             self.withdraw()
             raise
