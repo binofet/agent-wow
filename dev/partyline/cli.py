@@ -1,0 +1,396 @@
+"""Run Party Line from a checkout. One private sender per login across checkouts."""
+import argparse
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+if __name__ == "__main__":
+    # Both kinds of worker may restart mid-show. Resolve imports and subprocess
+    # paths against one private copy even if the team pulls a new revision.
+    import atexit
+    snapshot = tempfile.TemporaryDirectory(prefix="party-line-")
+    atexit.register(snapshot.cleanup)
+    package = Path(snapshot.name) / "partyline"
+    package.mkdir(mode=0o700)
+    for module in Path(__file__).resolve().parent.glob("*.py"):
+        shutil.copyfile(module, package / module.name)
+    sys.path.insert(0, snapshot.name)
+
+from partyline import mux, output, sender, terminal
+
+
+class Problem(Exception):
+    pass
+
+
+def private(path):
+    terminal._directory(path)
+    return path
+
+
+def create(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return private(path)
+
+
+def write(path, data):
+    with path.open("xb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def stamp(path):
+    s = path.lstat()
+    if (not stat.S_ISREG(s.st_mode) or stat.S_IMODE(s.st_mode) != 0o600
+            or s.st_uid != os.getuid() or s.st_nlink != 1 or s.st_size > 4096):
+        raise Problem(f"Expected a private 0600 file at {path}")
+    return s.st_dev, s.st_ino, s.st_ctime_ns
+
+
+@dataclass(frozen=True)
+class Host:
+    home: Path
+
+    @property
+    def assets(self):
+        return self.home / ".local/share/party-line"
+
+    @property
+    def state(self):
+        return self.home / ".local/state/party-line"
+
+    @property
+    def legacy(self):
+        # Existing Laniakea senders lock these directories. Never create,
+        # reset or repurpose their state when starting a new session.
+        return self.home / "dev/.wb-khadgar-1218/youtube-show/night/continuity"
+
+    def stops(self):
+        c = self.legacy
+        night = c.parent
+        old = [night.parent, night, night / "yt", night / "yt2", night / "regular", c]
+        for folder in (c / "morning", c / "day"):
+            old.extend([folder, folder / "air", folder / "youtube"])
+        return ([d / "STOP" for d in old] + [self.state / "runs/STOP"] +
+                [c / "day/YOUTUBE-HOLD", c / "morning/YOUTUBE-HOLD",
+                 self.state / "STOP", self.state / "YOUTUBE-HOLD"])
+
+    def check(self):
+        for stop in self.stops():
+            if not terminal._clear([stop]):
+                raise Problem(f"Operator hold active at {stop}")
+        if not self.assets.exists():
+            raise Problem(f"Missing Party Line assets at {self.assets}")
+        path = private(self.assets) / "recombobulating.flv"
+        if path.resolve() != path or not path.is_file():
+            raise Problem(f"Missing standby clip at {path}")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != mux.STANDBY_SHA:
+            raise Problem(f"Wrong standby clip at {path}")
+        mux.Splicer(raw)
+        output._AV()
+        return raw
+
+
+@contextmanager
+def ownership(host, checking=False):
+    # Lock before allocating any new run, including while waiting at the tty.
+    # terminal.run also holds its original lock on the runs directory.
+    with ExitStack() as stack:
+        c = host.legacy
+        state = host.state if checking else create(host.state)
+        for path in (state, c / "morning", c / "day", c / "day/youtube"):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                if path == host.state and not checking:
+                    raise
+                continue
+            stack.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Problem(f"Party Line already has an owner at {path}") from None
+        yield
+
+
+def unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise Problem("Duplicate camera field")
+        fields[key] = value
+    return fields
+
+
+@dataclass(frozen=True, kw_only=True)
+class BoundShot(sender.Verified):
+    revocable = True
+    control: Path
+    version: tuple
+    until: int
+    directory: Path
+    identity: tuple
+    original: sender.Verified
+
+    def current(self, now):
+        try:
+            info = self.directory.lstat()
+            return (self.oldest is not None and now + mux.BLOCK_MS / 1000 <= self.until
+                    and (info.st_dev, info.st_ino) == self.identity
+                    and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
+                    and self.original.current(now) and stamp(self.control) == self.version)
+        except (OSError, Problem):
+            return False
+
+
+class Camera:
+    """Bind only the camera owner's explicit handoff. Never pick the newest file."""
+    def __init__(self, host):
+        from partyline import pvp
+        self.pvp = pvp
+        self.control = host.assets / "source.json"
+        self.version = stamp(self.control)
+        data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
+        if (stamp(self.control) != self.version or not isinstance(data, dict)
+                or set(data) != {"take", "device", "inode", "origin", "until"}
+                or not isinstance(data["take"], str)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", data["take"])
+                or any(type(data[k]) is not int or data[k] <= 0 for k in data if k != "take")
+                or not data["origin"] <= time.time() < data["until"] < 2**63):
+            raise Problem("Invalid or expired camera binding")
+        root = host.home / ".local/share/atlas-fleet/incoming/party-line-goo35/PVP" / data["take"]
+        ds = private(root).lstat()
+        identity = (ds.st_dev, ds.st_ino)
+        if identity != (data["device"], data["inode"]):
+            raise Problem("Camera directory changed")
+        self.args = (str(root), identity, data["take"], data["origin"], data["until"])
+        self.reader = None
+
+    def probe(self, slate):
+        _, _, _, origin, _ = self.args
+        start = int((time.time() - origin - 30) // 2) - 2
+        splicer = mux.Splicer(slate)
+        for n in (start, start + 1):
+            item = self.pvp.prepare(*self.args, n)
+            splicer.program(item.flv)
+            if not self.bound(item).current(time.time()):
+                raise Problem("Camera withdrawn or stale")
+
+    def bind(self, run):
+        # The isolated worker only receives a pinned literal tuple. It has
+        # neither a stream key nor any executable supplied by the operator.
+        adapter = run / "approved_reader.py"
+        code = ("from partyline.pvp import serve\n\ndef stream():\n    serve(*"
+                + repr(self.args) + ")\n").encode()
+        write(adapter, code)
+        self.reader = self.pvp.Reader(adapter, hashlib.sha256(code).hexdigest(),
+                                      until=self.args[-1])
+
+    def bound(self, item):
+        return BoundShot(item.sequence, item.captured, item.flv, item.oldest,
+                         control=self.control, version=self.version, until=self.args[-1],
+                         directory=Path(self.args[0]), identity=self.args[1], original=item)
+
+    def __call__(self):
+        if stamp(self.control) != self.version:
+            return
+        for item in self.reader():
+            shot = self.bound(item)
+            if not shot.current(time.time()):
+                return
+            yield shot
+
+    def cancel(self):
+        self.reader.cancel()
+
+
+def camera(host, *, quiet=False):
+    try:
+        return Camera(host)
+    except ImportError:
+        message = "This checkout lacks the PvP reader."
+    except FileNotFoundError:
+        message = "Waiting for the owner's source.json and camera directory."
+    except (OSError, ValueError, Problem, TypeError, RecursionError) as exc:
+        message = f"Camera binding unavailable ({type(exc).__name__})."
+    if not quiet:
+        print("Standby only.", message)
+    return None
+
+
+class Input:
+    """The owner can release a take after launch. Never retarget a bound run."""
+    def __init__(self, host, run, source, event):
+        self.host, self.folder = host, create(run / "input")
+        self.source, self.event = source, event
+        self.cancelled = threading.Event()
+
+    def __call__(self):
+        while self.source is None and not self.cancelled.wait(.5):
+            self.source = camera(self.host, quiet=True)
+        if self.cancelled.is_set():
+            return
+        if self.source.reader is None:
+            self.source.bind(self.folder)
+            self.event("camera bound", self.source.args[2])
+        if not self.cancelled.is_set():
+            yield from self.source()
+
+    def cancel(self):
+        self.cancelled.set()
+        if self.source and self.source.reader:
+            self.source.cancel()
+
+
+def owned(root):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def control(host, stop):
+    root = host.state
+    if not root.exists():
+        print("Party Line is idle.")
+        return
+    path = private(root) / "current"
+    if not path.exists():
+        print("No session recorded.")
+        return
+    stamp(path)
+    name = path.read_text().strip()
+    if not re.fullmatch(r"run-[0-9a-f]{32}", name):
+        raise Problem("Bad session pointer")
+    run = private(root / "runs" / name)
+    if (run / "ended.json").is_file():
+        print("Stopped.", run)
+    elif not owned(run):
+        print("No launcher running. Last run has no end receipt.", run)
+    elif stop:
+        # Stop only this exact run. No PID signalling or persistent global stop.
+        try:
+            write(run / "STOP", b"operator stop\n")
+        except FileExistsError:
+            pass
+        print("Stop requested for", run, flush=True)
+        deadline = time.monotonic() + 8
+        while owned(run) or (owned(root) and path.read_text().strip() == name):
+            if time.monotonic() >= deadline:
+                raise Problem("Stop pending. Check ./connect status before restarting.")
+            time.sleep(.05)
+        if not (run / "ended.json").is_file():
+            raise Problem("Launcher exited without an end receipt.")
+        print("Stopped.", run)
+    else:
+        print("Session", run)
+        log = run / "status.log"
+        if log.exists():
+            with log.open("rb") as f:
+                f.seek(max(0, f.seek(0, 2) - 2048))
+                lines = f.read().decode().strip().splitlines()
+                print(lines[-1] if lines else "Waiting for first transport event.")
+        else:
+            print("No transport event recorded.")
+
+
+def start(host, slate, source):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise Problem("Run ./connect in a local terminal. Use ./connect check for a keyless test.")
+    runs = create(host.state / "runs")
+    run = runs / ("run-" + uuid.uuid4().hex)
+    run.mkdir(mode=0o700)
+    # A preflight can hold the outer lock while current still points at a
+    # crashed predecessor. Only this exact directory identifies the sender.
+    fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_sender(host, runs, run, slate, source)
+    finally:
+        os.close(fd)
+
+
+def run_sender(host, runs, run, slate, source):
+    write(run / "status.log", b"")
+    pointer = run / "pointer"
+    write(pointer, run.name.encode())
+    pointer.replace(host.state / "current")
+    lock = threading.Lock()
+    began = time.time()
+    used = None
+
+    def event(*args):
+        with lock:
+            line = " ".join(map(str, args))
+            with (run / "status.log").open("a") as f:
+                print(f"{time.time():.3f}", line, file=f)
+            print(line, flush=True)
+
+    print("Recombobulating plays first. Leave this terminal open. Ctrl+C stops this run.", flush=True)
+    try:
+        feed = Input(host, run, source, event)
+        identity = host.state.stat()
+        used = terminal.run(runs, run.name, None, None,
+                            lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
+                            event, stops=host.stops(), youtube_ongoing=True)
+    except sender.Ended:
+        print("Cancelled before broadcast.")
+    finally:
+        receipt = dict(began=began, ended=time.time(), attemptedBytes=used,
+                       senderStarted=(run / "sender.started").exists())
+        write(run / "ended.json", json.dumps(receipt).encode())
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="./connect", description="Party Line on YouTube. Run with no arguments in a terminal.",
+        epilog="check verifies standby and probes the pinned live camera offline. "
+               "Standby plays until an approved camera is ready. Ctrl+C or stop ends just this run. "
+               "Run ./connect again to restart. No keys in arguments or files. See docs/party-line.md.")
+    parser.add_argument("command", choices=("check", "status", "stop"), nargs="?")
+    args = parser.parse_args()
+    host = Host(Path.home())
+    if args.command in ("status", "stop"):
+        return control(host, args.command == "stop")
+    with ownership(host, args.command == "check"):
+        slate = host.check()
+        if args.command is None:
+            return start(host, slate, camera(host))
+    # Don't hold the sender lock while doing the optional offline decode.
+    print("Sender ready. Standby verified. No key read or YouTube connection.")
+    source = camera(host)
+    if source:
+        try:
+            source.probe(slate)
+        except Exception as exc:
+            raise Problem(f"Standby only. Camera probe failed ({type(exc).__name__}).") from None
+        print("Two delayed gameplay blocks verified for", source.args[2])
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except Problem as exc:
+        sys.exit(f"Party Line: {exc}")
+    except Exception as exc:
+        # Avoid echoing library errors in a credential-bearing process.
+        sys.exit(f"Party Line: {type(exc).__name__}. Check the private assets, FFmpeg and live source.")

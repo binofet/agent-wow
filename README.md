@@ -4,6 +4,8 @@ A programmable World of Warcraft 3.3.5a client for AI companions, party leaders,
 
 The project has grown into a game harness, reloadable Lua gameplay policies, model-driven companions, and a stock-client spectator and recording toolkit. Our goal is a party that can plan, fight, travel, recover, and improve its own behavior with progressively less operator help. That is ongoing work: a successful encounter or a passing fixture does not establish unattended dungeon or world-travel reliability.
 
+**Party Line on Laniakea** · From the checkout root, run `./connect` and paste the YouTube key at the hidden prompt. Ctrl+C stops it. Run `./connect` again to restart. [Operator guide and troubleshooting](docs/party-line.md)
+
 ## How it fits together
 
 ```mermaid

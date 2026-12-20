@@ -7,7 +7,7 @@ import threading
 import time
 
 from .link import Link
-from .mux import BLOCK_MS, FRAME_MS, Block, Splicer
+from .mux import BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
 _TAG_TICK = .001  # FLV timestamps advance in milliseconds.
 _FLV_CLOCK_MS = 1 << 32
@@ -133,6 +133,9 @@ class Verified:
     flv: bytes
     oldest: float | None = None
 
+    # A live owner can revoke a block even after its first picture.
+    revocable = False
+
     def current(self, now):
         # Legacy approved readers supply just the end of a fixed-length
         # block. A cut ledger can show that it actually took longer.
@@ -213,6 +216,14 @@ class Feed:
             return None
 
     def still_current(self, selected, *, wait=True):
+        return self._authorized(selected, wait, queued=True)
+
+    def still_playing(self, selected, *, wait=True):
+        # Five seconds is the queue limit at the first picture. A block that
+        # started inside it still checks owner, clocks and epoch on every tag.
+        return self._authorized(selected, wait, queued=False)
+
+    def _authorized(self, selected, wait, *, queued):
         # No control I/O under the producer lock. Once we have our final
         # local sample, contention must invalidate it, never delay its use.
         if not self.lock.acquire(blocking=wait):
@@ -220,7 +231,7 @@ class Feed:
             return False
         try:
             if (self.primed and selected.epoch == self.epoch
-                    and 0 <= self.clock() - selected.when <= 5
+                    and (not queued or 0 <= self.clock() - selected.when <= 5)
                     and selected.item.current(self.wall())):
                 return True
             self.primed = False
@@ -316,7 +327,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                 tail = []  # Never carry unsent audio across connections.
                 tail_source = None
 
-                def send(ms, raw, selected=None, prior=None):
+                def send(ms, raw, selected=None, prior=None, *, playing=False):
                     target = start+ms/1000
                     window.wait(target)
                     if window.clock()-target > 2:
@@ -339,11 +350,12 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                             window.check()
                             # Wait for the producer before the final scan.
                             # Never block on the producer after that scan.
-                            current = feed.still_current(selected)
+                            check = feed.still_playing if playing else feed.still_current
+                            current = check(selected)
                             if not window.cut_clear(on_hold, sampled, version):
                                 discard()
                                 return False
-                            valid = (current and feed.still_current(selected, wait=False)
+                            valid = (current and check(selected, wait=False)
                                      and (prior is None or prior.current(window.wall())))
                             if window.clock() >= sampled + FRAME_MS/1000:
                                 discard()
@@ -355,7 +367,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 
                 def emit(block, selected=None):
-                    nonlocal tail, tail_source
+                    nonlocal tail, tail_source, previous, slate
                     # Prepare the safe prefix first. A continuous, still-current
                     # tail can replace it only in the same worker write as the
                     # first picture. No wait can separate those decisions.
@@ -375,8 +387,25 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                         tail = []  # Never replay the prefix on a late fallback.
                         if not send(ms, picture, selected):
                             return False
-                    for t, raw in packets[prefix+1:]:
-                        send(t, raw)
+                    live = selected if selected and selected.item.revocable else None
+                    for i in range(prefix+1, len(packets)):
+                        t, raw = packets[i]
+                        if send(t, raw, live, playing=True):
+                            continue
+                        # Start the loop at an IDR on the very next video
+                        # timestamp. Mute every unsent AAC tag including the
+                        # held pair, without resetting the connection clock.
+                        discard()
+                        tail, tail_source = [], None
+                        fallback = iter(mux.loop[slate % len(mux.loop)].video)
+                        slate += 1
+                        previous = "standby"
+                        report("standby", position)
+                        for stamp, tag in packets[i:] + next_tail:
+                            kind = tag[0]
+                            body = next(fallback) if kind == VIDEO else mux.silence
+                            send(stamp, packet(kind, stamp, body))
+                        return True
                     tail = next_tail
                     tail_source = selected.item if selected else None
                     return True
