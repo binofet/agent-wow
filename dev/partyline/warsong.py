@@ -7,6 +7,7 @@ reservation, or None. Neither a reservation on disk nor privacyCleared grants it
 No discovery, recorder, sender or second media writer.
 """
 from contextlib import contextmanager, ExitStack
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import signal
 import stat
 import threading
@@ -22,7 +24,7 @@ import time
 
 from . import pvp, release
 from .mux import BLOCK_MS
-from .terminal import _clear, _directory
+from .terminal import _clear, _directory, _stop_latch
 
 _SECONDS = BLOCK_MS // 1000
 _SOURCE = "source.json"
@@ -60,17 +62,17 @@ def _check(fd, path):
         raise ValueError("private directory replaced")
 
 
-def _stamp(info, *, disabled=False):
-    # Rename changes ctime. Revocation additionally clears the permission bits.
-    mode = stat.S_IFMT(info.st_mode) if disabled else info.st_mode
+def _stamp(info, *, permissions=None):
+    # Rename and permission changes both update ctime.
+    mode = info.st_mode if permissions is None else stat.S_IFMT(info.st_mode) | permissions
     identity = (info.st_dev, info.st_ino, info.st_uid, mode, info.st_nlink,
                 info.st_size, info.st_mtime_ns)
     return identity, info.st_ctime_ns
 
 
-def _version(info):
+def _version(info, mode=0o600):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1):
         raise ValueError("expected private single-link file")
     return _stamp(info)
 
@@ -173,7 +175,7 @@ class _Handoff:
         if _matches(info, version) and stat.S_IMODE(info.st_mode) == 0o600:
             # Either the chmod or the following stat may report an error
             # after the change. Remember both possible versions, never replay.
-            self.disabled = _stamp(info, disabled=True)[0], None
+            self.disabled = _stamp(info, permissions=0)[0], None
             os.fchmod(fd, 0)
             current = os.fstat(fd)
             # A concurrent rename may still change ctime. In that case
@@ -197,8 +199,8 @@ class _Handoff:
         self.retired = True
         removed = False
         try:
-            # Only withdrawal can release the pin. The writer never waits for
-            # this lock and can finish a competing rename while we revoke it.
+            # Only withdrawal can release the pin. Rename never waits
+            # for this lock, so we can revoke across a competing rename.
             with self._withdrawals:
                 try:
                     self._disable()
@@ -234,7 +236,40 @@ class _Handoff:
                 return
         yield False
 
-    def update(self, binding, allowed):
+    def _reveal(self, stopped):
+        # Match only. Serialize the transition to 0600 with pin revocation.
+        # No clearance callback, directory lock or flush inside this section.
+        with self._withdrawals:
+            if self.retired:
+                return
+            pin, hidden = self.published
+            info = _lookup(self.folder, self.name)
+            if info is None or _stamp(info) != hidden:
+                raise ValueError("staged binding replaced")
+            ready = _stamp(info, permissions=0o600)[0]
+            if stopped() or self.retired:
+                self.retired = True
+                return
+            self.published = pin, (ready, None)
+            try:
+                os.fchmod(pin, 0o600)
+            except BaseException:
+                # A failed chmod may already have taken effect. Reconcile
+                # either version for cleanup without issuing a second grant.
+                if _matches(os.fstat(pin), hidden):
+                    self.published = pin, hidden
+                raise
+        # Withdrawal may disable the pin even while we read back its ctime.
+        with self.lock:
+            if self.retired or stopped():
+                self.retired = True
+                return
+            visible = _version(os.fstat(pin))
+            if visible[0] != ready:
+                raise ValueError("binding changed during release")
+            self.published = pin, visible
+
+    def update(self, binding, allowed, *, stopped=None):
         if self.retired:
             return
         if not allowed():
@@ -248,9 +283,13 @@ class _Handoff:
                 self.withdraw()
             return
 
+        # The rotating reader requires 0600. For matches keep the control
+        # unreadable across rename, directory flush and the last observation.
+        # Legacy and other lanes still commit directly by rename.
+        mode = 0 if stopped is not None else 0o600
         tmp = ".source-" + secrets.token_hex(16)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600, dir_fd=self.folder)
+                     mode, dir_fd=self.folder)
         try:
             with os.fdopen(fd, "wb", closefd=False) as file:
                 file.write(json.dumps(binding).encode())
@@ -260,8 +299,8 @@ class _Handoff:
                 if not cleared or _current(self.folder, self.name) not in (None, self.previous):
                     self.retired = True
                     return
-                staged = _version(os.fstat(fd))
-                if staged != _version(os.stat(tmp, dir_fd=self.folder, follow_symlinks=False)):
+                staged = _version(os.fstat(fd), mode)
+                if staged != _version(os.stat(tmp, dir_fd=self.folder, follow_symlinks=False), mode):
                     raise ValueError("staged binding replaced")
                 # Even a failed rename may have installed the file. Give
                 # withdrawal the pin before the first potentially visible write.
@@ -270,12 +309,13 @@ class _Handoff:
                 self.published = pin, pending
                 # If withdrawal saw no pin, it set retired before this check.
                 # Otherwise it can disable the pinned inode across the rename.
-                if self.retired:
-                    self._discard(tmp, pin)
-                    return
                 try:
+                    if self.retired or (stopped is not None and stopped()):
+                        self.retired = True
+                        self._discard(tmp, pin)
+                        return
                     os.replace(tmp, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
-                    installed = _version(os.fstat(pin))
+                    installed = _version(os.fstat(pin), mode)
                     if installed[0] != staged[0]:
                         raise ValueError("binding changed during rename")
                 except BaseException:
@@ -290,8 +330,9 @@ class _Handoff:
                         self._discard(tmp, pin)
                     raise
                 self.published = pin, installed
-            # Readers already see the binding. Let this or any other source
-            # revoke it during durability work and the subsequent observation.
+            if stopped is not None and (self.retired or stopped()):
+                self.withdraw()
+                return
             os.fsync(self.folder)
         finally:
             if fd is not None:
@@ -299,8 +340,12 @@ class _Handoff:
                     self._discard(tmp, fd)
                 finally:
                     os.close(fd)
-        if not allowed():
+        if (stopped is not None and (self.retired or stopped())) or not allowed():
             self.withdraw()
+        elif stopped is not None:
+            self._reveal(stopped)
+            if self.retired or stopped():
+                self.withdraw()
 
     def _discard(self, tmp, fd):
         info = _lookup(self.folder, tmp)
@@ -308,15 +353,89 @@ class _Handoff:
             os.unlink(tmp, dir_fd=self.folder)
 
 
+class _Stop:
+    """Latch a stop without taking a lock from the SIGTERM handler."""
+
+    def __init__(self):
+        self.requested = False
+        self._wake = self._changed = None
+        self._drain = threading.Lock()
+
+    def set(self, *_):
+        if not self.requested:
+            self.requested = True
+            if self._wake is not None:
+                os.write(self._wake, b"1")
+
+    def is_set(self):
+        # Publication can beat the listener to a queued marker. Either
+        # consumer must latch it before the other can report all clear.
+        with self._drain:
+            if not self.requested and self._changed is not None and self._changed():
+                self.set()
+            return self.requested
+
+    @contextmanager
+    def watch(self, paths, handoff):
+        # A match can be readable while its owner is blocked in an observation
+        # or write. Revoke on a local marker or signal without waiting for it.
+        with ExitStack() as stack:
+            markers = ctypes.CDLL(None).inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+            if markers < 0:
+                raise OSError("cannot watch Warsong stops")
+            stack.callback(os.close, markers)
+            changed = _stop_latch(markers, paths)
+            read, wake = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+            stack.callback(os.close, read)
+            stack.callback(os.close, wake)
+            events = select.poll()
+            events.register(read, select.POLLIN)
+            events.register(markers, select.POLLIN)
+            errors = []
+
+            def listen():
+                try:
+                    while not self.is_set():
+                        for fd, flags in events.poll():
+                            if flags != select.POLLIN:
+                                raise OSError("lost Warsong stop watch")
+                            if fd == read and not self.requested:
+                                return  # The pin has already closed.
+                except BaseException as exc:
+                    self.set()
+                    errors.append(exc)
+                try:
+                    handoff.withdraw()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            self._wake, self._changed = wake, changed
+            try:
+                if not _clear(paths):
+                    self.set()
+                listener = threading.Thread(target=listen, name="Warsong withdrawal")
+                listener.start()
+                try:
+                    yield
+                finally:
+                    os.write(wake, b"0")
+                    listener.join()
+                    self.is_set()
+                    if errors:
+                        raise errors[0]
+            finally:
+                self._wake = self._changed = None
+
+
 @contextmanager
 def _termination():
     # The native delivery stage is a foreground process. Convert its default
     # SIGTERM into a normal loop exit so finally runs. Respect host handlers.
-    stopping = threading.Event()
+    stopping = _Stop()
     install = (threading.current_thread() is threading.main_thread()
                and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
     if install:
-        signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+        signal.signal(signal.SIGTERM, stopping.set)
     try:
         yield stopping
     finally:
@@ -386,6 +505,9 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
             # required 30 s delay. Before that, verify the first positive pair.
             return max(1, int((time.time() - origin - 30) // _SECONDS) - 2)
 
+        def stopped():
+            return not _running(until) or stopping.is_set()
+
         def active():
             if guard() is False:
                 return False
@@ -402,7 +524,7 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
             current = cleared()
             if current is None or _owner(current) != owner or not active():
                 return False
-            if admitted is not None and handoff.published is None:
+            if admitted is not None and (handoff.published is None or seals):
                 # Check after qualification, including the final check while
                 # the binding is staged. Never expose a missing or swapped pair.
                 first_cut = first_playable()
@@ -412,17 +534,23 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
                     _verify_files(directory, seals[seq])
             return not stopping.is_set()
 
-        def writable():
-            # Before release, staging is private. After release every step
-            # requires both approvals and the same pinned control.
+        def writable(files=None):
+            # A withdrawal may finish during the final media stat. Keep the
+            # control and stop checks on the write side of that stat.
             published = handoff.published
-            if (handoff.retired or not (allowed() if published else active())
-                    or _current(folder) != (published[1] if published else None)
-                    or stopping.is_set()):
+            if handoff.retired or not (allowed() if published else active()):
+                raise PermissionError("Warsong release withdrawn")
+            if files:
+                _verify_files(directory, files)
+                _check(directory, target)
+                _check(folder, assets)
+            if (_current(folder) != (published[1] if published else None)
+                    or stopped() or handoff.retired or handoff.published is not published):
                 raise PermissionError("Warsong release withdrawn")
 
         if admitted is not None:
             stack.enter_context(approvals._bound(handoff))
+            stack.enter_context(stopping.watch(stops, handoff))
         # Close before unbinding, so a concurrent withdrawal can still
         # disable the pinned release throughout final cleanup.
         stack.callback(handoff.close)
@@ -437,9 +565,14 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
             # For a match, zero anchors the clock. The rotating reader needs
             # two more complete intervals before it can select this source.
             if i >= (1 if admitted is None else 3):
-                handoff.update(binding, allowed)
-                if admitted is not None and handoff.retired:
-                    raise PermissionError("Warsong release withdrawn")
+                if admitted is None:
+                    handoff.update(binding, allowed)
+                else:
+                    handoff.update(binding, allowed, stopped=stopped)
+                    if handoff.retired or stopped():
+                        raise PermissionError("Warsong release withdrawn")
+                    if handoff.published is not None:
+                        seals.clear()
             if f"{k:06}.mkv" not in closed():
                 time.sleep(.16)
                 continue
@@ -457,8 +590,6 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
                     for seq in list(seals):
                         if 2 < seq < oldest:
                             del seals[seq]
-                else:
-                    seals.clear()
             if i == 0:
                 _verify_zero(directory, take, origin, until)
             i += 1
@@ -533,7 +664,8 @@ class MatchSeries:
 
     observe() returns the bound battleground state and encounter observation.
     safe() must positively confirm custody, privacy and no uncertain operation.
-    No background task, implicit next reservation or retry on an unknown exit.
+    The stop listener only revokes and exits with this call. No second writer,
+    implicit next reservation or retry on an unknown exit.
     """
 
     def __init__(self, *, session, body, start, stop):
@@ -616,8 +748,8 @@ class MatchSeries:
         stops = _stops(target)
 
         def guard():
-            if (safe() is not True or not _running(self.stop) or not _clear(stops)
-                    or stopping.is_set()):
+            if (stopping.is_set() or safe() is not True or not _running(self.stop)
+                    or not _clear(stops) or stopping.is_set()):
                 raise PermissionError("Warsong source held")
 
         def check():
@@ -658,27 +790,24 @@ class MatchSeries:
                 row.update(sceneCovered=True, until=self.stop)
             files = {}
             for ext, data in (("mkv", raw), ("json", json.dumps(row).encode())):
-                writable()
-                _verify_files(directory, files)
                 name = f"{i:06d}.{ext}"
-                if publish(name, data) is False:
-                    raise ValueError("Warsong publish failed")
-                # A new slot must withdraw the release immediately, but
-                # cannot turn an incomplete write into a clean boundary.
-                exited = False
+                writable(files)
                 try:
+                    if publish(name, data) is False:
+                        raise ValueError("Warsong publish failed")
                     writable()
-                except _MatchEnded:
+                except BaseException:
                     withdraw()
-                    exited = True
-                _check(directory, target)
-                actual, files[name] = pvp._read(directory, name)
-                if actual != data:
-                    raise ValueError("unconfirmed Warsong seal")
-                _verify_files(directory, files)
-                _check(directory, target)
-                if exited:
-                    raise _MatchEnded
+                    raise
+                finally:
+                    # Even a stop, withdrawal or witnessed exit during the
+                    # write requires exact readback. Never retry either file.
+                    _check(directory, target)
+                    actual, files[name] = pvp._read(directory, name)
+                    if actual != data:
+                        raise ValueError("unconfirmed Warsong seal")
+                    _verify_files(directory, files)
+                    _check(directory, target)
                 writable()
             if not i:
                 zero = digest
