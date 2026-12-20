@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from spectator import desktop_capture as capture
 
@@ -74,6 +74,95 @@ class DesktopCaptureTest(unittest.TestCase):
     def test_rejects_nonlocal_display_without_opening_x(self):
         with self.assertRaisesRegex(capture.CaptureError, "local X11"):
             capture.find_owned_window("other-computer:0", Path("/fixture"))
+
+    def test_gap_keeps_true_slots_and_only_complete_writes(self):
+        zero = 1_000_000_000
+        for resumed in (12, 9):
+            with (self.subTest(resumed=resumed), patch.object(capture, "write_all") as write,
+                  redirect_stderr(StringIO())):
+                stream = capture.TimestampedFrames(1, 2, 2, 30, recover_gaps=True)
+                clock = StringIO()
+                covered = capture.CoveredSlots(30)
+                write.reset_mock()
+                for slot in (0, resumed, resumed + 1):
+                    delta = (slot * zero + 15) // 30
+                    self.assertTrue(stream.write_frame(b"picture", delta, frame_clock=clock, utc_ns=zero+delta))
+                    self.assertFalse(stream.write_frame(b"extra", delta+1, frame_clock=clock, utc_ns=zero+delta+1))
+                self.assertEqual(write.call_count, 6)  # Three clusters and their payloads.
+                rows = [tuple(map(int, line.split(","))) for line in clock.getvalue().splitlines()]
+                self.assertEqual(len(rows), 3)
+                for slot, (utc, pts, elapsed) in zip((0, resumed, resumed + 1), rows):
+                    self.assertEqual((utc-zero, elapsed, pts),
+                                     ((slot*zero+15)//30, (slot*zero+15)//30, (slot*1000+15)//30))
+                    confirmed = covered.confirm(elapsed, utc-zero, pts)
+                self.assertEqual(confirmed, dict(firstContinuousSlot=resumed, lastCoveredSlot=resumed+1,
+                                                 missedSlots=resumed-1))
+                with self.assertRaises(capture.CaptureError):
+                    covered.confirm(elapsed, utc-zero, pts)
+                with self.assertRaises(capture.CaptureError):
+                    stream.write_frame(b"wrong clock", zero, frame_clock=clock, utc_ns=3*zero)
+                self.assertEqual(write.call_count, 6)
+
+    def test_private_input_stop_releases_key_without_sending_return(self):
+        conn = Mock(focus_window=7, error_code=0)
+        viewer = Mock(conn=conn, window=7)
+        events = []
+
+        def send(display, code, down, delay):
+            events.append((code, down))
+            return True
+
+        def stop_after_down():
+            if events:
+                raise InterruptedError("launcher stopped")
+
+        with (patch.object(capture, "load_library") as library, patch.object(capture.time, "sleep"),
+              self.assertRaises(InterruptedError)):
+            library.return_value.XKeysymToKeycode.return_value = 23
+            library.return_value.XTestFakeKeyEvent.side_effect = send
+            capture.PrivateViewer.type_keys(viewer, ["Tab", "Return"], stop_after_down)
+        self.assertEqual(events, [(23, 1), (23, 0)])
+        conn.x11.XSetInputFocus.assert_not_called()
+
+    def test_frame_clock_selects_native_backing_for_cli_size_list(self):
+        # Stop at the first geometry check. The native window must reject
+        # resize even when the output dimensions came from argparse.
+        for size, clock, scaled in (([1280, 720], StringIO(), False), ((1280, 720), StringIO(), False),
+                                    ([640, 360], StringIO(), True), ([1280, 720], None, True)):
+            with (self.subTest(size=size, clock=clock), patch.object(capture, "Connection") as open_x,
+                  patch.object(capture, "owned_process", return_value=(1, 2)),
+                  patch.object(capture, "require_window", side_effect=capture.WindowClosed) as geometry):
+                conn = open_x.return_value.__enter__.return_value
+                conn.title.return_value = capture.WOW_TITLE
+                with self.assertRaises(capture.WindowClosed):
+                    capture.capture(":1", Path("/fixture"), 7, 1280, 720, 30, 1,
+                                    timestamped=True, frame_clock=clock, output_size=size)
+                geometry.assert_called_once_with(conn, 7, 1280, 720, allow_resize=scaled)
+
+    def test_private_monitor_allows_only_one_ordered_pair_of_submissions(self):
+        for cancel in (False, True):
+            with (self.subTest(cancel=cancel), patch.object(capture.signal, "signal"),
+                  patch.object(capture.select, "select") as ready):
+                channel, viewer = Mock(), Mock()
+                keys = [*"observer", "Tab", *("a" * 16)]
+                channel.recv.side_effect = [b"focus:" + b"a" * 16, *([b"type"] * len(keys)),
+                                            b"login", b"selection", b"selection"]
+                ready.return_value = ([], [], [])
+                sent = []
+
+                def press(names, check):
+                    check()
+                    sent.extend(names)
+                    if cancel:
+                        ready.return_value = ([channel], [], [])
+                    check()
+
+                viewer.type_keys.side_effect = press
+                error = "input cancelled" if cancel else "unexpected private viewer command"
+                with self.assertRaisesRegex(capture.CaptureError, error):
+                    capture.watch_private_viewer(channel, viewer, Mock(exists=Mock(return_value=False)))
+                viewer.acquire_focus.assert_called_once()
+                self.assertEqual(sent, keys[:1] if cancel else [*keys, "Return", "Return"])
 
     def test_accepts_only_expected_packed_bgr0_image(self):
         storage = ct.create_string_buffer(b"\x12\x34\x56\x00" * 2)
@@ -194,6 +283,18 @@ class DesktopCaptureX11Test(unittest.TestCase):
     def command(self, process, command):
         process.stdin.write(command + b"\n")
         process.stdin.flush()
+
+    def test_private_capture_rejects_focus_loss_even_after_focus_returns(self):
+        _, resource = self.painter(self.work, "c00000")
+        window = int(resource, 16)
+        with patch.dict(os.environ, self.env, clear=True), capture.Connection(self.display) as conn:
+            conn.x11.XSetInputFocus(conn.display, window, 1, 0)
+            conn.select_structure_events(window, focus=True)
+            conn.check_structure_events(64, 48, 0)
+            conn.x11.XSetInputFocus(conn.display, conn.root, 1, 0)
+            conn.x11.XSetInputFocus(conn.display, window, 1, 0)
+            with self.assertRaisesRegex(capture.CaptureError, "lost focus"):
+                conn.check_structure_events(64, 48, 0)
 
     def test_named_pixmap_excludes_foreign_overlay_and_stops_on_structure_change(self):
         owner, window = self.painter(self.work, "c00000")
