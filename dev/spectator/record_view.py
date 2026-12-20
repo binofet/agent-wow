@@ -1112,7 +1112,12 @@ class SceneFrames:
             self.pending.append((sequence, pts))
 
     def check_delivery(self, through_ns, active):
-        if self.last and through_ns - active["lastFrameUtcBoundsNs"][1] >= self.block_ns:
+        # Keep the inter-picture gap check when draining a backlog, but do
+        # not let a frozen verification timestamp keep the old take alive.
+        if self.last is None:
+            return
+        last_upper = active["lastFrameUtcBoundsNs"][1]
+        if max(time.time_ns(), through_ns) >= last_upper + self.block_ns:
             active["discardThroughSequence"] = self.last
 
     def confirm(self, verified, active):

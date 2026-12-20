@@ -19,6 +19,7 @@ MS = Fraction(1, 1000)
 NS = 1_000_000_000
 FPS = 30
 PICTURES = 2 * FPS
+BLOCK_NS = PICTURES * NS // FPS
 SILENCE = bytes(1600 * 2 * 2)  # 48 kHz, 30 pictures/s, stereo s16le
 ALIASES = {"WORLD": "World", "INSTANCE": "West"}
 
@@ -147,6 +148,18 @@ def _remux(stream, pictures):
     return raw
 
 
+def _withdraw_at(sample):
+    """UTC ns of the first uncovered instant on this delivery.
+
+    Both the owner's coverage and the last verified picture must advance
+    within one receiver block. Neither a new status file nor a display slot
+    advances those clocks. An existing owner stop can only shorten coverage.
+    """
+    tail = sample.status["lastFrameUtcBoundsNs"][1]
+    end = min(sample.through_ns, tail) + BLOCK_NS
+    return end if sample.until == "owner-stop" else min(end, sample.until * NS)
+
+
 def _checked(sample):
     now = time.time_ns()
     require(isinstance(sample, Coverage) and sample.lane in ALIASES
@@ -171,7 +184,7 @@ def _checked(sample):
             "unqualified filtered recording")
     require(type(s["sceneThroughUtcNs"]) is int and sample.through_ns <= s["sceneThroughUtcNs"] <= now
             and type(s.get("discardThroughSequence", 0)) is int
-            and 0 <= s.get("discardThroughSequence", 0) <= s["lastCoveredSequence"],
+            and 0 <= s.get("discardThroughSequence", 0) < s["lastCoveredSequence"],
             "lost verified GPU clock")
     bounds = tuple(s["firstFrameUtcBoundsNs"])
     require(len(bounds) == 2 and all(type(n) is int and n > 0 for n in bounds)
@@ -188,6 +201,9 @@ def _checked(sample):
             and type(s["lastCoveredSlot"]) is int and s["lastCoveredSlot"] >= 0
             and 0 < s["coveredFrames"] <= s["lastCoveredSequence"] <= health["frames"],
             "inconsistent confirmed prefix")
+    # through_ns and the tail are both bounded by sceneThroughUtcNs above.
+    # A new owner attestation alone cannot revive an old viewer observation.
+    require(time.time_ns() < _withdraw_at(sample), "stale scene coverage")
     return (sample.lane, sample.generation, sample.until, s["launcherPid"], s["rendererPid"], s["observerPid"],
             s["displayPid"], s["focusPid"], s["window"], s["firstCoveredSequence"], bounds)
 
@@ -210,7 +226,7 @@ class _Presentation:
     def advance(self, row, payload):
         held, avc = self.held
         self.held = row, payload
-        require(held[3] < row[3] < held[3] + 2 * NS, "uncovered picture interval")
+        require(held[3] < row[3] < held[3] + BLOCK_NS, "uncovered picture interval")
         # A frame that lands exactly on a boundary owns that slot. Do not
         # extrapolate even the last slot of a block beyond the next readback.
         elapsed = (row[3] - self.origin * NS) * FPS

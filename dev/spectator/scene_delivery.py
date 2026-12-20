@@ -10,10 +10,35 @@ import os
 from pathlib import Path
 import select
 import threading
+import time
 
 from partyline.world import _commit
 from .private_preview import Changes, graph_identity, owner, read
-from .scene_blocks import ALIASES, _checked, extract, require
+from .scene_blocks import ALIASES, NS, _checked, _withdraw_at, extract, require
+
+
+class _CoverageClock:
+    """Track when this lane must withdraw. Access under the delivery lock."""
+
+    def __init__(self, first):
+        boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        self.offset = time.time_ns() - boot
+        self.end = _withdraw_at(first)
+
+    def remaining(self):
+        # Like the receiver, count suspend time and never extend a stop on
+        # a wall-clock rollback. UTC can also move forward independently.
+        now = max(self.offset + time.clock_gettime_ns(time.CLOCK_BOOTTIME), time.time_ns())
+        require(now < self.end, "scene coverage lapsed or owner stopped")
+        return (self.end - now) / NS
+
+    def advance(self, sample):
+        end = _withdraw_at(sample)
+        require(end >= self.end, "regressed scene coverage")
+        # A late status replacement must not erase a lapse before the
+        # independent waiter gets scheduled. Identical samples add no time.
+        self.remaining()
+        self.end = end
 
 
 class _Input:
@@ -67,7 +92,9 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
     their mapping. The consumer must dup the read end for that take, check
     before use and invalidate its queue on readability (including EOF on
     writer death). withdraw(take, reason) targets that take only and must
-    not wait on offer. No callback is retried.
+    not wait on offer. No callback is retried. A lapse ends this stage and
+    leaves the recorder alone. A fresh stage needs new clearance and drops
+    the entire initial prefix before creating a distinct take.
     """
     import av
 
@@ -119,7 +146,11 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
         cancel, signal = os.pipe2(os.O_CLOEXEC)
         stack.callback(os.close, cancel)
         stack.callback(os.close, signal)
+        # Never hold the delivery lock across input, attestation, file
+        # operations or owner callbacks. These may stall independently.
+        sampling = threading.Lock()
         guard = threading.Lock()
+        clock = _CoverageClock(first)
         ended = threading.Event()
         active = None
         start_boundary = initial.get("discardThroughSequence", 0)
@@ -134,20 +165,39 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
         media = _Input(stack, work / (alias.lower() + "-view-video.mkv"), wait)
         rows = _Input(stack, work / "gpu-readbacks.csv", wait)
 
-        def revoke(take, reason):
+        def detach_locked():
             nonlocal active, revoke_writer
+            take, active = active, None
+            if take is not None:
+                # EOF invalidates the consumer's duplicate before any callback.
+                writer, revoke_writer = revoke_writer, None
+                os.close(writer)
+            return take
+
+        def revoke(take, reason):
             with guard:
                 if active != take:
                     return
-                active = None
-                writer, revoke_writer = revoke_writer, None
-                # EOF invalidates the consumer's duplicate even if the owner
-                # callback gets interrupted. A newer take has its own pipe.
-                os.close(writer)
+                detach_locked()
             withdraw(take, reason)
 
-        def observe():
+        def finish(error=None):
             with guard:
+                if ended.is_set():
+                    return
+                ended.set()
+                if error is not None:
+                    failures.append(error)
+                take = detach_locked()
+                os.write(signal, b"x")
+            if take is not None:
+                try:
+                    withdraw(take, "lost viewer or clearance")
+                except BaseException as exc:
+                    failures.append(exc)
+
+        def sample_source():
+            with sampling:
                 require(not ended.is_set(), "recording withdrawn")
                 watch.check()
                 require(not any(os.path.lexists(path) for path in stops)
@@ -164,31 +214,50 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                 require(sample.status is current and _checked(sample) == identity, "changed clearance")
                 watch.check()
                 require(not select.select(live, [], [], 0)[0], "lost viewer or owner")
-                expired = active if current.get("discardThroughSequence", 0) > start_boundary else None
-            if expired:
-                revoke(expired, "no new picture for a receiver block")
+                with guard:
+                    require(not ended.is_set(), "recording withdrawn")
+                    clock.advance(sample)
+                    expired = None
+                    if current.get("discardThroughSequence", 0) > start_boundary:
+                        expired = detach_locked()
+            if expired is not None:
+                withdraw(expired, "no new picture for a receiver block")
             return sample
 
-        def monitor():
-            # Never wait for the encoder, demuxer, filesystem commit or
-            # receiving callback to return before invalidating a delivery.
+        def observe():
+            try:
+                return sample_source()
+            except BaseException as exc:
+                # A consumer's synchronous check can be first to see loss.
+                finish(exc)
+                raise
+
+        def watch_clock():
+            # No status reads here. A blocked read or offer cannot delay EOF
+            # on the per-take pipe. Wake at the last proven limit even when
+            # no files change. Only a verified advance can move it later.
             try:
                 while True:
-                    ready, _, _ = select.select([cancel, watch.fd, *live], [], [])
+                    with guard:
+                        if ended.is_set():
+                            return
+                        remaining = clock.remaining()
+                    ready, _, _ = select.select([cancel, *live], [], [], remaining)
                     if cancel in ready:
                         return
-                    observe()
+                    require(not ready, "lost viewer or owner")
             except BaseException as exc:
-                failures.append(exc)
-                ended.set()
-                os.write(signal, b"x")
-                try:
-                    with guard:
-                        take = active
-                    if take:
-                        revoke(take, "lost viewer or clearance")
-                except BaseException as failure:
-                    failures.append(failure)
+                finish(exc)
+
+        def monitor():
+            try:
+                while True:
+                    ready, _, _ = select.select([cancel, watch.fd], [], [])
+                    if cancel in ready:
+                        return
+                    sample_source()
+            except BaseException as exc:
+                finish(exc)
 
         def confirmed():
             number = initial["firstCoveredSequence"]
@@ -217,6 +286,7 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                 with guard:
                     require(active is None and not ended.is_set(),
                             "delivery already active or retired")
+                    clock.remaining()
                     if revoked_fd is not None:
                         os.close(revoked_fd)
                         revoked_fd = None
@@ -229,12 +299,18 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                     folder_fd = None
                 folder_fd = os.open(target, os.O_DIRECTORY | os.O_NOFOLLOW)
 
+            def check_take():
+                with guard:
+                    require(active == take and not ended.is_set(), "delivery withdrawn")
+                    clock.remaining()
+
             def check():
+                check_take()
                 s = observe().status
-                require(active == take and not ended.is_set()
-                        and s.get("discardThroughSequence", 0) == boundary
+                require(s.get("discardThroughSequence", 0) == boundary
                         and owner(target, True)[:2] == (os.fstat(folder_fd).st_dev, os.fstat(folder_fd).st_ino),
                         "changed delivery")
+                check_take()
 
             check()
             stem = f"{block.sequence:06d}"
@@ -245,20 +321,21 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
             check()
 
         observe()
-        watcher = threading.Thread(target=monitor)
-        watcher.start()
+        workers = []
         try:
+            for watch_source in (watch_clock, monitor):
+                worker = threading.Thread(target=watch_source)
+                worker.start()
+                workers.append(worker)
             with av.open(media, "r", format="matroska", options={"protocol_whitelist": "pipe"}) as src:
                 extract(src, confirmed(), observe=observe, emit=commit, withdraw=revoke, report_gap=report_gap)
         finally:
-            ended.set()
-            os.write(signal, b"x")
-            watcher.join()
+            finish()
+            for worker in workers:
+                worker.join()
             if folder_fd is not None:
                 os.close(folder_fd)
             if revoked_fd is not None:
                 os.close(revoked_fd)
-            if revoke_writer is not None:
-                os.close(revoke_writer)
             if failures:
                 raise RuntimeError("lost delivery guard") from failures[0]
