@@ -6,7 +6,9 @@ and the source owner's stop in the adapter. No capture, playlist or new writer.
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from fractions import Fraction
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -207,6 +209,163 @@ def encode(raw, *, covered=False, muted=False, jobs=None):
     return flv
 
 
+def _reader_library():
+    """Load only the maintained stable-ABI media package inside reader_worker."""
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    entry = (Path.home() / "dev/media-production/.runtime/venv-gpu/lib"
+             / "python3.12/site-packages/av/__init__.py")
+    if not entry.exists():
+        return None
+    # Never extend sys.path or execute a site-packages startup hook.
+    require(entry.resolve() == entry and entry.is_file() and entry.stat().st_uid == os.getuid())
+    if "av" not in sys.modules:
+        spec = spec_from_file_location("av", entry)
+        av = module_from_spec(spec)
+        sys.modules["av"] = av
+        spec.loader.exec_module(av)
+    av = sys.modules["av"]
+    require(Path(av.__file__) == entry and av.__version__ == "19.0.2")
+    return av
+
+
+class _LiveCodec(threading.local):
+    """One decoder per conversion thread and pinned take. Never share frames."""
+    def __init__(self, av, closing):
+        self.av, self.closing = av, closing
+        self.decoder = None
+
+    def stage(self, name):
+        require(not self.closing.is_set())
+        # Only the step name is visible in the isolated worker's thread list.
+        threading.current_thread().name = name
+
+    def source_decoder(self, stream):
+        data = stream.codec_context.extradata
+        require(data)
+        if self.decoder is not None and self.decoder.extradata == data:
+            # Every sealed block starts with a key picture. Drop all references
+            # to the previous block, retaining just the decoder/device allocation.
+            self.decoder.flush_buffers()
+            return self.decoder
+        from av.codec.hwaccel import HWAccel
+        accel = None
+        if stream.codec_context.pix_fmt == "yuv420p" and Path("/dev/nvidia0").exists():
+            accel = HWAccel("cuda", device="0", options={"primary_ctx": "1"},
+                            allow_software_fallback=False)
+        self.stage("PL-device")
+        ctx = self.av.CodecContext.create("h264", "r", hwaccel=accel)
+        require(accel is None or ctx.is_hwaccel)
+        ctx.options = {"err_detect": "explode"}
+        ctx.extradata = data
+        ctx.thread_count = 1
+        ctx.pkt_timebase = stream.time_base
+        ctx.open()
+        self.decoder = ctx
+        return ctx
+
+    def source(self, raw, muted):
+        self.stage("PL-input")
+        frames, pcm = [], bytearray()
+        with self.av.open(BytesIO(raw), format="matroska", options=_INPUT) as src:
+            video, audio = src.streams
+            v, a = video.codec_context, audio.codec_context
+            require(video.index == 0 and v.name == "h264" and (v.width, v.height) == (1280, 720)
+                    and audio.index == 1 and a.name == "pcm_s16le" and a.channels == 2
+                    and a.sample_rate == 48000 and video.time_base == audio.time_base == Fraction(1, 1000))
+            decoder = self.source_decoder(video)
+            self.stage("PL-CUDA" if decoder.is_hwaccel else "PL-decode")
+            count = 0
+            for packet in src.demux():
+                if not packet.size:  # PyAV emits an empty drain packet per track.
+                    continue
+                require(not packet.is_corrupt and not self.closing.is_set())
+                if packet.stream.index == 0:
+                    require(count < 60 and (count or packet.is_keyframe)
+                            and packet.pts == round(count * 1000 / 30))
+                    frames.extend(decoder.decode(packet))
+                    count += 1
+                    require(len(frames) <= 60)
+                else:
+                    require(packet.stream.index == 1 and packet.pts == round(len(pcm) / 192)
+                            and packet.size % 4 == 0 and len(pcm) + packet.size <= 96000 * 4)
+                    pcm.extend(bytes(packet))
+            frames.extend(decoder.decode(None))
+        require(count == len(frames) == 60 and len(pcm) == 96000 * 4 and (not muted or not any(pcm)))
+        require(all(not f.is_corrupt and (f.width, f.height) == (1280, 720)
+                    and f.pts == round(i * 1000 / 30) for i, f in enumerate(frames)))
+        return frames, pcm
+
+    def program(self, frames, pcm):
+        self.stage("PL-x264")
+        target = BytesIO()
+        # Reset the encoders at each independently decodable GOP, inside the
+        # same process. Same AVC Main 3.1 and mono AAC parameters as the slate.
+        with self.av.open(target, "w", format="flv", options={"flvflags": "no_duration_filesize"}) as dst:
+            video = dst.add_stream("libx264", rate=20, width=1280, height=720,
+                                   time_base=Fraction(1, 20), options={
+                                       "preset": "superfast", "tune": "zerolatency", "profile": "main",
+                                       "level": "3.1", "crf": "21", "maxrate": "1350k", "bufsize": "1500k",
+                                       "sc_threshold": "0", "flags": "+cgop"})
+            v = video.codec_context
+            v.thread_count, v.gop_size, v.max_b_frames = 3, 40, 0
+            v.sample_aspect_ratio = Fraction(0, 1)
+            audio = dst.add_stream("aac", rate=48000, bit_rate=96000, time_base=Fraction(1, 48000))
+            audio.codec_context.layout = "mono"
+            audio.codec_context.thread_count = 1
+            dst.start_encoding()
+            for i in range(mux.FRAMES):
+                require(not self.closing.is_set())
+                # fps=20 on the validated 30 Hz clock takes 0,2,3,5,...,57,59.
+                frame = frames[(3*i + 1)//2]
+                frame.pts, frame.time_base, frame.pict_type = i, Fraction(1, 20), 0
+                dst.mux(video.encode(frame))
+            dst.mux(video.encode(None))
+            self.stage("PL-AAC")
+            samples = self.av.AudioFrame("s16", "stereo", 96000)
+            samples.sample_rate, samples.time_base, samples.pts = 48000, Fraction(1, 48000), 0
+            samples.planes[0].update(pcm)
+            for packet in audio.encode(samples) + audio.encode(None):
+                if packet.pts >= 0:  # Drop the encoder priming packet, exactly as in the pipe path.
+                    dst.mux(packet)
+        return target.getvalue()
+
+    def verify(self, flv, muted):
+        self.stage("PL-check")
+        _, _, audio = mux.parse(flv, 1)
+        pictures, sound = 0, bytearray()
+        # Decode the actual muxed bytes independently, never source frames
+        # or codec references from a previous block. Parent still pins headers.
+        with self.av.open(BytesIO(flv), format="flv", options=_INPUT) as check:
+            video, track = check.streams
+            video.codec_context.thread_count = 3
+            track.codec_context.thread_count = 1
+            require(video.codec_context.name == "h264" and track.codec_context.name == "aac"
+                    and track.codec_context.channels == 1 and track.codec_context.sample_rate == 48000)
+            to_pcm = self.av.AudioResampler(format="s16", layout="mono", rate=48000, threads=1)
+            for frame in check.decode():
+                require(not frame.is_corrupt and not self.closing.is_set())
+                if isinstance(frame, self.av.VideoFrame):
+                    require((frame.width, frame.height) == (1280, 720))
+                    pictures += 1
+                else:
+                    for part in to_pcm.resample(frame):
+                        sound.extend(bytes(part.planes[0])[:part.samples * 2])
+            for part in to_pcm.resample(None):
+                sound.extend(bytes(part.planes[0])[:part.samples * 2])
+        require(pictures == mux.FRAMES and len(sound) == len(audio) * 1024 * 2 and any(sound) != muted)
+
+    def convert(self, raw, muted):
+        frames, pcm = self.source(raw, muted)
+        flv = self.program(frames, pcm)
+        self.verify(flv, muted)
+        self.stage("PL-verified")
+        return flv
+
+
+_INPUT = {"protocol_whitelist": "pipe", "threads": "1", "err_detect": "explode"}
+
+
 def _utc(stamp):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
 
@@ -248,7 +407,7 @@ class _Prepared:
             os.close(directory)
 
 
-def _convert(root, identity, take, origin, until, n, lane, jobs=None):
+def _convert(root, identity, take, origin, until, n, lane, jobs=None, codec=None):
     """Only the source owner's final JSON commits a closed two-second pair."""
     # Only the original fixed Warsong adapter has no lane argument. Every
     # rotating input, including Warsong, needs the producer's panel/audio seal.
@@ -282,7 +441,10 @@ def _convert(root, identity, take, origin, until, n, lane, jobs=None):
                 require(m.get("panel") == slot == m.get("audioSource"))
         raw, media_version = _read(directory, media)
         require(hashlib.sha256(raw).hexdigest() == m["sha256"])
-        flv = encode(raw, covered=covered, muted=muted, jobs=jobs)
+        if covered and codec is not None:
+            flv = codec.convert(raw, muted)
+        else:
+            flv = encode(raw, covered=covered, muted=muted, jobs=jobs)
         item = Shot(n, end, flv, start, until, muted=muted)
         return _Prepared(item, (manifest, version), media_version)
     finally:
@@ -305,6 +467,8 @@ def serve(root, identity, take, origin, until, *, lane=None):
         require(camera.args == (root, identity, take, origin, until))
 
     jobs = _Conversions()
+    av = _reader_library() if camera is not None else None
+    codec = _LiveCodec(av, jobs.closing) if av is not None else None
 
     def convert(n, due):
         if jobs.closing.wait(max(0, due - time.time())):
@@ -314,11 +478,11 @@ def serve(root, identity, take, origin, until, *, lane=None):
             start = origin + n * SECONDS
             pin = camera.bound(Shot(n, start + SECONDS, b"", start, until))
             require(pin.current(time.time()))
-        return _convert(root, identity, take, origin, until, n, lane, jobs), pin
+        return _convert(root, identity, take, origin, until, n, lane, jobs, codec), pin
 
-    # The measured serial path took 9.56 s per 2 s block, hence five
-    # concurrent positions. Never submit the whole take or skip a slow head.
-    width = 5 if camera is not None else 1
+    # The parent primes from two consecutive blocks. Give that pair both
+    # slots before spending resources on any subsequent block.
+    width = 2 if camera is not None else 1
     pending = deque()
     n = int((time.time() - origin - 30) // SECONDS) - 2
     with open(os.devnull, "wb") as sink, ThreadPoolExecutor(max_workers=width) as pool:
