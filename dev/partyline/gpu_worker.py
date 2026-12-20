@@ -6,7 +6,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Full, Queue
 import subprocess
 import sys
 import threading
@@ -45,7 +45,8 @@ def planes(frame):
 
 class Lane:
     """One decoder per active source. Leave all delayed media compressed."""
-    def __init__(self, host, lane, av, registration):
+    def __init__(self, host, lane, av, registration, *, private):
+        self.private = private
         self.host, self.lane, self.registration = host, lane, registration
         self.stop = threading.Event()
         self.codec = pvp._LiveCodec(av, self.stop)
@@ -107,9 +108,15 @@ class Lane:
 
     def run(self):
         while not self.stop.is_set():
+            started = sender.boot()
+            delay = cli.CAMERA_SCAN
             try:
                 self.ready = self.read()
                 self.error = None
+                # Charge a successful public read against the poll interval.
+                # Do not sleep an extra 250 ms after a full camera decode.
+                if not self.private:
+                    delay = max(0, delay - (sender.boot() - started))
             except Exception as exc:
                 if not isinstance(exc, FileNotFoundError) and getattr(self, "error", None) != type(exc):
                     self.error = type(exc)
@@ -118,7 +125,7 @@ class Lane:
                 self.ready = None
                 self.sparse = None
                 self.codec.decoder = None
-            self.stop.wait(cli.CAMERA_SCAN)
+            self.stop.wait(delay)
 
 
 class Selector:
@@ -140,7 +147,7 @@ class Selector:
                 del self.inputs[lane]
         for lane, registration in mapping.items():
             if lane not in self.inputs:
-                self.inputs[lane] = Lane(self.host, lane, self.av, registration)
+                self.inputs[lane] = Lane(self.host, lane, self.av, registration, private=self.private)
 
     def select(self, dual):
         self.refresh()
@@ -301,12 +308,85 @@ def send(meta, media=b""):
     out.flush()
 
 
-def render(av, resident, dual, selector, pipe, pending):
+class Sound:
+    """Overlap the selected camera's single AAC pass with the NVENC pass."""
+    def __init__(self, av, slate):
+        self.jobs = Queue(maxsize=1)
+        threading.Thread(target=self.run, args=(av, slate), daemon=True).start()
+
+    def submit(self, chosen):
+        primary = next(iter(chosen.values()), None)
+        if primary is None or primary.pin.muted:
+            return None
+        reply = Queue(maxsize=1)
+        try:
+            pins = tuple(c.pin for c in chosen.values())
+            self.jobs.put_nowait((primary.pcm, pins, reply))
+        except Full:
+            return None  # No unbounded backlog or passing through raw audio.
+        return reply
+
+    def run(self, av, slate):
+        while True:
+            pcm, pins, reply = self.jobs.get()
+            try:
+                valid = all(pin.current(time.time()) for pin in pins)
+                reply.put(soundtrack(av, pcm, slate) if valid else None)
+            except Exception:
+                reply.put(None)
+            finally:
+                del pcm, pins, reply
+
+    @staticmethod
+    def receive(reply, prepared, chosen):
+        if reply is None:
+            return None
+        # No new time allowance. A late reply can never attach to another cut.
+        deadline = prepared + sender.QUEUE_SECONDS
+        while all(c.valid() for c in chosen.values()):
+            left = deadline - sender.boot()
+            if left <= 0:
+                break
+            try:
+                return reply.get(timeout=min(left, sender.CONTROL_INTERVAL))
+            except Empty:
+                pass
+        return None
+
+
+def duplicate(prior, selector):
+    """One public tick without a newer sequence is not always a withdrawal.
+
+    Only an unchanged, still-ready pair on every previously visible lane
+    can leave the parent's one unconsumed item alone. A normal re-read of
+    the same pair returns the identical pin. A new take, an error followed
+    by reacquisition, or a new decoded block cannot pass this identity test.
+    """
+    if not prior:
+        return False
+    prepared, visible = prior
+    if not 0 <= sender.boot() - prepared <= sender.QUEUE_SECONDS:
+        return False
+    try:
+        for lane, pin, pair in visible:
+            source = selector.inputs[lane]
+            cut = source.ready
+            if cut is None or cut.pin is not pin or not cut.valid():
+                return False
+            for block in pair:
+                block.checked(pin.directory, pin.identity)
+        return all(selector.inputs[lane].ready.pin is pin and pin.current(time.time())
+                   for lane, pin, _ in visible)
+    except (AttributeError, KeyError, OSError, ValueError):
+        return False
+
+
+def render(av, resident, dual, selector, pipe, pending, sound):
     try:
         # Initialize the four resident fallback GOPs on the same encoder,
         # before accepting any camera. Never send a capture as fallback.
         pos = 0
-        edge = None
+        edge = previous = None
         while True:
             if pos >= 4:
                 if edge is not None:
@@ -323,7 +403,13 @@ def render(av, resident, dual, selector, pipe, pending):
             views = [c.frames for c in chosen.values()]
             while len(views) < (2 if dual else 1):
                 views.append(fallback)
-            pending.put((sender.boot(), chosen, ready))
+            idle = previous if not chosen and duplicate(previous, selector) else None
+            prepared = sender.boot()
+            previous = None
+            if chosen and not selector.private:
+                previous = prepared, tuple((k, c.pin, c.pair) for k, c in chosen.items())
+            reply = sound.submit(chosen) if sound else None
+            pending.put((prepared, chosen, ready, idle, reply))
             for i in range(mux.FRAMES):
                 for component in range(3):
                     for view in views:
@@ -349,14 +435,16 @@ def run(dual, lanes, private):
     resident = tuple(frames[i:i + mux.FRAMES] for i in range(0, len(frames), mux.FRAMES))
     selector = Selector(host, av, lanes, private)
     checker = pvp._LiveCodec(av, threading.Event())
-    pending = Queue()
+    pending = Queue(maxsize=0 if private else 2)
+    sound = None if private else Sound(av, slate)
+    last_sent = None
     silence = [slate.silence] * 94
     proc = encoder(dual)
     try:
-        threading.Thread(target=render, args=(av, resident, dual, selector, proc.stdin, pending),
+        threading.Thread(target=render, args=(av, resident, dual, selector, proc.stdin, pending, sound),
                          daemon=True).start()
         for pos, (config, video) in enumerate(output(proc.stdout)):
-            prepared, chosen, ready = pending.get_nowait()
+            prepared, chosen, ready, idle, reply = pending.get_nowait()
             primary = next(iter(chosen.values()), None)
             if pos < 4:
                 flv = fragment(slate, config, video, silence)
@@ -368,12 +456,32 @@ def run(dual, lanes, private):
                 send({"slate": pos}, flv)
                 continue
             empty = dict(pins=[], ready=ready)
-            if not primary or not all(c.valid() for c in chosen.values()):
+            prior, last_sent = last_sent, None
+            if not primary:
+                # This tick still went through the one continuous encoder.
+                # Emit neither media nor a spurious revoke for one duplicate.
+                # There is no replay, timer reset or second offer. A pending
+                # picture is still checked by the parent on every delivery.
+                if idle and prior == idle[0] and duplicate(idle, selector):
+                    continue
+                send(empty)
+                continue
+            if not all(c.valid() for c in chosen.values()) or (
+                    sound and sender.boot() - prepared > sender.QUEUE_SECONDS):
                 send(empty)
                 continue
             muted = primary.pin.muted
             try:
-                audio = silence if muted else soundtrack(av, primary.pcm, slate)
+                if sound:
+                    audio = sound.receive(reply, prepared, chosen)
+                    if not all(c.valid() for c in chosen.values()):
+                        send(empty)
+                        continue
+                    muted = audio is None
+                    if muted:
+                        audio = silence
+                else:
+                    audio = silence if muted else soundtrack(av, primary.pcm, slate)
                 flv = fragment(slate, config, video, audio)
                 checker.verify(flv, muted)
             except Exception:
@@ -386,6 +494,7 @@ def run(dual, lanes, private):
             rows[0][-1] = muted
             if all(c.valid() for c in chosen.values()):
                 send(dict(pins=rows, ready=ready, prepared=prepared), flv)
+                last_sent = prepared
             else:
                 send(empty)
     finally:
