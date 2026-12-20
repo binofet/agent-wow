@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import shutil
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from test_partyline_world import Fixture, record, standby
 class Viewers(Fixture):
     def setUp(self):
         super().setUp()
+        self.enterContext(patch.object(time, "time_ns", lambda: int(self.now()*10**9)))
         cli.create(self.root.parent / "INSTANCE")
         self.show = mixed.Show(self.host)
         self.samples = {}
@@ -27,20 +29,30 @@ class Viewers(Fixture):
     def viewer(self, lane, n, *, muted=False):
         graph = None if muted else cli.create(self.home / f"audio{n}")
         take = mixed.Take(f"shot{n}", f"private{n}", 100+n, self.origin, self.take.until,
-                          lane, "World" if lane == "WORLD" else "West", 200+n, graph)
+                          lane, "World" if lane == "WORLD" else "West", 200+n, graph,
+                          300+n, 400+n, self.origin*10**9)
         audio = ({"mode": "none"} if muted else
                  dict(self.status["audio"], runtime=str(graph), format="aac/48000Hz/stereo"))
         status = dict(self.status, character=take.alias, launcherPid=take.launcher_pid,
-                      encoderPid=take.encoder_pid, audio=audio, desktopRecording=True)
-        self.samples[take] = mixed.Coverage(take, self.through, None if muted else take,
-                                            None if muted else self.through, status, observation_only=True)
+                      encoderPid=take.encoder_pid, audio=audio, desktopRecording=True, observationOnly=True,
+                      observerPid=take.observer_pid, rendererPid=take.renderer_pid,
+                      firstFrameUtcNs=take.first_frame_utc_ns, firstUncoveredFrame=240,
+                      viewerThroughUtcNs=take.first_frame_utc_ns+239*10**9//30)
+        self.samples[take] = mixed.Coverage(take, self.through*10**9, None if muted else take,
+                                            None if muted else self.through*10**9, status, observation_only=True)
         return take
 
     def open_take(self, take):
         return self.show.delivery(take, observe=lambda: self.samples[take])
 
-    def receipt(self, take, data):
-        return replace(self.segment(data), take=take, start=take.origin, end=take.origin+8)
+    def receipt(self, take, data, *, audio=True):
+        start = take.first_frame // 30
+        frames = tuple((take.first_frame_utc_ns+i*10**9//30, round(i*1000/30), i*10**9//30)
+                       for i in range(take.first_frame, take.first_frame + 240))
+        shift = "021" if audio else "000"
+        closed = (f"{take.alias.lower()}-view-{start//8:03d}.mkv,{start}.{shift if start else '000'}000,"
+                  f"{start+8}.{shift}000\n")
+        return mixed.Segment(take, hashlib.sha256(data).hexdigest(), True, True, closed, frames)
 
 
 class Binding(Viewers):
@@ -84,7 +96,7 @@ class Binding(Viewers):
     def test_no_shared_viewer_graph_encoder_or_relabelled_generation(self):
         a, b = self.takes.values()
         with self.open_take(a) as first:
-            for field in ("audio_runtime", "encoder_pid", "launcher_pid", "generation"):
+            for field in ("audio_runtime", "encoder_pid", "launcher_pid", "observer_pid", "renderer_pid", "generation"):
                 other = replace(b, **{field: getattr(a, field)})
                 with self.subTest(field=field), self.assertRaises((BlockingIOError, ValueError)), self.open_take(other):
                     self.fail("shared an active input")
@@ -104,8 +116,9 @@ class Binding(Viewers):
         a, b = self.takes.values()
         with patch.object(world, "_compose") as compose:
             for n, change in enumerate((dict(scene=b), dict(sound=b), dict(scene=replace(a, until=a.until+1)),
-                                        dict(scene_through=self.through-.01), dict(sound_through=self.through-.01),
-                                        dict(scene_through=self.now()+1), dict(sound_through=float("nan")),
+                                        dict(scene_through_ns=self.through*10**9-1),
+                                        dict(sound_through_ns=self.through*10**9-1),
+                                        dict(scene_through_ns=time.time_ns()+1), dict(sound_through_ns=float("nan")),
                                         dict(status=self.samples[b].status), dict(observation_only=False), None)):
                 take = self.viewer("WORLD", 10+n)
                 with self.subTest(n=n), self.open_take(take) as producer:
@@ -279,9 +292,9 @@ class Rotation(Viewers):
             original = self.takes[lane]
             take = replace(original, until=release.OWNER_STOP, overlay=False, audio_runtime=None)
             status = dict(self.samples[original].status, audio={"mode": "none"})
-            self.samples[take] = mixed.Coverage(take, self.through, None, None, status, observation_only=True)
+            self.samples[take] = mixed.Coverage(take, self.through*10**9, None, None, status, observation_only=True)
             with self.subTest(lane=lane), self.open_take(take) as producer:
-                producer.receive(self.receipt(take, data), data)
+                producer.receive(self.receipt(take, data, audio=lane != "WORLD"), data)
                 self.assertIsNone(producer.cutoff.deadline)
                 self.assertTrue(producer.cutoff.allows(self.take.until+1))
                 camera = cli.Camera(self.host, lane)

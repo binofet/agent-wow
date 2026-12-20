@@ -54,7 +54,7 @@ class Segment:
     game_only: bool
 
 
-def _clocks(raw, frames, *, muted=False):
+def _clocks(raw, frames, *, muted=False, pts=None):
     # Inspect the original clocks before any filters. No fps repair, resampling
     # or silence padding. Private record_view uses H.264 and 48 kHz stereo AAC.
     fields = ("stream=codec_name,width,height,time_base,sample_rate,channels:"
@@ -72,6 +72,8 @@ def _clocks(raw, frames, *, muted=False):
     require(len(v) == frames and v[0]["key_frame"])
     zero = v[0]["pts"]
     require(all(f["pts"] == zero + round(i*1000/30) for i, f in enumerate(v)))
+    if pts is not None:
+        require(tuple(f["pts"] for f in v) == pts)
     if muted:
         require(not others)
         return 0
@@ -109,7 +111,7 @@ def _motion(raw, count):
         require(not pixels.read(1))
 
 
-def _panel(start, sequence, count, rotation=None):
+def _panel(start, sequence, count, rotation=None, *, readbacks=None):
     # Overwrite the entire strip. Only fixed public labels and the media
     # clock go to drawtext, never a viewer alias, take name or other feed.
     filters = ["drawbox=0:0:iw:64:0x08151e:t=fill"]
@@ -129,17 +131,20 @@ def _panel(start, sequence, count, rotation=None):
         ])
         clock = "x=w-text_w-28:y=(64-text_h)/2:fontsize=21"
     for i in range(count):
-        stamp = time.strftime("%Y-%m-%d  %H%M%S UTC", time.gmtime(start + i*pvp.SECONDS))
+        picture = start + i*pvp.SECONDS if readbacks is None else readbacks[i]
+        stamp = time.strftime("%Y-%m-%d  %H%M%S UTC", time.gmtime(picture))
         filters.append(f"drawtext=text='{stamp}    #{sequence+i:06d}':{clock}:"
                        f"fontcolor=white:enable='between(n,{60*i},{60*i+59})'")
     return ",".join(filters)
 
 
-def _compose(raw, folder, start, sequence, count, *, rotation=None, muted=False, overlay=True):
-    skip = _clocks(raw, count*60, muted=muted)
-    if rotation is None:
+def _compose(raw, folder, start, sequence, count, *, rotation=None, muted=False, overlay=True,
+             pts=None, readbacks=None, motion=False):
+    skip = _clocks(raw, count*60, muted=muted, pts=pts)
+    if rotation is None or motion:
         _motion(raw, count)
-    panel = _panel(start, sequence, count, rotation) if overlay else "drawbox=0:0:iw:64:0x08151e:t=fill"
+    panel = (_panel(start, sequence, count, rotation, readbacks=readbacks) if overlay
+             else "drawbox=0:0:iw:64:0x08151e:t=fill")
     silence = ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={count*pvp.SECONDS}"]
     subprocess.run([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
@@ -193,7 +198,8 @@ def _commit(directory, name, data, check):
 
 
 class _Producer:
-    def __init__(self, host, take, observe, stack, *, rotation=None, muted=False, overlay=True):
+    def __init__(self, host, take, observe, stack, *, rotation=None, muted=False, overlay=True,
+                 staged=False):
         self.take, self.observe = take, observe
         self.rotation = rotation
         self.muted, self.overlay = muted, overlay
@@ -214,7 +220,13 @@ class _Producer:
         folder = warsong._pin(stack, self.assets)
         self.handoff = warsong._Handoff(folder, cli.CONTROLS[self.lane])
         self.lock = self.handoff.lock
-        require(self.handoff.previous is None)
+        self.staged = staged
+        if staged:
+            # The predecessor still owns its release during preparation.
+            # Never allow update() to replace a control found on entry.
+            self.handoff.previous = None
+        else:
+            require(self.handoff.previous is None)
         self.target.mkdir(mode=0o700)
         self.directory = warsong._pin(stack, self.target)
         info = os.fstat(self.directory)
@@ -244,8 +256,7 @@ class _Producer:
         warsong._check(self.directory, self.target)
         warsong._check(self.handoff.folder, self.assets)
         return (not self.retired and not self.handoff.retired
-                and current == self.take and type(through) in (int, float)
-                and self.through <= through <= now and self.cutoff.allows(now)
+                and current == self.take and self._covered(through, now) and self.cutoff.allows(now)
                 and status["phase"] == "recording" and status["kind"] == "observed-scene-spectator-video"
                 and type(status["encoderPid"]) is int and status["encoderPid"] == self.take.encoder_pid
                 and not {"reason", "error", "exitedChildren", "exitedBeforeCleanup"} & status.keys()
@@ -255,13 +266,16 @@ class _Producer:
                                     and status["audio"]["source"] == "wb_game.monitor"))
                 and terminal._clear(self.stops))
 
+    def _covered(self, through, now):
+        return type(through) in (int, float) and self.through <= through <= now
+
     def check(self):
         try:
             require(not self.retired and self._allowed())
             with self.lock:
                 published = self.handoff.published
-                require(not self.retired and warsong._current(self.handoff.folder, self.handoff.name)
-                        == (published[1] if published else None))
+                require(not self.retired and (self.staged or warsong._current(
+                    self.handoff.folder, self.handoff.name) == (published[1] if published else None)))
         except BaseException:
             self.withdraw()
             raise
@@ -278,7 +292,14 @@ class _Producer:
             self.withdraw()
             raise
 
-    def _receive(self, segment, raw):
+    def _publish(self):
+        self.check()
+        require(not self.staged and self.sequence >= 3)
+        self.handoff.update(self.binding, self._allowed)
+        require(self.handoff.published is not None)
+        self.check()
+
+    def _receive(self, segment, raw, **capture):
         require(segment.take == self.take and segment.complete is True and segment.masked is True
                 and segment.game_only is True and type(raw) is bytes
                 and type(segment.start) is type(segment.end) is int and segment.start == self.through
@@ -291,7 +312,7 @@ class _Producer:
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             _compose(raw, folder, segment.start, self.sequence, count,
-                     rotation=self.rotation, muted=self.muted, overlay=self.overlay)
+                     rotation=self.rotation, muted=self.muted, overlay=self.overlay, **capture)
             # Validate every block before making even the first manifest
             # visible. A short or undecodable tail invalidates the segment.
             verified = []
@@ -299,7 +320,7 @@ class _Producer:
                 self.check()
                 path = folder / f"{i:06d}.mkv"
                 media = path.read_bytes()
-                pvp.encode(media, covered=self.rotation is not None, muted=self.muted)
+                pvp.encode(media, covered=self.rotation is not None and not capture.get("motion"), muted=self.muted)
                 verified.append((path, hashlib.sha256(media).hexdigest()))
             for path, digest in verified:
                 media = path.read_bytes()
@@ -313,16 +334,15 @@ class _Producer:
                            privacyCleared=True, gameAudio=not self.muted, live=True, recorded=False,
                            content=pvp.CONTENT[self.lane], audio=pvp.MUTED if self.muted else pvp.GAME_AUDIO)
                 if self.rotation is not None:
-                    row.update(sceneCovered=True, until=self.take.until)
+                    row.update(sceneCovered=True, until=self.binding["until"])
                 self.check()
                 _commit(self.directory, f"{n:06d}.mkv", media, self.check)
                 self.check()
                 _commit(self.directory, f"{n:06d}.json", json.dumps(row).encode(), self.check)
                 self.sequence += 1
                 # Zero fixes the media origin. Only 1 and 2 can prime the reader.
-                if n == 2:
-                    self.handoff.update(self.binding, self._allowed)
-                    require(self.handoff.published is not None)
+                if n == 2 and not self.staged:
+                    self._publish()
                 self.check()
 
 
