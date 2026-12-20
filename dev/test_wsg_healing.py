@@ -284,6 +284,62 @@ class Triage(unittest.TestCase):
             pve = sample(cls, hp=72, moving=True, yards=56, area=429)
             self.assertEqual(self.decide(pve, pending=[held])['action']['capability'], 'heal')
 
+    def test_manual_cast_then_instant_before_the_direct_result(self):
+        for cls, direct, instant in ((5, 2054, 6074), (11, 5187, 1430)):
+            o = sample(cls)
+            cmd = dict(task='cast_spell', id='direct', spellId=direct, requirements=dict(stationary=False),
+                       targets=dict(mask=2, objectGuid='5'))
+            next_cmd = dict(cmd, id='instant', spellId=instant)
+            cast = dict(capability='cast_spell', spell_id=direct, target_guid='5')
+            for outcome in ('transport_accepted', 'unknown'):
+                receipt = dict(action_id='31', outcome=outcome,
+                               payload=dict(cast, policy_request_id='spell:cast:direct'))
+                held = kite.pending(31, 'cast_spell', outcome)
+                held['action'].update(spellId=direct, targetGuid='5')
+                late = dict(action_id='31', outcome='failed',
+                            payload=dict(cast, server_failure_known=True, server_failure=105))
+                _, a, b, c = self.play(o, dict(now=350, obs=o, command=cmd),
+                                        dict(now=600, obs=o, command=next_cmd, pending=[held],
+                                             receipt=receipt, reload=True),
+                                        dict(now=850, obs=o, receipt=late, command=cmd, reload=True),
+                                        role='healer', engage=False)
+                self.assertEqual([r.get('actionRequestId') for r in (a, b)],
+                                 ['spell:cast:direct', 'spell:cast:instant'])
+                self.assertEqual(c['spellInvocation']['id'], 'instant')
+                self.assertNotIn('receipt', c['spellInvocation'])
+                self.assertNotEqual(c.get('actionRequestId'), 'spell:cast:direct')
+
+    def test_periodic_receipt_then_direct_position_and_emergency_approach(self):
+        for cls, periodic, direct in ((5, 6074, 2054), (11, 1430, 5187)):
+            moving = sample(cls, moving=True)
+            moving['healing']['spells'] = []
+            here = sample(cls)
+            cast = dict(capability='cast_spell', spell_id=periodic, target_guid='5')
+            accepted = dict(action_id='51', outcome='transport_accepted',
+                            payload=dict(cast, policy_request_id='wsg:unit:1:2', transport_written=True))
+            held = kite.pending(51, 'cast_spell', 'transport_accepted')
+            held['action'].update(spellId=periodic, targetGuid='5', targets=dict(mask=2, objectGuid='5'))
+            for reason in (47, 97):
+                failed = dict(action_id='51', outcome='failed',
+                              payload=dict(cast, server_failure_known=True, server_failure=reason))
+                check = dict(action_id='54', outcome='settled_unverified', payload=dict(
+                    capability='approach_target', target_guid='5', self_guid='4', visit_id='1',
+                    policy_request_id='wsg:position:1:8', native_movement_phase='in_position'))
+                _, _, a, b = self.play(moving, dict(now=350, obs=moving, receipt=accepted, pending=[held]),
+                                       dict(now=600, obs=here, receipt=failed, reload=True),
+                                       dict(now=850, obs=here, receipt=check, reload=True),
+                                       role='healer', engage=False)
+                self.assertEqual(a.get('actionRequestId'), 'wsg:position:1:8')
+                self.assertEqual(b['action']['spellId'], direct)
+            far = sample(cls)
+            patient(far, '6', 72, 56)
+            _, a, b = self.play(moving, dict(now=350, obs=far, receipt=accepted, pending=[held]),
+                                dict(now=600, obs=far, pending=[held], reload=True), role='healer', engage=False)
+            for out in (a, b):
+                self.assertEqual((out['action']['capability'], out['action']['targetGuid']), ('approach_target', '6'))
+            other = dict(held, action_id='52')
+            self.assertEqual(self.decide(far, pending=[other])['action']['capability'], 'heal')
+
     def test_mobile_help_in_reach_yields_to_urgent_patients_and_the_carrier(self):
         for cls, instant in ((5, 6074), (11, 1430)):
             o = sample(cls, moving=True, hp=252, yards=56)

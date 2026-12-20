@@ -52,6 +52,20 @@ class OtherClasses(unittest.TestCase):
         o['targetMovement']['rangeYards'] = 5
         self.assertEqual(self.play(o)[0]['action'].get('spellId'), 1495)
 
+    def test_hunter_returns_to_ranged_attacks_after_a_swing(self):
+        o = self.hunter()
+        o.update(meleeKnown=True, activeMeleeTargetGuid='9')
+        o['spells']['1495'] = dict(kite.spell(1495, 0, 25), rank=1, maxRange=5)
+        close = dict(o, hostilePlayers={'9': dict(o['hostilePlayers']['9'], x=o['players']['4']['x'] + 3)},
+                     targetMovement=dict(o['targetMovement'], rangeYards=3.5))
+        first, mid, after = self.play(close, dict(now=350, obs=o), dict(now=600, obs=o, reload=True))
+        self.assertNotEqual(first.get('action', {}).get('spellId'), 14281)
+        for r in (mid, after):
+            self.assertEqual(r['action'].get('spellId'), 14281)
+            self.assertEqual(r['action']['targets'], dict(mask=2, objectGuid='9'))
+        o['mapId'] = o['players']['4']['mapId'] = o['hostilePlayers']['9']['mapId'] = 429
+        self.assertNotEqual(self.play(o)[0].get('action', {}).get('spellId'), 14281)
+
     def test_hunter_claims_the_generic_family_before_acting(self):
         o = self.hunter()
         fresh = dict(o, hostRequested=True, hostOwned=False)

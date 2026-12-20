@@ -108,7 +108,7 @@ local function warsong_unit_event(event)
     if p.capability~="cast_spell" or target~=press.target or p.spell_id~=press.spell then return end
     if r.outcome=="transport_accepted" or r.outcome=="unknown" then
         w.pending[r.action_id]=press
-    elseif r.outcome=="failed" and p.server_failure_known and not p.correlation_ambiguous and
+    elseif r.outcome=="failed" and target~=w.body and p.server_failure_known and not p.correlation_ambiguous and
            not p.transport_outcome_unknown and (p.server_failure==47 or p.server_failure==97) then
         w.recheck[target]=true
     end
@@ -422,7 +422,10 @@ local function only_heal_receipts(obs,frame)
     if frame.pending_truncated then return false end
     for _,row in ipairs(frame.pending) do
         local a=row.action or {}
-        if row.outcome~="transport_accepted" or a.capability~="heal" or
+        local press=state.wsgUnits and state.wsgUnits.pending[row.action_id]
+        local periodic=a.capability=="cast_spell" and press and press.periodic and
+            press.spell==a.spellId and press.target==a.targetGuid
+        if row.outcome~="transport_accepted" or not (a.capability=="heal" or periodic) or
            a.sessionId~=obs.sessionId or a.selfGuid~=obs.selfGuid or a.visitId~=obs.visitId then return false end
     end
     return true
@@ -483,8 +486,7 @@ local function damage_spell(obs, target, options)
     end
     local radius=target and pulse_radius(obs,tostring(target.guid))
     if radius then options.ranged_only=true;options.minimum_max_range=radius end
-    if obs.mapId==489 and target and target.player and not guid(obs.activeMeleeTargetGuid) and
-       not options.genericDamageFamily then
+    if obs.mapId==489 and target and target.player and not options.genericDamageFamily then
         local class=classes.for_player((obs.players or {})[obs.selfGuid])
         if class then options.genericDamageFamily=class.wsg_damage_family end
     end
@@ -991,11 +993,12 @@ local function decide_encounter(frame)
     out.healerOffenseHold = healer_offense_hold
     local active_melee = guid(obs.activeMeleeTargetGuid)
     local patient = out.healingCast and out.healingCast.targetGuid or support and support.targetGuid
+    local recheck = state.wsgUnits and state.wsgUnits.recheck[patient] and
+        not (task_view and (task_view.stationary or task_view.hold))
     if guid(patient) and members[patient]~=false and alive(players[patient]) and same_map(players[patient],obs.mapId) then
         if out.healingCast then task_support_action=true;return out end
         if support.capability=="cast_spell" and support.sessionId==obs.sessionId and support.selfGuid==obs.selfGuid then
-            if state.wsgUnits and state.wsgUnits.recheck[patient] and
-               not (task_view and (task_view.stationary or task_view.hold)) then
+            if recheck and (not pending_custody or only_heal_receipts(obs,frame)) then
                 out.action=position_for(patient,support.spellId)
                 if out.action then task_support_action=true;return out end
             end
@@ -1009,14 +1012,14 @@ local function decide_encounter(frame)
        alive(players[support.targetGuid]) and same_map(players[support.targetGuid], obs.mapId) and
        usable_spell(obs, support.spellId, "heal") then
         task_support_action=true
-        if pending_custody and not (obs.mapId==489 and support.needsApproach and
+        if pending_custody and not (obs.mapId==489 and (support.needsApproach or recheck) and
            not active_melee and only_heal_receipts(obs,frame)) then
             out.action = proposal(obs, "heal", support.targetGuid, support.spellId)
         elseif active_melee then
             out.action = proposal(obs, "melee_stop", active_melee)
         else
             local needs_position = support.targetGuid ~= obs.selfGuid and
-                (support.needsApproach or not support.rangeUnknown and movement and movement.needs_position(support.targetGuid))
+                (support.needsApproach or recheck or not support.rangeUnknown and movement and movement.needs_position(support.targetGuid))
             local ready = true
             -- Khadgar, 16 Dec (pull-back rule): a body holding for the
             -- leader's pull steps toward an out-of-reach patient only inside
@@ -1189,7 +1192,13 @@ local function decide_encounter(frame)
             end
             local strike = damage_spell(obs, obs.targets[active_melee], {instant_only=true})
             local rank = strike and (obs.spells or {})[tostring(strike)]
-            if rank and rank.weaponStrike == true then
+            if obs.mapId==489 and (obs.hostilePlayers or {})[active_melee] and
+               warsong_unit_spell(classes.for_player(self),rank) then
+                -- The current enemy can leave melee while our swing remains
+                -- selected. Use the same rank and position check as at range.
+                local approach=position_for(active_melee,strike)
+                out.action=approach or proposal(obs,"offense",active_melee,strike)
+            elseif rank and rank.weaponStrike == true then
                 -- An eligible instant strike already passed current range,
                 -- facing and behind facts. Keep running/swinging; only a
                 -- rejected cast requires spatial revalidation.
@@ -2231,14 +2240,15 @@ local function decide_core(frame)
     end
     if movement and movement.commit_cloud then out.actionRequestId=movement.commit_cloud(out.action) or out.actionRequestId end
     local a=out.action
-    if a and current and current.mapId==489 and a.targetGuid and a.targetGuid~=current.selfGuid then
+    if a and current and current.mapId==489 and a.targetGuid then
         if a.capability=="cast_spell" and not out.actionRequestId and a.targets and
            a.targets.mask==2 and a.targets.objectGuid==a.targetGuid and
            warsong_unit_spell(classes.for_player(current.players[current.selfGuid]),current.spells[tostring(a.spellId)]) then
             state.wsgUnits=state.wsgUnits or {session=current.sessionId,body=current.selfGuid,
                 visit=current.visitId,pending={},recheck={}}
             out.actionRequestId="wsg:unit:"..current.visitId..":"..state.sequence
-            state.wsgUnits.pending[out.actionRequestId]={target=a.targetGuid,spell=a.spellId}
+            state.wsgUnits.pending[out.actionRequestId]={target=a.targetGuid,spell=a.spellId,
+                periodic=current.players[a.targetGuid]~=nil}
         elseif a.capability=="approach_target" and a.requireLos and not out.actionRequestId and
                state.wsgUnits and state.wsgUnits.recheck[a.targetGuid] then
             out.actionRequestId="wsg:position:"..current.visitId..":"..a.observationSequence

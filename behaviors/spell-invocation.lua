@@ -492,7 +492,8 @@ function M.capture(frame,current)
     local prep=old and old.preparation
     if old and old.id==incoming.after and old.issued and old.requestId and sameBody and
        encounterSequence and encounterSequence==frame.input.observationSequence and
-       warsong_instant(old,current) and warsong_instant(incoming,current) then
+       warsong_instant(incoming,current) and bound(old,current) and old.binding.visitId==current.visitId and
+       not old.preparation and not old.cancelRequested and not (old.requirements or {}).channeled then
         state.archived=state.archived or {}
         old.awaitingResult=true
         state.archived[old.id]=old
