@@ -169,6 +169,17 @@ def body(guid, x=0., health=1000, **more):
 class MatchEndpoint(Endpoint):
     """Adds the fight a body observes. Presses change nothing unless a test changes it."""
     visit = '5'
+    wave = None
+    bg_session = None
+
+    def state(self):
+        out = super().state()
+        if self.bg_session is not None:
+            out['sessionId'] = self.bg_session
+        if self.wave is not None:
+            out['spiritHealer'] = dict(self.wave)
+        return out
+
     def __init__(self):
         super().__init__()
         self.players, self.hostile, self.auras, self.recovery = {'97': body(97)}, {}, [], {}
@@ -761,6 +772,92 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.tick(runner); self.assertEqual(len(self.rpc.did('spirit_healer_queue')), 2)
         self.rpc.players['97'] = body(97)
         self.assertEqual(self.tick(runner)['phase'], 'in_match')
+
+    def ghost_at_guide(self):
+        self.rpc.players['97'].update(alive=False, playerFlags=16, health=1)
+        self.rpc.recovery = dict(deathEpoch='3', combatVisitId=self.rpc.visit)
+        self.rpc.creatures = [dict(guid=GUIDE, present=True)]
+        self.rpc.revision = 2**53
+        self.rpc.wave = dict(known=True, guideGuid=GUIDE, nextResurrectMs=17500, ageMs='500',
+                             observedRevision=str(self.rpc.revision))
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        return runner
+
+    def observe_wave(self):
+        self.rpc.revision += 1
+        self.rpc.wave['observedRevision'] = str(self.rpc.revision)
+
+    def test_foreign_guide_press_cannot_seed_another_sessions_countdown(self):
+        self.rpc.bg_session = 'other-battleground'
+        runner = self.ghost_at_guide()
+        self.rpc.bg_session = None
+        self.observe_wave()
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        calls = self.rpc.did('spirit_healer_queue')
+        self.assertEqual([c['sessionId'] for c in calls], ['other-battleground', self.rpc.sid])
+        self.assertNotEqual(calls[0]['operationId'], calls[1]['operationId'])
+        self.observe_wave()
+        self.assertEqual(self.tick(runner)['phase'], 'observing_spirit_guide_countdown')
+
+    def test_guide_fallback_cannot_bridge_a_session_or_visit_mismatch(self):
+        runner = self.ghost_at_guide()
+        self.rpc.wave = None
+        self.rpc.bg_session = 'other-battleground'
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.rpc.bg_session = None
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.rpc.recovery['combatVisitId'] = '6'
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.rpc.recovery['combatVisitId'] = self.rpc.visit
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.assertEqual(self.tick(runner)['phase'], 'waiting_for_spirit_guide_resurrection')
+        self.assertEqual(len({c['operationId'] for c in self.rpc.did('spirit_healer_queue')}), 5)
+
+    def test_guide_countdown_requires_new_evidence_and_cannot_extend_itself(self):
+        runner = self.ghost_at_guide()
+        self.assertEqual(self.tick(runner)['phase'], 'waiting_for_spirit_guide_resurrection')
+        self.observe_wave()
+        self.assertEqual(self.tick(runner)['phase'], 'observing_spirit_guide_countdown')
+        self.rpc.wave['ageMs'] = '15500'
+        self.assertEqual(self.tick(runner, 15)['phase'], 'observing_spirit_guide_countdown')
+        self.assertEqual(len(self.rpc.did('spirit_healer_queue')), 1)
+        # Same sample, even if its reported age freezes at the previous tick.
+        self.assertEqual(self.tick(runner, 2)['phase'], 'asking_spirit_guide')
+        calls = self.rpc.did('spirit_healer_queue')
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0]['operationId'], calls[1]['operationId'])
+
+    def test_guide_wave_loss_or_expiry_reassesses_before_the_fallback_press(self):
+        runner = self.ghost_at_guide()
+        for change in (dict(known=False), dict(ageMs='17500'), dict(ageMs='499'),
+                       dict(nextResurrectMs=0), dict(guideGuid=str(int(GUIDE)+1)), None):
+            with self.subTest(change=change):
+                self.rpc.wave = dict(known=True, guideGuid=GUIDE, nextResurrectMs=17500, ageMs='500')
+                self.observe_wave()
+                self.assertEqual(self.tick(runner)['phase'], 'observing_spirit_guide_countdown')
+                self.rpc.wave = dict(self.rpc.wave, **change) if change else None
+                self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        calls = self.rpc.did('spirit_healer_queue')
+        self.assertEqual(len({c['operationId'] for c in calls}), 7)
+
+    def test_guide_time_cannot_cross_death_visit_guide_or_resurrection(self):
+        runner = self.ghost_at_guide()
+        for change in ('death', 'visit', 'guide', 'alive'):
+            self.observe_wave()
+            self.assertEqual(self.tick(runner)['phase'], 'observing_spirit_guide_countdown')
+            if change == 'death':
+                self.rpc.recovery['deathEpoch'] = '4'
+            elif change == 'visit':
+                self.rpc.visit = self.rpc.recovery['combatVisitId'] = '6'
+            elif change == 'guide':
+                self.rpc.creatures[0]['guid'] = self.rpc.wave['guideGuid'] = str(int(GUIDE)+1)
+            else:
+                self.rpc.players['97'] = body(97)
+                self.assertEqual(self.tick(runner)['phase'], 'in_match')
+                break
+            self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.assertEqual(len(self.rpc.did('spirit_healer_queue')), 4)
 
     def test_walks_in_hops_to_the_enemy_flag_and_presses_it(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
