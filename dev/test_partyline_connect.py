@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from partyline import link, mux, sender, terminal
-from test_partyline import Clock, SLATE, secret
+from partyline import cli, link, mux, sender, terminal
+from test_partyline import Clock, PROGRAM, SLATE, secret
 
 
 class Connect(unittest.TestCase):
@@ -221,6 +221,121 @@ class Connect(unittest.TestCase):
             output.put(self.frame, begin=lambda: attempt(len(self.frame)), resume=lambda: attempt(0))
         self.assertEqual(wire, len(self.frame).to_bytes(4, "big")[:3] if partial else b"")
         self.assertEqual(scans, 4 if cause == "signal" else 2)
+
+    def test_slow_closing_scan_drops_stale_cut_without_ending_standby(self):
+        selected = False
+
+        def permit():
+            nonlocal selected
+            if selected:
+                selected = False
+                self.clock.sleep(2 * sender._TAG_TICK)
+            return True
+
+        def current():
+            nonlocal selected
+            selected = True
+            return True
+
+        window = sender.Window(None, None, permit, clock=self.clock, wall=self.clock,
+                               control_version=lambda: (1, 2), youtube_ongoing=True)
+        self.assertFalse(window.charge(38, current=current))
+        self.assertEqual(window.attempted, 0)
+        self.assertTrue(window.charge(12))
+        self.assertEqual(window.attempted, 12)
+        self.assertFalse(window.ended)
+
+    def test_controls_during_final_camera_lookup_before_worker_write(self):
+        for cause in ("stop", "owner", "pulse", "signal"):
+            for partial in (False, True):
+                for prior in (False, True):
+                    for delayed in (False, True):
+                        case = cause, partial, prior, delayed
+                        with self.subTest(case=case):
+                            self.race = case
+                            self.session = self.root / "-".join(map(str, case))
+                            self.session.mkdir(mode=0o700)
+                            self.permitted.return_value = True
+                            self.read.return_value = secret()
+                            with patch.object(terminal, "broadcast", self.camera_race):
+                                cost = self.launch()
+                            self.assertEqual(cost, len(self.frame) if partial else 0)
+                            self.assertEqual(self.window.end_reason, {
+                                "stop": "stop_marker", "owner": "owner_revoked",
+                                "pulse": "control_changed", "signal": "signal",
+                            }[cause])
+                            self.assertEqual(self.window.slow_resamples, int(delayed))
+
+    def camera_race(self, key, standby, reader, window, event, **kwargs):
+        cause, partial, prior, delayed = self.race
+        splicer = mux.Splicer(standby)
+        feed = sender.Feed(splicer, self.clock, self.clock)
+        control = self.session / "release"
+        control.touch(mode=0o600)
+        info = self.session.stat()
+        for n in (1, 2):
+            oldest = self.clock() - 40 + 2*n
+            item = sender.Verified(n, oldest+2, PROGRAM, oldest)
+            feed.offer(cli.BoundShot(n, item.captured, PROGRAM, oldest,
+                       control=control, version=cli.stamp(control), until="owner-stop",
+                       directory=self.session, identity=(info.st_dev, info.st_ino),
+                       original=item), feed.epoch)
+        first, second = feed.select(), feed.select()
+        selected = second if prior else first
+        self.frame = next(splicer.packets(selected.block, 1))[1]
+        if prior:
+            self.frame = b"".join(raw for _, raw in list(splicer.packets(first.block, 0))[-2:]) + self.frame
+        output = link.Link.__new__(link.Link)
+        output.sock, output.check = Mock(), window.check
+        output.sock.recv.return_value = b"."
+        wire = bytearray()
+        scans = lookups = 0
+        clear, stamp, version = terminal._clear, cli.stamp, window.control_version
+
+        def send(buf):
+            data = buf[:3] if partial and not wire else buf
+            wire.extend(data)
+            return len(data)
+
+        def check_paths(paths):
+            nonlocal scans
+            scans += 1
+            if delayed and scans in (2, 3):
+                self.clock.sleep(2 * sender._TAG_TICK)
+            return clear(paths)
+
+        def lookup(path):
+            nonlocal lookups
+            result = stamp(path)
+            lookups += 1
+            if lookups == 1 + int(prior):
+                self.clock.sleep(2 * sender._TAG_TICK)
+                if cause == "stop":
+                    (self.session / "STOP").touch()
+                elif cause == "owner":
+                    self.permitted.return_value = False
+                elif cause == "signal":
+                    terminal.signal.getsignal(terminal.signal.SIGTERM)(None, None)
+            return result
+
+        def current():
+            return (feed.still_current(selected, wait=False)
+                    and (not prior or first.item.current(self.clock())))
+
+        def attempt(cost):
+            if partial and cost:
+                return window.charge(cost)
+            with patch.object(terminal, "_clear", check_paths), patch.object(cli, "stamp", lookup), \
+                    patch.object(window, "control_version",
+                                 lambda: (version(), cause == "pulse" and lookups > int(prior))):
+                return window.charge(cost, current=current)
+
+        output.sock.send.side_effect = send
+        with patch.object(link.select, "select", side_effect=lambda r, w, *args: (r, w, [])), \
+                self.assertRaises(sender.Ended):
+            output.put(self.frame, begin=lambda: attempt(len(self.frame)), resume=lambda: attempt(0))
+        self.assertEqual(wire, len(self.frame).to_bytes(4, "big")[:3] if partial else b"")
+        self.assertEqual(lookups, 1 + int(prior))
 
     @patch.object(terminal, "_saved_key")
     def test_stops_permission_and_exclusive_ownership_precede_key_lookup(self, saved):

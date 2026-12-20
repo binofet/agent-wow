@@ -98,43 +98,56 @@ class Window:
                 return True
         return False
 
-    def charge(self, cost, *, current=None):
+    def _scan(self, version):
+        # STOP can arrive during the owner check. Conversely, a slow
+        # local lookup can miss a revocation or an earlier STOP path.
+        slow = False
+        while True:
+            if self.permitted() is not True:
+                self.end("owner_revoked")
+            start = self.clock()
+            self._check_local()
+            if version is not None and version != self.snapshot():
+                self.end("control_changed")
+            if self.clock() < start + _TAG_TICK:
+                return
+            if slow:
+                # Only an ongoing output with pinned controls can resample
+                # after two late reads. No charge or socket write here.
+                if self.until is not None or version is None:
+                    self.end("control_stale")
+                self.slow_resamples += 1
+            slow = True
+
+    def charge(self, cost, *, current=None, sampled=None):
         try:
-            version = self.snapshot() if self.until is None and not self.ended else None
+            pin = self.until is None or current is not None
+            version = self.snapshot() if pin and not self.ended else None
             self._check_local()
             if (type(cost) is not int or cost < 0
                     or (self.remaining is not None and cost > self.remaining)):
                 self.end("invalid_cost" if type(cost) is not int or cost < 0 else "byte_limit")
-            # STOP can arrive during the owner check. Conversely, a slow
-            # local lookup can miss a revocation or an earlier STOP path.
-            # Cover plain packets and continuations as well as new shots.
-            slow = False
-            while True:
-                if self.permitted() is not True:
-                    self.end("owner_revoked")
-                start = self.clock()
-                self._check_local()
-                if version is not None and version != self.snapshot():
-                    self.end("control_changed")
-                if self.clock() < start + _TAG_TICK:
-                    break
-                if slow:
-                    # Only an ongoing output with pinned controls can
-                    # resample after two late reads. Nothing is charged or
-                    # written until a fresh check succeeds. This covers
-                    # partial writes too, without replaying any bytes.
-                    if version is None:
-                        self.end("control_stale")
-                    self.slow_resamples += 1
-                slow = True
-            # Either the owner check or the feed lock can block. Neither
-            # can extend the window, even for a standby replacement.
-            ready = current is None or current()
+            self._scan(version)
+            if current is not None:
+                # Even a nonblocking feed lock leaves filesystem reads for
+                # the current shot and any prior AAC tail. Close the same
+                # pinned scan AFTER both, including on a short write.
+                ready = current()
+                self._check_time()
+                if not ready:
+                    return False
+                selected = self.clock()
+                self._scan(version)
+                now = self.clock()
+                # A slow closing scan must not extend a camera decision.
+                # Reject this cut and let the existing fallback take over.
+                if (now >= selected + _TAG_TICK
+                        or (sampled is not None and now >= sampled + FRAME_MS/1000)):
+                    self._check_time()
+                    return False
             self._check_time()
         except Exception:
             self.end("control_unreadable")
-        if not ready:
-            return False
         # Charge attempted bytes even if the following socket operation fails.
         self.attempted += cost
         if self.remaining is not None:
@@ -430,7 +443,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                                 return False
                             return valid
 
-                        return window.charge(cost, current=ready)
+                        return window.charge(cost, current=ready, sampled=sampled)
 
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 
