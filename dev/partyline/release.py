@@ -22,6 +22,14 @@ _MAX = 3 << 20
 _HAS_OLDEST = 1 << 31
 _OLDEST = struct.Struct("!d")
 
+# Only an explicit owner decision can omit a scheduled camera stop. Missing,
+# null, malformed and expired stops never become open ended.
+OWNER_STOP = "owner-stop"
+
+
+def covers(until, end):
+    return until == OWNER_STOP or (type(until) is int and end <= until < 2**63)
+
 
 def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
     """Bridge an already authenticated Released.poll() and its cut ledger.

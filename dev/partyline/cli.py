@@ -28,7 +28,7 @@ if __name__ == "__main__":
         shutil.copyfile(module, package / module.name)
     sys.path.insert(0, snapshot.name)
 
-from partyline import music, mux, output, sender, terminal
+from partyline import music, mux, output, release, sender, terminal
 
 
 class Problem(Exception):
@@ -147,7 +147,7 @@ class BoundShot(sender.Verified):
     revocable = True
     control: Path
     version: tuple
-    until: int
+    until: int | str
     directory: Path
     identity: tuple
     original: sender.Verified
@@ -159,7 +159,7 @@ class BoundShot(sender.Verified):
     def current(self, now):
         try:
             info = self.directory.lstat()
-            return (self.oldest is not None and now + mux.BLOCK_MS / 1000 <= self.until
+            return (self.oldest is not None and release.covers(self.until, now + mux.BLOCK_MS / 1000)
                     and (info.st_dev, info.st_ino) == self.identity
                     and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
                     and self.original.current(now) and stamp(self.control) == self.version)
@@ -181,12 +181,15 @@ class Camera:
         self.control = private(host.assets) / CONTROLS[lane]
         self.version = stamp(self.control)
         data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
+        now = time.time()
         if (stamp(self.control) != self.version or not isinstance(data, dict)
                 or set(data) != {"take", "device", "inode", "origin", "until"}
                 or not isinstance(data["take"], str)
                 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", data["take"])
-                or any(type(data[k]) is not int or data[k] <= 0 for k in data if k != "take")
-                or not data["origin"] <= time.time() < data["until"] < 2**63):
+                or any(type(data[k]) is not int or data[k] <= 0 for k in ("device", "inode", "origin"))
+                or data["origin"] > now
+                or not (type(data["until"]) is int and now < data["until"] < 2**63
+                        or data["until"] == release.OWNER_STOP)):
             raise Problem("Invalid or expired camera binding")
         root = host.home / ".local/share/atlas-fleet/incoming/party-line-goo35" / lane / data["take"]
         ds = private(root).lstat()

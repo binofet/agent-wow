@@ -1,4 +1,4 @@
-"""World camera's single-writer handoff. No launcher, source discovery or polling.
+"""Private World camera and shared World/West single-writer handoff.
 
 The source owner supplies an exact, cleared take and a positive observation
 of continuous coverage on its media clock. A closed file, recorder status,
@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from . import cli, mux, pvp, terminal, warsong
+from . import cli, mux, pvp, release, terminal, warsong
 from .mux import require
 
 
@@ -32,10 +32,14 @@ class Take:
     until: int       # Original owner stop. No inferred duration or renewal.
 
     def __post_init__(self):
+        self._validate(ongoing=False)
+
+    def _validate(self, *, ongoing):
         require(type(self.name) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", self.name)
-                and type(self.generation) is str and self.generation
+                and type(self.generation) is str and self.generation.strip()
                 and type(self.encoder_pid) is int and self.encoder_pid > 0
-                and type(self.origin) is type(self.until) is int and 0 < self.origin < self.until < 2**63)
+                and type(self.origin) is int and 0 < self.origin < 2**63
+                and (type(self.until) is int or ongoing) and release.covers(self.until, self.origin+1))
 
 
 @dataclass(frozen=True)
@@ -50,26 +54,31 @@ class Segment:
     game_only: bool
 
 
-def _clocks(raw, frames):
+def _clocks(raw, frames, *, muted=False):
     # Inspect the original clocks before any filters. No fps repair, resampling
     # or silence padding. Private record_view uses H.264 and 48 kHz stereo AAC.
     fields = ("stream=codec_name,width,height,time_base,sample_rate,channels:"
               "frame=stream_index,pts,nb_samples,key_frame")
     result = subprocess.run([
         "ffprobe", "-v", "error", "-protocol_whitelist", "pipe", "-f", "matroska",
-        "-show_entries", fields, "-of", "json", "pipe:0"
+        *(["-select_streams", "v"] if muted else []), "-show_entries", fields, "-of", "json", "pipe:0"
     ], input=raw, capture_output=True, check=True)
     require(not result.stderr)
     info = json.loads(result.stdout)
-    video, audio = info["streams"]
+    video, *others = info["streams"]
     require(video["codec_name"] == "h264" and (video["width"], video["height"]) == (1280, 720)
-            and audio["codec_name"] == "aac" and audio["channels"] == 2
-            and audio["sample_rate"] == "48000" and video["time_base"] == audio["time_base"] == "1/1000")
+            and video["time_base"] == "1/1000")
     v = [f for f in info["frames"] if f["stream_index"] == 0]
-    a = [f for f in info["frames"] if f["stream_index"] == 1]
-    require(len(v) == frames and v[0]["key_frame"] and a)
+    require(len(v) == frames and v[0]["key_frame"])
     zero = v[0]["pts"]
     require(all(f["pts"] == zero + round(i*1000/30) for i, f in enumerate(v)))
+    if muted:
+        require(not others)
+        return 0
+    audio, = others
+    a = [f for f in info["frames"] if f["stream_index"] == 1]
+    require(a and audio["codec_name"] == "aac" and audio["channels"] == 2
+            and audio["sample_rate"] == "48000" and audio["time_base"] == "1/1000")
     # Segment muxing may shift *both* tracks by one AAC priming packet.
     # Align on the actual first picture. Only the last AAC frame may overhang.
     skip = 0 if a[0]["pts"] == zero else 1024
@@ -100,26 +109,43 @@ def _motion(raw, count):
         require(not pixels.read(1))
 
 
-def _panel(start, sequence, count):
-    # Only formatted numbers and fixed public labels go into the filter.
-    filters = ["drawbox=0:0:iw:64:0x08151e:t=fill",
-               "drawtext=text='WORLD':x=24:y=19:fontsize=26:fontcolor=0x62e8ce",
-               "drawtext=text='INSTANCE OFFLINE     PVP OFFLINE':x=795:y=21:fontsize=22:fontcolor=0xc5ced5"]
+def _panel(start, sequence, count, rotation=None):
+    # Overwrite the entire strip. Only fixed public labels and the media
+    # clock go to drawtext, never a viewer alias, take name or other feed.
+    filters = ["drawbox=0:0:iw:64:0x08151e:t=fill"]
+    if rotation is None:  # Original, separately cleared World-only preview.
+        filters.extend(["drawtext=text='WORLD':x=24:y=19:fontsize=26:fontcolor=0x62e8ce",
+                        "drawtext=text='INSTANCE OFFLINE     PVP OFFLINE':x=795:y=21:fontsize=22:fontcolor=0xc5ced5"])
+        clock = "x=175:y=20:fontsize=24"
+    else:
+        label, color = {"WORLD": ("Open World PvE", "0x62e8ce"),
+                        "INSTANCE": ("Dire Maul West", "0x82c8ff")}[rotation]
+        filters.extend([
+            f"drawbox=0:0:7:64:{color}:t=fill",
+            "drawtext=text='PARTY LINE':x=28:y=(64-text_h)/2:fontsize=24:fontcolor=0xf6f4e9",
+            f"drawbox=202:12:158:40:{color}:t=fill",
+            f"drawtext=text='{rotation}':x=281-text_w/2:y=(64-text_h)/2:fontsize=23:fontcolor=0x08151e",
+            f"drawtext=text='{label}':x=384:y=(64-text_h)/2:fontsize=29:fontcolor=0xf6f4e9",
+        ])
+        clock = "x=w-text_w-28:y=(64-text_h)/2:fontsize=21"
     for i in range(count):
         stamp = time.strftime("%Y-%m-%d  %H%M%S UTC", time.gmtime(start + i*pvp.SECONDS))
-        filters.append(f"drawtext=text='{stamp}    #{sequence+i:06d}':x=175:y=20:fontsize=24:"
+        filters.append(f"drawtext=text='{stamp}    #{sequence+i:06d}':{clock}:"
                        f"fontcolor=white:enable='between(n,{60*i},{60*i+59})'")
     return ",".join(filters)
 
 
-def _compose(raw, folder, start, sequence, count):
-    skip = _clocks(raw, count*60)
-    _motion(raw, count)
+def _compose(raw, folder, start, sequence, count, *, rotation=None, muted=False, overlay=True):
+    skip = _clocks(raw, count*60, muted=muted)
+    if rotation is None:
+        _motion(raw, count)
+    panel = _panel(start, sequence, count, rotation) if overlay else "drawbox=0:0:iw:64:0x08151e:t=fill"
+    silence = ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={count*pvp.SECONDS}"]
     subprocess.run([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
-        "-filter_threads", "2", "-threads", "3", "-f", "matroska", "-i", "pipe:0",
-        "-map", "0:v:0", "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
-        "-vf", "setpts=PTS-STARTPTS," + _panel(start, sequence, count),
+        "-filter_threads", "2", "-threads", "3", "-f", "matroska", "-i", "pipe:0", *(silence if muted else []),
+        "-map", "0:v:0", "-map", "1:a:0" if muted else "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
+        "-vf", "setpts=PTS-STARTPTS," + panel,
         "-fps_mode:v", "passthrough", "-enc_time_base:v", "1:30", "-c:v", "libx264",
         "-preset", "veryfast", "-tune", "zerolatency", "-threads", "3", "-pix_fmt", "yuv420p",
         "-g", "60", "-sc_threshold", "0", "-flags", "+cgop",
@@ -167,15 +193,18 @@ def _commit(directory, name, data, check):
 
 
 class _Producer:
-    def __init__(self, host, take, observe, stack):
+    def __init__(self, host, take, observe, stack, *, rotation=None, muted=False, overlay=True):
         self.take, self.observe = take, observe
+        self.rotation = rotation
+        self.muted, self.overlay = muted, overlay
+        self.lane = "WORLD" if rotation is None else rotation
         self.writing = threading.Lock()
         self.retired = False
         self.sequence = 0
         self.through = take.origin
         self.cutoff = pvp.Cutoff(take.until)
         self.assets = host.assets
-        root = host.home / ".local/share/atlas-fleet/incoming/party-line-goo35/WORLD"
+        root = host.home / ".local/share/atlas-fleet/incoming/party-line-goo35" / self.lane
         self.target = root / take.name
         self.stops = host.stops() + [p / name for p in (root, self.target)
                                      for name in ("STOP", "PAUSE", "STOP_RECORDING", "STOP_VIEWERS")]
@@ -183,7 +212,7 @@ class _Producer:
             terminal._directory(path)
         require(terminal._clear(self.stops))
         folder = warsong._pin(stack, self.assets)
-        self.handoff = warsong._Handoff(folder, cli.CONTROLS["WORLD"])
+        self.handoff = warsong._Handoff(folder, cli.CONTROLS[self.lane])
         self.lock = self.handoff.lock
         require(self.handoff.previous is None)
         self.target.mkdir(mode=0o700)
@@ -222,8 +251,8 @@ class _Producer:
                 and not {"reason", "error", "exitedChildren", "exitedBeforeCleanup"} & status.keys()
                 and status["video"]["trackReady"] is True
                 and not {"recordingError", "recordingEnded"} & status["video"].keys()
-                and status["audio"]["mode"] == "game" and status["audio"]["trackReady"] is True
-                and status["audio"]["source"] == "wb_game.monitor"
+                and (self.muted or (status["audio"]["mode"] == "game" and status["audio"]["trackReady"] is True
+                                    and status["audio"]["source"] == "wb_game.monitor"))
                 and terminal._clear(self.stops))
 
     def check(self):
@@ -253,7 +282,7 @@ class _Producer:
         require(segment.take == self.take and segment.complete is True and segment.masked is True
                 and segment.game_only is True and type(raw) is bytes
                 and type(segment.start) is type(segment.end) is int and segment.start == self.through
-                and segment.start < segment.end <= self.take.until
+                and segment.start < segment.end and release.covers(self.take.until, segment.end)
                 and (segment.end-segment.start) % pvp.SECONDS == 0
                 and segment.sha256 == hashlib.sha256(raw).hexdigest())
         self.through = segment.end
@@ -261,7 +290,8 @@ class _Producer:
         count = (segment.end-segment.start)//pvp.SECONDS
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            _compose(raw, folder, segment.start, self.sequence, count)
+            _compose(raw, folder, segment.start, self.sequence, count,
+                     rotation=self.rotation, muted=self.muted, overlay=self.overlay)
             # Validate every block before making even the first manifest
             # visible. A short or undecodable tail invalidates the segment.
             verified = []
@@ -269,18 +299,21 @@ class _Producer:
                 self.check()
                 path = folder / f"{i:06d}.mkv"
                 media = path.read_bytes()
-                pvp.encode(media)  # Same packet, motion and downmix checks as the reader.
+                pvp.encode(media, covered=self.rotation is not None, muted=self.muted)
                 verified.append((path, hashlib.sha256(media).hexdigest()))
             for path, digest in verified:
                 media = path.read_bytes()
                 require(hashlib.sha256(media).hexdigest() == digest)
                 n = self.sequence
                 start = self.take.origin + n*pvp.SECONDS
-                row = dict(source="WORLD", panel="WORLD", audioSource="WORLD", take=self.take.name,
+                row = dict(source=self.lane, panel=self.lane if self.overlay else "none",
+                           audioSource="muted" if self.muted else self.lane, take=self.take.name,
                            sequence=n, startUtc=pvp._utc(start), endUtc=pvp._utc(start+pvp.SECONDS),
                            durationMs=mux.BLOCK_MS, sha256=digest,
-                           privacyCleared=True, gameAudio=True, live=True, recorded=False,
-                           content=pvp.CONTENT["WORLD"], audio="game-only stereo 48000 Hz PCM")
+                           privacyCleared=True, gameAudio=not self.muted, live=True, recorded=False,
+                           content=pvp.CONTENT[self.lane], audio=pvp.MUTED if self.muted else pvp.GAME_AUDIO)
+                if self.rotation is not None:
+                    row.update(sceneCovered=True, until=self.take.until)
                 self.check()
                 _commit(self.directory, f"{n:06d}.mkv", media, self.check)
                 self.check()
@@ -295,6 +328,7 @@ class _Producer:
 
 @contextmanager
 def delivery(host, take, *, observe):
-    """Use an explicit private Host and fresh take. Never adopt a prior release."""
+    """World-only preview. A mixed-show take must use its own renderer checks."""
+    require(type(take) is Take)
     with ExitStack() as stack:
         yield _Producer(host, take, observe, stack)
