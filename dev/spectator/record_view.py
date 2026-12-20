@@ -979,7 +979,9 @@ class SceneFrames:
             while self.pending:
                 sequence, pts = self.pending[0]
                 before = (origin["originWallBeforeUs"] + pts) * 1000
-                after = (origin["originWallAfterUs"] + pts) * 1000
+                # capture_layer.cpp truncates the wall sample and elapsed PTS
+                # separately to microseconds. Allow one lost microsecond each.
+                after = (origin["originWallAfterUs"] + pts) * 1000 + 2_000
                 if after > verified:
                     break
                 self.pending.popleft()
