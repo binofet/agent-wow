@@ -16,6 +16,7 @@ local tuning = {heal_below_percent=85, self_urgent_percent=50, critical_percent=
 -- Per-patient health samples taken from consumed healing observations, in this
 -- policy's own state. They are evidence for ranking, never a cast veto.
 local history, rates = {}, {}
+local last_cast
 local offense_hold, offense_hold_at = nil, nil
 
 local function incoming_rate(patient)
@@ -102,6 +103,7 @@ local function prefer_patient(patient, best, selfGuid)
   local left = projected_health(patient) * best.maxHealth
   local right = projected_health(best) * patient.maxHealth
   if left ~= right then return left < right end
+  if patient.carrier ~= best.carrier then return patient.carrier == true end
   a, b = tie_priority(patient, selfGuid), tie_priority(best, selfGuid)
   if a ~= b then return a < b end
   -- Compare canonical decimal GUIDs without rounding them through Lua numbers.
@@ -196,7 +198,91 @@ local function offense_hold_reason(view)
   end
 end
 
-local function choose_cast(view, explicit, allow_busy, stationary)
+-- The level 19 Renew and Rejuvenation ranks are generic friendly unit
+-- spells. Verify the learned periodic heal effect rather than assigning an
+-- invented direct amount to a heal over time.
+local function warsong_input(view, obs, me, family, spells)
+  local caster = view.caster
+  if not caster or caster.guid ~= obs.selfGuid or not obs.spellbookKnown or
+     type(caster.mana) ~= "number" or not obs.spells then return end
+  -- A movement observation may leave the direct-rank list empty.
+  view.spells = view.spells or {}
+  local w = {moving=me.movementKnown and me.moving, casting=me.casting}
+  view.warsong = w
+  if w.casting then w.castRank = obs.spells[tostring(w.casting.spellId)] end
+  local id = spells.highest_rank(obs, "generic", family, {
+    instant_only=true, require_metadata=true, require_ready=false, max_cost=caster.mana})
+  local rank = id and obs.spells[tostring(id)]
+  if rank and rank.available and (rank.powerType or 0)==0 and (rank.maxRange or 0)>0 then
+    for _, effect in ipairs(rank.auraEffects or {}) do
+      if effect.kind==6 and effect.aura==8 and effect.a==21 and (effect.b or 0)==0 then
+        w.periodic = {spellId=id, minRange=rank.minRange or 0, maxRange=rank.maxRange,
+                      selfCastSupported=rank.selfCastSupported, periodic=true}
+      end
+    end
+  end
+  local support, by_guid = obs.support or {}, {}
+  for _, set in ipairs(support.playerAuras or {}) do
+    if set.targetGuid then by_guid[set.targetGuid]=set end
+  end
+  for _, patient in ipairs(view.patients) do
+    local set = by_guid[patient.guid]
+    if set then
+      local covered = patient.guid==caster.guid and rank and rank.selfAuraActive
+      for _, aura in ipairs(set.auras or {}) do
+        if not aura.durationKnown or (aura.remainingMs or 0)>0 then
+          if aura.spellId==23333 or aura.spellId==23335 then patient.carrier=true end
+          local key = tostring(aura.spellId)
+          local active = (support.auraSpells or {})[key] or obs.spells[key]
+          if aura.spellId==family or aura.spellId==id or active and active.familyId==family then covered=true end
+        end
+      end
+      patient.periodicOpen = set.complete==true and not covered
+    end
+  end
+end
+
+local function instant_for(w, patient, selfGuid)
+  local rank = w and w.periodic
+  if not rank or not patient.periodicOpen then return end
+  if patient.guid==selfGuid then
+    if rank.selfCastSupported then return rank end
+  elseif type(patient.distance)=="number" and range_allows_cast(rank, patient.distance) then
+    return rank
+  end
+end
+
+-- Only finish a witnessed direct heal still useful for this exact patient.
+-- An urgent change, a channel without an end, or another spell is a fresh
+-- decision. No action receipt or busy bit is evidence of a cast.
+local function progressing_cast(view)
+  local previous = last_cast
+  last_cast = nil
+  local w = view.warsong
+  local cast = w and w.casting
+  local rank = w and w.castRank
+  if not cast or not rank or not rank.known or not rank.metadataKnown or rank.capability~="heal" or
+     type(cast.remainingMs)~="number" or cast.remainingMs<=0 or cast.remainingMs>(rank.castTimeMs or 0) or
+     not cast.targetGuid then return end
+  last_cast = {session=view.sessionId, caster=view.caster.guid, target=cast.targetGuid,
+               spell=cast.spellId, remaining=cast.remainingMs}
+  -- A frozen or increasing countdown does not establish progress. Preserve
+  -- this observation across reloads, without inventing a timer or a receipt.
+  if previous and previous.session==view.sessionId and previous.caster==view.caster.guid and
+     previous.target==cast.targetGuid and previous.spell==cast.spellId and
+     cast.remainingMs>=previous.remaining then return end
+  if not w.moving then return cast end
+end
+
+local function useful_cast(view, target, cast)
+  if not cast or cast.targetGuid~=target.guid or patient_priority(target,view.caster.guid)<=2 or
+     dropping(target) then return false end
+  local rank = view.warsong.castRank
+  return target.guid==view.caster.guid or target.distance and target.distance>=(rank.minRange or 0) and
+         target.distance<=(rank.maxRange or 0)
+end
+
+local function choose_cast(view, explicit, allow_busy, stationary, cast)
   local caster = view.caster
   if type(caster) ~= "table" or not allow_busy and caster.ready ~= true or
       type(caster.guid) ~= "string" or type(caster.mana) ~= "number" or caster.mana < 0 or
@@ -204,18 +290,40 @@ local function choose_cast(view, explicit, allow_busy, stationary)
     return nil, nil
   end
   local spells = affordable_ranks(view.spells, caster.mana)
-  if #spells == 0 then return nil, nil end
+  local w = view.warsong
+  if #spells == 0 and not (w and w.periodic) and not cast then return nil, nil end
   local target
   for _, patient in ipairs(view.patients) do
     if needs_heal(patient,explicit) and
         (patient.guid == caster.guid or patient.distance == nil or
           type(patient.distance) == "number" and patient.distance >= 0 and patient.distance < math.huge) and
-        prefer_patient(patient, target, caster.guid) and can_heal(patient, caster.guid, spells, stationary) then
+        prefer_patient(patient, target, caster.guid) and
+        (#spells>0 and can_heal(patient, caster.guid, spells, stationary) or
+         instant_for(w,patient,caster.guid) or useful_cast(view,patient,cast)) then
       target = patient
     end
   end
   if not target then return nil, nil end
-  return target, choose_rank(target, caster.guid, spells)
+  local direct = choose_rank(target, caster.guid, spells)
+  -- While moving toward a distant routine injury, help an injured ally
+  -- already in reach. Reassess the original patient on the next observation.
+  -- Keep emergencies, falling health, escorts and directed heals first.
+  if w and w.moving and w.periodic and direct and not explicit and not target.carrier and
+     target.guid~=caster.guid and target.distance and target.distance>direct.maxRange and
+     patient_priority(target,caster.guid)==4 then
+    local nearby
+    for _, patient in ipairs(view.patients) do
+      if needs_heal(patient,false) and (patient.weight or 0)>=(target.weight or 0) and
+         instant_for(w,patient,caster.guid) and prefer_patient(patient,nearby,caster.guid) then
+        nearby = patient
+      end
+    end
+    if nearby then return nearby, w.periodic end
+  end
+  if w and (not direct or w.moving and direct.castMs>0) then
+    return target, instant_for(w,target,caster.guid) or direct
+  end
+  return target, direct
 end
 
 -- A future heal reserve is a resource policy, independent of today's patient,
@@ -260,6 +368,7 @@ local function resource_reserve(obs)
 end
 
 return {
+  warsong_input = warsong_input,
   resource_reserve = resource_reserve,
   -- Caller-supplied tuning overrides (for example a PvP offense-hold
   -- threshold). Known keys only; anything a caller does not set keeps the
@@ -315,7 +424,7 @@ return {
     if event.kind == "healing_observation" then
       observation, sequence = event.value, event.sequence
       if observation.visitId ~= visit then
-        visit, proposed = observation.visitId, nil
+        visit, proposed, last_cast = observation.visitId, nil, nil
         history, rates, offense_hold, offense_hold_at = {}, {}, nil, nil
       end
     elseif event.kind == "healing_request" then
@@ -336,9 +445,13 @@ return {
     -- No earlier pending or UNKNOWN action may block a new heal press.
     -- Caster readiness (movement, a pending cast) is an observation, never
     -- permission to let a teammate die.
-    local target, rank = choose_cast(view, request_pending, true, input.stationary)
+    local explicit = request_pending
+    local cast = progressing_cast(view)
+    if explicit then cast = nil end
+    local target, rank = choose_cast(view, explicit, true, input.stationary, cast)
     if view.caster and view.caster.ready == true then request_pending = false end
-    if not target then return {} end
+    if target and useful_cast(view,target,cast) then return {healingCast=cast} end
+    if not target or not rank then return {} end
     -- Proposal metadata is not an outcome ledger. The session retains every
     -- reservation and UNKNOWN; a late receipt cannot bind a newer proposal.
     proposed = {target=target.guid, spell=rank.spellId}
@@ -346,6 +459,11 @@ return {
       capability = "heal", sessionId = frame.session_id, selfGuid = view.caster.guid,
       targetGuid = target.guid, spellId = rank.spellId,
     }
+    if rank.periodic then
+      action.capability = "cast_spell"
+      action.targets = {mask=2, objectGuid=target.guid}
+      return {action=action}
+    end
     if target.guid ~= view.caster.guid and target.distance == nil then
       action.rangeUnknown = true
     elseif target.guid ~= view.caster.guid and not range_allows_cast(rank, target.distance) then
@@ -356,13 +474,15 @@ return {
   end,
   export_state = function()
     return {version = 1, data = {requestPending=request_pending, visit=visit, proposed=proposed,
-      history=history, rates=rates}}
+      history=history, rates=rates, lastCast=last_cast}}
   end,
   import_state = function(checkpoint)
     if checkpoint.version ~= 1 or type(checkpoint.data) ~= "table" then return false end
     request_pending = checkpoint.data.requestPending == true
     visit, proposed = checkpoint.data.visit, checkpoint.data.proposed
     if proposed ~= nil and type(proposed) ~= "table" then return false end
+    last_cast = checkpoint.data.lastCast
+    if last_cast and (type(last_cast) ~= "table" or type(last_cast.remaining) ~= "number") then return false end
     -- Incoming-damage evidence (768) is this policy's own state. A host that
     -- re-evaluates the source fresh each tick carries it through the checkpoint;
     -- only well-formed rows are restored, and a checkpoint without them simply
