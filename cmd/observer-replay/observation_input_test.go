@@ -446,8 +446,37 @@ func TestObservationInputSelfFields(t *testing.T) {
 	}
 }
 
+func TestObservationRendererDisconnectRetiresSelection(t *testing.T) {
+	f := newObservationFixture(t, "scene", 11, 0)
+	server, client := net.Pipe()
+	defer client.Close()
+	done := make(chan error, 1)
+	go func() {
+		playback := &playbackServer{recording: f.viewer}
+		done <- playback.playWorld(t.Context(), &worldWire{Conn: server})
+		server.Close()
+	}()
+	viewer := worldconn.New(client)
+	for moves := 0; moves < 2; {
+		op, _, err := viewer.ReadPacket()
+		if err != nil {
+			t.Fatal("viewer never advanced", err)
+		}
+		if op == opcode.SMSGMonsterMove {
+			moves++
+		}
+	}
+	client.Close()
+	<-done
+	before := f.calls.Load()
+	if !f.viewer.ended || !bytes.Equal(f.viewer.characterList(), []byte{0}) ||
+		f.viewer.initial.actor.GUID != 0 || f.calls.Load() != before {
+		t.Fatal("viewer reused an observation after renderer disconnect")
+	}
+}
+
 func TestObservationInputMapLoad(t *testing.T) {
-	for _, fault := range []string{"input", "source", "body", "session", "pose", "different-map", "loaded"} {
+	for _, fault := range []string{"input", "source", "body", "session", "pose", "different-map", "loaded", "no-ack"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			f := newObservationFixture(t, "scene", 11, 0)
@@ -476,11 +505,15 @@ func TestObservationInputMapLoad(t *testing.T) {
 				f.input.Close()
 			case "source":
 				f.source.Close()
+			case "no-ack":
+				f.fault.Store("session")
 			default:
 				f.fault.Store(fault)
 			}
-			if _, err := viewer.WritePacket(opcode.MSGMoveWorldportAck, nil); err != nil {
-				t.Fatal(err)
+			if fault != "no-ack" {
+				if _, err := viewer.WritePacket(opcode.MSGMoveWorldportAck, nil); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var updates, moves int
 			for {
@@ -504,8 +537,12 @@ func TestObservationInputMapLoad(t *testing.T) {
 					moves++
 				}
 			}
-			if err := <-done; err == nil || !f.viewer.ended || f.viewer.initial.actor.GUID != 0 {
+			err := <-done
+			if err == nil || !f.viewer.ended || f.viewer.initial.actor.GUID != 0 {
 				t.Fatal("selection survived lost input", err)
+			}
+			if fault == "no-ack" && !errors.Is(err, errBuddySessionChanged) {
+				t.Fatal("failed to observe identity loss during map load", err)
 			}
 			if fault == "loaded" {
 				// The fresh scene and the following stationary sample agree. Only the

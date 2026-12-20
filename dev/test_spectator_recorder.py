@@ -228,6 +228,56 @@ class SpectatorPackageTest(unittest.TestCase):
             servers.add(renderer["PULSE_SERVER"])
         self.assertEqual(len(servers), 2)
 
+    def test_observation_clock_withholds_unconfirmed_tail_and_never_uses_file_time(self):
+        r = self.run_launcher("West", "127.0.0.3", "--observation-only", "--audio", "none",
+                              display="private", session="fixture-west")
+        work = r["WORK"]
+        work.mkdir()
+        log = work / ".viewer-playback.log"
+        first = 1700000000123456789
+        # The last eight pictures have no successful scene observation.
+        with (work / "frame-clock.csv").open("x") as clock, tempfile.TemporaryFile() as frames:
+            stream = TimestampedFrames(frames.fileno(), 2, 2, 30)
+            for i in range(60):
+                at = round(i * 1e9 / 30)
+                stream.write_frame(bytes(16), at, frame_clock=clock, utc_ns=first + at)
+        self.assertEqual(stream.last_timestamp_ms, 1967)
+        log.write_text(f"Observation verified {first}\n")
+        r["check_stop"](log)
+        self.assertEqual(r["observation_clock"].fields["firstUncoveredFrame"], 1)
+        last = first + 1700000000
+        log.write_text(f"Observation verified {last}\nlive buddy feed stopped\n"
+                       f"Observation verified {first + 2000000000}\n")
+        with self.assertRaises(r["RecordingEnded"]) as failure:
+            r["check_stop"](log)
+        self.assertEqual(failure.exception.fields["reason"], "feed_ended")
+        with redirect_stdout(StringIO()):
+            r["status"]("failed", **failure.exception.fields)
+        status = json.loads((work / "recording-status.json").read_text())
+        self.assertIs(status["observationOnly"], True)
+        self.assertEqual(status["firstFrameUtcNs"], first)
+        self.assertEqual(status["viewerThroughUtcNs"], last)
+        self.assertEqual(status["firstUncoveredFrame"], 52)
+        self.assertNotIn("fixture-west", json.dumps(status))
+
+    def test_muted_observation_uses_closed_segments_and_no_audio_graph(self):
+        r = self.run_launcher("World", "127.0.0.2", "--observation-only", "--audio", "none",
+                              display="private", session="fixture-world")
+        start = r["start_encoder"]
+        with tempfile.TemporaryFile() as frames:
+            spawn = Mock(side_effect=(SimpleNamespace(stdout=frames), None))
+            with patch.dict(start.__globals__, {"spawn": spawn}):
+                start("0x1", self.root / "view-%03d.mkv", {}, None,
+                      SimpleNamespace(record_fps=30, record_width=None), desktop_size=(1280, 720))
+            capture, encoder = spawn.call_args_list
+            self.assertIn("--frame-clock", capture.args[1])
+            cmd = encoder.args[1]
+            self.assertIn("-an", cmd)
+            self.assertNotIn("-segment_times", cmd)
+            self.assertEqual(cmd[cmd.index("-segment_time") + 1], "8")
+            self.assertEqual(cmd[cmd.index("-segment_list") + 1], str(self.root / "closed-segments.csv"))
+            self.assertEqual(encoder.kwargs["pass_fds"], ())
+
     def test_display_exit_takes_precedence_over_capture_exit(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
         recorder["children"].update(display=Mock(poll=Mock(return_value=-9)),

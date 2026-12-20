@@ -184,6 +184,9 @@ func (b *liveBuddy) sample(ctx context.Context) (liveFrame, error) {
 }
 
 func (b *liveBuddy) endObservation() {
+	if b.ended {
+		return
+	}
 	// Selection and initial scene entry can fail before the update loop.
 	// Tell the recorder to withdraw even when the listener is still open.
 	log.Print("live buddy feed stopped: observation input ended")
@@ -350,6 +353,10 @@ func (b *liveBuddy) selectionCharacter() ViewCharacter {
 }
 
 func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
+	if b.observationOnly {
+		// Losing the renderer also ends this take, even if the source is healthy.
+		defer b.endObservation()
+	}
 	visuals := b.openVisualEvents(ctx)
 	party := b.readPartyNames(ctx)
 	previous, err := b.sample(ctx)
@@ -382,6 +389,9 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
+			// Only advance the receiver's evidence to the start of a successful
+			// read. An in-flight read or a flush after loss cannot extend it.
+			sampleStart := time.Now()
 			// Read the visual events before sample checks the session identity.
 			// That check must also cover events read from this poll.
 			events := visuals.poll(ctx, b)
@@ -406,7 +416,10 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			next = b.presentation.frame(next)
 			transferred := next.pose.MapID != previous.pose.MapID
 			if transferred {
-				if err := b.transfer(ctx, world, &next, &sequence); err != nil {
+				if b.observationOnly && world.trace {
+					log.Print("Observation map transition")
+				}
+				if err := b.transfer(ctx, world, &next, &sequence, tick.C); err != nil {
 					return err
 				}
 				log.Printf("Following %s into %s", b.character.Name, maps.MapName(next.pose.MapID))
@@ -452,6 +465,9 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			}
 			if err := events.send(world, chatSenders, transferred); err != nil {
 				return err
+			}
+			if b.observationOnly && world.trace && !transferred {
+				log.Printf("Observation verified %d", sampleStart.UnixNano())
 			}
 			previous = next
 			if !visuals.partyRetryAt.IsZero() && !time.Now().Before(visuals.partyRetryAt) {
@@ -514,7 +530,7 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 	return sendLiveScene(world, nil, frame.scene, sequence)
 }
 
-func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next *liveFrame, sequence *liveSequence) error {
+func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next *liveFrame, sequence *liveSequence, ticks <-chan time.Time) error {
 	select {
 	case <-world.teleportAck:
 	default:
@@ -525,11 +541,14 @@ func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next *liveFr
 	if err := world.write(opcode.SMSGNewWorld, liveWorldPosition(next.pose)); err != nil {
 		return err
 	}
-	if err := world.waitForWorldport(ctx); err != nil {
+	if !b.observationOnly {
+		ticks = nil
+	}
+	if err := world.waitForWorldportWithInput(ctx, ticks, b); err != nil {
 		return err
 	}
 	if b.observationOnly {
-		// Map loading suspends polling. Never send the pre-load scene, even
+		// Map loading suspends rendering. Never send the pre-load scene, even
 		// as the baseline for the next delta, after the viewer acknowledges.
 		fresh, err := b.sample(ctx)
 		if err != nil {
@@ -558,14 +577,27 @@ func worldportWait(getenv func(string) string) time.Duration {
 }
 
 func (world *worldWire) waitForWorldport(ctx context.Context) error {
+	return world.waitForWorldportWithInput(ctx, nil, nil)
+}
+
+func (world *worldWire) waitForWorldportWithInput(ctx context.Context, ticks <-chan time.Time, b *liveBuddy) error {
 	wait := time.NewTimer(worldportWait(os.Getenv))
 	defer wait.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-wait.C:
-		return errors.New("viewer did not finish loading the next map")
-	case <-world.teleportAck:
-		return nil
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait.C:
+			return errors.New("viewer did not finish loading the next map")
+		case <-world.teleportAck:
+			return nil
+		case <-ticks:
+			// Reuse the viewer's existing sample cadence. A successful
+			// identity check alone never extends picture coverage.
+			id, err := b.describe(ctx)
+			if err != nil || id.SessionID != b.session {
+				return errBuddySessionChanged
+			}
+		}
 	}
 }
