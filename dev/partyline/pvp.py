@@ -3,6 +3,8 @@
 Each adapter pins one cleared take, its directory identity, sequence-zero UTC
 and the source owner's stop in the adapter. No capture, playlist or new writer.
 """
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -11,6 +13,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 from . import mux, release, sender
@@ -94,12 +97,15 @@ def _directory(s, identity):
             and s.st_uid == os.getuid() and stat.S_IMODE(s.st_mode) == 0o700)
 
 
-def _probe(raw, *, covered=False, muted=False):
+def _probe(raw, *, muted):
     # Inspect the original packet clock before fps conversion can fill gaps.
-    fields = "stream=codec_name,width,height,time_base,sample_rate,channels:packet=stream_index,pts,size,flags"
+    fields = ("stream=codec_name,width,height,pix_fmt,time_base,sample_rate,channels"
+              ":packet=stream_index,pts,size,flags")
+    hashes = ["-show_data_hash", "sha256"] if muted else []
     info = json.loads(subprocess.run([
         "ffprobe", "-v", "error", "-protocol_whitelist", "pipe", "-f", "matroska",
-        "-show_entries", fields, "-of", "json", "pipe:0"
+        "-threads", "1", *hashes, "-show_entries", fields + (",data_hash" if muted else ""),
+        "-of", "json", "pipe:0"
     ], input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout)
     video, audio = info["streams"]
     require(video["codec_name"] == "h264" and (video["width"], video["height"]) == (1280, 720)
@@ -111,44 +117,43 @@ def _probe(raw, *, covered=False, muted=False):
     for p in info["packets"]:
         if p["stream_index"] == 1:
             size = int(p["size"])
-            require(p["pts"] == round(samples/48) and size > 0 and size % 4 == 0)
+            require(p["pts"] == round(samples/48) and 0 < size <= (96000-samples)*4 and size % 4 == 0)
+            if muted:
+                # Check the complete original PCM packet, including both
+                # channels, without a separate demux or a cancelling downmix.
+                require(p["data_hash"] == "SHA256:" + hashlib.sha256(bytes(size)).hexdigest())
             samples += size // 4
     require(samples == 96000)
-    # Lossy H.264 can introduce apparent motion in a perfectly frozen input.
-    # Check the decoded source before sending it through the lossy encoder.
-    pixels = subprocess.run([
-        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
-        "-threads", "3", "-filter_threads", "1", "-f", "matroska", "-i", "pipe:0",
-        "-map", "0:v:0", "-vf", "scale=160:90,format=gray", "-fps_mode", "passthrough",
-        "-threads", "1", "-f", "rawvideo", "pipe:1"
-    ], input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
-    size = 160 * 90
-    require(len(pixels) == 60 * size and (covered or pixels != pixels[:size] * 60))
-    if muted:
-        # Check the original stereo samples, not just a cancelling downmix.
-        pcm = subprocess.run([
-            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
-            "-f", "matroska", "-i", "pipe:0", "-map", "0:a:0", "-c:a", "copy", "-f", "s16le", "pipe:1"
-        ], input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
-        require(len(pcm) == 96000*4 and not any(pcm))
+    return video.get("pix_fmt")
 
 
 def encode(raw, *, covered=False, muted=False):
-    _probe(raw, covered=covered, muted=muted)
-    # Match the pinned slate's AVC and mono AAC configuration. Drop only
-    # negative-time AAC encoder preroll. Never trim an extra presented packet.
+    fmt = _probe(raw, muted=muted)
+    # Download the 8-bit 4:2:0 pictures from GPU 0 once. Both output maps
+    # share that decode. The second sees *all* original frames, before fps
+    # conversion or lossy encoding could fill a gap or manufacture motion.
+    decoder = ["-threads", "3"]
+    if fmt == "yuv420p" and Path("/dev/nvidia0").exists():
+        decoder = ["-threads", "1", "-hwaccel", "cuda", "-hwaccel_device", "0",
+                   "-hwaccel_output_format", "nv12"]
+    # Keep x264 and mono AAC matched to the running slate. An NVENC header
+    # cannot be substituted under an already open AVC sequence header.
     args = [
-        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
-        "-filter_threads", "2", "-threads", "3", "-f", "matroska", "-i", "pipe:0",
+        "ffmpeg", "-nostdin", "-v", "quiet", "-xerror", "-protocol_whitelist", "pipe",
+        "-filter_threads", "2", *decoder, "-f", "matroska", "-i", "pipe:0",
         "-map", "0:v:0", "-map", "0:a:0", "-map_metadata", "-1", "-vf", "fps=20,setsar=0",
         "-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency", "-threads", "3",
         "-crf", "21", "-maxrate", "1350k", "-bufsize", "1500k", "-pix_fmt", "yuv420p",
         "-profile:v", "main", "-level:v", "3.1", "-g", "40", "-sc_threshold", "0",
         "-flags", "+cgop", "-c:a", "aac", "-b:a", "96k", "-ar", "48000", "-ac", "1",
-        "-bsf:a", r"noise=drop=lt(pts\,0)", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"
+        "-bsf:a", r"noise=drop=lt(pts\,0)", "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1",
+        "-map", "0:v:0", "-vf", "scale=160:90,format=gray", "-fps_mode", "passthrough",
+        "-threads", "1", "-f", "rawvideo", "pipe:2"
     ]
-    flv = subprocess.run(args, input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         check=True).stdout
+    result = subprocess.run(args, input=raw, capture_output=True, check=True)
+    flv, pixels = result.stdout, result.stderr
+    size = 160 * 90
+    require(len(pixels) == 60 * size and (covered or pixels != pixels[:size] * 60))
     _, _, audio = mux.parse(flv, 1)
     # Decode both tracks from this independent GOP. The two local pipes
     # carry only pixels and PCM. Check the declared sound and motion policy.
@@ -158,7 +163,6 @@ def encode(raw, *, covered=False, muted=False):
         "-map", "0:v:0", "-vf", "scale=160:90,format=gray", "-fps_mode", "passthrough",
         "-threads", "1", "-f", "rawvideo", "pipe:1", "-map", "0:a:0", "-f", "s16le", "pipe:2"
     ], input=flv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    size = 160 * 90
     require(len(check.stdout) == mux.FRAMES * size and (covered or check.stdout != check.stdout[:size] * mux.FRAMES))
     require(len(check.stderr) == len(audio) * 1024 * 2 and any(check.stderr) != muted)
     return flv
@@ -180,7 +184,32 @@ def scene_muted(row, lane, until):
     return muted
 
 
-def prepare(root, identity, take, origin, until, n, *, lane=None):
+@dataclass(frozen=True)
+class _Prepared:
+    item: Shot
+    manifest: tuple
+    media_version: tuple
+
+    def checked(self, root, identity):
+        # Work may have completed out of order. Reopen the exact directory
+        # and verify the original seals at the head of the delivery queue.
+        root = Path(root)
+        require(root.resolve() == root)
+        directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            _directory(os.fstat(directory), identity)
+            stem = f"{self.item.sequence:06d}"
+            media = os.stat(stem + ".mkv", dir_fd=directory, follow_symlinks=False)
+            require(_version(media) == self.media_version)
+            require(_read(directory, stem + ".json") == self.manifest)
+            _directory(root.lstat(), identity)
+            require(self.item.current(time.time()))
+            return self.item
+        finally:
+            os.close(directory)
+
+
+def _convert(root, identity, take, origin, until, n, lane):
     """Only the source owner's final JSON commits a closed two-second pair."""
     # Only the original fixed Warsong adapter has no lane argument. Every
     # rotating input, including Warsong, needs the producer's panel/audio seal.
@@ -216,38 +245,73 @@ def prepare(root, identity, take, origin, until, n, *, lane=None):
         require(hashlib.sha256(raw).hexdigest() == m["sha256"])
         flv = encode(raw, covered=True, muted=muted) if covered else encode(raw)
         item = Shot(n, end, flv, start, until, muted=muted)
-        require(_version(os.stat(media, dir_fd=directory, follow_symlinks=False)) == media_version)
-        require(_read(directory, name) == (manifest, version))
-        require(root.resolve() == root)
-        _directory(root.lstat(), identity)
-        require(item.current(time.time()))
-        return item
+        return _Prepared(item, (manifest, version), media_version)
     finally:
         os.close(directory)
 
 
-def serve(root, identity, take, origin, until, *, lane=None):
-    """Run only inside the isolated release worker. Reopen at the eligible edge."""
-    # Prime with the two latest eligible blocks. The sender owns the high
-    # water mark across worker exits and requires two consecutive good GOPs.
-    n = int((time.time() - origin - 30) // SECONDS) - 2
-    out = sys.stdout.buffer
-    while release.covers(until, time.time() + SECONDS):
-        due = origin + (n + 1) * SECONDS + 30
-        if not release.covers(until, due + SECONDS):
+def prepare(root, identity, take, origin, until, n, *, lane=None):
+    return _convert(root, identity, take, origin, until, n, lane).checked(root, identity)
+
+
+def _ordered(root, identity, take, origin, until, lane):
+    # One immutable adapter per worker. Pin the release before any parallel
+    # work, in addition to the parent reader's independent withdrawal checks.
+    camera = None
+    if lane is not None:
+        from .cli import Camera, Host
+        camera = Camera(Host(Path.home()), lane)
+        require(camera.args == (root, identity, take, origin, until))
+
+    closing = threading.Event()
+
+    def convert(n, due):
+        if closing.wait(max(0, due - time.time())):
             return
-        delay = due - time.time()
-        if delay > 0:
-            time.sleep(delay)
-        item = prepare(root, identity, take, origin, until, n, lane=lane)
+        pin = None
+        if camera is not None:
+            start = origin + n * SECONDS
+            pin = camera.bound(Shot(n, start + SECONDS, b"", start, until))
+            require(pin.current(time.time()))
+        return _convert(root, identity, take, origin, until, n, lane), pin
+
+    # The measured serial path took 9.56 s per 2 s block, hence five
+    # concurrent positions. Never submit the whole take or skip a slow head.
+    width = 5 if camera is not None else 1
+    pending = deque()
+    n = int((time.time() - origin - 30) // SECONDS) - 2
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        try:
+            while release.covers(until, time.time() + SECONDS):
+                while len(pending) < width:
+                    due = origin + (n + 1) * SECONDS + 30
+                    if not release.covers(until, due + SECONDS):
+                        break
+                    pending.append(pool.submit(convert, n, due))
+                    n += 1
+                if not pending:
+                    return
+                prepared, pin = pending.popleft().result()
+                item = prepared.checked(root, identity)
+                require(pin is None or pin.current(time.time()))
+                yield item
+        finally:
+            closing.set()
+            for future in pending:
+                future.cancel()
+
+
+def serve(root, identity, take, origin, until, *, lane=None):
+    """Only the ordered consumer writes to the isolated worker's pipe."""
+    out = sys.stdout.buffer
+    for item in _ordered(root, identity, take, origin, until, lane):
         flags = release._HAS_OLDEST
         metadata = release._OLDEST.pack(item.oldest)
         if lane is not None:
             flags |= release._HAS_MUTE
             metadata += bytes([item.muted])
         payload = metadata + item.flv
-        out.write(release._RECORD.pack(n, item.captured, len(item.flv) | flags,
+        out.write(release._RECORD.pack(item.sequence, item.captured, len(item.flv) | flags,
                                        hashlib.sha256(payload).digest()))
         out.write(payload)
         out.flush()
-        n += 1
