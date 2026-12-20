@@ -574,24 +574,39 @@ class RuntimeTests(unittest.TestCase):
                 runner = self.runner(store)
                 self.audit(runner, 10)
                 runner.persist()
+                original = folder/runner.data['attempts'].filename
                 sync = store.sync_directory
                 def fail():
-                    if (folder/runner.data['attempts'].filename).stat().st_size > prior: raise OSError('sync')
+                    if original.stat().st_size > prior: raise OSError('sync')
                     sync()
-                prior = (folder/runner.data['attempts'].filename).stat().st_size
+                prior = original.stat().st_size
                 replace = os.replace
                 def before(src, dst):
-                    if (folder/runner.data['attempts'].filename).stat().st_size > prior: raise OSError('rename')
+                    if original.stat().st_size > prior: raise OSError('rename')
                     replace(src, dst)
                 with patch.object(store, 'sync_directory', fail) if after else patch.object(os, 'replace', before):
-                    with self.assertRaises(OSError): runner.request(self.buy()['action'])
+                    purchase = self.buy()['action']
+                    purchase['params']['note'] = 'long result'*200
+                    with self.assertRaises(OSError): runner.request(purchase)
+                interrupted = original.read_bytes()
                 with self.assertRaisesRegex(m.Error, 'checkpoint_reload_required'): runner.persist()
             with m.Store(folder) as store:
                 resumed = self.runner(store)
                 self.assertEqual(len(resumed.data['pending']), int(not after))
                 with self.assertRaisesRegex(m.Error, 'already_attempted'): resumed.request(self.buy()['action'])
                 resumed.request(dict(id='next', method='vendor.list', params={}))
-                self.assertEqual(len(store.load()['attempts']), 12)
+                saved = store.load()
+                self.assertEqual(len(saved['attempts']), 12)
+                current = folder/saved['attempts'].filename
+                if after:
+                    self.assertEqual(current, original)
+                else:
+                    self.assertNotEqual(current, original)
+                    self.assertLess(current.stat().st_size, len(interrupted))
+                    self.assertEqual(original.read_bytes(), interrupted)
+                    self.assertEqual(saved['pending'][0]['id'], 'buy-1')
+                    self.assertEqual(saved['attempts'][10]['outcome'], 'pending')
+                    self.assertEqual(saved['attempts'][11]['outcome'], 'rpc_result')
         self.assertEqual(len(self.purchases()), 2)
 
     def test_hot_checkpoint_and_settlement_do_not_traverse_or_rewrite_history(self):
