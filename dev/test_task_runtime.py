@@ -449,11 +449,151 @@ class RuntimeTests(unittest.TestCase):
             runner.data['attempts'].append(row)
         return runner.data['attempts']
 
+    def test_replace_checks_descriptor_without_reading_target(self):
+        with m.Store(self.folder) as store:
+            target = self.folder/'record'
+            store.write('record', b'old')
+            real_fdopen = os.fdopen
+            def write_only(fd, mode, **kwargs):
+                self.assertEqual(mode, 'wb')
+                return real_fdopen(fd, mode, **kwargs)
+            with patch.object(os, 'fdopen', side_effect=write_only), patch.object(os, 'read', side_effect=AssertionError):
+                store.write('record', b'new')
+            self.assertEqual(target.read_bytes(), b'new')
+            with self.assertRaises(m.Error): store.write('record', b'x', 2)
+            with patch.object(os, 'geteuid', return_value=os.geteuid()+1):
+                with self.assertRaises(m.Error): store.write('record', b'x')
+            target.chmod(0o644)
+            with self.assertRaises(m.Error): store.write('record', b'x')
+            target.chmod(0o600)
+            os.link(target, self.folder/'other')
+            with self.assertRaises(m.Error): store.write('record', b'x')
+            target.unlink()
+            target.symlink_to(self.folder/'other')
+            with self.assertRaises(OSError): store.write('record', b'x')
+            target.unlink()
+            os.mkfifo(target)
+            with self.assertRaises(m.Error): store.write('record', b'x')
+
+    def test_legacy_migration_and_late_query_resolution_keep_dispatch_order(self):
+        with m.Store(self.folder) as store:
+            runner = self.runner(store)
+            rows = self.audit(runner, 12)
+            store.save(dict(runner.data, attempts=list(rows)))
+            self.assertEqual(json.loads((self.folder/'state.json').read_bytes())['version'], 1)
+            runner = self.runner(store)
+            def lose(method, params):
+                if method == 'vendor.list': raise m.Error('lost')
+            self.rpc.hook = lose
+            for n in range(2):
+                runner.request(dict(id='q'+str(n), method='vendor.list', params=dict(n=n)))
+            self.rpc.hook = lambda *_: None
+            runner.request(dict(id='later', method='vendor.list', params={}))
+            for n in (1, 0):
+                runner = self.runner(store)
+                self.bridge.decide = lambda _: dict(memory={}, phase='resolved', resolve=dict(
+                    id='q'+str(n), observation='stock', path='count', equals=0, outcome='observed'))
+                runner.tick()
+                self.assertEqual(len(store.load()['pending']), n)
+            data = store.load()
+            self.assertEqual(data['attempts'][:12], rows)
+            self.assertEqual([r['id'] for r in data['attempts'][12:]], ['q0','q1','later'])
+            self.assertEqual(data['attempts'][12]['error'], 'lost')
+            raw = json.loads((self.folder/'state.json').read_bytes())
+            self.assertEqual(raw['version'], 2)
+            self.assertNotIn('attempts', raw)
+            with self.assertRaisesRegex(m.Error, 'already_attempted'):
+                self.runner(store).request(dict(id='audit-0', method='vendor.list', params={}))
+            log = self.folder/'attempts.jsonl'
+            original = log.read_bytes()
+            log.write_bytes(original.replace(b'audit-0', b'altered'))
+            with self.assertRaisesRegex(m.Error, 'attempt_log_invalid'): store.load()
+            log.write_bytes(original[:-1])
+            with self.assertRaisesRegex(m.Error, 'attempt_log_short'): store.load()
+
+    def test_failed_publication_recovers_only_committed_prefix(self):
+        for after in (False, True):
+            folder = self.folder/str(after)
+            with m.Store(folder) as store:
+                runner = self.runner(store)
+                self.audit(runner, 10)
+                runner.persist()
+                sync = store.sync_directory
+                def fail():
+                    if (folder/'attempts.jsonl').stat().st_size > prior: raise OSError('sync')
+                    sync()
+                prior = (folder/'attempts.jsonl').stat().st_size
+                replace = os.replace
+                def before(src, dst):
+                    if (folder/'attempts.jsonl').stat().st_size > prior: raise OSError('rename')
+                    replace(src, dst)
+                with patch.object(store, 'sync_directory', fail) if after else patch.object(os, 'replace', before):
+                    with self.assertRaises(OSError): runner.request(self.buy()['action'])
+                with self.assertRaisesRegex(m.Error, 'checkpoint_reload_required'): runner.persist()
+            with m.Store(folder) as store:
+                resumed = self.runner(store)
+                self.assertEqual(len(resumed.data['pending']), int(not after))
+                with self.assertRaisesRegex(m.Error, 'already_attempted'): resumed.request(self.buy()['action'])
+                resumed.request(dict(id='next', method='vendor.list', params={}))
+                self.assertEqual(len(store.load()['attempts']), 12)
+        self.assertEqual(len(self.purchases()), 2)
+
+    def test_hot_checkpoint_and_settlement_do_not_traverse_or_rewrite_history(self):
+        for count in (10, 4000):
+            with m.Store(self.folder/str(count)) as store:
+                runner = self.runner(store)
+                rows = self.audit(runner, count)
+                runner.persist()
+                log = store.folder/'attempts.jsonl'
+                prior = log.read_bytes()
+                with patch.object(m.Attempts, '__iter__', side_effect=AssertionError), \
+                        patch.object(m.Attempts, '__deepcopy__', side_effect=AssertionError), \
+                        patch.object(store, 'write', wraps=store.write) as writes:
+                    runner.persist()
+                    self.assertEqual(log.stat().st_size, len(prior))
+                    runner.request(self.buy()['action'])
+                self.assertEqual(writes.call_count, 3)
+                self.assertLess(sum(len(call.args[1]) for call in writes.call_args_list), 5000)
+                self.assertLess(log.stat().st_size - len(prior), 512)
+                self.assertTrue(log.read_bytes().startswith(prior))
+                self.assertEqual(store.load()['attempts'], rows)
+
+    def test_audit_budget_includes_log_and_reserves_lifecycle_space(self):
+        with m.Store(self.folder, 2*m.LIFECYCLE_HEADROOM) as store:
+            runner = self.runner(store)
+            self.audit(runner, 300)
+            with self.assertRaisesRegex(m.Error, 'controller_storage_budget_reached'): runner.persist()
+            self.assertFalse((store.folder/'attempts.jsonl').exists())
+            store.save(runner.data, lifecycle=True)
+            self.assertEqual(len(store.load()['attempts']), 300)
+            with self.assertRaisesRegex(m.Error, 'controller_storage_budget_reached'):
+                runner.request(self.buy()['action'])
+            self.assertEqual(self.purchases(), [])
+
+    def test_audit_fsync_failure_retains_reservation_and_missing_log_blocks_dispatch(self):
+        with m.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.audit(runner, 5)
+            runner.persist()
+            log = store.folder/'attempts.jsonl'
+            sync = os.fsync
+            def fail(fd):
+                if os.fstat(fd).st_ino == log.stat().st_ino: raise OSError('audit sync')
+                sync(fd)
+            with patch.object(os, 'fsync', fail):
+                with self.assertRaises(OSError): runner.request(self.buy()['action'])
+            self.assertEqual(store.load()['pending'][0]['id'], 'buy-1')
+            log.rename(self.folder/'moved')
+            with self.assertRaises(FileNotFoundError):
+                runner.request(dict(id='next', method='vendor.list', params={}))
+            self.assertFalse(any(method == 'vendor.list' for method, _ in self.rpc.calls))
+            with self.assertRaises(FileNotFoundError): self.runner(store)
+
     def test_controller_audit_above_64k_resumes_all_165_rows_without_lua_frame_growth_or_replay(self):
         with m.Store(self.folder) as store:
             runner=self.runner(store);rows=self.audit(runner,165)
             rows[-1]['outcome']='pending';runner.data['pending']=[rows[-1]];runner.persist()
-            self.assertGreater((self.folder/'state.json').stat().st_size,m.MAX_POLICY_STATE)
+            self.assertGreater((self.folder/'attempts.jsonl').stat().st_size,m.MAX_POLICY_STATE)
             before=copy.deepcopy(rows);resumed=self.runner(store);resumed.tick()
             self.assertEqual(resumed.data['attempts'],before);self.assertEqual(resumed.data['pending'],[before[-1]])
             self.assertNotIn('attempts',self.bridge.inputs[-1]);m.packed(self.bridge.inputs[-1],m.MAX_INPUT)

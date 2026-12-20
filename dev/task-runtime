@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run bounded pure-Lua task decisions against explicitly admitted public RPCs."""
 import argparse
+from contextlib import contextmanager
 from class_policy import bundle_source as class_bundle_source
 import copy
 import fcntl
@@ -114,13 +115,22 @@ def decoded(raw):
     except (ValueError, UnicodeError, RecursionError): raise Error('invalid_json') from None
 
 
-def read_file(path, limit, private=False):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
-        info = os.fstat(stream.fileno())
+@contextmanager
+def checked_file(path, limit, private=True, flags=os.O_RDONLY):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_size <= limit, 'bounded_regular_file_required')
         if private:
             require(info.st_uid == os.geteuid() and info.st_nlink == 1 and not info.st_mode & 0o077,
                     'private_owned_file_required')
+        yield fd, info
+    finally:
+        os.close(fd)
+
+
+def read_file(path, limit, private=False):
+    with checked_file(path, limit, private) as (fd, _), os.fdopen(fd, 'rb', closefd=False) as stream:
         result = stream.read(limit + 1)
     require(len(result) <= limit, 'file_size_bound')
     return result
@@ -138,6 +148,84 @@ def policy_source_path(path):
 
 def read_policy_source(path, limit):
     return read_file(policy_source_path(path), limit)
+
+
+class Attempts(list):
+    """Runner-only ordered view. Only new and unresolved slots need checkpoint work."""
+    def __init__(self, rows=(), offset=0, digest=None):
+        super().__init__(rows)
+        self.by_id = {row['id']: i for i, row in enumerate(self)}
+        self.open_slots = {i for i, row in enumerate(self) if not offset or row['outcome'] == 'pending'}
+        self.file_identity = None
+        self.offset = offset
+        self.digest = digest or hashlib.sha256()
+
+    def append(self, row):
+        require(row['id'] not in self.by_id, 'action_id_already_attempted')
+        self.by_id[row['id']] = len(self)
+        self.open_slots.add(len(self))
+        super().append(row)
+
+    def __deepcopy__(self, memo):
+        return copy.deepcopy(list(self), memo)
+
+    def prepare(self, value, limit):
+        # The checkpoint alone publishes a prefix. A failed save can leave an
+        # uncommitted suffix, which readers ignore and the next writer replaces.
+        pending, settled = [], []
+        digest = self.digest.copy()
+        for i in self.open_slots:
+            row = self[i]
+            if row['outcome'] == 'pending':
+                pending.append([i, row])
+            else:
+                line = packed([i, row], limit) + b'\n'
+                settled.append(line)
+                digest.update(line)
+        suffix = b''.join(settled)
+        end = self.offset + len(suffix)
+        checkpoint = dict(value)
+        del checkpoint['attempts']
+        checkpoint.update(version=2, attemptLog=dict(count=len(self), size=end,
+                          sha256=digest.hexdigest(), pending=pending))
+        return packed(checkpoint, limit-end), suffix, digest, {i for i, _ in pending}
+
+
+def restore_attempts(folder, data, budget):
+    log = data.pop('attemptLog')
+    require(data.get('version') == 2 and 'attempts' not in data and isinstance(log, dict)
+            and type(log.get('count')) is int and 0 <= log['count'] <= MAX_ACTIONS
+            and type(log.get('size')) is int and 0 <= log['size'] <= budget
+            and isinstance(log.get('pending'), list), 'attempt_log_invalid')
+    rows = [None] * log['count']
+    digest = hashlib.sha256()
+
+    def insert(pair, pending):
+        require(isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is int
+                and 0 <= pair[0] < len(rows) and rows[pair[0]] is None
+                and isinstance(pair[1], dict) and isinstance(pair[1].get('id'), str)
+                and 'outcome' in pair[1] and (pair[1]['outcome'] == 'pending') == pending,
+                'attempt_log_invalid')
+        rows[pair[0]] = pair[1]
+
+    remaining = log['size']
+    if remaining:
+        with checked_file(folder/'attempts.jsonl', MAX_CONTROLLER_LIMIT) as (fd, info), \
+                os.fdopen(fd, 'rb', closefd=False) as stream:
+            require(info.st_size >= remaining, 'attempt_log_short')
+            while remaining:
+                line = stream.readline(remaining)
+                require(line.endswith(b'\n'), 'attempt_log_short')
+                digest.update(line)
+                insert(decoded(line), False)
+                remaining -= len(line)
+    for pair in log['pending']:
+        insert(pair, True)
+    require(digest.hexdigest() == log.get('sha256') and None not in rows, 'attempt_log_invalid')
+    attempts = Attempts(rows, log['size'], digest)
+    if attempts.offset:
+        attempts.file_identity = (info.st_dev, info.st_ino)
+    data.update(version=1, attempts=attempts)
 
 
 class Store:
@@ -176,8 +264,11 @@ class Store:
             info = self.folder.lstat()
             require(self.folder == self.folder.resolve() and stat.S_ISDIR(info.st_mode)
                     and info.st_uid == os.geteuid() and not info.st_mode & 0o077, 'private_owned_state_directory_required')
-        try: data=decoded(read_file(self.folder/'state.json',self.max_bytes,True))
+        try: raw = read_file(self.folder/'state.json', self.max_bytes, True)
         except FileNotFoundError: return None
+        data = decoded(raw)
+        if isinstance(data, dict) and 'attemptLog' in data:
+            restore_attempts(self.folder, data, self.max_bytes - len(raw))
         try: terminal=decoded(read_file(self.folder/'run-status.json',16384,True))
         except FileNotFoundError: return data
         require(isinstance(terminal,dict) and terminal.get('version')==1 and terminal.get('active') is False
@@ -201,26 +292,71 @@ class Store:
     def write(self, name, raw, limit=MAX_STATE):
         require(isinstance(raw,bytes) and len(raw)<=limit, 'file_size_bound')
         target = self.folder / name
-        if target.exists() or target.is_symlink(): read_file(target, limit, True)
+        try:
+            with checked_file(target, limit):
+                pass
+        except FileNotFoundError:
+            pass
         fd, temporary = tempfile.mkstemp(prefix='.task-', dir=self.folder)
         try:
             with os.fdopen(fd, 'wb') as output:
                 output.write(raw); output.flush(); os.fsync(output.fileno())
             os.replace(temporary, target)
-            directory = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try: os.fsync(directory)
-            finally: os.close(directory)
+            self.sync_directory()
         finally:
             if os.path.exists(temporary): os.unlink(temporary)
+
+    def sync_directory(self):
+        directory = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try: os.fsync(directory)
+        finally: os.close(directory)
+
+    def sync_attempts(self, attempts, suffix):
+        offset = attempts.offset
+        if not offset and not suffix:
+            return
+        flags = os.O_WRONLY if offset else os.O_WRONLY | os.O_CREAT
+        with checked_file(self.folder/'attempts.jsonl', self.max_bytes, flags=flags) as (fd, info):
+            identity = (info.st_dev, info.st_ino)
+            require(not offset or attempts.file_identity == identity, 'attempt_log_replaced')
+            require(info.st_size >= offset, 'attempt_log_short')
+            if not suffix:
+                return
+            attempts.file_identity = identity
+            os.lseek(fd, offset, os.SEEK_SET)
+            with os.fdopen(fd, 'wb', closefd=False) as output:
+                output.write(suffix)
+                output.flush()
+            if info.st_size > offset + len(suffix):
+                os.ftruncate(fd, offset + len(suffix))  # Only unpublished crash residue.
+            os.fsync(fd)
+        if not offset:
+            self.sync_directory()
 
     def save(self, value, lifecycle=False):
         value['updatedAt'] = time.time()
         limit=self.max_bytes if lifecycle else self.max_bytes-LIFECYCLE_HEADROOM
-        try: raw=packed(value,limit)
+        attempts = value.get('attempts')
+        split = isinstance(attempts, Attempts)
+        try:
+            if split:
+                require(not getattr(self, 'uncertain_commit', False), 'checkpoint_reload_required')
+                raw, suffix, digest, slots = attempts.prepare(value, limit)
+            else:
+                raw = packed(value, limit)
         except Error as error:
             if str(error)=='json_size_bound': raise Error('controller_storage_budget_reached') from None
             raise
+        if split:
+            self.sync_attempts(attempts, suffix)
+            # A directory fsync failure after rename has an ambiguous commit.
+            # Never let lifecycle cleanup publish a stale cursor in that case.
+            self.uncertain_commit = True
         self.write('state.json',raw,self.max_bytes)
+        if split:
+            attempts.offset += len(suffix)
+            attempts.digest, attempts.open_slots = digest, slots
+            self.uncertain_commit = False
 
     def save_run_status(self,value):
         run=run_binding(value)
@@ -656,6 +792,9 @@ class Runner:
                         catalogRevision=catalog['revision'])
         self.data = store.load()
         if self.data is None:
+            try: (store.folder/'attempts.jsonl').lstat()
+            except FileNotFoundError: pass
+            else: raise Error('attempt_checkpoint_missing')
             self.data = dict(version=1, identity=identity, goalId=goal['id'], memory={}, phase='starting', done=False, tick=0,
                              last=None, pending=[], attempts=[], goodRevision='', rejectedRevision='', policyError='')
         require(isinstance(self.data, dict) and type(self.data.get('version')) is int and self.data['version'] == 1
@@ -679,12 +818,15 @@ class Runner:
                     and type(row.get('reservedAt')) in (float, int) and math.isfinite(row['reservedAt']) and row['reservedAt'] > 0
                     and row.get('outcome') in ('pending', 'rpc_result', 'policy_observation_resolution', 'not_dispatched',
                                                'rejected_before_write'), 'saved_attempt_invalid')
-        require(len({r['id'] for r in attempts}) == len(attempts)
-                and all(r in attempts and r.get('outcome') == 'pending' for r in self.data['pending'])
+        by_id = {r['id']: r for r in attempts}
+        require(len(by_id) == len(attempts)
+                and all(isinstance(r, dict) and isinstance(r.get('id'), str)
+                        and by_id.get(r['id']) == r and r.get('outcome') == 'pending' for r in self.data['pending'])
                 and len({r['id'] for r in self.data['pending']}) == len(self.data['pending'])
                 and {r['id'] for r in self.data['pending']} == {r['id'] for r in attempts if r['outcome'] == 'pending'}
                 and not (self.data['done'] and self.data['pending']), 'saved_task_pending_invalid')
-        packed(self.data,self.store.max_bytes)
+        if not isinstance(attempts, Attempts):
+            self.data['attempts'] = Attempts(attempts)
         self.checkpoint(self.data)
         require(self.data.get('goalId', goal['id']) == goal['id'], 'saved_goal_identity_changed')
         self.data['goalId'] = goal['id']
@@ -766,7 +908,7 @@ class Runner:
         require(not observation or isinstance(select,list) and 1<=len(select)<=32, 'observation_projection_required')
         method, params, request_id = action['method'], action['params'], action['id']
         effect = self.admit(method, *('read', 'query') if observation else ())
-        require(not any(r['id'] == request_id for r in self.data['attempts']), 'action_id_already_attempted')
+        require(request_id not in self.data['attempts'].by_id, 'action_id_already_attempted')
         if effect == 'mutation': require(not self.data['pending'], 'pending_outcome_blocks_mutation')
         packed(params,MAX_INPUT)  # A larger policy frame never widens native inputs.
         params = self.session_params(method, params) if method in SESSION_METHODS else self.bridge.validate(method, params)
@@ -826,16 +968,23 @@ class Runner:
             # Nothing changed in the controller record. The tick persists the
             # observation errors before Lua, then its progress before effects.
             return response
-        # Construct and size-check the next record before replacing uncertain evidence.
-        next_data = copy.deepcopy(self.data)
-        if not observation: next_data['last'] = last
-        if row is not None:
-            next_data['pending'] = [r for r in next_data['pending'] if r['id'] != request_id]
-            next(r for r in next_data['attempts'] if r['id'] == request_id).update(outcome='rpc_result', respondedAt=time.time())
-        packed(next_data,self.store.max_bytes)
-        self.checkpoint(next_data)
-        self.store.save(next_data); self.data = next_data
+        self.settle(checkpoint, row, outcome='rpc_result', respondedAt=time.time())
         return response
+
+    def settle(self, checkpoint, row, **changes):
+        # Stage one replacement, preserving pending evidence on failed commits.
+        attempts = checkpoint['attempts']
+        if row is not None:
+            slot = attempts.by_id[row['id']]
+            previous = attempts[slot]
+            attempts[slot] = dict(previous, **changes)
+        try:
+            self.store.save(checkpoint)
+        except BaseException:
+            if row is not None:
+                attempts[slot] = previous
+            raise
+        self.data = checkpoint
 
     def output(self, value):
         require(isinstance(value, dict) and set(value) <= {'memory', 'phase', 'action', 'done', 'resolve', 'sharedClaim'}
@@ -973,11 +1122,9 @@ class Runner:
         self.data.update(memory=result['memory'], phase=result['phase'], done=result.get('done', False))
         self.persist()  # Policy progress precedes any requested effect.
         if resolution is not None:
-            next_data = copy.deepcopy(self.data)
-            next(r for r in next_data['attempts'] if r['id'] == row['id']).update(
-                outcome='policy_observation_resolution', resolvedAt=time.time(), resolution=copy.deepcopy(resolution))
-            next_data['pending'] = [r for r in next_data['pending'] if r['id'] != row['id']]
-            self.store.save(next_data); self.data = next_data
+            checkpoint = dict(self.data, pending=[r for r in self.data['pending'] if r['id'] != row['id']])
+            self.settle(checkpoint, row, outcome='policy_observation_resolution',
+                        resolvedAt=time.time(), resolution=copy.deepcopy(resolution))
         elif result.get('action') is not None:
             self.request(result['action'])
         elif claim is not None:
