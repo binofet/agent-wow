@@ -1131,6 +1131,9 @@ local function handler(context, frame)
     if frame.waiting and not status and engagement_ended(context, frame, bg) then
         d.retiredEngagement = {id = frame.waiting.id, visit = d.engaged.visit,
                                board = bg.scoreboard.observedRevision, outcome = "match_ended_without_receipt"}
+        -- As on a normal exit, this scoreboard may still be visible at the
+        -- start of the next match. It must never trigger a second leave.
+        d.endedBoard = bg.scoreboard.observedRevision
         frame.waiting, d.engaged, d.matchPress = nil, nil, nil
     end
 

@@ -534,6 +534,7 @@ class BattlegroundMatchTests(unittest.TestCase):
                 runner.tick()
         runner = self.reload_runner(runner)
         waiting = runner.data['memory']['stack'][-1]['waiting']
+        saved_event = runner.data['memory']['stack'][-1]['data']['engaged']['id']
         self.assertEqual(waiting['method'], 'session.send_event')
         self.assertFalse(runner.data['attempts'])
         self.assertEqual(self.tick(runner)['phase'], 'waiting_for_call_result')
@@ -554,6 +555,18 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertNotEqual(frame['waiting']['id'], waiting['id'])
         self.assertEqual([row['method'] for row in runner.data['attempts']], ['buddy-battleground.queue_join'])
         self.assertFalse(self.events())
+        # The last completed scoreboard can remain visible through entry.
+        self.rpc.set_slot('IN_PROGRESS')
+        self.rpc.visit, self.rpc.map_id = '7', 489
+        self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
+        self.assertEqual(self.rpc.presses('leave'), [])
+        current = runner.data['memory']['stack'][-1]['data']
+        self.assertEqual((current['leftBoard'], current['matches']), ('41', 1))
+        self.assertEqual(len(self.events()), 1)
+        self.assertNotEqual(self.events()[0]['id'], saved_event)
+        self.rpc.board['observedRevision'] = str(self.rpc.revision)
+        self.assertEqual(self.tick(runner)['phase'], 'leaving_finished_match')
+        self.assertEqual(len(self.rpc.presses('leave')), 1)
 
     def test_ended_match_keeps_reserved_event_in_the_pending_resolution_path(self):
         self.rpc.hostile = {'201': body(201, x=10.)}
