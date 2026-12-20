@@ -77,15 +77,22 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *, s
     paths = (root / "STOP", run_dir / "STOP", *(Path(p) for p in stops))
     cancelled = threading.Event()
 
-    def authorized():
-        return (not cancelled.is_set() and _clear(paths)
+    def local_clear():
+        return (not cancelled.is_set()
                 and os.path.samestat(original[0], root.lstat())
-                and os.path.samestat(original[1], run_dir.lstat()) and permitted() is True)
+                and os.path.samestat(original[1], run_dir.lstat())
+                and _clear(paths) and not cancelled.is_set())
 
     def hold():
         return not _clear((root / "STANDBY", run_dir / "STANDBY"))
 
-    window = Window(until, allowance, authorized)
+    def control_version():
+        # A marker can appear and disappear between two path lookups.
+        # Sample the containing directories, without opening any files.
+        return root.lstat().st_ctime_ns, run_dir.lstat().st_ctime_ns
+
+    window = Window(until, allowance, permitted, local_clear=local_clear,
+                    control_version=control_version)
     Splicer(standby)  # Refuse an unusable emergency loop before asking for any key.
     handlers = {}
     locked = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
