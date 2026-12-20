@@ -1,0 +1,14 @@
+#!/bin/bash
+# Run the checked-out engine. Neither the working directory nor a Paperclip
+# SSH job's temporary HOME selects the account's state or stream ownership.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin
+HOME="$(getent passwd "$UID" | cut -d: -f6)"
+[[ "$HOME" == /* ]]
+export HOME
+runtime="$HOME/dev/media-production/.runtime/ffmpeg/usr"
+export PATH="$runtime/bin:$PATH"
+export LD_LIBRARY_PATH="$runtime/lib/x86_64-linux-gnu"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+exec /usr/bin/nice -n 10 /usr/bin/python3 -IB "$(dirname "$(realpath "$0")")/dev/partyline/cli.py" "$@"
