@@ -32,7 +32,7 @@ class Take(world.Take):
     observer_pid: int
     renderer_pid: int
     first_frame_utc_ns: int  # Original readback of viewer frame ZERO across renewals.
-    first_frame: int = 0
+    first_frame: int = 0  # Global presentation slot, never the CSV row number.
     overlay: bool = True
 
     @property
@@ -57,7 +57,7 @@ class Take(world.Take):
 
 @dataclass(frozen=True)
 class Coverage:
-    """Independent continuous coverage from the first picture, in UTC ns."""
+    """Independent continuous coverage from this take's first picture, in UTC ns."""
     scene: Take
     scene_through_ns: int
     sound: Take | None
@@ -69,6 +69,55 @@ class Coverage:
 def _slot(ns):
     # Match the recorder's measured readback -> nearest presentation slot.
     return (ns * _FPS + _NS // 2) // _NS
+
+
+@dataclass(frozen=True)
+class FrameClock:
+    """Confirmed real writes and the latest uninterrupted run of viewer slots."""
+    origin_ns: int
+    through_ns: int
+    count: int
+    first_slot: int
+    last_slot: int
+    missed: int
+    reports_gaps: bool
+
+    @classmethod
+    def read(cls, status):
+        origin = status.get("firstFrameUtcNs")
+        through = status.get("viewerThroughUtcNs")
+        count = status.get("firstUncoveredFrame")
+        require(all(type(n) is int for n in (origin, through, count))
+                and 0 < origin <= through <= time.time_ns() and count > 0)
+        keys = ("firstContinuousSlot", "lastCoveredSlot", "missedSlots")
+        reports_gaps = any(k in status for k in keys)
+        if reports_gaps:
+            first, last, missed = (status.get(k) for k in keys)
+            require(all(type(n) is int for n in (first, last, missed)))
+        else:
+            # Older recorders stop on a miss. Never infer a gap from drift.
+            first, last, missed = 0, count - 1, 0
+        # Slot zero is always a real write. After a gap there must be
+        # at least one real row before the current continuous range.
+        require(0 <= first <= last and (first == missed == 0 or 0 < missed < first)
+                and count + missed == last + 1 and _slot(through - origin) == last
+                and (last != 0 or through == origin))
+        return cls(origin, through, count, first, last, missed, reports_gaps)
+
+    @property
+    def first_cut(self):
+        """First complete aligned cut in this range, in global slots, if any."""
+        start = (self.first_slot + _FRAMES - 1) // _FRAMES * _FRAMES
+        return start if start + _FRAMES <= self.last_slot + 1 else None
+
+    def cut_rows(self, start):
+        """Slice the original frame-clock rows. A slice alone cannot clear a cut."""
+        earliest = self.first_cut
+        require(type(start) is int and start % _FRAMES == 0 and earliest is not None and start >= earliest)
+        # All cumulative misses precede every slot in this range.
+        row = start - self.missed
+        require(0 <= row and row + _FRAMES <= self.count)
+        return slice(row, row + _FRAMES)
 
 
 @dataclass(frozen=True)
@@ -111,12 +160,19 @@ class _RecorderClock:
         self.lock = threading.Lock()
         self.confirmed = None
 
-    def confirm(self, count, through):
+    def confirm(self, clock):
         with self.lock:
-            if self.confirmed is not None:
-                prior, prior_ns = self.confirmed
-                require(count >= prior and (through == prior_ns if count == prior else through > prior_ns))
-            self.confirmed = count, through
+            prior = self.confirmed
+            if prior is not None:
+                # A new gap ends this entire delivery, including queued takes.
+                # Never accept a changed range or a downgrade to a dense clock.
+                require(clock.reports_gaps == prior.reports_gaps and clock.origin_ns == prior.origin_ns
+                        and clock.first_slot == prior.first_slot and clock.missed == prior.missed)
+                if clock.count == prior.count:
+                    require(clock.through_ns == prior.through_ns)
+                else:
+                    require(clock.count > prior.count and clock.through_ns > prior.through_ns)
+            self.confirmed = clock
 
 
 class _Producer(world._Producer):
@@ -152,27 +208,28 @@ class _Producer(world._Producer):
 
     def _covered(self, sample, now):
         take = self.take
-        status = sample.status
-        first = status.get("firstFrameUtcNs")
-        through = status.get("viewerThroughUtcNs")
-        count = status.get("firstUncoveredFrame")
-        now_ns = time.time_ns()
-        require(all(type(t) is int for t in (first, through, count))
-                and first == take.first_frame_utc_ns and first <= through <= now_ns
-                and _slot(through - first) == count - 1 and count > take.first_frame)
+        clock = FrameClock.read(sample.status)
+        require(clock.origin_ns == take.first_frame_utc_ns
+                and clock.first_slot <= take.first_frame <= clock.last_slot)
         ends = [sample.scene_through_ns]
         if not self.muted:
             ends.append(sample.sound_through_ns)
-        require(all(type(t) is int and first <= t <= now_ns for t in ends))
+        now_ns = time.time_ns()
+        require(all(type(t) is int and clock.origin_ns <= t <= now_ns for t in ends))
         with self.coverage_lock:
             if self.ends is not None:
                 require(all(end >= old for end, old in zip(ends, self.ends)))
             if self.last is not None:
                 stop, frames = self.last
+                rows = clock.cut_rows(stop - _FRAMES)
                 readback = frames[-1][0]
-                require(count >= stop and (through == readback if count == stop else through > readback)
-                        and min(ends) >= first + stop // _FPS * _NS)
-            self.recorder.confirm(count, through)
+                end_ns = clock.origin_ns + stop // _FPS * _NS
+                if clock.missed:
+                    # A late first readback must not shorten owner coverage.
+                    end_ns = max(end_ns, frames[0][0] + _CUT * _NS)
+                require((clock.through_ns == readback if rows.stop == clock.count else clock.through_ns > readback)
+                        and min(ends) >= end_ns)
+            self.recorder.confirm(clock)
             self.ends = ends
         return True
 
@@ -239,7 +296,12 @@ class Show:
 
     @contextmanager
     def renewable(self, take, *, observe, legacy):
-        """Pin a viewer across disjoint releases. observe(take) clears each one."""
+        """Pin a viewer across releases in one continuous range.
+
+        On a gap, close the old delivery. Start a new take and generation
+        with the original viewer zero and a complete aligned cut from the
+        new range. Use FrameClock.cut_rows to select the original CSV rows.
+        """
         require(type(take) is Take and type(legacy) is bool
                 and (not legacy or (take.overlay and take.audio_runtime is not None)))
         with self._viewer(take) as graph:
