@@ -194,14 +194,17 @@ def encoder(dual):
     # Pack all surfaces for one instant in a single raw frame. The filter
     # graph cannot await an absent lane or read a second capture clock.
     height = 1476 if dual else 756
-    graph = ["[0:v]split=3[a][b][bar]" if dual else "[0:v]split=2[a][bar]",
+    graph = ["[0:v]split=4[a][b][bar][canvas]" if dual else "[0:v]split=3[a][bar][canvas]",
+             "[canvas]crop=1280:720:0:0,drawbox=color=black:t=fill,hwupload[base]",
              f"[bar]crop=1280:36:0:{height-36},hwupload[title]"]
     if dual:
-        graph += ["[a]crop=1280:720:0:0,hwupload,scale_cuda=640:360,pad_cuda=1280:720:0:162[left]",
+        graph += ["[a]crop=1280:720:0:0,hwupload,scale_cuda=640:360[first]",
+                  "[base][first]overlay_cuda=x=0:y=162[left]",
                   "[b]crop=1280:720:0:720,hwupload,scale_cuda=640:360[right]",
                   "[left][right]overlay_cuda=x=640:y=162[picture]"]
     else:
-        graph += ["[a]crop=1280:720:0:0,hwupload,scale_cuda=1216:684,pad_cuda=1280:720:32:0[picture]"]
+        graph += ["[a]crop=1280:720:0:0,hwupload,scale_cuda=1216:684[first]",
+                  "[base][first]overlay_cuda=x=32:y=0[picture]"]
     graph += ["[picture][title]overlay_cuda=x=0:y=684[out]"]
     return subprocess.Popen([
         "ffmpeg", "-nostdin", "-nostats", "-v", "error", "-xerror",
@@ -344,6 +347,10 @@ def run(dual, lanes, private):
             primary = next(iter(chosen.values()), None)
             if pos < 4:
                 flv = fragment(slate, config, video, silence)
+                if pos == 0:
+                    with av.open(BytesIO(flv), format="flv", options=pvp._INPUT) as decoded:
+                        v = decoded.streams.video[0].codec_context
+                        print("NVENC program", v.width, v.height, file=sys.stderr, flush=True)
                 checker.verify(flv, True)
                 send({"slate": pos}, flv)
                 continue
