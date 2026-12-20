@@ -92,6 +92,18 @@ class Triage(unittest.TestCase):
                                                               remainingMs=0)]
             self.assertEqual(self.decide(o)['action']['spellId'], instant)
 
+    def test_claims_with_only_a_learned_warsong_periodic_family(self):
+        for cls, instant in ((5, 6074), (11, 1430)):
+            o = sample(cls, moving=True)
+            o['spells'] = {str(instant): o['spells'][str(instant)]}
+            o['healing']['spells'] = []
+            fresh = dict(o, hostRequested=True, hostOwned=False)
+            claim, owned = self.play(fresh, dict(now=350, obs=o), role='healer', engage=False)
+            self.assertEqual(claim['encounterOwnership']['visitId'], '1')
+            self.assertEqual(owned['action'].get('spellId'), instant)
+            fresh['mapId'] = fresh['players']['4']['mapId'] = 429
+            self.assertNotIn('encounterOwnership', self.decide(fresh))
+
     def test_known_aura_range_rank_and_mana(self):
         o = sample(moving=True)
         for change in (dict(complete=False), dict(auras=[dict(spellId=139, casterGuid='3')])):

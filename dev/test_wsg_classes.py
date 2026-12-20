@@ -27,7 +27,8 @@ class OtherClasses(unittest.TestCase):
             without, = self.play(o)
             self.assertNotEqual((without.get('action') or {}).get('spellId'), spell)
 
-    def test_hunter_arcane_shot_uses_generic_player_target(self):
+    @staticmethod
+    def hunter():
         # The equipped-weapon requirement keeps this family out of offense.
         o = kite.observation()
         me = o['players']['4']
@@ -40,6 +41,30 @@ class OtherClasses(unittest.TestCase):
                                        maxRange=35, categoryCooldownMs=6000,
                                        auraEffects=[dict(kind=2, a=6, b=0, aura=0)])
                        for spell, rank, dmg in ((3044, 1, 15), (14281, 2, 23))}
+        return o
+
+    def test_mixed_hunter_book_prefers_attacks_in_reach(self):
+        o = self.hunter()
+        o['spells']['1495'] = dict(kite.spell(1495, 0, 25), rank=1, maxRange=5)
+        for out in self.play(o, dict(now=350, obs=o), dict(now=650, obs=o, reload=True)):
+            self.assertEqual(out['action'].get('spellId'), 14281)
+        o['hostilePlayers']['9']['x'] = o['players']['4']['x'] + 3
+        o['targetMovement']['rangeYards'] = 5
+        self.assertEqual(self.play(o)[0]['action'].get('spellId'), 1495)
+
+    def test_hunter_claims_the_generic_family_before_acting(self):
+        o = self.hunter()
+        fresh = dict(o, hostRequested=True, hostOwned=False)
+        claim, owned = self.play(fresh, dict(now=350, obs=o))
+        self.assertEqual(claim['encounterOwnership']['visitId'], '1')
+        self.assertEqual(owned['action'].get('spellId'), 14281)
+        for s in o['spells'].values():
+            s['familyId'] = 1978
+        self.assertNotIn('encounterOwnership', self.play(fresh)[0])
+
+    def test_hunter_arcane_shot_uses_generic_player_target(self):
+        o = self.hunter()
+        me, enemy = o['players']['4'], o['hostilePlayers']['9']
         a = self.play(o)[0]['action']
         self.assertEqual((a['capability'], a['spellId'], a['targets']),
                          ('cast_spell', 14281, dict(mask=2, objectGuid='9')))

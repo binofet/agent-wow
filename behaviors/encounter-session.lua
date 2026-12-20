@@ -455,7 +455,22 @@ local function damage_spell(obs, target, options)
     if ranged_config and target and target.entry==ranged_config.creatureEntry then
         options.ranged_only=true;options.minimum_max_range=ranged_config.minRangeYards+2*ranged_config.clearanceYards
     end
+    -- The positioning pass scores even out-of-reach attacks. Use a ready
+    -- Hunter attack here first, before closing for a stronger melee rank.
+    if obs.mapId==489 and target and target.player and options.genericDamageFamily and
+       options.require_ready==false then
+        options.require_ready=true
+        local ready=spells.damage_spell(obs,target,obs.damage or intent.damage,options)
+        options.require_ready=false
+        if ready then return ready end
+    end
     return spells.damage_spell(obs, target, obs.damage or intent.damage, options)
+end
+
+local function warsong_unit_spell(class,spell)
+    return class and spell and spell.known and spell.metadataKnown and spell.capability=="generic" and
+        spell.familyId and (spell.familyId==class.wsg_damage_family or
+        healing and spell.familyId==class.wsg_periodic_heal)
 end
 
 local function owns_current_observation(obs, frame, self)
@@ -467,8 +482,10 @@ local function owns_current_observation(obs, frame, self)
     if (nav.groundMount or {}).ready == true then return true end
     if spell_invocation and spell_invocation.pending() then return true end
     if classes.control_kinds and classes.control_kinds(obs) then return true end
+    local class=obs.mapId==489 and classes.for_player(self)
     for _, spell in pairs(obs.spells or {}) do
         if spell.known == true and (spell.capability == "offense" or healing and spell.capability == "heal" or
+            warsong_unit_spell(class,spell) or
             (spell.groundMountSpeedPercent or 0)>0 and movement and (nav.following==true or
              movement.follow_owner_by_default==true and nav.followRevision=="0")) then return true end
     end
