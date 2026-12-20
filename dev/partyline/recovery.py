@@ -137,7 +137,7 @@ class Handoff:
                     and cli.owned(current) and record(self.pointer) == current.name.encode())
         end = receipt(self.run)
         require(end.get("stopClear") is True and end["senderStarted"] is True
-                and end.get("programMode") in ("standard", "gpu")
+                and end.get("programMode") in ("standard", "gpu", "gpu30")
                 and end["endReason"] == "sender_failure"
                 and type(end["attemptedBytes"]) is int and end["attemptedBytes"] > 0
                 and type(end["began"]) is float and type(end["ended"]) is float
