@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Use the existing isolated spectator harness; no connection to the game realm."""
 import argparse
+from collections import deque
 from contextlib import ExitStack
 from hashlib import sha256
 from ipaddress import IPv4Address
@@ -144,10 +145,11 @@ ROOT = args.output_root.resolve()
 NAME, PORT, GUID, SESSION = args.name, str(args.port), args.guid, args.session
 DISPLAY_NUMBER, ADDRESS = args.display_number, args.address
 DESKTOP = DISPLAY_NUMBER == "desktop"
-PRIVATE = DISPLAY_NUMBER == "private"
 OFFSCREEN = DISPLAY_NUMBER == "offscreen"
+FILTERED_GPU = OFFSCREEN and args.observation_only and args.select_observation
+PRIVATE = DISPLAY_NUMBER == "private" or FILTERED_GPU
 OWNED_WINDOW = DESKTOP or PRIVATE
-RECORD_WINDOW = args.record_desktop or PRIVATE
+RECORD_WINDOW = args.record_desktop or PRIVATE and not FILTERED_GPU
 RECORDING = not DESKTOP or args.record_desktop
 if args.select_observation and not args.observation_only:
     parser.error("--select-observation requires --observation-only")
@@ -195,7 +197,9 @@ if args.observed_packets is not None:
     if not args.party_chat and SESSION in ("", "auto"):
         parser.error("--observed-packets requires an exact session ID without --party-chat")
     args.observed_packets = args.observed_packets.expanduser().resolve()
-if OFFSCREEN and (args.observed_packets is None or SESSION in ("", "auto")):
+if FILTERED_GPU and args.spool_dir is not None:
+    parser.error("filtered GPU recordings stay private, with no packet spool")
+if OFFSCREEN and not FILTERED_GPU and (args.observed_packets is None or SESSION in ("", "auto")):
     parser.error("offscreen requires --observed-packets and the exact watched session ID; no alternate source is selected")
 WORK = ROOT / ("view-" + NAME.lower())
 if not (PACKAGE / "manifest.json").is_file():
@@ -413,6 +417,8 @@ def wait_for(predicate, seconds, description, logfile=None):
 
 def status(phase, **fields):
     kind = "observed-packets-offscreen-gpu" if OFFSCREEN else ("observed-scene-spectator-desktop" if DESKTOP else "observed-scene-spectator-video")
+    if FILTERED_GPU:
+        kind = "observed-scene-spectator-gpu"
     value = {"at": time.time(), "character": NAME, "kind": kind,
              "limitation": "Scene coverage and animation fidelity require native visual verification", "phase": phase, **fields}
     if observation_clock is not None:
@@ -942,11 +948,66 @@ def finalize_gpu_media(active, gpu, audio, env):
     active["video"]["trackReady"] = True
 
 
+class SceneFrames:
+    """Keep the encoder's original sequence and PTS after confirmed entry.
+
+    The layer brackets its monotonic origin with two wall samples. Use the
+    later bound for coverage, retain both, and never count a missed slot as
+    a real picture. The first column is a sequence, not a 30 Hz slot.
+    """
+
+    def __init__(self, gpu, earliest):
+        self.gpu, self.earliest = gpu, earliest
+        self.pending = deque()
+        self.first = self.last = self.slot = None
+        self.missed = self.count = 0
+        self.path = WORK / "gpu-readbacks.csv"
+        self.path.touch(mode=0o600, exist_ok=False)
+
+    def receive(self, sequence, pts):
+        origin = self.gpu.origin
+        if origin is None:
+            raise RuntimeError("GPU picture without clock origin")
+        if (origin["originMonotonicUs"] + pts) * 1000 >= self.earliest:
+            self.pending.append((sequence, pts))
+
+    def confirm(self, verified, active):
+        if not self.pending:
+            return
+        origin = self.gpu.origin
+        with self.path.open("a") as out:
+            while self.pending:
+                sequence, pts = self.pending[0]
+                before = (origin["originWallBeforeUs"] + pts) * 1000
+                after = (origin["originWallAfterUs"] + pts) * 1000
+                if after > verified:
+                    break
+                self.pending.popleft()
+                if self.first is None:
+                    self.first = pts
+                    active.update(firstCoveredSequence=sequence, firstFrameUtcBoundsNs=[before, after])
+                elif sequence != self.last + 1:
+                    raise RuntimeError("GPU receipt sequence changed")
+                slot = ((pts - self.first) * 30 + 500_000) // 1_000_000
+                if self.slot is not None:
+                    self.missed += max(0, slot - self.slot - 1)
+                self.count += 1
+                self.last, self.slot = sequence, slot
+                out.write(f"{sequence},{pts},{before},{after},{slot}\n")
+                active.update(coveredFrames=self.count, lastCoveredSequence=sequence,
+                              lastFrameUtcBoundsNs=[before, after], missedSlots=self.missed,
+                              lastCoveredSlot=slot)
+
+
 def record_gpu(env):
+    global DISPLAY
     from gpu_capture import GpuCapture, render_device, synthetic_input, validate_video
     from video_settings import apply_video_settings
     active = {"source": "observed_packets", "sourceSession": SESSION, "sourceGuid": GUID,
               "audio": {"mode": args.audio}, "parentClockSamples": {"start": gpu_clock_sample()}}
+    if FILTERED_GPU:
+        active = {"source": "filtered_scene", "launcherPid": os.getpid(),
+                  "audio": {"mode": args.audio}, "parentClockSamples": active["parentClockSamples"]}
     gpu, audio = None, None
     decode_env = env.copy()
     if GPU_AUDIO_LIBRARY_PATH:
@@ -957,6 +1018,11 @@ def record_gpu(env):
         verify_package()
         video = apply_video_settings(args, TEMPLATE, False)
         validate_video(video, args)
+        if FILTERED_GPU:
+            env["XAUTHORITY"] = str(WORK / "capture.xauth")
+            DISPLAY, display_pid = start_private_display(env, video)
+            env["DISPLAY"] = DISPLAY
+            active["displayPid"] = display_pid
         active["video"] = video.status(args.preset, True)
         device = render_device(args)
         spool = None
@@ -969,7 +1035,7 @@ def record_gpu(env):
         prepare(env, video)
         gpu = GpuCapture(WORK, PACKAGE, NAME, FFMPEG, device, spool,
                          args.shared_prefix.resolve() if args.shared_prefix else None)
-        gpu.stage(PROTON)
+        gpu.stage(PROTON, private_input=FILTERED_GPU)
         renderer_env = gpu.renderer_environment(env, video)
 
         def wait_gpu(predicate, seconds, description, logfile=None):
@@ -1010,8 +1076,12 @@ def record_gpu(env):
             if children.get(role) is process and process.poll() == 0:
                 del children[role]
 
-        active["syntheticWindow"] = synthetic_input(WORK, PROTON, renderer_env, spawn, forget, wait_gpu, logfile, check_stop)
-        wait_gpu(lambda: viewer_in_world(logfile.read_text()), 30, "offscreen spectator did not enter the world", logfile)
+        if FILTERED_GPU:
+            active.update(observerPid=children["observer"].pid, rendererPid=children["renderer"].pid)
+            active["window"] = select_observation(logfile, env, active, video, gpu=gpu)
+        else:
+            active["syntheticWindow"] = synthetic_input(WORK, PROTON, renderer_env, spawn, forget, wait_gpu, logfile, check_stop)
+            wait_gpu(lambda: viewer_in_world(logfile.read_text()), 30, "offscreen spectator did not enter the world", logfile)
         active["camera"] = {"zoomOut": args.camera_zoom_out, "orbit": args.camera_orbit,
                             "checkpointSource": "GPU encoded file"}
         status("framing", **active)
@@ -1024,6 +1094,23 @@ def record_gpu(env):
             if checkpoint:
                 active["framingCheckpoint"] = checkpoint
             return checkpoint
+        if FILTERED_GPU:
+            # Do not decode login or framing material. Keep the original GPU
+            # timestamps and let the owner match covered frames to the MKV.
+            active["camera"]["checkpointSource"] = "filtered post-framing NVENC receipts"
+            frames = SceneFrames(gpu, checkpoint_after)
+            while True:
+                check_stop(logfile)
+                health = gpu.poll(frames.receive)
+                if "error" in health or gpu.closed:
+                    raise RuntimeError("filtered GPU capture ended")
+                check_stop(logfile)
+                frames.confirm(observation_clock.verified_ns, active)
+                if frames.count:
+                    active["video"].update(captureHealth=health, trackReady=True)
+                    active.setdefault("recordingStartedAt", time.time())
+                    status("recording", **active)
+                time.sleep(.25)  # same cadence as wait_for and focus checks
         wait_gpu(framed, 15, "GPU stream did not yield a decoded world/camera checkpoint", logfile)
         active["recordingStartedAt"] = time.time()
         status("recording", **active)
@@ -1051,6 +1138,8 @@ def record_gpu(env):
     except OSError as error:
         outcomes["stopping_status"] = {"error": str(error)}
     active["parentClockSamples"]["beforeFinalization"] = gpu_clock_sample()
+    if FILTERED_GPU and observation_clock.viewer is not None:
+        observation_clock.viewer.close()
     if gpu is not None and "renderer" in children:
         try:
             outcomes["gpu_finalize"] = gpu.finish(children["renderer"],
@@ -1079,7 +1168,11 @@ def record_gpu(env):
             active.setdefault("video", {})["captureHealth"] = gpu.poll()
         except Exception as error:
             outcomes["gpu_health"] = {"error": str(error)}
-        if args.spool_dir is not None:
+        if FILTERED_GPU:
+            # The private GPU file includes pre-entry frames. Do not relabel
+            # or remux it into an ordinary recording on stop.
+            outcomes["final_media"] = {"action": "withdrawn"}
+        elif args.spool_dir is not None:
             outcomes["final_media"] = {"action": "spool_only", "spool": str(gpu.output.parent)}
         elif outcomes.get("gpu_finalize", {}).get("outputClosed") and gpu.count:
             try:
@@ -1469,7 +1562,7 @@ class PrivateWatch:
         return self.ask(b"verify", (b"ok", b"painted")) == b"painted"
 
 
-def select_observation(logfile, env, active, video):
+def select_observation(logfile, env, active, video, *, gpu=None):
     """One pass through the copied viewer. An uncertain input ends this take."""
 
     if env["DISPLAY"] != DISPLAY or env["XAUTHORITY"] != str(WORK / "capture.xauth"):
@@ -1480,6 +1573,11 @@ def select_observation(logfile, env, active, video):
 
     def progress():
         check_stop(logfile)
+        if gpu is not None:
+            health = gpu.poll()
+            if "error" in health or gpu.closed or (gpu.origin is not None and
+                    (gpu.origin["width"], gpu.origin["height"]) != (video.width, video.height)):
+                raise RecordingEnded("private_gpu_unavailable")
         if bind_viewer_session() != SESSION:
             raise RuntimeError("filtered viewer target changed")
         check_stop(logfile)
@@ -1506,6 +1604,16 @@ def select_observation(logfile, env, active, video):
     viewer = observation_clock.viewer = PrivateWatch(env, window, video)
 
     def wait_paints(count):
+        if gpu is not None:
+            # Offscreen presents produce no X damage. Verify progress on
+            # the same device stream while retaining the original X watch.
+            progress()
+            target = gpu.count + count
+            def submitted():
+                progress()
+                return gpu.origin is not None and gpu.count >= target
+            wait_for(submitted, None, "waiting for private GPU frames", logfile)
+            return
         def ready():
             progress()
             return viewer.verify()
