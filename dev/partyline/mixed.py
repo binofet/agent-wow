@@ -126,7 +126,6 @@ class _Producer(world._Producer):
         self.ends = None
         self.coverage_lock = threading.Lock()
         self.legacy = legacy
-        self.media_cutoff = None
 
         def current():
             sample = observe()
@@ -176,14 +175,6 @@ class _Producer(world._Producer):
             self.recorder.confirm(count, through)
             self.ends = ends
         return True
-
-    def fresh(self, now):
-        return self.media_cutoff is None or self.media_cutoff.allows(now)
-
-    def _allowed(self):
-        # Never seal or publish past the release's own age bound. The
-        # original owner cutoff remains in force even between releases.
-        return super()._allowed() and self.fresh(time.time())
 
     def _receive(self, segment, raw):
         require(type(segment) is Segment and segment.take == self.take)
@@ -331,8 +322,11 @@ class _Lane:
                 # In particular, a stop or a failed observation at the age
                 # boundary must still withdraw every queued generation.
                 require(writer._source_allowed())
-                if writer is not self.spent:
-                    writer._check_binding()
+                # Publication can spend this writer during the observation.
+                # Never hold the lane lock waiting for a handoff.
+                with writer.lock:
+                    if writer is not self.spent:
+                        writer._check_binding()
             return snapshot
         except BaseException:
             self.withdraw()
@@ -345,6 +339,14 @@ class _Lane:
     def _latest(writer, now):
         # pvp.serve asks for n, n+1 after the existing 30 s minimum delay.
         return int((now - writer.take.origin - 30) // pvp.SECONDS) - 1
+
+    def _spend(self, candidate):
+        # Keep the viewer and the exact next frame, never the old control.
+        if self.spent is None:
+            with candidate.lock:
+                self.spent = candidate
+            candidate.withdraw()
+            self.live = None
 
     def check(self):
         try:
@@ -361,12 +363,7 @@ class _Lane:
                         if len(self.queue) == 1 or self._latest(candidate, now) < candidate.sequence:
                             break
                     elif len(self.queue) == 1:
-                        # No successor yet. Keep the pin and the exact next
-                        # frame for renewal, but never reissue this binding.
-                        if self.spent is None:
-                            candidate.withdraw()
-                            self.spent = candidate
-                            self.live = None
+                        self._spend(candidate)
                         return
                     # Age or the first missing request ends only this
                     # release. Fall back until another pair is eligible.
@@ -374,15 +371,15 @@ class _Lane:
                     resources.close()
                     self.live = self.spent = None
 
-                def ready():
+                def ready(now):
                     # Recompute both requested shots after any delay. Zero
                     # cannot play and sequence is the first unsealed shot.
                     return (not candidate.writing.locked()
-                            and 2 <= self._latest(candidate, time.time()) < candidate.sequence)
+                            and 2 <= self._latest(candidate, now) < candidate.sequence)
 
                 # An unpublished tail can still catch up with a contiguous
                 # cut. Keep its capture position and wait for another event.
-                if self.live is not None or not ready():
+                if self.live is not None or not ready(now):
                     return
                 self.live = candidate
                 require(not self.retired)
@@ -390,11 +387,18 @@ class _Lane:
                 self.publishing = True
             try:
                 if not candidate._publish(ready=ready):
-                    # Still unpublished. Leave the same take open for append.
                     with self.lock:
                         require(not self.retired and self.live is candidate)
-                        self.live = None
-                        candidate.staged = True
+                        now = time.time()
+                        require(self.stop.allows(now))
+                        if not candidate.fresh(now):
+                            self._spend(candidate)
+                        else:
+                            # Only a missing pair before the first pin can
+                            # leave the same take open for append.
+                            require(candidate.handoff.published is None)
+                            self.live = None
+                            candidate.staged = True
             finally:
                 with self.lock:
                     self.publishing = False

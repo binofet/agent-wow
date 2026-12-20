@@ -209,6 +209,7 @@ class _Producer:
         self.sequence = 0
         self.through = take.origin
         self.cutoff = pvp.Cutoff(take.until)
+        self.media_cutoff = None  # Only renewable releases have a separate age bound.
         self.assets = host.assets
         root = host.home / ".local/share/atlas-fleet/incoming/party-line-goo35" / self.lane
         self.target = root / take.name
@@ -248,6 +249,9 @@ class _Producer:
     def _allowed(self):
         return self._source_allowed() and not self.retired and not self.handoff.retired
 
+    def fresh(self, now):
+        return self.media_cutoff is None or self.media_cutoff.allows(now)
+
     def _source_allowed(self):
         # observe() returns None on any lost authority, or the owner's exact
         # take, continuously verified end UTC and matching record_view status.
@@ -279,7 +283,7 @@ class _Producer:
 
     def check(self):
         try:
-            require(not self.retired and self._allowed())
+            require(not self.retired and self._allowed() and self.fresh(time.time()))
             self._check_binding()
         except BaseException:
             self.withdraw()
@@ -298,31 +302,36 @@ class _Producer:
             raise
 
     def _publish(self, *, ready=None):
-        """Return False only if a delayed pair became unavailable before binding."""
-        self.check()
+        """Defer an incomplete pair or spend an expired renewable release."""
         require(not self.staged and self.sequence >= 3)
 
-        class DeferPair(Exception):
+        class DeferRelease(Exception):
             pass
 
         def allowed():
             if not self._allowed():
                 return False
-            # Recheck the pair after slow observations and directory waits.
-            # A denial can retire the handoff. Only a missing pair before
-            # the first pin may unwind staging without losing the viewer.
-            if ready is not None and self.handoff.published is None and not ready():
-                raise DeferPair
+            # Check age *after* clearance. Returning False from the handoff
+            # callback can retire the writer, obscuring why it stopped.
+            now = time.time()
+            if not self.fresh(now):
+                require(ready is not None)
+                raise DeferRelease
+            if ready is not None and self.handoff.published is None and not ready(now):
+                raise DeferRelease
             return True
 
         try:
+            require(allowed())
+            self._check_binding()
             self.handoff.update(self.binding, allowed)
-        except DeferPair:
-            require(self.handoff.published is None)
+            require(self.handoff.published is not None and allowed())
+        except DeferRelease:
+            # The callback runs before pinning or after a confirmed install.
+            # A changed control, failed cleanup or uncertain rename must raise.
             self._check_binding()
             return False
-        require(self.handoff.published is not None)
-        self.check()
+        self._check_binding()
         return True
 
     def _receive(self, segment, raw, **capture):
