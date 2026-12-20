@@ -134,7 +134,7 @@ def _directory(path):
     return info
 
 
-def _stop_latch(fd, paths):
+def _stop_latch(fd, paths, *, watch_writes=False):
     """Latch changes to the exact stop names across a multi-path scan.
 
     The sending thread consumes these notifications inline. No service,
@@ -146,6 +146,8 @@ def _stop_latch(fd, paths):
     # linux/inotify.h: ONLYDIR, DONT_FOLLOW, DELETE_SELF, MOVE_SELF,
     # CREATE, DELETE, MOVED_FROM, MOVED_TO and ATTRIB.
     mask = 0x01000000 | 0x02000000 | 0x400 | 0x800 | 0x100 | 0x200 | 0x40 | 0x80 | 0x04
+    if watch_writes:
+        mask |= 0x02 | 0x08  # MODIFY, CLOSE_WRITE on existing preview registrations.
     for path in set(paths):
         target = path
         while True:
@@ -238,6 +240,12 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
         used = run_dir / "sender.started"
         if os.path.lexists(used):
             raise FileExistsError("broadcast session already used")
+        from .gpu import Program
+        if isinstance(reader, Program):
+            if reader.private or not youtube_ongoing or login_home is None:
+                raise ValueError("GPU program requires the ongoing operator launcher")
+            reader.prime(standby, mix, window.check)
+            window.check()
         # Only the checkout launcher opts in. Other callers remain prompt-only.
         if login_home is not None:
             secret = _saved_key(login_home, window.check)
