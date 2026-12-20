@@ -97,16 +97,54 @@ def _directory(s, identity):
             and s.st_uid == os.getuid() and stat.S_IMODE(s.st_mode) == 0o700)
 
 
-def _probe(raw, *, muted):
+class _Conversions:
+    """Own only this reader's media processes, including speculative work."""
+    def __init__(self):
+        self.closing = threading.Event()
+        self.lock = threading.Lock()
+        self.children = set()
+
+    def run(self, args, data, *, stderr=subprocess.PIPE):
+        # Serialize admission with cancellation, never the conversion itself.
+        with self.lock:
+            require(not self.closing.is_set())
+            child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+            self.children.add(child)
+        try:
+            with child:
+                try:
+                    result = child.communicate(data)
+                except BaseException:
+                    child.kill()
+                    raise
+                require(child.returncode == 0)
+                return result
+        finally:
+            with self.lock:
+                self.children.remove(child)
+
+    def cancel(self):
+        with self.lock:
+            self.closing.set()
+            children = tuple(self.children)
+        # No PID lookup or process group. Each Popen owns exactly one child.
+        for child in children:
+            child.kill()
+        for child in children:
+            child.wait()
+
+
+def _probe(raw, *, muted, jobs):
     # Inspect the original packet clock before fps conversion can fill gaps.
     fields = ("stream=codec_name,width,height,pix_fmt,time_base,sample_rate,channels"
               ":packet=stream_index,pts,size,flags")
     hashes = ["-show_data_hash", "sha256"] if muted else []
-    info = json.loads(subprocess.run([
+    metadata, _ = jobs.run([
         "ffprobe", "-v", "error", "-protocol_whitelist", "pipe", "-f", "matroska",
         "-threads", "1", *hashes, "-show_entries", fields + (",data_hash" if muted else ""),
         "-of", "json", "pipe:0"
-    ], input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout)
+    ], raw, stderr=subprocess.DEVNULL)
+    info = json.loads(metadata)
     video, audio = info["streams"]
     require(video["codec_name"] == "h264" and (video["width"], video["height"]) == (1280, 720)
             and audio["codec_name"] == "pcm_s16le" and audio["channels"] == 2
@@ -127,8 +165,10 @@ def _probe(raw, *, muted):
     return video.get("pix_fmt")
 
 
-def encode(raw, *, covered=False, muted=False):
-    fmt = _probe(raw, muted=muted)
+def encode(raw, *, covered=False, muted=False, jobs=None):
+    if jobs is None:
+        jobs = _Conversions()
+    fmt = _probe(raw, muted=muted, jobs=jobs)
     # Download the 8-bit 4:2:0 pictures from GPU 0 once. Both output maps
     # share that decode. The second sees *all* original frames, before fps
     # conversion or lossy encoding could fill a gap or manufacture motion.
@@ -150,21 +190,20 @@ def encode(raw, *, covered=False, muted=False):
         "-map", "0:v:0", "-vf", "scale=160:90,format=gray", "-fps_mode", "passthrough",
         "-threads", "1", "-f", "rawvideo", "pipe:2"
     ]
-    result = subprocess.run(args, input=raw, capture_output=True, check=True)
-    flv, pixels = result.stdout, result.stderr
+    flv, pixels = jobs.run(args, raw)
     size = 160 * 90
     require(len(pixels) == 60 * size and (covered or pixels != pixels[:size] * 60))
     _, _, audio = mux.parse(flv, 1)
     # Decode both tracks from this independent GOP. The two local pipes
     # carry only pixels and PCM. Check the declared sound and motion policy.
-    check = subprocess.run([
+    pictures, sound = jobs.run([
         "ffmpeg", "-nostdin", "-v", "quiet", "-xerror", "-protocol_whitelist", "pipe",
         "-threads", "3", "-filter_threads", "2", "-f", "flv", "-i", "pipe:0",
         "-map", "0:v:0", "-vf", "scale=160:90,format=gray", "-fps_mode", "passthrough",
         "-threads", "1", "-f", "rawvideo", "pipe:1", "-map", "0:a:0", "-f", "s16le", "pipe:2"
-    ], input=flv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    require(len(check.stdout) == mux.FRAMES * size and (covered or check.stdout != check.stdout[:size] * mux.FRAMES))
-    require(len(check.stderr) == len(audio) * 1024 * 2 and any(check.stderr) != muted)
+    ], flv)
+    require(len(pictures) == mux.FRAMES * size and (covered or pictures != pictures[:size] * mux.FRAMES))
+    require(len(sound) == len(audio) * 1024 * 2 and any(sound) != muted)
     return flv
 
 
@@ -209,7 +248,7 @@ class _Prepared:
             os.close(directory)
 
 
-def _convert(root, identity, take, origin, until, n, lane):
+def _convert(root, identity, take, origin, until, n, lane, jobs=None):
     """Only the source owner's final JSON commits a closed two-second pair."""
     # Only the original fixed Warsong adapter has no lane argument. Every
     # rotating input, including Warsong, needs the producer's panel/audio seal.
@@ -243,7 +282,7 @@ def _convert(root, identity, take, origin, until, n, lane):
                 require(m.get("panel") == slot == m.get("audioSource"))
         raw, media_version = _read(directory, media)
         require(hashlib.sha256(raw).hexdigest() == m["sha256"])
-        flv = encode(raw, covered=True, muted=muted) if covered else encode(raw)
+        flv = encode(raw, covered=covered, muted=muted, jobs=jobs)
         item = Shot(n, end, flv, start, until, muted=muted)
         return _Prepared(item, (manifest, version), media_version)
     finally:
@@ -254,7 +293,9 @@ def prepare(root, identity, take, origin, until, n, *, lane=None):
     return _convert(root, identity, take, origin, until, n, lane).checked(root, identity)
 
 
-def _ordered(root, identity, take, origin, until, lane):
+def serve(root, identity, take, origin, until, *, lane=None):
+    """Only the ordered consumer writes to the isolated worker's pipe."""
+    out = sys.stdout.buffer
     # One immutable adapter per worker. Pin the release before any parallel
     # work, in addition to the parent reader's independent withdrawal checks.
     camera = None
@@ -263,17 +304,17 @@ def _ordered(root, identity, take, origin, until, lane):
         camera = Camera(Host(Path.home()), lane)
         require(camera.args == (root, identity, take, origin, until))
 
-    closing = threading.Event()
+    jobs = _Conversions()
 
     def convert(n, due):
-        if closing.wait(max(0, due - time.time())):
+        if jobs.closing.wait(max(0, due - time.time())):
             return
         pin = None
         if camera is not None:
             start = origin + n * SECONDS
             pin = camera.bound(Shot(n, start + SECONDS, b"", start, until))
             require(pin.current(time.time()))
-        return _convert(root, identity, take, origin, until, n, lane), pin
+        return _convert(root, identity, take, origin, until, n, lane, jobs), pin
 
     # The measured serial path took 9.56 s per 2 s block, hence five
     # concurrent positions. Never submit the whole take or skip a slow head.
@@ -294,24 +335,24 @@ def _ordered(root, identity, take, origin, until, lane):
                 prepared, pin = pending.popleft().result()
                 item = prepared.checked(root, identity)
                 require(pin is None or pin.current(time.time()))
-                yield item
+                _send(out, item, lane)
         finally:
-            closing.set()
+            # Reap before EOF (the parent can kill us on EOF). Close the
+            # stream before the pool joins any remaining file/CPU work.
+            jobs.cancel()
+            out.close()
             for future in pending:
                 future.cancel()
 
 
-def serve(root, identity, take, origin, until, *, lane=None):
-    """Only the ordered consumer writes to the isolated worker's pipe."""
-    out = sys.stdout.buffer
-    for item in _ordered(root, identity, take, origin, until, lane):
-        flags = release._HAS_OLDEST
-        metadata = release._OLDEST.pack(item.oldest)
-        if lane is not None:
-            flags |= release._HAS_MUTE
-            metadata += bytes([item.muted])
-        payload = metadata + item.flv
-        out.write(release._RECORD.pack(item.sequence, item.captured, len(item.flv) | flags,
-                                       hashlib.sha256(payload).digest()))
-        out.write(payload)
-        out.flush()
+def _send(out, item, lane):
+    flags = release._HAS_OLDEST
+    metadata = release._OLDEST.pack(item.oldest)
+    if lane is not None:
+        flags |= release._HAS_MUTE
+        metadata += bytes([item.muted])
+    payload = metadata + item.flv
+    out.write(release._RECORD.pack(item.sequence, item.captured, len(item.flv) | flags,
+                                   hashlib.sha256(payload).digest()))
+    out.write(payload)
+    out.flush()
