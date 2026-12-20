@@ -54,6 +54,48 @@ class Director:
         return self.select(skip)
 
 
+class AudioGuard:
+    """Resolve AAC overlap at *every* picture, including unplanned cuts.
+
+    At 48 kHz a 1024-sample AAC frame and its decoder overlap can reach
+    42.67 ms ahead. Each 50 ms video interval has two or three audio tags.
+    Only the third-from-last is safe to commit before the next picture. The
+    other two use the existing atomic two-AAC-plus-video worker message.
+    """
+    def __init__(self, send, silence):
+        self.send, self.silence = send, silence
+        self.pending = []
+
+    def mute(self):
+        for stamp, _ in self.pending:
+            self.send(stamp, packet(AUDIO, stamp, self.silence))
+        self.pending.clear()
+
+    def __call__(self, stamp, tag, cut=None, *, playing=False):
+        if cut is None:
+            self.mute()
+            return self.send(stamp, tag)
+        if tag[0] == AUDIO:
+            if len(self.pending) == 2:
+                if not self.send(*self.pending[0], cut, playing=True):
+                    self.mute()
+                    return False
+                self.pending.pop(0)
+            self.pending.append((stamp, tag))
+            return True
+        if len(self.pending) == 2:
+            joined = b"".join(raw for _, raw in self.pending) + tag
+            if len(joined) <= 1 << 20:
+                if self.send(stamp, joined, cut, playing=playing):
+                    self.pending.clear()
+                    return True
+                self.mute()
+                return False
+        # Short interval or oversized group. Never leak a partial audio prefix.
+        self.mute()
+        return self.send(stamp, tag, cut, playing=playing)
+
+
 def finish_cut(director, rejected, remaining, send, mux, standby, changed):
     """Revoke mid-GOP. Join another IDR at the next video tick, never its P frames.
 
@@ -61,6 +103,7 @@ def finish_cut(director, rejected, remaining, send, mux, standby, changed):
     Silence before the first IDR and across the outgoing AAC overlap prevents
     audio from crossing cameras. Recheck the new owner's authority on every tag.
     """
+    send = AudioGuard(send, mux.silence)
     skip = set()
     cut = director.alternate(rejected, skip)
     video = audio = None

@@ -6,7 +6,7 @@ import re
 import threading
 import time
 
-from .director import Director, finish_cut
+from .director import AudioGuard, Director, finish_cut
 from .link import Link
 from .mux import BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
@@ -428,13 +428,18 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if rotating:
                         changed(selected)
                     live = selected if selected and selected.item.revocable else None
-                    for i in range(prefix+1, len(packets)):
-                        t, raw = packets[i]
-                        if send(t, raw, live, playing=True):
+                    guarded = rotating and live is not None
+                    # Pass the entire GOP through the guard. Its last two AAC
+                    # tags stay unsent for the existing cross-GOP tail logic.
+                    outgoing = packets + next_tail if guarded else packets
+                    write_tag = AudioGuard(send, mux.silence) if guarded else send
+                    for i in range(prefix+1, len(outgoing)):
+                        t, raw = outgoing[i]
+                        if write_tag(t, raw, live, playing=True):
                             continue
                         if rotating:
                             tail, tail_source = [], None
-                            finish_cut(feed, selected, packets[i:] + next_tail, send,
+                            finish_cut(feed, selected, outgoing[i:], send,
                                        mux, standby_video, changed)
                             return True
                         # Start the loop at an IDR on the very next video

@@ -53,7 +53,9 @@ def prepare(root, identity, take, origin, until, n, *, lane):
     return sender.Verified(n, origin + 2*n + 2, {flv!r}, origin + 2*n)
 
 def serve(root, identity, take, origin, until, *, lane):
-    start = int((time.time() - origin - 30) // 2) - 2
+    # Reopening this take offers the very same two blocks. A moving clock
+    # would occasionally supply two NEW blocks at the next cut.
+    start = 33
     for n in [start, start+1]:
         item = prepare(root, identity, take, origin, until, n, lane=lane)
         data = release._OLDEST.pack(item.oldest) + item.flv

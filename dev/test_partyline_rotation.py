@@ -122,7 +122,7 @@ class Rotation(unittest.TestCase):
                 self.assertTrue(mux.idr(picture))
         sound = [(ms, b[-1]) for k, ms, b in rows if k == mux.AUDIO]
         self.assertEqual([ms for ms, _ in sound], [mux.audio_ms(i) for i in range(len(sound))])
-        for lo, hi, marker in ((2050, 2345, 222), (2350, 2808, 223), (2850, 3350, 224),
+        for lo, hi, marker in ((2050, 2300, 222), (2350, 2760, 223), (2850, 3300, 224),
                                (3350, 6000, mux.Splicer(SLATE).silence[-1]), (6100, 7700, 222)):
             self.assertEqual({m for ms, m in sound if lo <= ms < hi}, {marker})
 
@@ -157,3 +157,94 @@ class PanelSeal(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         pvp.prepare(*args, lane=lane)
                 encode.assert_not_called()
+
+
+class DecodedWithdrawal(unittest.TestCase):
+    """Decode through the cut with AAC history, never start the decoder at it."""
+    silence = bytes.fromhex("af0101182007")  # mono 48 kHz AAC-LC silent frame
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            raise unittest.SkipTest("ffmpeg required")
+        cls.slate = cls.replace_audio(SLATE, [cls.silence]*375)
+        cls.tone = cls.tone_clip(440)
+        cls.other = cls.tone_clip(880)
+
+    @staticmethod
+    def replace_audio(raw, frames):
+        audio = iter(frames)
+        return mux.HEADER + b"".join(mux.packet(k, t, next(audio) if k == mux.AUDIO and b[1] else b)
+                                     for k, t, b in mux.tags(raw))
+
+    @classmethod
+    def tone_clip(cls, hz):
+        import subprocess
+        encoded = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=f={hz}:r=48000:d=2",
+            "-c:a", "aac", "-aac_pns", "0", "-b:a", "96k", "-f", "flv", "pipe:1"])
+        tags = [b for k, _, b in mux.tags(mux.HEADER + encoded[len(mux.HEADER):]) if k == mux.AUDIO and b[1]]
+        return cls.replace_audio(PROGRAM, tags[-94:])
+
+    def output(self, expiry, alternate, muted=False, first=1):
+        clock = Clock()
+        streams = {"PVP": None, "WORLD": None}
+        with patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()):
+            feeds = [sender.Feed(mux.Splicer(self.slate), clock, clock) for _ in streams]
+            prior = self.replace_audio(self.tone, [self.silence]*94) if muted else self.tone
+            data = bytearray()
+            events = []
+
+            class Sink:
+                def __init__(self, *_):
+                    self.ready = False
+
+                def put(self, payload, *, begin, resume=None):
+                    if not begin():
+                        return False
+                    data.extend(payload)
+                    if not self.ready and clock() >= first*2 - 1:
+                        self.ready = True
+                        for n in (1, 2):
+                            feeds[0].offer(Shot(n, clock()-35, prior, expires=expiry), 0)
+                            if alternate:
+                                feeds[1].offer(Shot(n, clock()-35, alternate), 0)
+                    return True
+
+                def close(self):
+                    pass
+
+            with patch.object(sender, "Feed", side_effect=feeds):
+                sender.broadcast(secret(), self.slate, streams, clock.window(first*2+4),
+                                 lambda *a: events.append(a), connect=Sink)
+        self.assertEqual(events.count(("transport opened",)), 1)
+        rows = list(mux.tags(data))
+        first_idr = next(ms for k, ms, b in rows if k == mux.VIDEO and ms > first*2000 and mux.idr(b))
+        self.assertEqual(first_idr, round(expiry*1000))
+        # The video uses the existing synthetic marker NALs. Preserve every
+        # real AAC tag and timestamp in an audio-only FLV for actual decoding.
+        return b"".join(mux.packet(k, ms, b) for k, ms, b in rows if k == mux.AUDIO)
+
+    @staticmethod
+    def decode(tags):
+        import subprocess
+        header = mux.HEADER[:4] + b"\x04" + mux.HEADER[5:]
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", "-f", "flv",
+                                        "-i", "pipe:0", "-map", "0:a", "-f", "s16le", "pipe:1"],
+                                       input=header+tags)
+
+    def test_no_prior_audio_in_slate_or_alternate(self):
+        for expiry in (2.05, 2.75, 3.15, 3.95):
+            offset = round(expiry*48000)*2
+            for alternate in (None, self.other):
+                with self.subTest(expiry=expiry, alternate=bool(alternate)):
+                    pcm = self.decode(self.output(expiry, alternate))
+                    self.assertTrue(any(pcm[2*96000:offset]))
+                    self.assertGreater(len(pcm), offset+48000)
+                    if alternate:
+                        clean = self.decode(self.output(expiry, alternate, muted=True))
+                        self.assertTrue(any(clean[offset:offset+48000]))
+                        self.assertEqual(pcm[offset:offset+48000], clean[offset:offset+48000])
+                    else:
+                        self.assertFalse(any(pcm[offset:]))
