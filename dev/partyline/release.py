@@ -69,11 +69,11 @@ def forward(released, prefix, cameras, ledger, confirm, ffmpeg, *, pipe=None):
             previous = index
 
 
-def _read(fd, size, deadline, cancelled):
+def _read(fd, size, deadline, cancelled, active=lambda: True):
     data = bytearray()
     while len(data) < size:
         left = deadline - boot()
-        if left <= 0 or cancelled.is_set():
+        if left <= 0 or cancelled.is_set() or not active():
             raise TimeoutError("release stalled")
         if not select.select([fd], [], [], min(.2, left))[0]:
             continue
@@ -93,6 +93,7 @@ class Reader:
         # operator adapter known to stamp the END can use the old layout.
         self.legacy_end_stamped = legacy_end_stamped is True
         self.cancelled = threading.Event()
+        self.active = lambda: True  # Check withdrawal even while the decoder is blocked.
 
     def cancel(self):
         self.cancelled.set()
@@ -108,13 +109,13 @@ class Reader:
             fd = child.stdout.fileno()
             while not self.cancelled.is_set():
                 deadline = boot()+10
-                header = _read(fd, _RECORD.size, deadline, self.cancelled)
+                header = _read(fd, _RECORD.size, deadline, self.cancelled, self.active)
                 sequence, captured, size, digest = _RECORD.unpack(header)
                 extra = _OLDEST.size if size & _HAS_OLDEST else 0
                 require(extra or self.legacy_end_stamped)
                 size &= ~_HAS_OLDEST
                 require(0 < size <= _MAX)
-                data = _read(fd, size + extra, deadline, self.cancelled)
+                data = _read(fd, size + extra, deadline, self.cancelled, self.active)
                 require(hashlib.sha256(data).digest() == digest)
                 oldest = _OLDEST.unpack_from(data)[0] if extra else None
                 yield Verified(sequence, captured, data[extra:], oldest)

@@ -1,6 +1,6 @@
-"""Private, delayed camera input for the existing Party Line reader worker.
+"""Private, delayed camera input for a Party Line reader worker.
 
-The operator pins one cleared take, its directory identity, sequence-zero UTC
+Each adapter pins one cleared take, its directory identity, sequence-zero UTC
 and the source owner's stop in the adapter. No capture, playlist or new writer.
 """
 from dataclasses import dataclass, field
@@ -17,6 +17,7 @@ from . import mux, release, sender
 from .mux import require
 
 SECONDS = mux.BLOCK_MS // 1000
+CONTENT = {"PVP": "Warsong camera", "WORLD": "World camera", "INSTANCE": "West camera"}
 
 
 class Cutoff:
@@ -156,13 +157,17 @@ def _utc(stamp):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
 
 
-def prepare(root, identity, take, origin, until, n):
+def prepare(root, identity, take, origin, until, n, *, lane=None):
     """Only the source owner's final JSON commits a closed two-second pair."""
+    # Only the original fixed Warsong adapter has no lane argument. Every
+    # rotating input, including Warsong, needs the producer's panel/audio seal.
+    slot = "PVP" if lane is None else lane
+    require(slot in CONTENT)
     root = Path(root)
     start = origin + n * SECONDS
     end = start + SECONDS
     require(type(n) is int and n > 0 and type(origin) is int and root.resolve() == root
-            and root.name == take and root.parent.name == "PVP")
+            and root.name == take and root.parent.name == slot)
     require(Shot(n, end, b"", start, until).current(time.time()))
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -171,11 +176,13 @@ def prepare(root, identity, take, origin, until, n):
         media = f"{n:06d}.mkv"
         manifest, version = _read(directory, name)
         m = json.loads(manifest, object_pairs_hook=unique_fields)
-        require(m["source"] == "PVP" and m["take"] == take and type(m["sequence"]) is int
+        if lane is not None or "panel" in m or "audioSource" in m:
+            require(m.get("panel") == slot == m.get("audioSource"))
+        require(m["source"] == slot and m["take"] == take and type(m["sequence"]) is int
                 and m["sequence"] == n and m["startUtc"] == _utc(start) and m["endUtc"] == _utc(end)
                 and m["durationMs"] == mux.BLOCK_MS and m["privacyCleared"] is True
                 and m["gameAudio"] is True and m["recorded"] is False and m["live"] is True
-                and m["audio"] == "game-only stereo 48000 Hz PCM" and m["content"] == "Warsong camera")
+                and m["audio"] == "game-only stereo 48000 Hz PCM" and m["content"] == CONTENT[slot])
         raw, media_version = _read(directory, media)
         require(hashlib.sha256(raw).hexdigest() == m["sha256"])
         item = Shot(n, end, encode(raw), start, until)
@@ -189,7 +196,7 @@ def prepare(root, identity, take, origin, until, n):
         os.close(directory)
 
 
-def serve(root, identity, take, origin, until):
+def serve(root, identity, take, origin, until, *, lane=None):
     """Run only inside the isolated release worker. Reopen at the eligible edge."""
     # Prime with the two latest eligible blocks. The sender owns the high
     # water mark across worker exits and requires two consecutive good GOPs.
@@ -202,7 +209,7 @@ def serve(root, identity, take, origin, until):
         delay = due - time.time()
         if delay > 0:
             time.sleep(delay)
-        item = prepare(root, identity, take, origin, until, n)
+        item = prepare(root, identity, take, origin, until, n, lane=lane)
         payload = release._OLDEST.pack(item.oldest) + item.flv
         out.write(release._RECORD.pack(n, item.captured, len(item.flv) | release._HAS_OLDEST,
                                        hashlib.sha256(payload).digest()))
