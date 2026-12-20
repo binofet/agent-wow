@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Use the existing isolated spectator harness; no connection to the game realm."""
 import argparse
+import codecs
 from contextlib import ExitStack
 from hashlib import sha256
 from ipaddress import IPv4Address
@@ -16,6 +17,7 @@ import struct
 import subprocess
 import sys
 import time
+from stat import S_ISREG
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
@@ -233,6 +235,11 @@ def stop(signum, _frame):
 
 def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=False, pass_fds=()):
     with (WORK / logname).open("wb") as file:
+        if role == "observer" and observation_clock is None:
+            # Pin the empty file before the first child write can race a rename.
+            playback_log.previous = os.fstat(file.fileno())
+            if playback_log.previous.st_size:
+                raise RecordingEnded("feed_ended", detail="unexpected observer log data")
         process = subprocess.Popen([str(x) for x in args], cwd=WORK, env=env,
                                    stdin=stdin, stdout=subprocess.PIPE if stdout_pipe else file,
                                    stderr=file, start_new_session=True, pass_fds=pass_fds)
@@ -324,6 +331,68 @@ class ObservationClock:
 observation_clock = ObservationClock() if args.observation_only else None
 
 
+class PlaybackLog:
+    """Follow the one observer's output from byte zero for this recording."""
+
+    def __init__(self):
+        self.previous = None
+        self.boundary = b""
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.partial = ""
+
+    @staticmethod
+    def check_append(old, new):
+        if not S_ISREG(new.st_mode):
+            raise ValueError
+        if old is None:
+            return
+        if (not os.path.samestat(old, new) or new.st_size < old.st_size
+                or new.st_mtime_ns < old.st_mtime_ns):
+            raise ValueError
+        if new.st_size == old.st_size and (new.st_mtime_ns != old.st_mtime_ns
+                                           or new.st_ctime_ns != old.st_ctime_ns):
+            raise ValueError
+
+    def read(self, path, *, final=False):
+        # The observer inherits a single sequential output file. Never follow a
+        # replacement or silently seek past a gap, even on truncate and regrow.
+        def regular_file(name, flags):
+            return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+        with open(path, "rb", buffering=0, opener=regular_file) as stream:
+            current = os.fstat(stream.fileno())
+            self.check_append(self.previous, current)
+            offset = self.previous.st_size if self.previous else 0
+            start = offset - len(self.boundary)
+            data = os.pread(stream.fileno(), current.st_size - start, start)
+            self.check_append(current, path.lstat())
+            if len(data) != current.st_size - start or not data.startswith(self.boundary):
+                raise ValueError
+
+        # A fixed filesystem block checks continuity. Only new bytes enter the
+        # decoder. The last unfinished line may contain a split stop or date.
+        added = data[len(self.boundary):]
+        text = self.decoder.decode(added, final=final)
+        self.previous = current
+        self.boundary = data[-current.st_blksize:]
+        if not text:
+            return ""
+        log = self.partial + text.replace("\r\n", "\n").replace("\r", "\n")
+        self.partial = log[log.rfind("\n") + 1:]
+        if len(self.partial) > current.st_blksize:
+            # A long unfinished line must not become a second growing log.
+            # Collapse only the optional date/time at the true line start.
+            line = re.sub(r"^[0-9/]+", "0", self.partial)
+            line = re.sub(r"^0 [0-9:]+", "0 0", line)
+            # All literal markers fit in one block. A clipped suffix must
+            # never turn an embedded terminal into an anchored one.
+            self.partial = line if len(line) <= current.st_blksize else "!" + line[-current.st_blksize:]
+        return log
+
+
+playback_log = PlaybackLog()
+
+
 def check_stop(logfile=None):
     request = operator_request()
     exited = exited_children()
@@ -334,8 +403,16 @@ def check_stop(logfile=None):
     observed_terminal = None
     if observation_clock is not None and logfile is not None and not logfile.is_file():
         raise RecordingEnded("feed_ended", detail="missing observation evidence", **request)
-    if logfile is not None and logfile.is_file():
-        log = logfile.read_text()
+    if logfile is not None:
+        if observation_clock is not None:
+            # Private viewer verification needs the complete ordered history
+            # up to the first loss, including the last verified frame clock.
+            log = logfile.read_text()
+        else:
+            try:
+                log = playback_log.read(logfile, final="observer" in exited)
+            except (OSError, ValueError):
+                raise RecordingEnded("feed_ended", detail="unverifiable observer log", **request) from None
         failures = ("live buddy feed stopped", "buddy session changed")
         if observation_clock is not None:
             failures += ("Observation map transition",)
