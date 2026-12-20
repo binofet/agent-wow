@@ -198,7 +198,7 @@ class OffscreenRecorderTest(unittest.TestCase):
     def test_stop_scan_checks_entire_prefix_when_append_metadata_precedes_size(self):
         path = self.root / "observer.log"
         history = b"frame\n" * self.root.stat().st_blksize + b"buddy session ch"
-        for change in ("append", "delayed", "rewrite", "metadata", "after_tail", "exit"):
+        for change in ("append", "delayed", "rewrite", "after_tail", "exit"):
             with self.subTest(change=change):
                 recorder = self.launcher()
                 check = recorder["check_stop"]
@@ -214,7 +214,7 @@ class OffscreenRecorderTest(unittest.TestCase):
                     if change == "rewrite":
                         with path.open("r+b") as file:
                             file.write(b"other\n")  # Before the boundary block.
-                    if change in ("metadata", "delayed"):
+                    if change == "delayed":
                         os.utime(path, None)
                     else:
                         with path.open("ab") as file:
@@ -259,7 +259,61 @@ class OffscreenRecorderTest(unittest.TestCase):
                     self.assertEqual(fields["observerLogCheck"], "metadata_after_tail")
                 else:
                     self.assertEqual(fields["observerLogCheck"],
-                                     "prefix_changed" if change == "rewrite" else "metadata_only")
+                                     "prefix_changed" if change == "rewrite" else "growth_after_exit")
+
+    def test_stop_scan_accepts_verified_identical_history_without_replaying_a_partial(self):
+        path = self.root / "observer.log"
+        history = b"frame\n" * self.root.stat().st_blksize + b"buddy session ch"
+        for change in ("timestamp", "rewrite", "append_after_tail"):
+            with self.subTest(change=change):
+                recorder = self.launcher()
+                check = recorder["check_stop"]
+                path.write_bytes(history)
+                os.utime(path, ns=(0, 0))
+                check(path)
+                if change == "rewrite":
+                    with path.open("r+b") as file:
+                        file.write(b"other\n")
+                    with self.assertRaises(recorder["RecordingEnded"]) as end:
+                        check(path)
+                    self.assertEqual(end.exception.fields["observerLogCheck"], "prefix_changed")
+                    continue
+
+                os.utime(path, None)
+
+                def finish_line():
+                    with path.open("ab") as file:
+                        file.write(b"anged\n")
+
+                def snapshot():
+                    yield path.stat()
+                    yield path.stat()
+                    if change == "append_after_tail":
+                        finish_line()
+                    yield path.stat()
+
+                with patch.object(Path, "lstat", side_effect=snapshot()):
+                    check(path)
+                scan = recorder["playback_log"]
+                self.assertEqual(scan.history.digest(), sha256(history).digest())
+                self.assertEqual(scan.partial, "buddy session ch")
+                if change == "timestamp":
+                    finish_line()
+                with self.assertRaises(recorder["RecordingEnded"]) as end:
+                    check(path)
+                self.assertEqual(end.exception.fields, {"reason": "feed_ended", "detail": "buddy session changed"})
+
+    def test_stop_scan_preserves_final_marker_after_metadata_change(self):
+        path = self.root / "observer.log"
+        recorder = self.launcher()
+        recorder["children"]["observer"] = Mock(poll=Mock(side_effect=[None, 0]))
+        path.write_bytes(b"observed source session ended")
+        os.utime(path, ns=(0, 0))
+        recorder["check_stop"](path)
+        os.utime(path, None)
+        with self.assertRaises(recorder["RecordingEnded"]) as end:
+            recorder["check_stop"](path)
+        self.assertEqual(end.exception.fields["reason"], "observed_source_ended")
 
     def test_existing_observer_party_chat_route_and_identity_are_preserved(self):
         source = self.launcher("--party-chat")

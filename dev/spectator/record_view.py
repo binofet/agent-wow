@@ -383,13 +383,10 @@ class PlaybackLog:
         return new.st_size == old.st_size and (new.st_mtime_ns != old.st_mtime_ns
                                                or new.st_ctime_ns != old.st_ctime_ns)
 
-    def verify_growth(self, path, fd, after, offset, added):
-        # A stat during a write can see the timestamp before the new size.
-        # Only resolve this ambiguity with positive growth and an exact
-        # prefix check. A stable metadata-only change still ends the feed.
-        # Check the prefix through the pinned descriptor first. An immediate
-        # second stat can still be inside the same append, before its size
-        # is visible. Do not sleep or keep polling an ambiguous source.
+    def verify_content(self, path, fd, after, offset, added, *, final):
+        # An append can update the timestamps before the new size is visible.
+        # Verify every consumed byte through the pinned descriptor. An exact
+        # match needs no growth and must never be decoded a second time.
         previous = sha256()
         pos = 0
         while pos < offset:
@@ -402,13 +399,20 @@ class PlaybackLog:
         if previous.digest() != self.history.digest():
             raise PlaybackLogError("prefix_changed")
         grown = path.lstat()
-        if self.check_append(after, grown) or grown.st_size <= offset + len(added):
-            raise PlaybackLogError("metadata_only")
+        if self.check_append(after, grown):
+            raise PlaybackLogError("metadata_during_prefix")
+        if final and grown.st_size != after.st_size:
+            raise PlaybackLogError("growth_after_exit")
         tail = os.pread(fd, grown.st_size - offset, offset)
         if len(tail) != grown.st_size - offset or not tail.startswith(added):
             raise PlaybackLogError("append_changed")
-        if self.check_append(grown, path.lstat()):
+        # An append beyond this snapshot belongs to the next live read.
+        # Still reject changes during verification that leave no stable proof.
+        latest = path.lstat()
+        if self.check_append(grown, latest):
             raise PlaybackLogError("metadata_after_tail")
+        if final and latest.st_size != grown.st_size:
+            raise PlaybackLogError("growth_after_exit")
         return grown, tail
 
     def read(self, path, *, final=False):
@@ -433,9 +437,7 @@ class PlaybackLog:
                 raise PlaybackLogError("boundary_changed")
             added = data[len(self.boundary):]
             if changed:
-                if final:
-                    raise PlaybackLogError("metadata_only")
-                current, added = self.verify_growth(path, stream.fileno(), after, offset, added)
+                current, added = self.verify_content(path, stream.fileno(), after, offset, added, final=final)
 
         # Only new bytes enter the decoder, including on a verified append.
         text = self.decoder.decode(added, final=final)
