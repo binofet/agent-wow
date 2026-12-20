@@ -522,6 +522,8 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                             report("program", position, name)
                         else:
                             report(name, position)
+                            if program and not window.private and cut is None:
+                                report("fallback", "playing_guard")
                         previous = name
 
                 def standby_video():
@@ -661,7 +663,8 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                     window.wait(start + position*BLOCK_MS/1000)
                     if window.snapshot() != version:
                         discard()
-                    selected = None if on_hold() or position == 0 else feed.select()
+                    held = on_hold()
+                    selected = None if held or position == 0 else feed.select()
                     keep_tail = True
                     if mix and position:
                         game = selected.block.audio if selected else ()
@@ -688,6 +691,9 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                         slate += 1
                         if previous != "standby":
                             report("standby", position)
+                            if program and not window.private:
+                                reason = "global_hold" if held else feeds[PROGRAM].reason
+                                report("fallback", "delivery_guard" if reason == "selected" else reason)
                             previous = "standby"
                         emit(block)
                     position += 1

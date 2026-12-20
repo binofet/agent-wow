@@ -20,6 +20,19 @@ RECORD = struct.Struct("!II32s")
 PROGRAM = "PROGRAM"
 
 
+@dataclass(frozen=True)
+class Coverage:
+    """A gap or take change also revokes work already in the program queue."""
+    program: object
+    epochs: tuple
+
+    def current(self):
+        active = self.program.epochs
+        return all(active.get(k) == v for k, v in self.epochs)
+
+    intact = current
+
+
 @dataclass(frozen=True, kw_only=True)
 class Picture(sender.Verified):
     """Every visible input can revoke the whole composite, including joined sound."""
@@ -32,6 +45,11 @@ class Picture(sender.Verified):
     @property
     def stream(self):
         return tuple((lane, pin.stream) for lane, pin in zip(self.lanes, self.pins))
+
+    def staged(self, now):
+        if not isinstance(self.controls, Coverage):
+            return self.current(now)
+        return self.controls.current() and all(p.staging(now) for p in self.pins)
 
     def current(self, now):
         return (all(p.current(now) for p in self.pins)
@@ -52,6 +70,8 @@ class ProgramFeed(sender.Feed):
         super().__init__(splicer, clock, wall)
         self.earliest = self.clock()
         self.previous = None
+        self.reason = "priming"
+        self.last_end = 0
 
     def withdraw(self, rejected=None):
         super().withdraw(rejected)
@@ -60,13 +80,21 @@ class ProgramFeed(sender.Feed):
 
     def offer(self, item, epoch):
         if item is None:
-            # No ready picture for the next cut. Let the current authorized
-            # one finish. A real withdrawal also latches in its BoundShot.
+            # A tick with no new media can overtake the next playout edge.
+            # Preserve only public candidates from still-valid generations.
+            # The private path retains its original clear-on-empty behavior.
             with self.lock:
-                self.pending.clear()
+                if epoch != self.epoch:
+                    return
+                for entry in tuple(self.pending):
+                    when, queued, _ = entry
+                    if (not isinstance(queued.controls, Coverage)
+                            or not 0 <= self.clock() - when <= sender.QUEUE_SECONDS
+                            or not queued.controls.current()):
+                        self.pending.remove(entry)
             return
         block = self.splicer.program(item.flv)
-        if not item.current(self.wall()):
+        if not item.staged(self.wall()):
             return
         with self.lock:
             if (epoch != self.epoch or item.prepared < self.earliest
@@ -74,7 +102,14 @@ class ProgramFeed(sender.Feed):
                 return
             for p in item.pins:
                 self.positions[p.stream] = p.sequence
-            self.pending.clear()
+            if isinstance(item.controls, Coverage):
+                if item.captured <= self.last_end:
+                    return
+                self.last_end = item.captured
+            else:
+                self.pending.clear()
+            # The inherited FIFO is bounded at three two-second blocks.
+            # Its clock starts at composition, never at camera preparation.
             self.pending.append((item.prepared, item, block))
 
     def select(self, *, entering=False):
@@ -82,14 +117,28 @@ class ProgramFeed(sender.Feed):
             prior = self.previous if self.primed and not entering else None
             self.primed = False
             self.previous = None
-            if not self.pending:
+            self.reason = "queue_empty"
+            while self.pending:
+                when, item, block = self.pending[0]
+                if not 0 <= self.clock() - when <= sender.QUEUE_SECONDS:
+                    self.reason = "first_tag_expired"
+                elif not item.staged(self.wall()):
+                    self.reason = "withdrawn"
+                elif item.current(self.wall()):
+                    self.pending.popleft()
+                    break
+                elif (isinstance(item.controls, Coverage)
+                      and self.wall() < item.captured + mux.PROGRAM_DELAY_SECONDS):
+                    self.reason = "delay_pending"
+                    return None
+                else:
+                    self.reason = "stale"
+                self.pending.popleft()
+            else:
                 return None
-            when, item, block = self.pending.pop()
-            # Same queued-picture bound as Feed.select, including worker time.
-            if not 0 <= self.clock() - when <= sender.QUEUE_SECONDS or not item.current(self.wall()):
-                return None
+            self.reason = "selected"
             continuous = (prior is not None and prior.stream == item.stream
-                          and prior.muted == item.muted and all(
+                          and prior.muted == item.muted and prior.current(self.wall()) and all(
                               p.sequence == last.sequence + 1 for p, last in zip(item.pins, prior.pins)))
             self.primed = True
             self.previous = item
@@ -111,6 +160,9 @@ class Program:
         self.cancelled = False
         self.cutoffs = {}
         self.status = None
+        self.depths = {}
+        self.epochs = {}
+        self.gap = None
 
     def _start(self):
         with self.lock:
@@ -215,6 +267,28 @@ class Program:
             self._check_framing(blocks, check)
         return config, tuple(blocks)
 
+    def _buffers(self, meta, rows):
+        epochs, depths = meta["epochs"], meta["buffers"]
+        require(set(epochs) == set(depths) == set(self.lanes)
+                and all(type(n) is int and n >= 0 for n in epochs.values()))
+        self.epochs = epochs
+        for lane, (seconds, reason) in depths.items():
+            require(type(seconds) is int and 0 <= seconds <= mux.MAX_CAMERA_AGE_SECONDS
+                    and reason in ("ready", "buffered", "filling", "waiting", "withdrawn",
+                                   "priming", "passed", "unbound", "overrun"))
+            if self.depths.get(lane) != (seconds, reason):
+                self.event("buffer", lane, "prepared_s", seconds, reason)
+                self.depths[lane] = seconds, reason
+        gap = meta.get("gap")
+        require(gap in (None, "verification_deadline", "verification_failed", "revoked"))
+        if self.gap != gap:
+            self.gap = gap
+            if gap:
+                self.event("program gap", gap)
+        if rows:
+            require(len(meta["seals"]) == len(rows))
+            return Coverage(self, tuple((row[0], epochs[row[0]]) for row in rows))
+
     def _picture(self, check=None):
         from .cli import Camera, Problem
         meta, raw = self._record(check)
@@ -230,6 +304,8 @@ class Program:
                     pvp.content_for(row[0])
                 controls = VisibleControls(self.host, {row[0]: row[-2] for row in rows})
             mapping = registered(self.host, self.lanes)
+        else:
+            controls = self._buffers(meta, rows)
         status = tuple(k for k in mapping if k in ready)
         if self.status != status:
             self.status = status
@@ -272,9 +348,15 @@ class Program:
                 first_origin, cutoff = self.cutoffs[key]
                 require(first_origin == origin and cutoff.until == until)
                 start = origin + seq * pvp.SECONDS
+                seals = ()
+                if not self.private:
+                    seals = tuple(tuple(v) for v in meta["seals"][len(pins)])
+                    require(len(seals) == 4 and all(len(v) == 3 and
+                            all(type(x) is int for x in v) for v in seals))
                 pin = camera.bound(pvp.Shot(seq, start + pvp.SECONDS, b"", start, until,
-                                            cutoff, muted=muted))
-                if not pin.current(time.time()):
+                                            cutoff, muted=muted), seals=seals)
+                now = time.time()
+                if not (pin.current(now) if self.private else pin.staging(now)):
                     return None
             except (OSError, Problem, ValueError):
                 return None
