@@ -6,6 +6,7 @@ import re
 import threading
 import time
 
+from .director import AudioGuard, Director, finish_cut
 from .link import Link
 from .mux import BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
@@ -150,6 +151,7 @@ class Selection:
     block: Block
     epoch: int
     continuous: bool
+    lane: str | None = None
 
 
 class Feed:
@@ -159,6 +161,8 @@ class Feed:
         self.lock = threading.Lock()
         self.pending = deque(maxlen=3)
         self.high = -1
+        self.stream = None
+        self.positions = {}
         self.epoch = 0
         self.primed = False
         self.last_selected = -1
@@ -179,6 +183,14 @@ class Feed:
         with self.lock:
             if epoch != self.epoch:
                 return
+            stream = getattr(item, "stream", None)
+            if stream != self.stream:
+                # Take numbers start over. Remember each retired take's own
+                # high-water mark in case the owner later republishes it.
+                self.positions[self.stream] = self.high
+                self.stream, self.high = stream, self.positions.get(stream, -1)
+                self.pending.clear()
+                self.primed = False
             if item.sequence <= self.high:
                 return  # A re-opened playlist may overlap the last one. Never replay it.
             if item.sequence != self.high+1 or (self.pending and self.clock()-self.pending[-1][0] > 4):
@@ -191,8 +203,12 @@ class Feed:
         selected = self.select()
         return selected.block if selected else None
 
-    def select(self):
+    def select(self, *, entering=False):
         with self.lock:
+            if entering:
+                self.primed = False
+                while len(self.pending) > 2:
+                    self.pending.popleft()
             now, wall = self.clock(), self.wall()
             while self.pending:
                 # A stale second block cannot prime the first one either.
@@ -285,13 +301,16 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             pass  # An unavailable status display cannot stop media.
 
     stop = threading.Event()
-    thread = None
+    workers = []
     try:
         if not isinstance(secret, bytearray) or not re.fullmatch(rb"[A-Za-z0-9_-]{12,128}", secret):
             raise ValueError("invalid terminal input")
         mux = Splicer(standby)
         window.check()
-        feed = Feed(mux, window.clock, window.wall)
+        rotating = isinstance(reader, dict)
+        inputs = reader if rotating else {None: reader}
+        feeds = {name: Feed(mux, window.clock, window.wall) for name in inputs}
+        feed = Director(feeds) if rotating else feeds[None]
         # Bind queued media before selection or any worker wait. Only a
         # withdrawal can accept a new version. In particular a short send
         # must finish against the same version as the original attempt.
@@ -311,9 +330,12 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
             discard()
             return True
 
-        if reader is not None:
-            thread = threading.Thread(target=feed.pump, args=(reader, stop, report), daemon=True)
+        for name, source in inputs.items():
+            if source is None:
+                continue
+            thread = threading.Thread(target=feeds[name].pump, args=(source, stop, report), daemon=True)
             thread.start()
+            workers.append((thread, source))
         delay = 0.
         while True:
             window.check(65536)  # reserve handshake traffic on every new connection
@@ -366,6 +388,22 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
 
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 
+                def changed(cut):
+                    nonlocal previous
+                    name = (cut.lane or "program") if cut else "standby"
+                    if name != previous:
+                        if cut and cut.lane:
+                            report("program", position, name)
+                        else:
+                            report(name, position)
+                        previous = name
+
+                def standby_video():
+                    nonlocal slate
+                    block = mux.loop[slate % len(mux.loop)]
+                    slate += 1
+                    return block.video
+
                 def emit(block, selected=None):
                     nonlocal tail, tail_source, previous, slate
                     # Prepare the safe prefix first. A continuous, still-current
@@ -387,11 +425,23 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                         tail = []  # Never replay the prefix on a late fallback.
                         if not send(ms, picture, selected):
                             return False
+                    if rotating:
+                        changed(selected)
                     live = selected if selected and selected.item.revocable else None
-                    for i in range(prefix+1, len(packets)):
-                        t, raw = packets[i]
-                        if send(t, raw, live, playing=True):
+                    guarded = rotating and live is not None
+                    # Pass the entire GOP through the guard. Its last two AAC
+                    # tags stay unsent for the existing cross-GOP tail logic.
+                    outgoing = packets + next_tail if guarded else packets
+                    write_tag = AudioGuard(send, mux.silence) if guarded else send
+                    for i in range(prefix+1, len(outgoing)):
+                        t, raw = outgoing[i]
+                        if write_tag(t, raw, live, playing=True):
                             continue
+                        if rotating:
+                            tail, tail_source = [], None
+                            finish_cut(feed, selected, outgoing[i:], send,
+                                       mux, standby_video, changed)
+                            return True
                         # Start the loop at an IDR on the very next video
                         # timestamp. Mute every unsent AAC tag including the
                         # held pair, without resetting the connection clock.
@@ -419,10 +469,14 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if window.snapshot() != version:
                         discard()
                     selected = None if on_hold() or position == 0 else feed.select()
-                    if selected and previous != "program":
-                        report("program", position)
-                        previous = "program"
-                    if not (selected and feed.still_current(selected) and emit(selected.block, selected)):
+                    skipped = set()
+                    while selected:
+                        if not rotating:
+                            changed(selected)
+                        if feed.still_current(selected) and emit(selected.block, selected):
+                            break
+                        selected = feed.alternate(selected, skipped) if rotating else None
+                    else:
                         block = mux.loop[slate % len(mux.loop)]
                         slate += 1
                         if previous != "standby":
@@ -446,7 +500,8 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
         stop.set()
         if isinstance(secret, bytearray):
             secret[:] = bytes(len(secret))
-        if thread is not None and thread.is_alive():
-            if hasattr(reader, "cancel"):
-                reader.cancel()
+        for thread, source in workers:
+            if hasattr(source, "cancel"):
+                source.cancel()
+        for thread, _ in workers:
             thread.join(timeout=1)
