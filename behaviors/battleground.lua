@@ -301,12 +301,9 @@ end
 
 -- A guide time describes the next resurrection wave, never queue acceptance.
 -- Only use a sample newer than our first request in this exact ghost context.
-local function awaiting_wave(request, body, enc, bg, recovery, now)
+local function awaiting_wave(request, bg, now)
     local timer = bg.spiritHealer
     if type(timer) ~= "table" or timer.known ~= true or timer.guideGuid ~= request.guide or
-        not body or body.sessionId ~= enc.sessionId or body.selfGuid ~= enc.selfGuid or
-        enc.sessionId ~= bg.sessionId or enc.mapId ~= 489 or not positive_id(enc.visitId) or
-        recovery.combatVisitId ~= enc.visitId or not positive_id(recovery.deathEpoch) or
         not positive_id(request.guide) or not positive_id(request.baseline) or
         not positive_id(bg.revision) or not positive_id(timer.observedRevision) or
         not newer(timer.observedRevision, request.baseline) or newer(timer.observedRevision, bg.revision) then
@@ -330,6 +327,16 @@ local function awaiting_wave(request, body, enc, bg, recovery, now)
     wave.remaining = math.min(duration - age, wave.remaining - elapsed)
     wave.age, wave.observedAt = age, now
     return true
+end
+
+-- The actuator takes its session from bg. Neither wait can borrow a request
+-- across a disagreement with the encounter or the runner's bound body.
+local function guide_context(body, enc, bg)
+    return type(body) == "table" and type(enc) == "table" and type(enc.recovery) == "table" and
+        body.sessionId == enc.sessionId and enc.sessionId == bg.sessionId and bg.sessionId ~= "" and
+        body.selfGuid == enc.selfGuid and positive_id(enc.selfGuid) and enc.mapId == 489 and
+        positive_id(enc.visitId) and positive_id(enc.recovery.deathEpoch) and
+        (enc.recovery.combatVisitId == nil or enc.recovery.combatVisitId == enc.visitId)
 end
 
 local function match(context, frame, d, enc, bg, now, p, t)
@@ -633,10 +640,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
             d.guideRequest = nil
             return tasks.await(context, "ghost_no_spirit_guide_observed")
         end
-        local request = d.guideRequest
+        local aligned = guide_context(context.state.body, enc, bg)
+        local request = aligned and d.guideRequest
         if request and request.session == enc.sessionId and request.self == enc.selfGuid and
             request.visit == enc.visitId and request.death == recovery.deathEpoch and request.guide == guide.guid then
-            if awaiting_wave(request, context.state.body, enc, bg, recovery, now) then
+            if recovery.combatVisitId == enc.visitId and awaiting_wave(request, bg, now) then
                 return tasks.await(context, "observing_spirit_guide_countdown")
             end
             if not request.wave and now >= request.at and now - request.at < num(p.guideAgainSeconds, t.guideAgainSeconds) then
@@ -645,9 +653,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
         -- Releasing a movement lease does not send a guide request.
         d.guideRequest = nil
-        if not d.lease then
-            d.guideRequest = {session = enc.sessionId, self = enc.selfGuid, visit = enc.visitId,
-                              death = recovery.deathEpoch, guide = guide.guid, baseline = bg.revision, at = now}
+        if aligned and not d.lease then
+            -- An absent combat visit permits the original fallback only.
+            d.guideRequest = {session = bg.sessionId, self = enc.selfGuid, visit = enc.visitId,
+                              death = recovery.deathEpoch, guide = guide.guid, at = now,
+                              baseline = recovery.combatVisitId == enc.visitId and bg.revision or nil}
         end
         return hands_free("guide", {sessionId = bg.sessionId, guideGuid = guide.guid,
             operationId = context.state.goal.id .. ":guide:" .. tostring(d.matchPresses + 1)}, "asking_spirit_guide")
@@ -1095,7 +1105,8 @@ local function handler(context, frame)
     d.matches, d.presses = d.matches or 0, d.presses or 0
     local slot, index = slot_for(bg, bgTypeId)
     local status = slot and slot.status
-    if status ~= "IN_PROGRESS" or type(context.observations.enc) ~= "table" then d.guideRequest = nil end
+    if d.guideRequest and (status ~= "IN_PROGRESS" or
+        not guide_context(context.state.body, context.observations.enc, bg)) then d.guideRequest = nil end
 
     if frame.waiting then
         -- An unconfirmed write is never replayed. It is retired only by the

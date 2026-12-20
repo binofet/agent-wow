@@ -170,9 +170,12 @@ class MatchEndpoint(Endpoint):
     """Adds the fight a body observes. Presses change nothing unless a test changes it."""
     visit = '5'
     wave = None
+    bg_session = None
 
     def state(self):
         out = super().state()
+        if self.bg_session is not None:
+            out['sessionId'] = self.bg_session
         if self.wave is not None:
             out['spiritHealer'] = dict(self.wave)
         return out
@@ -784,6 +787,32 @@ class BattlegroundMatchTests(unittest.TestCase):
     def observe_wave(self):
         self.rpc.revision += 1
         self.rpc.wave['observedRevision'] = str(self.rpc.revision)
+
+    def test_foreign_guide_press_cannot_seed_another_sessions_countdown(self):
+        self.rpc.bg_session = 'other-battleground'
+        runner = self.ghost_at_guide()
+        self.rpc.bg_session = None
+        self.observe_wave()
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        calls = self.rpc.did('spirit_healer_queue')
+        self.assertEqual([c['sessionId'] for c in calls], ['other-battleground', self.rpc.sid])
+        self.assertNotEqual(calls[0]['operationId'], calls[1]['operationId'])
+        self.observe_wave()
+        self.assertEqual(self.tick(runner)['phase'], 'observing_spirit_guide_countdown')
+
+    def test_guide_fallback_cannot_bridge_a_session_or_visit_mismatch(self):
+        runner = self.ghost_at_guide()
+        self.rpc.wave = None
+        self.rpc.bg_session = 'other-battleground'
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.rpc.bg_session = None
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.rpc.recovery['combatVisitId'] = '6'
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.rpc.recovery['combatVisitId'] = self.rpc.visit
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.assertEqual(self.tick(runner)['phase'], 'waiting_for_spirit_guide_resurrection')
+        self.assertEqual(len({c['operationId'] for c in self.rpc.did('spirit_healer_queue')}), 5)
 
     def test_guide_countdown_requires_new_evidence_and_cannot_extend_itself(self):
         runner = self.ghost_at_guide()
