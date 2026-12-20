@@ -14,6 +14,7 @@ import secrets
 import select
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -68,15 +69,92 @@ def clock(path, status, first):
     return covered
 
 
-def wakeups(directories):
-    # Only filesystem changes and child exits wake the owner. No expiry timer.
-    libc = ctypes.CDLL(None, use_errno=True)
-    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-    require(fd >= 0, "inotify unavailable")
-    # CLOSE_WRITE, MOVED_FROM/TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF, ATTRIB
-    for path in directories:
-        require(libc.inotify_add_watch(fd, os.fsencode(path), 0xFCC) >= 0, "watch unavailable")
-    return fd
+class Changes:
+    """End the take on any protected transition, even if later undone."""
+    event = struct.Struct("iIII")
+
+    def __init__(self, work, protected):
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        require(self.fd >= 0, "inotify unavailable")
+        self.names = {}
+        # linux/inotify.h: ONLYDIR, DONT_FOLLOW, modifications, attributes,
+        # write-close, renames, create/delete and loss of the directory itself.
+        for path in [work / "recording-status.json", *protected]:
+            wd = libc.inotify_add_watch(self.fd, os.fsencode(path.parent), 0x03000FCE)
+            require(wd >= 0, "watch unavailable")
+            names = self.names.setdefault(wd, set())
+            if path in protected:
+                names.add(os.fsencode(path.name))
+
+    def check(self):
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                return
+            require(data, "empty watch")
+            offset = 0
+            while offset < len(data):
+                wd, mask, _, size = self.event.unpack_from(data, offset)
+                offset += self.event.size
+                name = data[offset:offset + size].rstrip(b"\0")
+                offset += size
+                # DELETE_SELF, MOVE_SELF, UNMOUNT, Q_OVERFLOW and IGNORED
+                require(wd in self.names and not mask & 0xEC00 and name not in self.names[wd],
+                        "owner control or graph changed")
+
+
+def graph_identity(runtime):
+    require(runtime.is_absolute() and runtime.resolve(strict=True) == runtime, "invalid graph runtime")
+    identity = [owner(runtime, True)[:2]]
+    for socket in (runtime / "pipewire-0", runtime / "pulse/native"):
+        s = socket.lstat()
+        require(stat.S_ISSOCK(s.st_mode) and s.st_uid == os.getuid(), "lost private graph")
+        identity.append((s.st_dev, s.st_ino, s.st_ctime_ns))
+    return identity
+
+
+class Control:
+    """Protect only the original private directory and exact control inode."""
+
+    def __init__(self, output, source, take):
+        self.dir = os.open(output, os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.pin = os.open(".preview.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                           0o600, dir_fd=self.dir)
+        with os.fdopen(os.dup(self.pin), "w") as stream:
+            json.dump(dict(source=source, take=take, until="owner-stop"), stream)
+        writer = os.pidfd_open(os.getpid())
+        # This child owns no media or inputs. It also revokes after SIGKILL.
+        child = os.fork()
+        if child == 0:
+            try:
+                for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                    signal.signal(sig, signal.SIG_IGN)
+                select.select([writer], [], [])
+            finally:
+                try:
+                    self.revoke()
+                finally:
+                    os._exit(0)
+        os.close(writer)
+        self.reaper = os.pidfd_open(child)
+
+    def matches(self, name):
+        try:
+            current = os.stat(name, dir_fd=self.dir, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return os.path.samestat(current, os.fstat(self.pin))
+
+    def publish(self):
+        require(self.matches(".preview.json"), "control changed")
+        os.link(".preview.json", "preview.json", src_dir_fd=self.dir, dst_dir_fd=self.dir)
+        os.unlink(".preview.json", dir_fd=self.dir)
+
+    def revoke(self):
+        if self.matches("preview.json"):
+            os.unlink("preview.json", dir_fd=self.dir)
 
 
 def watch_children(status):
@@ -109,29 +187,37 @@ def preview(directory, receivers):
     binding = receivers / (source + ".json")
     for path in (directory, root, work, receivers):
         owner(path, True)
-    wake = wakeups((directory, root, work, receivers))
     evidence = directory / "source.json"
+    status = work / "recording-status.json"
+    initial = read(status)
+    runtime = Path(initial["audio"]["runtime"])
+    graph = graph_identity(runtime)
+    output = directory / "masked"
+    output.mkdir(mode=0o700)  # Never adopt an existing take.
+    changes = Changes(work, {directory / "WITHDRAWN", root / "STOP_RECORDING",
+                             evidence, binding, work, root, output, runtime, runtime / "pipewire-0",
+                             runtime / "pulse", runtime / "pulse/native"})
     original = read(evidence)
     pinned = owner(binding)
     require(original["alias"] == directory.name and
             pinned[1:] == (original["bindingInode"], original["bindingUpdated"]), "wrong binding")
-    status = work / "recording-status.json"
-    initial = read(status)
     children = watch_children(initial)
     first = initial["firstFrameUtcNs"]
     closed = work / "closed-segments.csv"
     owner(closed)
-    output = directory / "masked"
-    output.mkdir(mode=0o700)  # Never adopt an existing take.
-    marker = output / "preview.json"
     take = secrets.token_hex(16)
+    control = Control(output, source, take)
+    children.append(control.reaper)
     started = time.time_ns()
     last = started
     seen = None
 
     def guard():
+        changes.check()
+        require(os.path.samestat(output.lstat(), os.fstat(control.dir))
+                and (last == started or control.matches("preview.json")), "lost preview control")
         require(not select.select(children, [], [], 0)[0], "recorder child exited")
-        require(not (directory / "WITHDRAWN").exists() and not (root / "STOP_RECORDING").exists()
+        require(not os.path.lexists(directory / "WITHDRAWN") and not os.path.lexists(root / "STOP_RECORDING")
                 and owner(binding) == pinned and read(evidence) == original, "clearance ended")
         current = read(status)
         require(current["phase"] == "recording" and current["observationOnly"] is True
@@ -143,13 +229,14 @@ def preview(directory, receivers):
                 and all(current[k] == initial[k] for k in ("launcherPid", "displayPid", "rendererPid",
                                                            "observerPid", "encoderPid", "window", "firstFrameUtcNs")),
                 "recorder changed")
+        require(Path(current["audio"]["runtime"]) == runtime and graph_identity(runtime) == graph,
+                "graph identity changed")
+        changes.check()
         return current
 
     def wait(extra=None):
-        fds = [wake, *children] + ([] if extra is None else [extra])
-        ready = select.select(fds, [], [])[0]
-        if wake in ready:
-            os.read(wake, 65536)
+        fds = [changes.fd, *children] + ([] if extra is None else [extra])
+        select.select(fds, [], [])
         guard()
 
     try:
@@ -186,7 +273,7 @@ def preview(directory, receivers):
                     require(decoder.returncode == 0 and owner(segment) == signature, "picture extraction failed")
                 finally:
                     if decoder.poll() is None:
-                        marker.unlink(missing_ok=True)
+                        control.revoke()
                         decoder.terminate()
                         decoder.wait()
                 verified = clock(work / "frame-clock.csv", guard(), first)
@@ -206,10 +293,11 @@ def preview(directory, receivers):
                          gameAudio=False, audioSource="muted"))
                     if last == started:
                         guard()
-                        seal(marker, dict(source=source, take=take, until="owner-stop"))
+                        control.publish()
                     last = utc
+                    guard()
     finally:
-        marker.unlink(missing_ok=True)
+        control.revoke()
 
 
 if __name__ == "__main__":
