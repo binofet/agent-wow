@@ -1,5 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from math import ceil
 import os
@@ -66,10 +66,12 @@ class SpectatorPackageTest(unittest.TestCase):
         self.instance = self.root / "instance"
         stage(self.observer, self.instance)
 
-    def run_launcher(self, name, address, *options, display="231", session="auto", run_name=None):
+    def run_launcher(self, name, address, *options, display="231", session="auto", run_name=None,
+                     port="27841", guid="9001"):
         launcher = self.instance / "record_view.py"
-        argv = [str(launcher), name, "27841", "9001", session, display, address, *options]
+        argv = [str(launcher), name, port, guid, session, display, address, *options]
         env = {
+            "HOME": str(self.root),
             "DISPLAY": ":212",
             "WB_VIEWER_TEMPLATE": str(self.root / "prepared-viewer"),
             "WB_STEAM_ROOT": str(self.root / "steam"),
@@ -150,6 +152,81 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertFalse({"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"} & env.keys())
         self.assertEqual(env["XAUTHORITY"], str(self.instance / "view-joel" / "capture.xauth"))
         recorder["verify_package"]()
+
+    def test_observation_only_rejects_ambiguous_or_private_inputs_before_launch(self):
+        for overrides in ({"session": "auto"}, {"session": ""}, {"session": " world"}, {"guid": "0"},
+                          {"guid": "01"}, {"guid": str(1 << 48)}, {"port": "0"}, {"port": "65536"},
+                          {"display": "desktop"}, {"display": "231"}):
+            with self.subTest(overrides=overrides), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.run_launcher("World", "127.0.0.2", "--observation-only",
+                                  **({"display": "private", "session": "world"} | overrides))
+        for options in (["--party-chat"], ["--event-feed"], ["--observed-packets", "input"],
+                        ["--capture-viewer-wire", "output"], ["--ui-source", "ui"], ["--listen-game-audio"]):
+            with self.subTest(options=options), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.run_launcher("World", "127.0.0.2", "--observation-only", *options,
+                                  display="private", session="world")
+
+    def test_observation_only_requires_both_filtered_identity_reads(self):
+        recorder = self.run_launcher("World", "127.0.0.2", "--observation-only", "--audio", "game",
+                                     display="private", session="world")
+        bind = recorder["bind_viewer_session"]
+        expected = {"characterGuid": "9001", "sessionId": "world", "observationOnly": True}
+
+        def reply(data):
+            return BytesIO(json.dumps({"jsonrpc": "2.0", "id": 1, "result": data}).encode())
+
+        with patch.dict(bind.__globals__, {"build_opener": Mock()}) as scope:
+            opener = scope["build_opener"].return_value
+            opener.open.side_effect = [reply(expected), reply(expected)]
+            self.assertEqual(bind(), "world")
+            self.assertEqual(len(opener.open.call_args_list), 2)
+            for call in opener.open.call_args_list:
+                request = call.args[0]
+                self.assertEqual(request.full_url, "http://127.0.0.1:27841/rpc")
+                self.assertEqual(json.loads(request.data), {"jsonrpc": "2.0", "id": 1,
+                                                            "method": "session.describe", "params": {}})
+            for bad in ({"sessionId": "world", "characterGuid": "9001"}, expected | {"observationOnly": 1},
+                        expected | {"observationOnly": False}, expected | {"sessionId": "west"},
+                        expected | {"characterGuid": "9002"}):
+                for first in (False, True):
+                    opener.open.side_effect = [reply(bad)] if first else [reply(expected), reply(bad)]
+                    with self.subTest(first=first, bad=bad), self.assertRaises(RuntimeError):
+                        bind()
+            opener.open.side_effect = [BytesIO(b'{"id":1,"id":1}')]
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+                bind()
+        self.assertEqual(recorder["observer_command"](), [
+            self.instance / "observer-replay", "-trace", "--keep-open", "--listen-ip", "127.0.0.2",
+            "--buddy-name", "World", "--buddy-guid", "9001", "--observation-only",
+            "--buddy-session", "world", "--buddy-rpc-port", "27841", "--buddy-gender", "male",
+        ])
+        legacy = self.run_launcher("World", "127.0.0.2", display="private")["bind_viewer_session"]
+        opener = Mock()
+        opener.open.return_value = reply(expected)
+        with patch.dict(legacy.__globals__, {"build_opener": Mock(return_value=opener)}):
+            with self.assertRaisesRegex(RuntimeError, "observation-only"):
+                legacy()
+
+    def test_private_observation_windows_have_separate_game_monitors(self):
+        servers = set()
+        for name, address in (("World", "127.0.0.2"), ("West", "127.0.0.3")):
+            recorder = self.run_launcher(name, address, "--audio", "game", "--observation-only",
+                                         display="private", session=name.lower())
+            env = recorder["launcher_environment"]({"PULSE_SERVER": "caller", "PIPEWIRE_REMOTE": "caller"})
+            audio = GameAudio(env)
+            self.addCleanup(audio.release, {})
+            renderer = audio.renderer_environment(recorder["renderer_environment"](env))
+            self.assertEqual(renderer["PULSE_SERVER"], "unix:" + str(audio.pulse))
+            self.assertEqual(renderer["PULSE_SINK"], "wb_game")
+            self.assertEqual(renderer["PULSE_SOURCE"], "wb_game.monitor")
+            self.assertEqual(renderer["PIPEWIRE_RUNTIME_DIR"], str(audio.root))
+            self.assertEqual(renderer["PIPEWIRE_REMOTE"], "pipewire-0")
+            monitor = Mock()
+            audio.monitor(monitor)
+            self.assertIn("wb_game", monitor.call_args.args[1])
+            self.assertEqual(monitor.call_args.args[3]["PIPEWIRE_RUNTIME_DIR"], str(audio.root))
+            servers.add(renderer["PULSE_SERVER"])
+        self.assertEqual(len(servers), 2)
 
     def test_display_exit_takes_precedence_over_capture_exit(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", display="private")

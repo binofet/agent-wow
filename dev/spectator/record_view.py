@@ -16,7 +16,7 @@ import struct
 import subprocess
 import sys
 import time
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 def camera_zoom(value):
@@ -88,6 +88,8 @@ parser.add_argument("--record-desktop", action="store_true",
                     help="record the copied game window while watching it on the caller's desktop")
 parser.add_argument("--detach", action="store_true",
                     help="start a private recorder in the background with a retained launcher log")
+parser.add_argument("--observation-only", action="store_true",
+                    help="private window with a public alias, filtered loopback port, exact GUID and session only")
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
 parser.add_argument("--event-feed", action="store_true",
                     help="show the watched Buddy's whispers, system lines, loot rolls, loot and money in the viewer chat frame")
@@ -144,6 +146,13 @@ OFFSCREEN = DISPLAY_NUMBER == "offscreen"
 OWNED_WINDOW = DESKTOP or PRIVATE
 RECORD_WINDOW = args.record_desktop or PRIVATE
 RECORDING = not DESKTOP or args.record_desktop
+if args.observation_only:
+    if (not PRIVATE or args.party_chat or args.event_feed or args.listen_game_audio or args.ui_source is not None
+            or args.observed_packets is not None or args.capture_viewer_wire is not None):
+        parser.error("--observation-only requires private mode without feeds, captures, UI import or playback")
+    if (not 0 < args.port <= 65535 or SESSION in ("", "auto") or SESSION != SESSION.strip()
+            or not re.fullmatch(r"[1-9][0-9]{0,14}", GUID) or int(GUID) >= 1 << 48):
+        parser.error("--observation-only requires a filtered port, exact session and player GUID")
 if args.camera_zoom_out is None:
     args.camera_zoom_out = 0 if DESKTOP else 10
 if args.render_device is not None and (args.render_backend != "dxvk" or not args.render_device.strip()):
@@ -439,19 +448,36 @@ def verify_package():
         verify_runtime(manifest, PROTON, WINESERVER)
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise RuntimeError("The local viewer input redirected the binding check")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise RuntimeError("Ambiguous local viewer binding")
+    return fields
+
+
 def bind_viewer_session():
     if not 0 < args.port <= 65535:
         raise RuntimeError("Expected a numeric local Buddy RPC port")
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def read(method, params):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         request = Request(f"http://127.0.0.1:{args.port}/rpc", body, {"Content-Type": "application/json"})
         with opener.open(request, timeout=3) as response:
-            reply = json.loads(response.read(1 << 20))
+            reply = json.loads(response.read(1 << 20), object_pairs_hook=unique_fields)
+        if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0":
+            raise RuntimeError("Invalid local viewer reply")
         result = reply.get("result")
-        if reply.get("id") != 1 or reply.get("error") is not None or not isinstance(result, dict):
+        if (type(reply.get("id")) is not int or reply["id"] != 1
+                or reply.get("error") is not None or not isinstance(result, dict)):
             raise RuntimeError(f"The local Buddy endpoint rejected {method}")
+        if method == "session.describe" and (result.get("observationOnly") is True) != args.observation_only:
+            raise RuntimeError("Filtered input and --observation-only must be used together")
         return result
 
     identity = read("session.describe", {})
@@ -704,6 +730,8 @@ def start_recording(active, env, video, audio, logfile, video_segment, audio_seg
 
 def observer_command():
     command = [VIEWER, "-trace", "--keep-open", "--listen-ip", ADDRESS, "--buddy-name", NAME, "--buddy-guid", GUID]
+    if args.observation_only:
+        command.append("--observation-only")
     if args.party_chat:
         command.append("--party-chat")
     if args.event_feed:

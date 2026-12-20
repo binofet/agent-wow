@@ -137,7 +137,7 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 	}
 	f.input = httptest.NewServer(adapter)
 	t.Cleanup(f.input.Close)
-	f.viewer, err = openLiveBuddy(t.Context(), fixturePort(f.input), ViewCharacter{Name: "Camera", GUID: guid})
+	f.viewer, err = openLiveBuddy(t.Context(), fixturePort(f.input), ViewCharacter{Name: "Camera", GUID: guid}, session, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestObservationInputViewer(t *testing.T) {
 	if list := b.characterList(); len(list) == 0 || list[0] != 1 {
 		t.Fatal("no character selection")
 	}
-	// Run the normal viewer including optional feed probes, wholly in memory.
+	// Run the normal viewer, wholly in memory.
 	// Drop the input after scene entry and check that the next read ends it.
 	server, client := net.Pipe()
 	defer client.Close()
@@ -333,11 +333,60 @@ func TestObservationInputRequiresBinding(t *testing.T) {
 			t.Fatal(err)
 		}
 		input := httptest.NewServer(adapter)
-		_, err = openLiveBuddy(t.Context(), fixturePort(input), ViewCharacter{Name: "Camera", GUID: wrong.guid})
+		_, err = openLiveBuddy(t.Context(), fixturePort(input), ViewCharacter{Name: "Camera", GUID: wrong.guid}, wrong.session, true)
 		input.Close()
 		if err == nil || f.frames.Load() != 1 {
 			t.Fatal("observed a different initial session or body")
 		}
+	}
+}
+
+func TestObservationViewerChecksBindingBeforeSnapshot(t *testing.T) {
+	f := newObservationFixture(t, "world", 11, 0)
+	for _, tc := range []struct {
+		endpoint *httptest.Server
+		session  string
+		guid     uint64
+	}{
+		{f.source, "world", 11}, // ordinary RPC, same session and body
+		{f.input, "west", 11},
+		{f.input, "", 11},
+		{f.input, "world", 22},
+	} {
+		profile := ViewCharacter{Name: "Camera", GUID: tc.guid}
+		b, err := openLiveBuddy(t.Context(), fixturePort(tc.endpoint), profile, tc.session, true)
+		if err == nil || b != nil || f.frames.Load() != 1 {
+			t.Fatal("viewer sampled or accepted an unfiltered or mismatched endpoint")
+		}
+	}
+}
+
+func TestObservationViewerNeverRequestsOptionalData(t *testing.T) {
+	f := newObservationFixture(t, "world", 11, 0)
+	// Count requests at the viewer boundary, before the input's own filter.
+	var calls atomic.Int32
+	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var req struct{ Method string }
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req.Method != "session.describe" {
+			t.Error("request other than identity check reached replacement")
+		}
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"world","characterGuid":"11"}}`)
+	}))
+	defer replacement.Close()
+	b := f.viewer
+	b.url = replacement.URL + "/rpc"
+	party := b.readPartyNames(t.Context())
+	events := b.openVisualEvents(t.Context())
+	if party.SessionID != "" || events.enabled || calls.Load() != 0 {
+		t.Fatal("optional request left viewer")
+	}
+	if _, err := b.sample(t.Context()); !errors.Is(err, errBuddySessionChanged) || calls.Load() != 1 {
+		t.Fatal("viewer accepted loss of the filtered marker")
+	}
+	b.url = f.input.URL + "/rpc"
+	if !b.ended || b.initial.actor.GUID != 0 || !bytes.Equal(b.characterList(), []byte{0}) || f.frames.Load() != 1 {
+		t.Fatal("lost viewer revived or retained a stale scene")
 	}
 }
 

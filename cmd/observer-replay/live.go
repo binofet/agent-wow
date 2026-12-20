@@ -105,10 +105,18 @@ type liveSnapshot struct {
 	}
 }
 
-func openLiveBuddy(ctx context.Context, port int, profile ViewCharacter) (*liveBuddy, error) {
+func openLiveBuddy(ctx context.Context, port int, profile ViewCharacter, expectedSession string, requireObservation bool) (*liveBuddy, error) {
 	buddy, err := bindLiveBuddy(ctx, port, profile)
 	if err != nil {
 		return nil, err
+	}
+	// The launcher's earlier check cannot establish what is listening now.
+	// Reject mismatched inputs before reading even the selection snapshot.
+	if requireObservation && !buddy.observationOnly {
+		return nil, errors.New("expected a filtered observation input")
+	}
+	if (expectedSession != "" || buddy.observationOnly) && buddy.session != expectedSession {
+		return nil, errors.New("live buddy session does not match --buddy-session")
 	}
 	buddy.initial, err = buddy.sample(ctx)
 	if err != nil {
@@ -176,11 +184,25 @@ func (b *liveBuddy) sample(ctx context.Context) (liveFrame, error) {
 }
 
 func (b *liveBuddy) endObservation() {
+	// Selection and initial scene entry can fail before the update loop.
+	// Tell the recorder to withdraw even when the listener is still open.
+	log.Print("live buddy feed stopped: observation input ended")
 	b.ended = true
 	b.initial = liveFrame{}
 }
 
 func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
+	// A former input port can be reused by a regular RPC service. Check
+	// before the read as well as after it, including after a map load.
+	if b.observationOnly {
+		session, err := b.describe(ctx)
+		if err != nil {
+			return liveFrame{}, err
+		}
+		if session.SessionID != b.session {
+			return liveFrame{}, errBuddySessionChanged
+		}
+	}
 	var snapshot liveSnapshot
 	if err := b.read(ctx, "buddy-world.snapshot", &snapshot); err != nil {
 		return liveFrame{}, err
@@ -250,6 +272,9 @@ func (e *liveRPCError) Error() string {
 }
 
 func (b *liveBuddy) readWithParams(ctx context.Context, method string, params any, result any) error {
+	if b.observationOnly && method != "session.describe" && method != "buddy-world.snapshot" {
+		return errors.New("optional reads unavailable for observation input")
+	}
 	// The viewer never supplies RPC methods, arguments, or network addresses.
 	body, err := json.Marshal(struct {
 		Version string `json:"jsonrpc"`
