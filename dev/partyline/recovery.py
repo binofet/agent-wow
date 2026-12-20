@@ -39,14 +39,6 @@ def receipt(run):
     return json.loads(record(run / "ended.json"), object_pairs_hook=cli.unique_fields)
 
 
-def cancel_failed(root, run, write):
-    if receipt(run).get("endReason") == "sender_failure":
-        try:
-            write(root / ("cancel-" + run.name), b"operator stop\n")
-        except FileExistsError:
-            pass
-
-
 def failed_unit(unit, invocation):
     # The operator pins both values in the handler at enrollment. Never
     # discover a sender by process name or trust a generic nonzero exit.
@@ -104,12 +96,14 @@ def public_player(path, channel, video):
 
 
 class Handoff:
-    def __init__(self, host, locks, run, unit, invocation):
+    def __init__(self, host, locks, run, unit, invocation, channel, video):
         self.host, self.locks, self.run = host, locks, run
         self.unit, self.invocation = unit, invocation
+        self.channel, self.video = channel, video
         self.pointer = host.state / "current"
         self.stops = (run / "STOP", run / "STANDBY", host.state / ("cancel-" + run.name))
-        self.paths = (self.pointer, run / "sender.started", run / "ended.json")
+        self.pointer_version = cli.stamp(self.pointer)
+        self.paths = (run / "sender.started", run / "ended.json")
         self.version = tuple(map(cli.stamp, self.paths))
         self.previous = terminal._directory(run)
         self.runs = terminal._directory(run.parent)
@@ -122,7 +116,7 @@ class Handoff:
             self.withdrawn = self.changed()
         return not self.withdrawn
 
-    def reconcile(self):
+    def reconcile(self, current=None, locked=None):
         pid = failed_unit(self.unit, self.invocation)
         # The enrolled Laniakea sender owns the state directory and all
         # three original legacy locks. A missing lock is not a free lock.
@@ -130,11 +124,20 @@ class Handoff:
                 and all(os.path.samestat(os.fstat(fd), terminal._directory(path)) for path, fd in self.locks)
                 and os.path.samestat(self.runs, terminal._directory(self.run.parent))
                 and os.path.samestat(self.previous, terminal._directory(self.run))
-                and not cli.owned(self.run.parent) and not cli.owned(self.run)
-                and record(self.pointer) == self.run.name.encode()
+                and not cli.owned(self.run)
                 and record(self.run / "sender.started") == f"{pid} youtube-ongoing\n".encode())
+        if current is None:
+            require(not cli.owned(self.run.parent) and record(self.pointer) == self.run.name.encode()
+                    and cli.stamp(self.pointer) == self.pointer_version)
+        else:
+            # terminal.run now owns the runs lock and has published its
+            # fresh session. The original is still pinned and closed.
+            require(current.parent == self.run.parent and current != self.run
+                    and os.path.samestat(self.runs, os.fstat(locked))
+                    and cli.owned(current) and record(self.pointer) == current.name.encode())
         end = receipt(self.run)
-        require(end["senderStarted"] is True and end["endReason"] == "sender_failure"
+        require(end.get("stopClear") is True and end["senderStarted"] is True
+                and end["endReason"] == "sender_failure"
                 and type(end["attemptedBytes"]) is int and end["attemptedBytes"] > 0
                 and type(end["began"]) is float and type(end["ended"]) is float
                 and 0 < end["began"] <= end["ended"] <= time.time())
@@ -142,7 +145,19 @@ class Handoff:
                 and terminal._clear([*self.host.stops(), *self.stops]) and self.intact())
         return end
 
+    def confirm_event(self, end):
+        channel, video = self.channel, self.video
+        current = public_player("/channel/" + channel + "/live", channel, video)
+        live = public_player("/watch?v=" + video, channel, video)
+        require(live and live["isLiveNow"] is True and not live.get("endTimestamp"))
+        start = datetime.fromisoformat(live["startTimestamp"])
+        # YouTube reports whole seconds, the receipt stores fractional UTC.
+        require(start.tzinfo and math.floor(end["began"]) <= start.timestamp() <= end["ended"])
+        require(current is None or (current["isLiveNow"] is True and not current.get("endTimestamp")
+                                    and current["startTimestamp"] == live["startTimestamp"]))
+
     def claim(self):
+        self.confirm_event(self.reconcile())
         self.reconcile()
         # Do not reuse an interrupted attempt even if it never reached the
         # normal one-use sender marker or replaced the session pointer.
@@ -150,25 +165,21 @@ class Handoff:
         os.fsync(self.locks[0][1])
         self.reconcile()
 
+    def before_launch(self, current, locked):
+        self.confirm_event(self.reconcile(current, locked))
+        self.reconcile(current, locked)
+
 
 @contextmanager
 def confirmed(host, locks, name, unit, invocation, channel, video):
     require(re.fullmatch(r"run-[0-9a-f]{32}", name) and re.fullmatch(r"UC[\w-]{22}", channel, re.ASCII)
             and re.fullmatch(r"[\w-]{11}", video, re.ASCII))
-    handoff = Handoff(host, locks, host.state / "runs" / name, unit, invocation)
+    handoff = Handoff(host, locks, host.state / "runs" / name, unit, invocation, channel, video)
     fd = ctypes.CDLL(None).inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
     require(fd >= 0)
     try:
         handoff.changed = terminal._stop_latch(fd, [*host.stops(), *handoff.stops])
-        end = handoff.reconcile()
-        live = public_player("/watch?v=" + video, channel, video)
-        require(live and live["isLiveNow"] is True and not live.get("endTimestamp"))
-        start = datetime.fromisoformat(live["startTimestamp"])
-        # YouTube reports whole seconds, the receipt stores fractional UTC.
-        require(start.tzinfo and math.floor(end["began"]) <= start.timestamp() <= end["ended"])
-        current = public_player("/channel/" + channel + "/live", channel, video)
-        require(current is None or (current["isLiveNow"] is True and not current.get("endTimestamp")
-                                    and current["startTimestamp"] == live["startTimestamp"]))
+        handoff.reconcile()
         yield replace(host, recovery=handoff)
     finally:
         os.close(fd)

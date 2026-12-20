@@ -386,30 +386,39 @@ def control(host, stop):
     if not re.fullmatch(r"run-[0-9a-f]{32}", name):
         raise Problem("Bad session pointer")
     run = private(root / "runs" / name)
-    if (run / "ended.json").is_file():
-        if stop:
-            # A stop can race an OnFailure handoff while the old pointer
-            # is still current. Cancel only recovery of that exact failure.
-            from partyline.recovery import cancel_failed
-            cancel_failed(root, run, write)
-        print("Stopped.", run)
-    elif not owned(run):
-        print("No launcher running. Last run has no end receipt.", run)
-    elif stop:
-        # Stop only this exact run. No PID signalling or persistent global stop.
+    if stop:
+        # Publish the cancellation *before* looking at ownership or a
+        # possibly half-written receipt. It follows only this predecessor.
         try:
-            write(run / "STOP", b"operator stop\n")
+            write(root / ("cancel-" + name), b"operator stop\n")
         except FileExistsError:
             pass
-        print("Stop requested for", run, flush=True)
+        parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        if owned(run):
+            # Preserve the original run-local stop for every live launcher.
+            try:
+                write(run / "STOP", b"operator stop\n")
+            except FileExistsError:
+                pass
+            print("Stop requested for", run, flush=True)
         deadline = time.monotonic() + 8
         while owned(run) or (owned(root) and path.read_text().strip() == name):
             if time.monotonic() >= deadline:
                 raise Problem("Stop pending. Check ./connect status before restarting.")
             time.sleep(.05)
+        if path.read_text().strip() != name:
+            raise Problem("Cancellation recorded for the previous run. Session changed. Check ./connect status.")
         if not (run / "ended.json").is_file():
             raise Problem("Launcher exited without an end receipt.")
         print("Stopped.", run)
+    elif (run / "ended.json").is_file():
+        print("Stopped.", run)
+    elif not owned(run):
+        print("No launcher running. Last run has no end receipt.", run)
     else:
         print("Session", run)
         log = run / "status.log"
@@ -497,6 +506,8 @@ def run_sender(host, runs, run, slate, mix=None):
         receipt["attemptedBytes"] = total
 
     def report_end(reason):
+        # A predecessor without final stop reconciliation is not eligible.
+        receipt["stopClear"] = reason is None
         if reason is not None:
             receipt["endReason"] = reason
 
@@ -521,7 +532,7 @@ def run_sender(host, runs, run, slate, mix=None):
         terminal.run(runs, run.name, None, None, permitted, slate, feed,
                      event, stops=host.stops(), youtube_ongoing=True,
                      login_home=host.home, mix=mix, report_attempted=report_attempted,
-                     report_end=report_end)
+                     report_end=report_end, recovery=host.recovery)
     except sender.Ended:
         print("Cancelled before broadcast.")
     except BaseException:

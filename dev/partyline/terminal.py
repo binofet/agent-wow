@@ -185,7 +185,7 @@ def _stop_latch(fd, paths):
 
 def run(root, session, until, allowance, permitted, standby, reader, event, *,
         stops=(), youtube_ongoing=False, login_home=None, mix=None, report_attempted=None,
-        report_end=None):
+        report_end=None, recovery=None):
     """Only an explicitly ongoing YouTube session can omit both limits.
 
     root is shared across runs. session is a fresh private child directory.
@@ -238,10 +238,18 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
         used = run_dir / "sender.started"
         if os.path.lexists(used):
             raise FileExistsError("broadcast session already used")
+        # Confirm the public destination again after all local preflight,
+        # before a recovery can enter the saved-key path.
+        if recovery is not None:
+            window.check()
+            recovery.before_launch(run_dir, locked)
+            window.check()
         # Only the checkout launcher opts in. Other callers remain prompt-only.
         if login_home is not None:
             secret = _saved_key(login_home, window.check)
         if secret is None:
+            if recovery is not None:
+                raise KeyProblem("Recovery requires the saved key.")
             if login_home is not None:
                 window.check()
                 if not (os.isatty(0) and os.isatty(1)):
@@ -275,11 +283,20 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
     finally:
         if secret is not None:
             secret[:] = bytes(len(secret))
-        if markers >= 0:
-            os.close(markers)
-        os.close(locked)
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
+        # A sender exception can unwind through cleanup without another
+        # window check. Preserve any earlier decision and sample both latches
+        # before publishing positive stop clearance to the exit receipt.
+        reason = window.end_reason
+        try:
+            if report_end is not None and reason is None:
+                if markers < 0 or window.stopped() or not _clear(paths):
+                    reason = "stop_marker"
+        finally:
+            if markers >= 0:
+                os.close(markers)
+            os.close(locked)
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
         if report_end is not None:
-            report_end(window.end_reason)
+            report_end(reason or ("signal" if cancelled.is_set() else None))
     return window.attempted
