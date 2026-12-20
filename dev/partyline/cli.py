@@ -75,6 +75,7 @@ def stamp(path):
 @dataclass(frozen=True)
 class Host:
     home: Path
+    recovery: object = None
 
     @property
     def assets(self):
@@ -96,7 +97,8 @@ class Host:
         old = [night.parent, night, night / "yt", night / "yt2", night / "regular", c]
         for folder in (c / "morning", c / "day"):
             old.extend([folder, folder / "air", folder / "youtube"])
-        return ([d / "STOP" for d in old] + [self.state / "runs/STOP"] +
+        extra = list(self.recovery.stops) if self.recovery else []
+        return (extra + [d / "STOP" for d in old] + [self.state / "runs/STOP"] +
                 [c / "day/YOUTUBE-HOLD", c / "morning/YOUTUBE-HOLD",
                  self.state / "STOP", self.state / "YOUTUBE-HOLD"])
 
@@ -125,6 +127,7 @@ def ownership(host, checking=False):
     with ExitStack() as stack:
         c = host.legacy
         state = host.state if checking else create(host.state)
+        locks = []
         for path in (state, c / "morning", c / "day", c / "day/youtube"):
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -137,7 +140,8 @@ def ownership(host, checking=False):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Problem(f"Party Line already has an owner at {path}") from None
-        yield
+            locks.append((path, fd))
+        yield locks
 
 
 def unique_fields(pairs):
@@ -385,25 +389,39 @@ def control(host, stop):
     if not re.fullmatch(r"run-[0-9a-f]{32}", name):
         raise Problem("Bad session pointer")
     run = private(root / "runs" / name)
-    if (run / "ended.json").is_file():
-        print("Stopped.", run)
-    elif not owned(run):
-        print("No launcher running. Last run has no end receipt.", run)
-    elif stop:
-        # Stop only this exact run. No PID signalling or persistent global stop.
+    if stop:
+        # Publish the cancellation *before* looking at ownership or a
+        # possibly half-written receipt. It follows only this predecessor.
         try:
-            write(run / "STOP", b"operator stop\n")
+            write(root / ("cancel-" + name), b"operator stop\n")
         except FileExistsError:
             pass
-        print("Stop requested for", run, flush=True)
+        parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        if owned(run):
+            # Preserve the original run-local stop for every live launcher.
+            try:
+                write(run / "STOP", b"operator stop\n")
+            except FileExistsError:
+                pass
+            print("Stop requested for", run, flush=True)
         deadline = time.monotonic() + 8
         while owned(run) or (owned(root) and path.read_text().strip() == name):
             if time.monotonic() >= deadline:
                 raise Problem("Stop pending. Check ./connect status before restarting.")
             time.sleep(.05)
+        if path.read_text().strip() != name:
+            raise Problem("Cancellation recorded for the previous run. Session changed. Check ./connect status.")
         if not (run / "ended.json").is_file():
             raise Problem("Launcher exited without an end receipt.")
         print("Stopped.", run)
+    elif (run / "ended.json").is_file():
+        print("Stopped.", run)
+    elif not owned(run):
+        print("No launcher running. Last run has no end receipt.", run)
     else:
         print("Session", run)
         log = run / "status.log"
@@ -486,11 +504,15 @@ def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
     pointer.replace(host.state / "current")
     lock = threading.Lock()
     receipt = dict(began=time.time(), attemptedBytes=None)
+    if mix is None and not dual and (lanes is None or tuple(lanes) == tuple(CONTROLS)):
+        receipt["programMode"] = "standard" if lanes is None else "gpu"
 
     def report_attempted(total):
         receipt["attemptedBytes"] = total
 
     def report_end(reason):
+        # A predecessor without final stop reconciliation is not eligible.
+        receipt["stopClear"] = reason is None
         if reason is not None:
             receipt["endReason"] = reason
 
@@ -512,11 +534,15 @@ def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
             from partyline.gpu import Program
             program = feed = Program(host, lanes, dual, event)
         identity = host.state.stat()
-        terminal.run(runs, run.name, None, None,
-                     lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
-                     event, stops=host.stops(), youtube_ongoing=True,
+
+        def permitted():
+            return (os.path.samestat(identity, host.state.lstat())
+                    and (host.recovery is None or host.recovery.intact()))
+
+        terminal.run(runs, run.name, None, None, permitted, slate, feed,
+                     event, stops=[*host.stops(), host.state / ("cancel-" + run.name)], youtube_ongoing=True,
                      login_home=host.home, mix=mix, report_attempted=report_attempted,
-                     report_end=report_end)
+                     report_end=report_end, recovery=host.recovery)
     except sender.Ended:
         print("Cancelled before broadcast.")
     except BaseException:
@@ -547,6 +573,8 @@ def main():
         "Opt into private mix.json beside the standby clip. Set music (true loads a private "
         "48 kHz mono PCM16 music.wav), musicDb and gameDb (dB up to 0), muteMusic and muteGame "
         "(booleans). Atomically replace this 0600 file for level and mute changes at block boundaries."))
+    parser.add_argument("--recover-from", nargs=5, metavar=("RUN", "UNIT", "INVOCATION", "CHANNEL", "VIDEO"),
+                        help="Operator-pinned systemd OnFailure handoff for a confirmed public sender failure.")
     parser.add_argument("--gpu", action="store_true", help=(
         "Use one persistent CUDA compositor and NVENC video encoder. Verify the resident "
         "fallback before accessing the saved key. Cleared game feeds can join later."))
@@ -557,6 +585,9 @@ def main():
     parser.add_argument("--slot", help="Operator-assigned input for preview-add or preview-remove.")
     parser.add_argument("--directory", help="Explicit private preview handoff for preview-add.")
     args = parser.parse_args()
+    if args.recover_from and (args.command or args.mix or args.gpu or args.camera
+                              or args.dual or args.slot or args.directory):
+        parser.error("recovery uses only the original public sender configuration")
     if args.command == "preview":
         args.gpu = True
     if args.command in ("preview-add", "preview-remove"):
@@ -571,6 +602,16 @@ def main():
     if args.gpu and args.command == "check":
         parser.error("check is for the original isolated camera path")
     host = Host(Path.home())
+    if args.recover_from:
+        from partyline import recovery
+        try:
+            with (ownership(host, checking=True) as locks,
+                  recovery.confirmed(host, locks, *args.recover_from) as guarded):
+                slate = guarded.check()
+                mode = guarded.recovery.claim()
+                return start(guarded, slate, lanes=tuple(CONTROLS) if mode == "gpu" else None)
+        except recovery.Refused:
+            raise Problem("Could not confirm the failed sender, live event and exclusive custody.") from None
     if args.command in ("status", "stop"):
         return control(host, args.command == "stop")
     if args.command == "preview":
