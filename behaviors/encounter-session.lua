@@ -104,14 +104,20 @@ local function warsong_unit_event(event)
     local key=p.policy_request_id or r.action_id
     local press=w.pending[key]
     if not press then return end
+    if p.capability~=press.capability or target~=press.target or p.spell_id~=press.spell then
+        if r.outcome=="not_dispatched" then w.pending[key]=nil end
+        return
+    end
     w.pending[key]=nil
-    if p.capability~="cast_spell" or target~=press.target or p.spell_id~=press.spell then return end
     if r.outcome=="transport_accepted" or r.outcome=="unknown" then
         w.pending[r.action_id]=press
     elseif r.outcome=="failed" and target~=w.body and p.server_failure_known and not p.correlation_ambiguous and
            not p.transport_outcome_unknown and (p.server_failure==47 or p.server_failure==97) then
         w.recheck[target]=true
     end
+    -- These server replies have an exact request and a known failure code.
+    -- The shared movement fallback treats every failed direct heal as spatial.
+    return p.capability=="heal" and r.outcome=="failed" and p.server_failure_known
 end
 
 local function on_event(event)
@@ -133,8 +139,8 @@ local function on_event(event)
     end
     if not classes.on_event(event) then return false end
     if spell_invocation and not spell_invocation.on_event(event) then return false end
-    if movement and not movement.on_event(event) then return false end
-    warsong_unit_event(event)
+    local handled_position=warsong_unit_event(event)
+    if movement and not handled_position and not movement.on_event(event) then return false end
     if commands and not commands.on_event(event,observation) then return false end
     if transient_tasks and not transient_tasks.on_event(event) then return false end
     if party_water then party_water.on_event(event,state.partyWater) end
@@ -2247,14 +2253,16 @@ local function decide_core(frame)
     if movement and movement.commit_cloud then out.actionRequestId=movement.commit_cloud(out.action) or out.actionRequestId end
     local a=out.action
     if a and current and current.mapId==489 and a.targetGuid then
-        if a.capability=="cast_spell" and not out.actionRequestId and a.targets and
-           a.targets.mask==2 and a.targets.objectGuid==a.targetGuid and
-           warsong_unit_spell(classes.for_player(current.players[current.selfGuid]),current.spells[tostring(a.spellId)]) then
+        local profile=classes.for_player((current.players or {})[current.selfGuid])
+        local generic=a.capability=="cast_spell" and a.targets and a.targets.mask==2 and
+            a.targets.objectGuid==a.targetGuid and warsong_unit_spell(profile,(current.spells or {})[tostring(a.spellId)])
+        local direct=a.capability=="heal" and profile and profile.wsg_periodic_heal
+        if not out.actionRequestId and (generic or direct) then
             state.wsgUnits=state.wsgUnits or {session=current.sessionId,body=current.selfGuid,
                 visit=current.visitId,pending={},recheck={}}
             out.actionRequestId="wsg:unit:"..current.visitId..":"..state.sequence
             state.wsgUnits.pending[out.actionRequestId]={target=a.targetGuid,spell=a.spellId,
-                periodic=current.players[a.targetGuid]~=nil}
+                capability=a.capability,periodic=generic and profile.wsg_periodic_heal~=nil}
         elseif a.capability=="approach_target" and a.requireLos and not out.actionRequestId and
                state.wsgUnits and state.wsgUnits.recheck[a.targetGuid] then
             out.actionRequestId="wsg:position:"..current.visitId..":"..a.observationSequence

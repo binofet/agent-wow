@@ -340,6 +340,40 @@ class Triage(unittest.TestCase):
             other = dict(held, action_id='52')
             self.assertEqual(self.decide(far, pending=[other])['action']['capability'], 'heal')
 
+    def test_direct_position_failure_follows_the_patient_to_a_periodic_rank(self):
+        for cls, periodic, direct in ((5, 6074, 2054), (11, 1430, 5187)):
+            here, moving = sample(cls), sample(cls, moving=True)
+            moving['healing']['spells'] = []
+            cast = dict(capability='heal', spell_id=direct, target_guid='5')
+            accepted = dict(action_id='41', outcome='transport_accepted',
+                            payload=dict(cast, policy_request_id='wsg:unit:1:2', transport_written=True))
+            for reason in (47, 97):
+                failed = dict(action_id='41', outcome='failed',
+                              payload=dict(cast, server_failure_known=True, server_failure=reason))
+                check = dict(action_id='48', outcome='settled_unverified', payload=dict(
+                    capability='approach_target', target_guid='5', self_guid='4', visit_id='1',
+                    policy_request_id='wsg:position:1:11', native_movement_phase='in_position'))
+                stale = dict(check, payload=dict(check['payload'], policy_request_id='wsg:position:1:5'))
+                a, _, b, c, d = self.play(
+                    here, dict(now=350, obs=here, receipt=accepted),
+                    dict(now=600, obs=moving, receipt=failed, reload=True),
+                    dict(now=850, obs=moving, receipt=stale, reload=True),
+                    dict(now=1100, obs=moving, receipt=check), role='healer', engage=False)
+                self.assertEqual(a['action']['spellId'], direct)
+                for r in (b, c):
+                    self.assertEqual(r['action']['capability'], 'approach_target')
+                    self.assertTrue(r['action']['requireLos'])
+                self.assertEqual(a.get('actionRequestId'), 'wsg:unit:1:2')
+                self.assertEqual(c.get('actionRequestId'), 'wsg:position:1:11')
+                self.assertEqual(d['action'].get('spellId'), periodic)
+            for change in (dict(action_id='40'), dict(outcome='unknown'),
+                           dict(payload=dict(failed['payload'], server_failure=105)),
+                           dict(payload=dict(failed['payload'], correlation_ambiguous=True))):
+                r = self.play(here, dict(now=350, obs=here, receipt=accepted),
+                              dict(now=600, obs=moving, receipt=dict(failed, **change)),
+                              role='healer', engage=False)[-1]
+                self.assertEqual(r['action'].get('spellId'), periodic)
+
     def test_mobile_help_in_reach_yields_to_urgent_patients_and_the_carrier(self):
         for cls, instant in ((5, 6074), (11, 1430)):
             o = sample(cls, moving=True, hp=252, yards=56)
