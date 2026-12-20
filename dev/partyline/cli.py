@@ -2,7 +2,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 from functools import cached_property
 import hashlib
@@ -153,6 +153,12 @@ def unique_fields(pairs):
     return fields
 
 
+class _PinWatch:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.failed = False
+
+
 @dataclass(frozen=True, kw_only=True)
 class BoundShot(sender.Verified):
     revocable = True
@@ -162,6 +168,7 @@ class BoundShot(sender.Verified):
     directory: Path
     identity: tuple
     original: sender.Verified
+    _watch: _PinWatch = field(default_factory=_PinWatch, init=False, compare=False, repr=False)
 
     @property
     def stream(self):
@@ -211,16 +218,25 @@ class BoundShot(sender.Verified):
 
         return changed
 
-    def intact(self, now):
-        try:
-            return (release.covers(self.until, now + mux.BLOCK_MS / 1000)
-                    and self.original.current(now) and not self.invalidated())
-        except (OSError, Problem, AttributeError):
+    def intact(self, now, *, wait=False):
+        # The lane, audio and compositor may share a pin. Serialize even the
+        # first cached-property lookup, and latch a failed watch forever.
+        # The final transport guard must never wait for a concurrent check.
+        watch = self._watch
+        if not watch.lock.acquire(blocking=wait):
             return False
+        try:
+            return (not watch.failed and release.covers(self.until, now + mux.BLOCK_MS / 1000)
+                    and self.original.current(now) and not self.invalidated())
+        except (OSError, Problem, AttributeError, RuntimeError, ValueError, struct.error):
+            watch.failed = True
+            return False
+        finally:
+            watch.lock.release()
 
     def current(self, now):
         try:
-            if not self.intact(now):
+            if not self.intact(now, wait=True):
                 return False
             info = self.directory.lstat()
             return (self.oldest is not None

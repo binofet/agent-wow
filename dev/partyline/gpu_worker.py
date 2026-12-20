@@ -338,20 +338,15 @@ class Sound:
                 del pcm, pins, reply
 
     @staticmethod
-    def receive(reply, prepared, chosen):
+    def receive(reply):
         if reply is None:
             return None
-        # No new time allowance. A late reply can never attach to another cut.
-        deadline = prepared + sender.QUEUE_SECONDS
-        while all(c.valid() for c in chosen.values()):
-            left = deadline - sender.boot()
-            if left <= 0:
-                break
-            try:
-                return reply.get(timeout=min(left, sender.CONTROL_INTERVAL))
-            except Empty:
-                pass
-        return None
+        # The completed video is the deadline. A late reply has no other
+        # consumer and cannot delay this picture or supply a following one.
+        try:
+            return reply.get_nowait()
+        except Empty:
+            return None
 
 
 def duplicate(prior, selector):
@@ -421,6 +416,38 @@ def render(av, resident, dual, selector, pipe, pending, sound):
         pipe.close()
 
 
+def completed(stream, pending, sound):
+    """Keep reading the one NVENC pipe during the previous independent decode."""
+    def groups():
+        for config, video in stream:
+            prepared, chosen, ready, idle, reply = pending.get_nowait()
+            audio = sound.receive(reply) if sound else None
+            yield config, video, prepared, chosen, ready, idle, audio
+
+    if sound is None:
+        yield from groups()
+        return
+
+    # One slot, in order. Only the main thread verifies and sends. Keep
+    # the render timestamp across both queues and discard on drain failure.
+    finished = Queue(maxsize=1)
+    failed = threading.Event()
+
+    def drain():
+        try:
+            for group in groups():
+                finished.put(group)
+        finally:
+            failed.set()
+            finished.put(None)
+
+    threading.Thread(target=drain, daemon=True).start()
+    while True:
+        group = finished.get()
+        require(group is not None and not failed.is_set())
+        yield group
+
+
 def run(dual, lanes, private):
     host = cli.Host(Path.home())
     av = pvp._reader_library()
@@ -443,8 +470,8 @@ def run(dual, lanes, private):
     try:
         threading.Thread(target=render, args=(av, resident, dual, selector, proc.stdin, pending, sound),
                          daemon=True).start()
-        for pos, (config, video) in enumerate(output(proc.stdout)):
-            prepared, chosen, ready, idle, reply = pending.get_nowait()
+        for pos, group in enumerate(completed(output(proc.stdout), pending, sound)):
+            config, video, prepared, chosen, ready, idle, audio = group
             primary = next(iter(chosen.values()), None)
             if pos < 4:
                 flv = fragment(slate, config, video, silence)
@@ -473,10 +500,6 @@ def run(dual, lanes, private):
             muted = primary.pin.muted
             try:
                 if sound:
-                    audio = sound.receive(reply, prepared, chosen)
-                    if not all(c.valid() for c in chosen.values()):
-                        send(empty)
-                        continue
                     muted = audio is None
                     if muted:
                         audio = silence
@@ -492,7 +515,8 @@ def run(dual, lanes, private):
                 checker.verify(flv, True)
             rows = [cut.row(lane) for lane, cut in chosen.items()]
             rows[0][-1] = muted
-            if all(c.valid() for c in chosen.values()):
+            if (all(c.valid() for c in chosen.values())
+                    and (private or 0 <= sender.boot() - prepared <= sender.QUEUE_SECONDS)):
                 send(dict(pins=rows, ready=ready, prepared=prepared), flv)
                 last_sent = prepared
             else:
