@@ -210,7 +210,7 @@ def encoder(dual):
         "-pixel_format", "yuv420p", "-video_size", f"1280x{height}", "-framerate", "20",
         "-threads", "1", "-i", "pipe:0", "-filter_complex", ";".join(graph),
         "-map", "[out]", "-an", "-c:v", "h264_nvenc", "-gpu", "0", "-preset", "p4",
-        "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-profile:v", "main", "-level", "3.1",
+        "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-profile:v", "main",
         "-g", str(mux.FRAMES), "-forced-idr", "1", "-force_key_frames", f"expr:eq(mod(n,{mux.FRAMES}),0)",
         "-bf", "0", "-b:v", "1350k", "-maxrate", "1350k", "-bufsize", "1500k",
         "-fps_mode", "passthrough", "-f", "flv", "-flvflags", "no_duration_filesize",
