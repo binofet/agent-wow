@@ -297,12 +297,33 @@ class _Producer:
             self.withdraw()
             raise
 
-    def _publish(self):
+    def _publish(self, *, ready=None):
+        """Return False only if a delayed pair became unavailable before binding."""
         self.check()
         require(not self.staged and self.sequence >= 3)
-        self.handoff.update(self.binding, self._allowed)
+
+        class DeferPair(Exception):
+            pass
+
+        def allowed():
+            if not self._allowed():
+                return False
+            # Recheck the pair after slow observations and directory waits.
+            # A denial can retire the handoff. Only a missing pair before
+            # the first pin may unwind staging without losing the viewer.
+            if ready is not None and self.handoff.published is None and not ready():
+                raise DeferPair
+            return True
+
+        try:
+            self.handoff.update(self.binding, allowed)
+        except DeferPair:
+            require(self.handoff.published is None)
+            self._check_binding()
+            return False
         require(self.handoff.published is not None)
         self.check()
+        return True
 
     def _receive(self, segment, raw, **capture):
         require(segment.take == self.take and segment.complete is True and segment.masked is True

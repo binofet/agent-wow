@@ -353,13 +353,12 @@ class _Lane:
                 require(not self.retired)
                 if self.checking or self.publishing or tuple(self.queue) != snapshot:
                     return
-                now = time.time()
-                require(self.stop.allows(now))
                 while True:
+                    now = time.time()
+                    require(self.stop.allows(now))
                     candidate, resources = self.queue[0]
-                    latest = self._latest(candidate, now)
                     if candidate.fresh(now):
-                        if len(self.queue) == 1 or latest < candidate.sequence:
+                        if len(self.queue) == 1 or self._latest(candidate, now) < candidate.sequence:
                             break
                     elif len(self.queue) == 1:
                         # No successor yet. Keep the pin and the exact next
@@ -374,16 +373,28 @@ class _Lane:
                     self.queue.pop(0)
                     resources.close()
                     self.live = self.spent = None
-                if (self.live is not None or latest < 2 or not candidate.sequence
-                        or candidate.writing.locked()):
+
+                def ready():
+                    # Recompute both requested shots after any delay. Zero
+                    # cannot play and sequence is the first unsealed shot.
+                    return (not candidate.writing.locked()
+                            and 2 <= self._latest(candidate, time.time()) < candidate.sequence)
+
+                # An unpublished tail can still catch up with a contiguous
+                # cut. Keep its capture position and wait for another event.
+                if self.live is not None or not ready():
                     return
-                require(latest < candidate.sequence)
                 self.live = candidate
                 require(not self.retired)
                 candidate.staged = False
                 self.publishing = True
             try:
-                candidate._publish()
+                if not candidate._publish(ready=ready):
+                    # Still unpublished. Leave the same take open for append.
+                    with self.lock:
+                        require(not self.retired and self.live is candidate)
+                        self.live = None
+                        candidate.staged = True
             finally:
                 with self.lock:
                     self.publishing = False
