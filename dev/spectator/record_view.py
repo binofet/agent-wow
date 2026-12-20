@@ -90,6 +90,8 @@ parser.add_argument("--detach", action="store_true",
                     help="start a private recorder in the background with a retained launcher log")
 parser.add_argument("--observation-only", action="store_true",
                     help="private window with a public alias, filtered loopback port, exact GUID and session only")
+parser.add_argument("--select-observation", action="store_true",
+                    help="enter the one filtered character once on a fresh private viewer")
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
 parser.add_argument("--event-feed", action="store_true",
                     help="show the watched Buddy's whispers, system lines, loot rolls, loot and money in the viewer chat frame")
@@ -146,6 +148,8 @@ OFFSCREEN = DISPLAY_NUMBER == "offscreen"
 OWNED_WINDOW = DESKTOP or PRIVATE
 RECORD_WINDOW = args.record_desktop or PRIVATE
 RECORDING = not DESKTOP or args.record_desktop
+if args.select_observation and not args.observation_only:
+    parser.error("--select-observation requires --observation-only")
 if args.observation_only:
     if (not PRIVATE or args.party_chat or args.event_feed or args.listen_game_audio or args.ui_source is not None
             or args.observed_packets is not None or args.capture_viewer_wire is not None):
@@ -488,7 +492,8 @@ def verify_package():
     for needed, name in ((args.ui_source is not None, "ui_profile.py"),
                          (args.audio == "game", "audio_capture.py"),
                          (OWNED_WINDOW, "desktop_capture.py"),
-                         (True, "video_settings.py"), (not OWNED_WINDOW and not OFFSCREEN, "isolated_input.py"),
+                         (True, "video_settings.py"),
+                         (args.select_observation or not OWNED_WINDOW and not OFFSCREEN, "isolated_input.py"),
                          (OFFSCREEN, "gpu_capture.py"), (OFFSCREEN and args.audio == "game", "gpu_audio.py")):
         if needed and sha256((PACKAGE / name).read_bytes()).hexdigest() != manifest["launcherFiles"][name]:
             raise RuntimeError(f"{name} does not match the spectator package")
@@ -649,9 +654,11 @@ def prepare(env, video):
         from ui_profile import import_ui_profile
         realm = "Buddy Live (Party Chat)" if args.party_chat else "Buddy Live"
         import_ui_profile(args.ui_source, WORK, NAME, realm)
-    if not OWNED_WINDOW and not OFFSCREEN:
+    if args.select_observation or not OWNED_WINDOW and not OFFSCREEN:
         input_source = (PACKAGE / "isolated_input.py").read_text().replace(":193", DISPLAY)
-        (WORK / "input.py").write_text(input_source)
+        with (WORK / "input.py").open("x") as helper:
+            helper.write(input_source)
+    if not OWNED_WINDOW and not OFFSCREEN:
         cookie = secrets.token_hex(16)
         subprocess.run(["xauth", "-f", env["XAUTHORITY"]], input=f"add {DISPLAY} MIT-MAGIC-COOKIE-1 {cookie}\n",
                        text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=10)
@@ -1128,13 +1135,16 @@ def record(env):
         spawn("renderer", [RUNTIME, PROTON, "run", WORK / "Wow.exe"], "proton.log", renderer_env)
         if args.observation_only:
             active.update(observerPid=children["observer"].pid, rendererPid=children["renderer"].pid)
-        if OWNED_WINDOW:
+        if args.select_observation:
+            active["window"] = select_observation(logfile, env, active, video)
+        elif OWNED_WINDOW:
             status("awaiting_login", **active, loginLog=str(logfile), loginAccount="observer")
         else:
             active["window"] = enter_private_viewer(logfile, env)
 
-        wait_for(lambda: viewer_in_world(logfile.read_text()), None if OWNED_WINDOW else 30,
-                 "spectator did not enter the world", logfile)
+        if not args.select_observation:
+            wait_for(lambda: viewer_in_world(logfile.read_text()), None if OWNED_WINDOW else 30,
+                     "spectator did not enter the world", logfile)
         active["camera"] = {"zoomOut": args.camera_zoom_out, "orbit": args.camera_orbit}
         status("framing", **active)
         if OWNED_WINDOW:
@@ -1142,12 +1152,16 @@ def record(env):
                 window = desktop_window(env)
                 if window is None:
                     raise RuntimeError("could not identify the copied game window on the desktop")
+                if args.select_observation and window != active["window"]:
+                    raise RuntimeError("selected private viewer changed before framing")
                 active["window"] = window
                 _, _, width, height = window_rect(window, env)
                 active["framingCheckpoint"] = str(desktop_framing_checkpoint(
                     env, window, width, height, record_width=video.record_width))
                 active["camera"]["checkpointSource"] = "initial_owned_window"
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                if args.select_observation:
+                    raise
                 active["camera"]["checkpointError"] = str(error)
         else:
             active["framingCheckpoint"] = str(framing_checkpoint(logfile, env))
@@ -1342,6 +1356,53 @@ def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_
         command.extend(["-segment_times", "8,128,248,368,488,608,728,848,968,1088,1208,1328,1448,1568,1688,1808,1928,2048,2168,2288,2408,2528,2648,2768,2888,3008,3128,3248,3368,3488,3608"])
     command.extend(["-reset_timestamps", "1", outfile])
     spawn("encoder", command, "encoder.log", env, stdin=input_pipe, pass_fds=pass_fds)
+
+
+def select_observation(logfile, env, active, video):
+    """One pass through the copied viewer. An uncertain input ends this take."""
+    from desktop_capture import Connection, private_paints
+
+    status("waiting_for_private_window", **active)
+    wait_for(lambda: desktop_window(env), None, "isolated game window did not open", logfile)
+    window = desktop_window(env)
+    if not window or env["DISPLAY"] != DISPLAY or env["XAUTHORITY"] != str(WORK / "capture.xauth"):
+        raise RuntimeError("private viewer target unavailable")
+    # The launcher is a dedicated process. Use only its private cookie for
+    # the local X connection, even when invoked from a desktop session.
+    os.environ["XAUTHORITY"] = env["XAUTHORITY"]
+    with Connection(DISPLAY) as conn:
+        verify = private_paints(conn, int(window, 16), WORK, (video.width, video.height), wait_for, logfile)
+
+        def send(action, unexpected):
+            check_stop(logfile)
+            if bind_viewer_session() != SESSION or desktop_window(env) != window:
+                raise RuntimeError("filtered viewer target changed before input")
+            verify()
+            check_stop(logfile)
+            if unexpected in logfile.read_text():
+                raise RuntimeError("private viewer input already started")
+            status(action, **active)
+            subprocess.run([sys.executable, "input.py", window, action], cwd=WORK, env=env,
+                           check=True, timeout=20)
+
+        send("viewer-login", "SMSG_CHAR_ENUM")
+        wait_for(lambda: "SMSG_CHAR_ENUM" in logfile.read_text(), 20,
+                 "synthetic character selection did not load", logfile)
+        verify(1)
+        send("viewer-select", "CMSG_PLAYER_LOGIN")
+        # The observer rejects any selection outside the filtered session.
+        # Both the live attachment and time sync must precede frame capture.
+        def attached():
+            events = logfile.read_text()
+            return viewer_in_world(events) and "Observation verified " in events
+
+        wait_for(attached, None,
+                 "spectator did not enter the world", logfile)
+        verify(1)
+        if logfile.read_text().count("CMSG_PLAYER_LOGIN") != 1 or bind_viewer_session() != SESSION:
+            raise RuntimeError("live viewer selection was not confirmed")
+        check_stop(logfile)
+    return window
 
 
 def enter_private_viewer(logfile, env):

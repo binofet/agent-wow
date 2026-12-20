@@ -333,6 +333,64 @@ def find_owned_window(display: str, work: Path) -> str | None:
         return match
 
 
+def private_paints(conn, window, work, size, wait_for, logfile):
+    """Wait for fresh drawing on one private viewer without reading any pixels."""
+    damage = load_library("libXdamage.so.1", (
+        ("XDamageQueryExtension", ct.c_int, (Display, IntPtr, IntPtr)),
+        ("XDamageCreate", XID, (Display, XID, ct.c_int)),
+        ("XDamageSubtract", None, (Display, XID, XID, XID)),
+    ))
+    event_base, error_base = ct.c_int(), ct.c_int()
+    if not damage.XDamageQueryExtension(conn.display, ct.byref(event_base), ct.byref(error_base)):
+        raise CaptureError("private viewer requires XDamage for entry")
+    owner = owned_process(conn.owner_pid(window), work)
+    if not owner or conn.title(window) != WOW_TITLE or window == conn.root:
+        raise CaptureError("private entry requires the copied viewer")
+    attrs = require_window(conn, window, *size)
+    conn.select_structure_events(window)
+    # NonEmpty coalesces rectangles until we acknowledge the paint. Discard
+    # the initial notification, which can precede the first application draw.
+    handle = damage.XDamageCreate(conn.display, window, 3)
+    conn.x11.XSync(conn.display, 0)
+    if not handle or conn.error_code:
+        raise CaptureError("could not monitor private viewer paints")
+
+    def painted():
+        event = XEvent()
+        while conn.x11.XPending(conn.display):
+            conn.x11.XNextEvent(conn.display, ct.byref(event))
+            if event.type in (DESTROY_NOTIFY, UNMAP_NOTIFY, MAP_NOTIFY):
+                raise CaptureError("private viewer remapped before entry")
+            if event.type == CONFIGURE_NOTIFY:
+                require_size(*size, event.configure.width, event.configure.height)
+            if event.type == event_base.value and not event.configure.send_event:
+                damage.XDamageSubtract(conn.display, handle, 0, 0)
+                conn.x11.XSync(conn.display, 0)
+                if conn.error_code:
+                    raise CaptureError("lost private viewer drawing surface")
+                return True
+        return False
+
+    def verify(draws=0):
+        conn.check_structure_events(*size, attrs.border_width)
+        if draws:
+            damage.XDamageSubtract(conn.display, handle, 0, 0)
+            conn.x11.XSync(conn.display, 0)
+            if conn.error_code:
+                raise CaptureError("could not acknowledge private viewer paints")
+            for _ in range(draws):
+                wait_for(painted, None, "waiting for private viewer paints", logfile)
+            conn.check_structure_events(*size, attrs.border_width)
+        require_window(conn, window, *size)
+        if conn.title(window) != WOW_TITLE or owned_process(conn.owner_pid(window), work) != owner:
+            raise CaptureError("private viewer changed during entry")
+
+    # Match the maintained GPU entry helper's 30 initial presentations.
+    # This counts actual draws, never elapsed time or a title match.
+    verify(30)
+    return verify
+
+
 def write_all(fd, data):
     pending = memoryview(data)
     while pending:
@@ -621,7 +679,10 @@ def capture(display, work, window, width, height, fps, output_fd, *,
         owner = owned_process(conn.owner_pid(window), work)
         if not owner:
             raise CaptureError("selected WoW window is not owned by the copied viewer prefix")
-        scaled = output_size is not None
+        # Strict native captures must end on resize. Avoid an extra full-size
+        # XRender copy, but still name the current backing on every read.
+        native = frame_clock is not None and output_size == (width, height)
+        scaled = output_size is not None and not native
         attrs = require_window(conn, window, width, height, allow_resize=scaled)
         validate_visual(attrs)
         border, depth = attrs.border_width, attrs.depth
@@ -633,7 +694,7 @@ def capture(display, work, window, width, height, fps, output_fd, *,
             frame_width, frame_height = output_size
         else:
             scaler = None
-            pixmap = conn.name_pixmap(window, composite)
+            pixmap = 0 if native else conn.name_pixmap(window, composite)
             frame_width, frame_height = width, height
         health = CaptureHealth()
         health.source_size = attrs.width, attrs.height
@@ -661,6 +722,8 @@ def capture(display, work, window, width, height, fps, output_fd, *,
                         raise CaptureError("owned viewer window changed border width or pixel depth")
                     ready = True
                 if ready:
+                    if native:
+                        pixmap = conn.name_pixmap(window, composite)
                     read_started_ns = time.monotonic_ns()
                     image = conn.x11.XGetImage(conn.display, pixmap, border, border, frame_width, frame_height,
                                               ct.c_ulong(-1).value, Z_PIXMAP)
@@ -687,6 +750,9 @@ def capture(display, work, window, width, height, fps, output_fd, *,
                                 health.pipe_ns += time.monotonic_ns() - pipe_started_ns
                     finally:
                         conn.x11.XDestroyImage(image)
+                        if native:
+                            conn.x11.XFreePixmap(conn.display, pixmap)
+                            pixmap = 0
                     if one_frame and health.frames:
                         return
                 health.report(scaled_size=output_size)
@@ -695,7 +761,7 @@ def capture(display, work, window, width, height, fps, output_fd, *,
         finally:
             if scaler is not None:
                 scaler.close()
-            else:
+            elif pixmap:
                 conn.x11.XFreePixmap(conn.display, pixmap)
             health.report(final=True, scaled_size=output_size)
 
