@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import fcntl
 from functools import cached_property
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import re
 import select
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -163,29 +165,51 @@ class BoundShot(sender.Verified):
     @cached_property
     def invalidated(self):
         # Arm before checking the exact file and directory identities.
-        # Only this shot owns the descriptor. No thread, event consumption
-        # or path lookup in the final check. Any pending event (including
-        # overflow or removal) permanently disqualifies this shot.
+        # Only this shot owns the descriptor. The final check needs no
+        # thread, blocking reads or further path lookups.
         libc = ctypes.CDLL(None)
         fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
         if fd < 0:
             raise Problem("Cannot pin camera release")
         weakref.finalize(self, os.close, fd)
-        # linux/inotify.h: DONT_FOLLOW, DELETE_SELF, MOVE_SELF. The producer
-        # adds files to the directory while this block plays. Ignore those.
-        moved = 0x02000000 | 0x400 | 0x800
-        changed = 0x02 | 0x04 | 0x08  # MODIFY, ATTRIB, CLOSE_WRITE
-        for path, mask in ((self.control, moved | changed), (self.directory, moved)):
+        # linux/inotify.h: DONT_FOLLOW, DELETE_SELF, MOVE_SELF, ATTRIB.
+        common = 0x02000000 | 0x400 | 0x800 | 0x04
+        written = 0x02 | 0x08  # MODIFY, CLOSE_WRITE
+        for path, mask in ((self.control, common | written), (self.directory, common)):
             if libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
                 raise Problem("Cannot pin camera release")
         events = select.poll()
         events.register(fd, select.POLLIN)
-        return events
+        header = struct.Struct("iIII")  # struct inotify_event
+        revoked = False
+
+        def changed():
+            nonlocal revoked
+            if revoked:
+                return True
+            while events.poll(0):
+                # Latch even on an error, a truncated record, or overflow.
+                # Named events are children (e.g. a new segment's chmod).
+                # A change to either pinned object itself has no name.
+                revoked = True
+                data = os.read(fd, io.DEFAULT_BUFFER_SIZE)
+                pos = 0
+                while pos + header.size <= len(data):
+                    size = header.unpack_from(data, pos)[3]
+                    if not size:
+                        return True
+                    pos += header.size + size
+                if not pos or pos != len(data):
+                    return True
+                revoked = False
+            return False
+
+        return changed
 
     def intact(self, now):
         try:
             return (release.covers(self.until, now + mux.BLOCK_MS / 1000)
-                    and self.original.current(now) and not self.invalidated.poll(0))
+                    and self.original.current(now) and not self.invalidated())
         except (OSError, Problem, AttributeError):
             return False
 

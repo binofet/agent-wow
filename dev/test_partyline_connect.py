@@ -268,7 +268,8 @@ class Connect(unittest.TestCase):
                             self.assertEqual(self.window.slow_resamples, int(delayed))
 
     def test_camera_withdrawal_during_closing_scan_or_prior_audio(self):
-        for cause in ("withdraw", "unlink", "replace", "prior_withdraw", "prior_unlink"):
+        for cause in ("withdraw", "unlink", "replace", "mode", "mode_pulse",
+                      "prior_withdraw", "prior_unlink", "prior_mode"):
             for partial in (False, True):
                 for prior in ((True,) if cause.startswith("prior_") else (False, True)):
                     for delayed in (False, True):
@@ -294,13 +295,14 @@ class Connect(unittest.TestCase):
         self.addCleanup(external.cleanup)
         control = Path(external.name) / "release"
         control.touch(mode=0o600)
-        info = self.session.stat()
+        directory = cli.create(control.parent / "take")
+        info = directory.stat()
         for n in (1, 2):
             oldest = self.clock() - 40 + 2*n
             item = sender.Verified(n, oldest+2, PROGRAM, oldest)
             feed.offer(cli.BoundShot(n, item.captured, PROGRAM, oldest,
                        control=control, version=cli.stamp(control), until="owner-stop",
-                       directory=self.session, identity=(info.st_dev, info.st_ino),
+                       directory=directory, identity=(info.st_dev, info.st_ino),
                        original=item), feed.epoch)
         first, second = feed.select(), feed.select()
         selected = second if prior else first
@@ -332,6 +334,10 @@ class Connect(unittest.TestCase):
                 replacement = control.with_suffix(".new")
                 replacement.touch(mode=0o600)
                 replacement.replace(control)
+            elif "mode" in cause:
+                directory.chmod(0o755)
+                if cause == "mode_pulse":
+                    directory.chmod(0o700)
             else:
                 control.unlink()
             revoked = True
@@ -396,6 +402,28 @@ class Connect(unittest.TestCase):
                     submit()
         self.assertEqual(wire, len(self.frame).to_bytes(4, "big")[:3] if partial else b"")
         self.assertEqual(lookups, 1 + int(prior))
+
+    def test_camera_pin_ignores_file_activity_inside_take(self):
+        control = self.root / "release"
+        control.touch(mode=0o600)
+        d = cli.create(self.root / "take")
+        stat = d.stat()
+        shot = cli.BoundShot(1, 60, PROGRAM, 58, control=control,
+                             version=cli.stamp(control), until="owner-stop",
+                             directory=d, identity=(stat.st_dev, stat.st_ino),
+                             original=sender.Verified(1, 60, PROGRAM, 58))
+        self.assertTrue(shot.current(100))
+        part = d / "partial"
+        part.write_bytes(PROGRAM)
+        part.chmod(0o600)
+        part.rename(d / "complete")
+        self.assertTrue(shot.intact(100))
+        self.assertTrue(shot.current(100))
+        (d / "complete").touch()
+        d.chmod(0o755)
+        d.chmod(0o700)
+        self.assertFalse(shot.intact(100))
+        self.assertFalse(shot.current(100))
 
     @patch.object(terminal, "_saved_key")
     def test_stops_permission_and_exclusive_ownership_precede_key_lookup(self, saved):
