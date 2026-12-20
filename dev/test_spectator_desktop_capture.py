@@ -124,6 +124,31 @@ class DesktopCaptureTest(unittest.TestCase):
         self.assertEqual(events, [(23, 1), (23, 0)])
         conn.x11.XSetInputFocus.assert_not_called()
 
+    def test_private_monitor_allows_only_one_ordered_pair_of_submissions(self):
+        for cancel in (False, True):
+            with (self.subTest(cancel=cancel), patch.object(capture.signal, "signal"),
+                  patch.object(capture.select, "select") as ready):
+                channel, viewer = Mock(), Mock()
+                keys = [*"observer", "Tab", *("a" * 16)]
+                channel.recv.side_effect = [b"focus:" + b"a" * 16, *([b"type"] * len(keys)),
+                                            b"login", b"selection", b"selection"]
+                ready.return_value = ([], [], [])
+                sent = []
+
+                def press(names, check):
+                    check()
+                    sent.extend(names)
+                    if cancel:
+                        ready.return_value = ([channel], [], [])
+                    check()
+
+                viewer.type_keys.side_effect = press
+                error = "input cancelled" if cancel else "unexpected private viewer command"
+                with self.assertRaisesRegex(capture.CaptureError, error):
+                    capture.watch_private_viewer(channel, viewer, Mock(exists=Mock(return_value=False)))
+                viewer.acquire_focus.assert_called_once()
+                self.assertEqual(sent, keys[:1] if cancel else [*keys, "Return", "Return"])
+
     def test_accepts_only_expected_packed_bgr0_image(self):
         storage = ct.create_string_buffer(b"\x12\x34\x56\x00" * 2)
         image = capture.XImage(width=2, height=1, data=ct.addressof(storage),

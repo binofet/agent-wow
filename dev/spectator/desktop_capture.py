@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
+import socket
 import sys
 import time
 
@@ -389,17 +391,14 @@ class PrivateViewer:
             raise CaptureError("private viewer changed")
         conn.check_structure_events(*self.size, self.border, on_event=self._event)
 
-    def wait_paints(self, count, wait):
-        for _ in range(count):
-            # Discard initial damage and any draw preceding this checkpoint.
-            self.verify()
-            self.painted = False
-            self.damage.XDamageSubtract(self.conn.display, self.handle, 0, 0)
-            self.conn.x11.XSync(self.conn.display, 0)
-            if self.conn.error_code:
-                raise CaptureError("lost private viewer drawing surface")
-            wait(lambda: self.painted)
+    def reset_paint(self):
+        # Discard initial damage and any draw preceding this checkpoint.
         self.verify()
+        self.painted = False
+        self.damage.XDamageSubtract(self.conn.display, self.handle, 0, 0)
+        self.conn.x11.XSync(self.conn.display, 0)
+        if self.conn.error_code:
+            raise CaptureError("lost private viewer drawing surface")
 
     def acquire_focus(self):
         conn = self.conn
@@ -413,8 +412,8 @@ class PrivateViewer:
         self.verify()
 
     def type_keys(self, names, check_stop):
-        # Run in the launcher so its SIGINT/SIGTERM latch and STOP marker
-        # apply to every press. Never reacquire focus or repeat a key.
+        # Check the owner's cancellation channel after the X round trips.
+        # Never reacquire focus or repeat a key.
         conn = self.conn
         if conn.focus_window != self.window:
             raise CaptureError("private focus has not been acquired")
@@ -447,6 +446,73 @@ class PrivateViewer:
             check_stop()
             time.sleep(.025)
         self.verify()
+
+
+def watch_private_viewer(channel, viewer, marker):
+    """One X connection in a disposable process. No general input commands."""
+    cancelled = False
+
+    def cancel(*_):
+        nonlocal cancelled
+        cancelled = True
+        # Also wake a blocking recv. Never raise through a held key.
+        try:
+            channel.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def check_cancel():
+        # The owner waits for each reply. Readability mid-command is either
+        # cancellation (including owner exit) or an invalid pipelined command.
+        if cancelled or marker.exists() or select.select([channel], [], [], 0)[0]:
+            raise CaptureError("private viewer input cancelled")
+
+    signal.signal(signal.SIGINT, cancel)
+    signal.signal(signal.SIGTERM, cancel)
+    phase = "waiting"
+    pending = []
+    while command := channel.recv(64):
+        answer = b"ok"
+        if command == b"verify":
+            viewer.verify()
+            if viewer.painted:
+                answer = b"painted"
+        elif command == b"reset":
+            viewer.reset_paint()
+        elif phase == "waiting" and re.fullmatch(rb"focus:[0-9a-f]{16}", command):
+            check_cancel()
+            viewer.acquire_focus()
+            pending = [*"observer", "Tab", *command[6:].decode("ascii")]
+            phase = "typing"
+        elif phase == "typing" and command == b"type":
+            # One acknowledged press per owner check. Neither Return can be
+            # buffered behind these keys, even if the source drops mid-entry.
+            viewer.type_keys([pending.pop(0)], check_cancel)
+            if pending:
+                answer = b"more"
+            else:
+                phase = "login"
+        elif phase in ("login", "selection") and command == phase.encode("ascii"):
+            viewer.type_keys(["Return"], check_cancel)
+            phase = "selection" if phase == "login" else "watching"
+        else:
+            raise CaptureError("unexpected private viewer command")
+        channel.sendall(answer)
+
+
+def private_watch(fd, display, work, window, width, height):
+    # Xlib can exit the process even during XCloseDisplay. The owner of
+    # withdrawal, observer and encoder cleanup must never open this display.
+    if (os.environ.get("DISPLAY") != display or os.environ.get("XAUTHORITY") != str(work / "capture.xauth")
+            or not work.is_absolute() or work != Path.cwd()):
+        raise CaptureError("expected the launcher's private display")
+    with socket.socket(fileno=fd) as channel:
+        if (channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET
+                or channel.getsockname() or channel.getpeername()):
+            raise CaptureError("expected the launcher's private socket pair")
+        with Connection(display) as conn:
+            viewer = PrivateViewer(conn, window, work, (width, height))
+            watch_private_viewer(channel, viewer, work.parent / "STOP_RECORDING")
 
 
 def write_all(fd, data):
@@ -884,6 +950,7 @@ def main():
     mode.add_argument("--find-window", action="store_true", help="print the unique owned XID, if present")
     mode.add_argument("--timestamped", action="store_true", help="stream BGR0 frames in Matroska with capture-clock PTS")
     mode.add_argument("--one-frame", action="store_true", help="write one verified BGR0 frame")
+    mode.add_argument("--private-watch", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--require-focus", action="store_true", help="stop on any loss of private viewer focus")
     parser.add_argument("--recover-gaps", action="store_true",
                         help="keep actual global slots after a missed readback on a focused private viewer")
@@ -906,14 +973,21 @@ def main():
     if args.output_size is not None and (args.find_window or
             not all(2 <= value <= 16384 and value % 2 == 0 for value in args.output_size)):
         parser.error("--output-size requires capture and even dimensions from 2 to 16384")
-    if args.find_window:
+    if args.private_watch is not None:
+        if (args.private_watch < 3 or args.fps is not None or args.output_size or args.require_focus
+                or None in capture_args[:3] or not 0 < args.window <= 0xFFFFFFFF
+                or not (1 <= args.width <= 16384 and 1 <= args.height <= 16384)):
+            parser.error("invalid private watch arguments")
+    elif args.find_window:
         if any(value is not None for value in capture_args):
             parser.error("--find-window accepts only DISPLAY and WORK")
     elif (None in capture_args or not (0 < args.window <= 0xFFFFFFFF and 1 <= args.width <= 16384
                                       and 1 <= args.height <= 16384 and 1 <= args.fps <= 240)):
         parser.error("capture requires a valid X11 window ID, size and frame rate")
     try:
-        if args.find_window:
+        if args.private_watch is not None:
+            private_watch(args.private_watch, args.display, args.work, args.window, args.width, args.height)
+        elif args.find_window:
             window = find_owned_window(args.display, args.work)
             if window is not None:
                 print(window)
@@ -925,6 +999,8 @@ def main():
                         require_focus=args.require_focus, recover_gaps=args.recover_gaps)
     except WindowClosed as error:
         print(f"desktop capture: {error}", file=sys.stderr)
+        if args.private_watch is not None:
+            return 1
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     except (CaptureError, OSError) as error:

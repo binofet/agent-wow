@@ -12,6 +12,7 @@ import secrets
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -233,6 +234,8 @@ def stop(signum, _frame):
     global stop_signum
     if stop_signum is None:
         stop_signum = signum
+        if observation_clock is not None and observation_clock.viewer is not None:
+            observation_clock.viewer.cancel()
 
 
 def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=False, pass_fds=()):
@@ -292,6 +295,7 @@ class ObservationClock:
     def __init__(self):
         self.offset = 0
         self.viewer = None
+        self.connection = None
         self.slots = None
         self.verified_ns = 0
         self.last_pts = -1
@@ -351,7 +355,9 @@ def check_stop(logfile=None):
             failures += ("Observation map transition",)
             if args.select_observation:
                 failures += ("viewer connection:",)
-                if observation_clock.viewer is not None:
+                if observation_clock.connection is not None and playback_connection(log) != observation_clock.connection:
+                    raise RecordingEnded("private_viewer_replaced", **request)
+                if observation_clock.viewer is not None and not operator_request():
                     observation_clock.viewer.verify()
                 if log.count("CMSG_PLAYER_LOGIN") > 1 or log.count("SMSG_CHAR_ENUM") > 1:
                     raise RecordingEnded("ambiguous_viewer_entry", **request)
@@ -484,6 +490,8 @@ def cleanup(env, *, canceled_before_encoder_output=False, desktop_eof=False):
     for role, process in reversed(children.items()):
         if role != "encoder":
             outcomes[role] = stop_child(process, signal.SIGTERM, 5)
+            if role == "private_watch" and outcomes[role]["returncode"] not in (0, -signal.SIGTERM):
+                outcomes[role]["error"] = "private viewer monitor failed"
     if args.capture_viewer_wire is not None and "observer" in children:
         try:
             with (WORK / ".viewer-playback.log").open(errors="replace") as lines:
@@ -1087,7 +1095,6 @@ def record(env):
     global DISPLAY
     if OFFSCREEN:
         return record_gpu(env)
-    entry = ExitStack()
     active = {"display": DISPLAY}
     if PRIVATE:
         active.update(launcherPid=os.getpid(), xauthority=env["XAUTHORITY"])
@@ -1156,7 +1163,7 @@ def record(env):
         if args.observation_only:
             active.update(observerPid=children["observer"].pid, rendererPid=children["renderer"].pid)
         if args.select_observation:
-            active["window"] = select_observation(logfile, env, active, video, entry)
+            active["window"] = select_observation(logfile, env, active, video)
         elif OWNED_WINDOW:
             status("awaiting_login", **active, loginLog=str(logfile), loginAccount="observer")
         else:
@@ -1225,9 +1232,6 @@ def record(env):
         terminal = ending.fields
     except Exception as error:
         terminal = {"reason": "launcher_error", "error": str(error), **operator_request()}
-    finally:
-        entry.close()
-
     before_cleanup = exited_children()
     if before_cleanup:
         terminal["exitedBeforeCleanup"] = before_cleanup
@@ -1238,6 +1242,12 @@ def record(env):
                                             "observed_source_ended", "viewer_disconnected")
         first_segment = video_segment or audio_segment
         canceled_before_encoder_output = clean_stop and first_segment is not None and not first_segment.exists()
+        if observation_clock is not None and observation_clock.viewer is not None:
+            try:
+                observation_clock.viewer.close()
+            except OSError:
+                terminal["watchCloseFailed"] = True
+                clean_stop = False
         outcomes = cleanup(env, canceled_before_encoder_output=canceled_before_encoder_output,
                            desktop_eof=RECORD_WINDOW and clean_stop)
         if video_segment is not None:
@@ -1259,7 +1269,7 @@ def record(env):
                     outcomes["audio_track"] = {"error": "the finalized first segment has no expected game audio packets"}
         observed_exits = terminal.get("exitedChildren", {}) | before_cleanup
         transport_child_failed = any(observed_exits.get(role, 0) != 0
-                                     for role in ("renderer", "observer", "desktop_capture"))
+                                     for role in ("renderer", "observer", "desktop_capture", "private_watch"))
         display = outcomes.get("display", {})
         display_code = observed_exits.get("display", display.get("returncode"))
         display_failed = PRIVATE and ("display" in observed_exits or display.get("action") == "already_exited"
@@ -1416,29 +1426,66 @@ def playback_connection(log):
     raise RecordingEnded("private_viewer_disconnected")
 
 
-def select_observation(logfile, env, active, video, entry):
+class PrivateWatch:
+    """The launcher owns stop and cleanup. Only the child has an X connection."""
+
+    def __init__(self, env, window, video):
+        self.channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            with child:
+                command = [sys.executable, "-B", PACKAGE / "desktop_capture.py", "--private-watch",
+                           child.fileno(), DISPLAY, WORK, window, video.width, video.height]
+                spawn("private_watch", command, ".private-watch.log", env, pass_fds=(child.fileno(),))
+        except BaseException:
+            self.channel.close()
+            raise
+
+    def cancel(self):
+        # Wake both sides without taking a buffered pipe or Popen lock.
+        try:
+            self.channel.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self):
+        self.cancel()
+        self.channel.close()
+
+    def ask(self, command, expected=(b"ok",)):
+        # One private packet per operation. Never log or retry a failed input.
+        try:
+            self.channel.sendall(command)
+            reply = self.channel.recv(64)
+            if reply in expected:
+                return reply
+        except OSError:
+            pass
+        request = operator_request()
+        if request:
+            raise RecordingEnded("signal" if "signum" in request else "stop_marker", **request)
+        raise RecordingEnded("private_viewer_watch_failed")
+
+    def verify(self):
+        return self.ask(b"verify", (b"ok", b"painted")) == b"painted"
+
+
+def select_observation(logfile, env, active, video):
     """One pass through the copied viewer. An uncertain input ends this take."""
-    from desktop_capture import Connection, PrivateViewer
 
     if env["DISPLAY"] != DISPLAY or env["XAUTHORITY"] != str(WORK / "capture.xauth"):
         raise RuntimeError("private viewer target unavailable")
     status("waiting_for_private_window", **active)
     window = None
-    connection = None
     receipts = active["privateEntry"] = {}
 
     def progress():
-        nonlocal connection
         check_stop(logfile)
         if bind_viewer_session() != SESSION:
             raise RuntimeError("filtered viewer target changed")
         check_stop(logfile)
         events = logfile.read_text()
-        if "SMSG_AUTH_CHALLENGE" in events or "SMSG_CHAR_ENUM" in events or connection is not None:
-            current = playback_connection(events)
-            if connection is not None and connection != current:
-                raise RecordingEnded("private_viewer_replaced")
-            connection = current
+        if observation_clock.connection is None and ("SMSG_AUTH_CHALLENGE" in events or "SMSG_CHAR_ENUM" in events):
+            observation_clock.connection = playback_connection(events)
         if ("SMSG_AUTH_CHALLENGE" in events and "login" not in receipts
                 or "SMSG_CHAR_ENUM" in events and "login" not in receipts
                 or "CMSG_PLAYER_LOGIN" in events and "selection" not in receipts
@@ -1456,38 +1503,53 @@ def select_observation(logfile, env, active, video, entry):
     wait_for(locate, None, "isolated game window did not open", logfile)
     # Keep the original subscription alive across the checkpoint and recorder
     # subprocesses. A transient FocusOut between them must also end this take.
-    os.environ["XAUTHORITY"] = env["XAUTHORITY"]
-    conn = entry.enter_context(Connection(DISPLAY))
-    viewer = PrivateViewer(conn, int(window, 16), WORK, (video.width, video.height))
-    observation_clock.viewer = viewer
+    viewer = observation_clock.viewer = PrivateWatch(env, window, video)
 
-    def wait_draw(painted):
+    def wait_paints(count):
         def ready():
             progress()
-            return painted()
-        wait_for(ready, None, "waiting for private viewer paints", logfile)
+            return viewer.verify()
+        for _ in range(count):
+            viewer.ask(b"reset")
+            wait_for(ready, None, "waiting for private viewer paints", logfile)
 
-    def send(action, keys):
+    def send(action):
         if action in receipts or desktop_window(env) != window:
             raise RecordingEnded("ambiguous_viewer_entry")
         progress()
         receipts[action] = "unknown"
         status("viewer-login" if action == "login" else "viewer-select", **active)
-        viewer.type_keys(keys, lambda: check_stop(logfile))
+        if action == "login":
+            while True:
+                check_stop(logfile)
+                if viewer.ask(b"type", (b"ok", b"more")) == b"ok":
+                    break
+        # The source may disappear during typing or the status write. Bind
+        # again immediately before each Return and reject unsolicited entry.
+        events = progress()
+        if (action == "login" and ("SMSG_AUTH_CHALLENGE" in events or "SMSG_CHAR_ENUM" in events)
+                or action == "selection" and (observation_clock.connection is None
+                                               or events.count("SMSG_CHAR_ENUM") != 1)
+                or "CMSG_PLAYER_LOGIN" in events or "Viewer attached live to " in events):
+            raise RecordingEnded("ambiguous_viewer_entry")
+        check_stop(logfile)
+        viewer.ask(action.encode("ascii"))
+        check_stop(logfile)
 
     # Same initial paint requirement as gpu_capture.synthetic_input.
-    viewer.wait_paints(30, wait_draw)
+    wait_paints(30)
     match = re.search(r"Account OBSERVER, one-run password ([0-9A-F]{16})", progress())
     if not match:
         raise RuntimeError("local synthetic login unavailable")
-    viewer.acquire_focus()
-    send("login", [*"observer", "Tab", *match[1].lower(), "Return"])
+    check_stop(logfile)
+    viewer.ask(b"focus:" + match[1].lower().encode("ascii"))
     del match
+    send("login")
     wait_for(lambda: "SMSG_CHAR_ENUM" in progress(), 20,
              "synthetic character selection did not load", logfile)
     receipts["login"] = "character_list"
-    viewer.wait_paints(1, wait_draw)
-    send("selection", ["Return"])
+    wait_paints(1)
+    send("selection")
 
     def attached():
         events = progress()
@@ -1499,7 +1561,7 @@ def select_observation(logfile, env, active, video, entry):
     # serveWorld's existing read deadline reports an ignored Return through
     # "viewer connection:". An earlier clean EOF loses the pinned socket.
     wait_for(attached, None, "spectator did not enter the world", logfile)
-    viewer.wait_paints(1, wait_draw)
+    wait_paints(1)
     if not attached():
         raise RecordingEnded("unconfirmed_viewer_entry")
     check_stop(logfile)
