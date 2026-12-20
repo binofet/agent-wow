@@ -62,6 +62,44 @@ class OtherClasses(unittest.TestCase):
             s['familyId'] = 1978
         self.assertNotIn('encounterOwnership', self.play(fresh)[0])
 
+    def test_unit_spell_los_rechecks_only_correlated_automatic_failures(self):
+        from test_wsg_healing import sample
+        for cls, spell, target in ((3, 14281, '9'), (5, 6074, '5'), (11, 1430, '5')):
+            hunter = cls == 3
+            o = self.hunter() if hunter else sample(cls, moving=True)
+            if not hunter:
+                o['healing']['spells'] = []
+                o['targetMovement'] = dict(targetGuid=target, visitId='1', ready=True,
+                                           phase='in_position', rangeYards=40, requireLos=True)
+            config = dict(role='damage' if hunter else 'healer', engage=hunter)
+            cast = dict(capability='cast_spell', target_guid=target, spell_id=spell)
+            accepted = dict(action_id='81', outcome='transport_accepted',
+                            payload=dict(cast, policy_request_id='wsg:unit:1:2', transport_written=True))
+            blocked = dict(action_id='81', outcome='failed',
+                           payload=dict(cast, server_failure_known=True, server_failure=47))
+            clear = dict(action_id='84', outcome='settled_unverified',
+                         payload=dict(capability='approach_target', self_guid='4', visit_id='1',
+                                      target_guid=target, sequence_id='0', policy_request_id='wsg:position:1:8',
+                                      native_movement_phase='in_position'))
+            first, _, check, back = self.play(
+                o, dict(obs=o, now=350, receipt=accepted), dict(obs=o, now=600, reload=True, receipt=blocked),
+                dict(obs=o, now=850, receipt=clear, reload=True), **config)
+            self.assertEqual(first.get('actionRequestId'), 'wsg:unit:1:2')
+            self.assertEqual((check['action']['capability'], check['action']['targetGuid']),
+                             ('approach_target', target))
+            self.assertEqual(check['actionRequestId'], 'wsg:position:1:8')
+            self.assertEqual(back['action'].get('spellId'), spell)
+            for change in (dict(action_id='80'), dict(outcome='unknown'),
+                           dict(payload=dict(blocked['payload'], server_failure=105)),
+                           dict(payload=dict(blocked['payload'], correlation_ambiguous=True))):
+                later = self.play(o, dict(obs=o, now=350, receipt=accepted),
+                                  dict(obs=o, now=600, receipt=dict(blocked, **change)), **config)[-1]
+                self.assertEqual(later['action'].get('spellId'), spell)
+            manual = dict(accepted, payload=dict(accepted['payload'], policy_request_id='spell:cast:manual'))
+            later = self.play(o, dict(obs=o, now=350, receipt=manual),
+                              dict(obs=o, now=600, receipt=blocked), **config)[-1]
+            self.assertEqual(later['action'].get('spellId'), spell)
+
     def test_hunter_arcane_shot_uses_generic_player_target(self):
         o = self.hunter()
         me, enemy = o['players']['4'], o['hostilePlayers']['9']

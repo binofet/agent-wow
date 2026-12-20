@@ -79,6 +79,41 @@ local function goal_child_kind(command)
     if command.task=="cast_spell" and spell_invocation then return "spell" end
     if transient_tasks and transient_tasks.supports and transient_tasks.supports(command.task) then return "task" end
 end
+-- Only automatic Warsong unit casts use these request IDs. The transport
+-- supplies the action ID for later server results, which omit the request ID.
+-- Do not infer a match from the spell or patient of a different press.
+local function warsong_unit_event(event)
+    local w=state.wsgUnits
+    if not w then return end
+    if event.kind=="encounter_observation" then
+        local o=event.value
+        if o.mapId~=489 or w.session~=o.sessionId or w.body~=o.selfGuid or w.visit~=o.visitId then
+            state.wsgUnits=nil
+        end
+        return
+    end
+    local r=event.receipt
+    if not r or not guid(r.action_id) then return end
+    local p=r.payload or {}
+    local target=p.target_guid
+    if p.capability=="approach_target" and r.outcome=="settled_unverified" and
+       p.self_guid==w.body and p.visit_id==w.visit and p.native_movement_phase=="in_position" and
+       guid(target) and p.policy_request_id and w.recheck[target]==p.policy_request_id then
+        w.recheck[target]=nil
+    end
+    local key=p.policy_request_id or r.action_id
+    local press=w.pending[key]
+    if not press then return end
+    w.pending[key]=nil
+    if p.capability~="cast_spell" or target~=press.target or p.spell_id~=press.spell then return end
+    if r.outcome=="transport_accepted" or r.outcome=="unknown" then
+        w.pending[r.action_id]=press
+    elseif r.outcome=="failed" and p.server_failure_known and not p.correlation_ambiguous and
+           not p.transport_outcome_unknown and (p.server_failure==47 or p.server_failure==97) then
+        w.recheck[target]=true
+    end
+end
+
 local function on_event(event)
     -- Enemy players join the targets before any module reads the observation,
     -- so every module sees one picture (Tyrande, 16 Dec).
@@ -99,6 +134,7 @@ local function on_event(event)
     if not classes.on_event(event) then return false end
     if spell_invocation and not spell_invocation.on_event(event) then return false end
     if movement and not movement.on_event(event) then return false end
+    warsong_unit_event(event)
     if commands and not commands.on_event(event,observation) then return false end
     if transient_tasks and not transient_tasks.on_event(event) then return false end
     if party_water then party_water.on_event(event,state.partyWater) end
@@ -900,6 +936,7 @@ local function decide_encounter(frame)
             return
         end
         options = options or {}
+        if state.wsgUnits and state.wsgUnits.recheck[target] then options.recheck=true end
         if rank.requiresBehind == true then options.behind = true end
         if ranged_config and commands.ranged_options then
             if (obs.targets or {})[target] and obs.targets[target].entry==ranged_config.creatureEntry then options.rangeYards=rank.maxRange-ranged_config.clearanceYards end
@@ -956,6 +993,11 @@ local function decide_encounter(frame)
     if guid(patient) and members[patient]~=false and alive(players[patient]) and same_map(players[patient],obs.mapId) then
         if out.healingCast then task_support_action=true;return out end
         if support.capability=="cast_spell" and support.sessionId==obs.sessionId and support.selfGuid==obs.selfGuid then
+            if state.wsgUnits and state.wsgUnits.recheck[patient] and
+               not (task_view and (task_view.stationary or task_view.hold)) then
+                out.action=position_for(patient,support.spellId)
+                if out.action then task_support_action=true;return out end
+            end
             support.visitId,support.observationSequence=obs.visitId,state.sequence
             out.action=support;task_support_action=true;return out
         end
@@ -2187,6 +2229,21 @@ local function decide_core(frame)
             spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active(),prior_intent)
     end
     if movement and movement.commit_cloud then out.actionRequestId=movement.commit_cloud(out.action) or out.actionRequestId end
+    local a=out.action
+    if a and current and current.mapId==489 and a.targetGuid and a.targetGuid~=current.selfGuid then
+        if a.capability=="cast_spell" and not out.actionRequestId and a.targets and
+           a.targets.mask==2 and a.targets.objectGuid==a.targetGuid and
+           warsong_unit_spell(classes.for_player(current.players[current.selfGuid]),current.spells[tostring(a.spellId)]) then
+            state.wsgUnits=state.wsgUnits or {session=current.sessionId,body=current.selfGuid,
+                visit=current.visitId,pending={},recheck={}}
+            out.actionRequestId="wsg:unit:"..current.visitId..":"..state.sequence
+            state.wsgUnits.pending[out.actionRequestId]={target=a.targetGuid,spell=a.spellId}
+        elseif a.capability=="approach_target" and a.requireLos and not out.actionRequestId and
+               state.wsgUnits and state.wsgUnits.recheck[a.targetGuid] then
+            out.actionRequestId="wsg:position:"..current.visitId..":"..a.observationSequence
+            state.wsgUnits.recheck[a.targetGuid]=out.actionRequestId
+        end
+    end
     return out
 end
 
