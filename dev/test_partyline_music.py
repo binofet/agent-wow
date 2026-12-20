@@ -58,6 +58,22 @@ def tone_level(samples, hz):
 
 
 class Controls(unittest.TestCase):
+    def test_optional_mix_keeps_the_same_launcher_owner_and_stops(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print"), \
+                patch.object(cli, "Input"), \
+                patch.object(cli.terminal, "run", autospec=True, return_value=0) as handoff:
+            host = cli.Host(Path(tmp).resolve())
+            runs = cli.create(host.state / "runs")
+            for n, mix in enumerate((None, music.Mixer(bytes(2), lambda: NORMAL))):
+                session = cli.create(runs / str(n))
+                cli.run_sender(host, runs, session, b"synthetic", mix)
+                self.assertEqual(handoff.call_count, n + 1)
+                options = handoff.call_args.kwargs
+                self.assertIs(options.get("mix"), mix)
+                self.assertEqual(options["login_home"], host.home)
+                self.assertEqual(options["stops"], host.stops())
+                self.assertIs(options["youtube_ongoing"], True)
+
     def test_private_levels_refresh_without_retargeting(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = cli.Host(Path(tmp).resolve())
