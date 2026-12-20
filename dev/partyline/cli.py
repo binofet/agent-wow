@@ -2,7 +2,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 from functools import cached_property
 import hashlib
@@ -153,6 +153,12 @@ def unique_fields(pairs):
     return fields
 
 
+class _PinWatch:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.failed = False
+
+
 @dataclass(frozen=True, kw_only=True)
 class BoundShot(sender.Verified):
     revocable = True
@@ -162,6 +168,7 @@ class BoundShot(sender.Verified):
     directory: Path
     identity: tuple
     original: sender.Verified
+    _watch: _PinWatch = field(default_factory=_PinWatch, init=False, compare=False, repr=False)
 
     @property
     def stream(self):
@@ -211,16 +218,25 @@ class BoundShot(sender.Verified):
 
         return changed
 
-    def intact(self, now):
-        try:
-            return (release.covers(self.until, now + mux.BLOCK_MS / 1000)
-                    and self.original.current(now) and not self.invalidated())
-        except (OSError, Problem, AttributeError):
+    def intact(self, now, *, wait=False):
+        # The lane, audio and compositor may share a pin. Serialize even the
+        # first cached-property lookup, and latch a failed watch forever.
+        # The final transport guard must never wait for a concurrent check.
+        watch = self._watch
+        if not watch.lock.acquire(blocking=wait):
             return False
+        try:
+            return (not watch.failed and release.covers(self.until, now + mux.BLOCK_MS / 1000)
+                    and self.original.current(now) and not self.invalidated())
+        except (OSError, Problem, AttributeError, RuntimeError, ValueError, struct.error):
+            watch.failed = True
+            return False
+        finally:
+            watch.lock.release()
 
     def current(self, now):
         try:
-            if not self.intact(now):
+            if not self.intact(now, wait=True):
                 return False
             info = self.directory.lstat()
             return (self.oldest is not None
@@ -483,7 +499,7 @@ def program_mix(host):
     return music.Mixer(pcm, controls)
 
 
-def start(host, slate, mix=None, *, lanes=None, dual=False):
+def start(host, slate, mix=None, *, lanes=None, dual=False, cadence=mux.Cadence.STANDARD):
     runs = create(host.state / "runs")
     run = runs / ("run-" + uuid.uuid4().hex)
     run.mkdir(mode=0o700)
@@ -492,12 +508,12 @@ def start(host, slate, mix=None, *, lanes=None, dual=False):
     fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_sender(host, runs, run, slate, mix, lanes=lanes, dual=dual)
+        run_sender(host, runs, run, slate, mix, lanes=lanes, dual=dual, cadence=cadence)
     finally:
         os.close(fd)
 
 
-def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
+def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False, cadence=mux.Cadence.STANDARD):
     write(run / "status.log", b"")
     pointer = run / "pointer"
     write(pointer, run.name.encode())
@@ -505,7 +521,8 @@ def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
     lock = threading.Lock()
     receipt = dict(began=time.time(), attemptedBytes=None)
     if mix is None and not dual and (lanes is None or tuple(lanes) == tuple(CONTROLS)):
-        receipt["programMode"] = "standard" if lanes is None else "gpu"
+        receipt["programMode"] = ("standard" if lanes is None else
+                                  "gpu30" if cadence is mux.Cadence.HD30 else "gpu")
 
     def report_attempted(total):
         receipt["attemptedBytes"] = total
@@ -532,7 +549,7 @@ def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
             feed = {lane: Input(host, folder, lane, event) for lane in CONTROLS}
         else:
             from partyline.gpu import Program
-            program = feed = Program(host, lanes, dual, event)
+            program = feed = Program(host, lanes, dual, event, cadence=cadence)
         identity = host.state.stat()
 
         def permitted():
@@ -578,6 +595,8 @@ def main():
     parser.add_argument("--gpu", action="store_true", help=(
         "Use one persistent CUDA compositor and NVENC video encoder. Verify the resident "
         "fallback before accessing the saved key. Cleared game feeds can join later."))
+    parser.add_argument("--fps30", action="store_true", help=(
+        "Opt into the public --gpu 720p30 profile at 8 Mb/s CBR. Requires a new launch."))
     parser.add_argument("--camera", action="append", default=[], metavar="SLOT",
                         help="Enable another explicitly assigned source slot with --gpu.")
     parser.add_argument("--dual", action="store_true",
@@ -585,6 +604,8 @@ def main():
     parser.add_argument("--slot", help="Operator-assigned input for preview-add or preview-remove.")
     parser.add_argument("--directory", help="Explicit private preview handoff for preview-add.")
     args = parser.parse_args()
+    if args.fps30 and (not args.gpu or args.command or args.recover_from):
+        parser.error("--fps30 requires a normal public --gpu launch")
     if args.recover_from and (args.command or args.mix or args.gpu or args.camera
                               or args.dual or args.slot or args.directory):
         parser.error("recovery uses only the original public sender configuration")
@@ -609,7 +630,8 @@ def main():
                   recovery.confirmed(host, locks, *args.recover_from) as guarded):
                 slate = guarded.check()
                 mode = guarded.recovery.claim()
-                return start(guarded, slate, lanes=tuple(CONTROLS) if mode == "gpu" else None)
+                return start(guarded, slate, lanes=tuple(CONTROLS) if mode in ("gpu", "gpu30") else None,
+                             cadence=mux.Cadence.HD30 if mode == "gpu30" else mux.Cadence.STANDARD)
         except recovery.Refused:
             raise Problem("Could not confirm the failed sender, live event and exclusive custody.") from None
     if args.command in ("status", "stop"):
@@ -625,7 +647,8 @@ def main():
         mix = program_mix(host) if args.mix else None
         if args.command is None:
             lanes = (*CONTROLS, *args.camera) if args.gpu else None
-            return start(host, slate, mix, lanes=lanes, dual=args.dual)
+            return start(host, slate, mix, lanes=lanes, dual=args.dual,
+                         cadence=mux.Cadence.HD30 if args.fps30 else mux.Cadence.STANDARD)
         if mix:
             try:
                 silence = mux.Splicer(slate).silence
