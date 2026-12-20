@@ -297,7 +297,8 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
         reason = window.end_reason
         try:
             if report_end is not None and reason is None:
-                if markers < 0 or window.stopped() or not _clear(paths):
+                # Drain last so even a transient hold during the scan wins.
+                if markers < 0 or not _clear(paths) or window.stopped():
                     reason = "stop_marker"
         except OSError:
             reason = "control_unreadable"
