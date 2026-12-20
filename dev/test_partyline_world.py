@@ -4,6 +4,7 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, ExitStack
 from dataclasses import replace
+import errno
 import fcntl
 import hashlib
 import json
@@ -233,6 +234,101 @@ class Delivery(Fixture):
                 producer.check()
         self.assertEqual(self.control.read_bytes(), b"new owner")
 
+    def test_failed_withdrawal_preserves_successor_and_closes_pin_once(self):
+        with self.delivery() as producer:
+            handoff = producer.handoff
+            handoff.update(producer.binding, producer._allowed)
+            original = self.control.read_bytes()
+            pin, _ = handoff.published
+            with patch.object(os, "unlink", side_effect=PermissionError), self.assertRaises(PermissionError):
+                producer.withdraw()
+            self.assertTrue(os.path.samestat(os.fstat(pin), self.control.stat()))
+            successor = self.host.assets / "next"
+            successor.write_bytes(original)
+            successor.chmod(0o600)
+            successor.replace(self.control)
+            version = cli.stamp(self.control)
+            producer.withdraw()
+            with self.assertRaises(OSError) as closed:
+                os.fstat(pin)
+            self.assertEqual(closed.exception.errno, errno.EBADF)
+            # Reuse the descriptor before the delivery exit callback.
+            reused = os.open(self.control, os.O_RDONLY)
+            self.addCleanup(os.close, reused)
+            self.assertEqual(reused, pin)
+        self.assertTrue(os.path.samestat(os.fstat(reused), self.control.stat()))
+        self.assertEqual(cli.stamp(self.control), version)
+
+    def test_persistent_removal_failure_is_reported_with_unusable_control_and_no_pin_leak(self):
+        with patch.object(os, "unlink", side_effect=PermissionError("still denied")), \
+                self.assertRaisesRegex(PermissionError, "still denied"), self.delivery() as producer:
+            producer.handoff.update(producer.binding, producer._allowed)
+            pin, _ = producer.handoff.published
+            camera = cli.Camera(self.host, "WORLD")
+            with self.assertRaises(PermissionError):
+                producer.withdraw()
+        self.assertFalse(camera.active())
+        self.assertIsNone(cli.camera(self.host, "WORLD", quiet=True))
+        self.assertEqual(self.control.stat().st_mode & 0o777, 0)
+        with self.assertRaises(OSError) as closed:
+            os.fstat(pin)
+        self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_uncertain_unlink_does_not_repeat_or_remove_a_replacement(self):
+        unlink = os.unlink
+        with self.delivery() as producer:
+            producer.handoff.update(producer.binding, producer._allowed)
+            original = self.control.read_bytes()
+
+            def removed(name, **kwargs):
+                unlink(name, **kwargs)
+                self.control.write_bytes(original)
+                self.control.chmod(0o600)
+                raise OSError(errno.EIO, "after unlink")
+
+            with patch.object(os, "unlink", side_effect=removed) as remove, self.assertRaises(OSError):
+                producer.withdraw()
+            remove.assert_called_once()
+            version = cli.stamp(self.control)
+        self.assertEqual(cli.stamp(self.control), version)
+
+    def test_uncertain_rename_never_adopts_an_identical_successor(self):
+        rename = os.replace
+        versions = []
+
+        def replaced(src, dst, **kwargs):
+            rename(src, dst, **kwargs)
+            successor = self.host.assets / "other"
+            successor.write_bytes(self.control.read_bytes())
+            successor.chmod(0o600)
+            rename(successor, self.control)
+            versions.append(cli.stamp(self.control))
+            raise OSError(errno.EIO, "after replace")
+
+        with self.delivery() as producer, patch.object(os, "replace", side_effect=replaced) as move:
+            with self.assertRaisesRegex(OSError, "after replace"):
+                producer.handoff.update(producer.binding, producer._allowed)
+        move.assert_called_once()
+        self.assertEqual(versions, [cli.stamp(self.control)])
+        self.assertEqual(list(self.host.assets.iterdir()), [self.control])
+
+    def test_rename_error_before_and_after_install_never_repeats_or_leaves_a_control(self):
+        rename = os.replace
+        for installed in (False, True):
+            self.current = self.take = replace(self.take, name=f"rename{installed}")
+
+            def fail(src, dst, **kwargs):
+                if installed:
+                    rename(src, dst, **kwargs)
+                raise OSError(errno.EIO, "rename failed")
+
+            with self.subTest(installed=installed):
+                with patch.object(os, "replace", side_effect=fail) as move, \
+                        self.assertRaisesRegex(OSError, "rename failed"), self.delivery() as producer:
+                    producer.handoff.update(producer.binding, producer._allowed)
+                move.assert_called_once()
+                self.assertEqual(list(self.host.assets.iterdir()), [])
+
     def test_preserve_prior_control_and_reject_unknown_or_extended_stop(self):
         self.control.write_bytes(b"earlier owner")
         self.control.chmod(0o600)
@@ -284,6 +380,61 @@ class Pipeline(Fixture):
 
     def test_withdraw_during_warsong_control_flush(self):
         self.withdraw_during_flush("warsong")
+
+    def test_loss_with_failed_lock_or_unlink_disables_shots_and_reconciles_on_exit(self):
+        for error in (errno.ENOLCK, errno.EACCES):
+            self.current = self.take = replace(self.take, name=f"loss{error}")
+            with self.subTest(error=error):
+                with self.delivery() as producer:
+                    producer.receive(self.segment(self.good), self.good)
+                    camera = cli.Camera(self.host, "WORLD")
+                    first, second = self.read_pair(camera)
+                    feed = sender.Feed(mux.Splicer(self.slate), self.clock, self.now)
+                    for shot in (first, second):
+                        feed.offer(shot, feed.epoch)
+                    cut = feed.select()
+                    self.assertTrue(feed.still_playing(cut))
+                    self.assertTrue(second.current(self.now()))
+                    self.current = None
+                    with ExitStack() as fault:
+                        if error == errno.ENOLCK:
+                            fault.enter_context(patch.object(fcntl, "flock", side_effect=OSError(error, "lock")))
+                        else:
+                            fault.enter_context(patch.object(os, "unlink", side_effect=PermissionError(error, "unlink")))
+                        with self.assertRaises(OSError) as failed:
+                            producer.check()
+                    self.assertEqual(failed.exception.errno, error)
+                    self.assertFalse(camera.active())
+                    self.assertFalse(feed.still_playing(cut))
+                    self.assertFalse(second.current(self.now()))
+                    self.assertIsNone(feed.select())
+                    self.assertIsNone(cli.camera(self.host, "WORLD", quiet=True))
+                self.assertFalse(self.control.exists())
+
+    def test_failed_stat_after_control_rename_cannot_leave_a_readable_release(self):
+        rename, fstat = os.replace, os.fstat
+        moved = None
+
+        def publish(src, dst, **kwargs):
+            nonlocal moved
+            rename(src, dst, **kwargs)
+            moved = self.control.stat()
+
+        def fail(fd):
+            nonlocal moved
+            info = fstat(fd)
+            if moved and os.path.samestat(moved, info):
+                moved = None
+                raise OSError(errno.EIO, "after rename")
+            return info
+
+        with self.delivery() as producer:
+            with patch.object(os, "replace", publish), patch.object(os, "fstat", fail), \
+                    self.assertRaisesRegex(OSError, "after rename"):
+                producer.receive(self.segment(self.good), self.good)
+            self.assertTrue(producer.retired)
+            self.assertIsNone(cli.camera(self.host, "WORLD", quiet=True))
+        self.assertEqual(list(self.host.assets.iterdir()), [])
 
     def withdraw_during_flush(self, stage):
         paused, resume = threading.Event(), threading.Event()

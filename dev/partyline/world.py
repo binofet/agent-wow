@@ -189,8 +189,12 @@ class _Producer:
         info = os.fstat(self.directory)
         self.binding = dict(take=take.name, origin=take.origin, until=take.until,
                             device=info.st_dev, inode=info.st_ino)
-        stack.callback(self.withdraw)
+        stack.callback(self._close)
         self.check()
+
+    def _close(self):
+        self.retired = True
+        self.handoff.close()
 
     def withdraw(self):
         # The binding is independent of the writer. Never wait for media

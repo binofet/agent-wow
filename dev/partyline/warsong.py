@@ -49,18 +49,37 @@ def _check(fd, path):
         raise ValueError("private directory replaced")
 
 
+def _stamp(info):
+    # Rename changes ctime, but preserves the pinned inode and its contents.
+    identity = (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns)
+    return identity, info.st_ctime_ns
+
+
 def _version(info):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
         raise ValueError("expected private single-link file")
-    return info.st_dev, info.st_ino, info.st_ctime_ns
+    return _stamp(info)
+
+
+def _matches(info, version):
+    # Only an interrupted rename can lack a post-rename timestamp. The open
+    # descriptor prevents reuse of the staged inode until reconciliation.
+    identity, ctime = version
+    return _stamp(info)[0] == identity and (ctime is None or info.st_ctime_ns == ctime)
+
+
+def _lookup(folder, name):
+    try:
+        return os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
 
 
 def _current(folder, name=_SOURCE):
-    try:
-        return _version(os.stat(name, dir_fd=folder, follow_symlinks=False))
-    except FileNotFoundError:
-        return None
+    info = _lookup(folder, name)
+    return None if info is None else _version(info)
 
 
 @contextmanager
@@ -110,23 +129,46 @@ class _Handoff:
         self.published = None
         self.retired = False
 
+    def _release_pin(self):
+        if self.published is not None:
+            fd, _ = self.published
+            self.published = None
+            os.close(fd)
+
+    def close(self):
+        # Final exit owns the last attempt. Surface a persistent failure, but
+        # never leave a descriptor to be closed again after its number is reused.
+        try:
+            self.withdraw()
+        finally:
+            with self.lock:
+                self._release_pin()
+
     def withdraw(self):
         self.retired = True
-        fd = None
-        try:
-            with self.lock:
-                if self.published is None:
-                    return
-                fd, version = self.published
-                self.published = None
+        with self.lock:
+            if self.published is None:
+                return
+            fd, version = self.published
+            removed = False
+            try:
                 with _locked(self.folder):
-                    if _current(self.folder, self.name) != version:
-                        return
-                    os.unlink(self.name, dir_fd=self.folder)
+                    current = _lookup(self.folder, self.name)
+                    if current is not None and _matches(current, version):
+                        os.unlink(self.name, dir_fd=self.folder)
+                        removed = True
+            except OSError:
+                # Lock or removal failed. Revoke through the exact pinned file,
+                # never through the pathname. Readers require mode 0600. Keep
+                # the new version for a fresh comparison on context exit.
+                info = os.fstat(fd)
+                if _matches(info, version) and stat.S_IMODE(info.st_mode) == 0o600:
+                    os.fchmod(fd, 0)
+                    self.published = fd, _stamp(os.fstat(fd))
+                raise
+            self._release_pin()
+        if removed:
             os.fsync(self.folder)
-        finally:
-            if fd is not None:
-                os.close(fd)
 
     @contextmanager
     def _publication(self, allowed):
@@ -176,28 +218,47 @@ class _Handoff:
                 if not cleared or _current(self.folder, self.name) not in (None, self.previous):
                     self.retired = True
                     return
-                if _version(os.fstat(fd)) != _version(os.stat(
-                        tmp, dir_fd=self.folder, follow_symlinks=False)):
+                staged = _version(os.fstat(fd))
+                if staged != _version(os.stat(tmp, dir_fd=self.folder, follow_symlinks=False)):
                     raise ValueError("staged binding replaced")
-                os.replace(tmp, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
-                tmp = None
-                # Retain the inode even if another generation replaces the path.
-                # Neither inode reuse nor byte-identical contents prove ownership.
-                self.published = fd, _version(os.fstat(fd))
-                fd = None  # Only withdraw owns the descriptor from here on.
+                # Even a failed rename may have installed the file. Give
+                # withdrawal the pin before the first potentially visible write.
+                pin, fd = fd, None
+                pending = staged[0], None
+                self.published = pin, pending
+                try:
+                    os.replace(tmp, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
+                    installed = _version(os.fstat(pin))
+                    if installed[0] != staged[0]:
+                        raise ValueError("binding changed during rename")
+                except BaseException:
+                    self.retired = True
+                    # Recover the exact ctime under the same lock when the
+                    # post-rename descriptor check itself failed.
+                    try:
+                        current = _lookup(self.folder, self.name)
+                        if current is not None and _matches(current, pending):
+                            self.published = pin, _stamp(current)
+                    finally:
+                        self._discard(tmp, pin)
+                    raise
+                self.published = pin, installed
             # Readers already see the binding. Let this or any other source
             # revoke it during durability work and the subsequent observation.
             os.fsync(self.folder)
         finally:
             if fd is not None:
                 try:
-                    if tmp is not None and os.path.samestat(os.fstat(fd), os.stat(
-                            tmp, dir_fd=self.folder, follow_symlinks=False)):
-                        os.unlink(tmp, dir_fd=self.folder)
+                    self._discard(tmp, fd)
                 finally:
                     os.close(fd)
         if not allowed():
             self.withdraw()
+
+    def _discard(self, tmp, fd):
+        info = _lookup(self.folder, tmp)
+        if info is not None and os.path.samestat(os.fstat(fd), info):
+            os.unlink(tmp, dir_fd=self.folder)
 
 
 @contextmanager
@@ -266,7 +327,7 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared):
             current = cleared()
             return current is not None and _owner(current) == owner and active()
 
-        stack.callback(handoff.withdraw)
+        stack.callback(handoff.close)
         i = 0
         while active():
             k = first + i
