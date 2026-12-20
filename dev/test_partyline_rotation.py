@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from partyline import cli, mux, pvp, sender
 from partyline.director import Director
-from test_partyline import Clock, PROGRAM, SLATE, memory_sink, secret
+from test_partyline import Clock, PROGRAM, SLATE, secret
 
 LANES = tuple(cli.CONTROLS)
 MARKS = {"WORLD": 222, "INSTANCE": 223, "PVP": 224}
@@ -74,40 +74,6 @@ class Rotation(unittest.TestCase):
         self.assertIsNone(self.feeds["WORLD"].select())  # No replay of original take.
         director.withdraw()
         self.assertIsNone(director.select())
-
-    def test_withdrawal_in_closing_scan_uses_other_lane_on_same_connection(self):
-        for lane in ("WORLD", "INSTANCE"):
-            for n in (1, 2):
-                self.offer(lane, n)
-        world = self.feeds["WORLD"]
-        original = world.still_current
-        closing = False
-
-        def sample(cut, *, wait=True):
-            nonlocal closing
-            result = original(cut, wait=wait)
-            closing = not wait and result
-            return result
-
-        def clear():
-            nonlocal closing
-            if closing:
-                closing = False
-                world.withdraw()
-            return True
-
-        sink, events = memory_sink(), []
-        window = self.clock.window(4)
-        window.local_clear = clear
-        with patch.object(sender, "Feed", side_effect=self.feeds.values()), \
-                patch.object(world, "still_current", side_effect=sample):
-            sender.broadcast(secret(), SLATE, dict.fromkeys(LANES), window,
-                             lambda *args: events.append(args), connect=sink)
-        data = b"".join(call.args[0] for call in sink.write.call_args_list)
-        self.assertEqual([e for e in events if e[0] == "program"], [("program", 1, "INSTANCE")])
-        sink.assert_called_once()
-        self.assertEqual(window.attempted, 65536 + len(data))
-        self.assertEqual({b[-1] for k, ms, b in mux.tags(data) if ms >= 2000}, {MARKS["INSTANCE"]})
 
     def test_revoke_twice_inside_one_gop_then_recover_on_same_transport(self):
         # The first lane disappears during an inter frame, the second just

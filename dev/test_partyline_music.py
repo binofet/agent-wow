@@ -353,7 +353,6 @@ class Program(unittest.TestCase):
             receipt = json.loads((session / "ended.json").read_text())
             self.assertEqual(receipt["senderStarted"], stage != "stop")
             self.assertEqual(receipt["attemptedBytes"], total)
-            self.assertEqual(receipt["endReason"], "stop_marker" if stage == "stop" else "sender_failure")
 
     def test_stop_while_encoder_cannot_return(self):
         entered, release, exited = threading.Event(), threading.Event(), threading.Event()

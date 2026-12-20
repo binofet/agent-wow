@@ -487,10 +487,9 @@ def run_sender(host, runs, run, slate, mix=None):
     def report_attempted(total):
         receipt["attemptedBytes"] = total
 
-    def report_end(reason, resamples):
+    def report_end(reason):
         if reason is not None:
             receipt["endReason"] = reason
-        receipt["slowControlResamples"] = resamples
 
     def event(*args):
         with lock:

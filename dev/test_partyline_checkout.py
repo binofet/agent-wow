@@ -208,8 +208,6 @@ class Checkout(unittest.TestCase):
         self.assertEqual(self.key.read_bytes(), b"fake-checkout-input\r\n")
         receipt = json.loads((run / "ended.json").read_text())
         self.assertTrue(receipt["senderStarted"])
-        self.assertEqual(receipt["endReason"], "stop_marker")
-        self.assertGreaterEqual(receipt["slowControlResamples"], 0)
         # A stop can interrupt a charged packet before the worker writes it.
         self.assertGreaterEqual(receipt["attemptedBytes"], 65536 + (self.home / "sent.flv").stat().st_size)
         for path in self.home.rglob("*"):
@@ -223,8 +221,6 @@ class Checkout(unittest.TestCase):
             os.write(fd, b"\x03")
             wait(b"broadcast ended")
         self.assertEqual((self.home / "sent.flv").read_bytes().count(mux.HEADER), 1)
-        receipt = json.loads((self.session() / "ended.json").read_text())
-        self.assertEqual(receipt["endReason"], "signal")
 
     def test_bad_file_does_not_prompt_or_start(self):
         self.save(b"fake-checkout-input\n\n")

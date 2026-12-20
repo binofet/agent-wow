@@ -11,7 +11,7 @@ from .link import Link
 from .music import Unavailable
 from .mux import AUDIO, BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
-_TAG_TICK = .001  # FLV timestamps advance in milliseconds.
+_TAG_TICK = .001  # FLV timestamp unit, never a control-read deadline.
 _FLV_CLOCK_MS = 1 << 32
 
 
@@ -25,7 +25,8 @@ class Ended(Exception):
 
 class Window:
     def __init__(self, until, allowance, permitted, *, local_clear=lambda: True,
-                 control_version=lambda: None, cancelled=lambda: False, youtube_ongoing=False,
+                 control_version=lambda: None, cancelled=lambda: False, stopped=lambda: False,
+                 youtube_ongoing=False,
                  clock=boot, wall=time.time, sleep=time.sleep):
         if not callable(permitted) or type(youtube_ongoing) is not bool:
             raise ValueError("invalid broadcast authority")
@@ -44,7 +45,7 @@ class Window:
         self.cancelled = cancelled
         self.ended = False
         self.end_reason = None
-        self.slow_resamples = 0
+        self.stopped = stopped
 
     def end(self, reason):
         # Only fixed codes go to the receipt. In particular, never serialize
@@ -79,45 +80,30 @@ class Window:
             self.end("control_unreadable")
 
     def cut_clear(self, hold, sampled, version):
-        # Check both sides of the standby read after waiting for the feed.
-        # Reject a change even if the marker is already gone. A delayed
-        # scan also gets one fresh sample for unreadable paths and controls
-        # outside the two directories. Neither sample attempts a write.
-        for _ in range(2):
-            start = self.clock()
-            self.check()
-            held = hold()
-            self.check()
-            if version != self.snapshot():
-                self.check()  # Latch a STOP that raced the final lookup.
-                return False
-            now = self.clock()
-            if held or now >= sampled + FRAME_MS/1000:
-                return False
-            if now < start + _TAG_TICK:
-                return True
-        return False
+        # The age bound belongs to the selected picture. A successful
+        # control read has no relationship to the FLV timestamp units.
+        self.check()
+        held = hold()
+        self.check()
+        return (not held and version == self.snapshot()
+                and self.clock() < sampled + FRAME_MS/1000)
 
     def _scan(self, version):
-        # STOP can arrive during the owner check. Conversely, a slow
-        # local lookup can miss a revocation or an earlier STOP path.
-        slow = False
-        while True:
-            if self.permitted() is not True:
-                self.end("owner_revoked")
-            start = self.clock()
+        # Bracket all local lookups with ownership checks. A successful
+        # ongoing scan completes even under sustained scheduling delay.
+        if self.permitted() is not True:
+            self.end("owner_revoked")
+        self._check_local()
+        stable = version is None or version == self.snapshot()
+        if not stable:
             self._check_local()
-            if version is not None and version != self.snapshot():
-                self.end("control_changed")
-            if self.clock() < start + _TAG_TICK:
-                return
-            if slow:
-                # Only an ongoing output with pinned controls can resample
-                # after two late reads. No charge or socket write here.
-                if self.until is not None or version is None:
-                    self.end("control_stale")
-                self.slow_resamples += 1
-            slow = True
+        if self.permitted() is not True:
+            self.end("owner_revoked")
+        if not stable:
+            # A changed STANDBY control discards the cut without ending
+            # the program. STOP is latched separately across all paths.
+            return False
+        return True
 
     def charge(self, cost, *, current=None, sampled=None, intact=None):
         try:
@@ -127,8 +113,10 @@ class Window:
             if (type(cost) is not int or cost < 0
                     or (self.remaining is not None and cost > self.remaining)):
                 self.end("invalid_cost" if type(cost) is not int or cost < 0 else "byte_limit")
-            self._scan(version)
+            stable = self._scan(version)
             if current is not None:
+                if not stable:
+                    return False
                 # Even a nonblocking feed lock leaves filesystem reads for
                 # the current shot and any prior AAC tail. Close the same
                 # pinned scan AFTER both, including on a short write.
@@ -136,15 +124,20 @@ class Window:
                 self._check_time()
                 if not ready:
                     return False
-                selected = self.clock()
-                self._scan(version)
+                if not self._scan(version):
+                    return False
+            # Check after the last path lookup, including on plain
+            # standby writes and zero-cost continuations.
+            if self.stopped():
+                self.end("stop_marker")
+            if current is not None:
                 # Withdrawal can finish during the closing STOP scan or a
                 # prior audio check. Inspect only already pinned state here.
                 retained = intact is None or intact()
                 now = self.clock()
                 # A slow closing scan must not extend a camera decision.
                 # Reject this cut and let the existing fallback take over.
-                if (not retained or now >= selected + _TAG_TICK
+                if (not retained
                         or (sampled is not None and now >= sampled + FRAME_MS/1000)):
                     self._check_time()
                     return False

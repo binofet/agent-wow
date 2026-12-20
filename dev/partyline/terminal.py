@@ -1,12 +1,16 @@
 """One-use show launcher with protected key entry and operator cancellation."""
 from contextlib import ExitStack
+import ctypes
+import errno
 import fcntl
+import io
 import os
 from pathlib import Path
 import re
 import select
 import signal
 import stat
+import struct
 import termios
 import threading
 
@@ -130,6 +134,55 @@ def _directory(path):
     return info
 
 
+def _stop_latch(fd, paths):
+    """Latch changes to the exact stop names across a multi-path scan.
+
+    The sending thread consumes these notifications inline. No service,
+    background thread, or independent lifetime. An absent legacy directory
+    is pinned at its first missing component, never created here.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    names = {}
+    # linux/inotify.h: ONLYDIR, DONT_FOLLOW, DELETE_SELF, MOVE_SELF,
+    # CREATE, DELETE, MOVED_FROM, MOVED_TO and ATTRIB.
+    mask = 0x01000000 | 0x02000000 | 0x400 | 0x800 | 0x100 | 0x200 | 0x40 | 0x80 | 0x04
+    for path in set(paths):
+        target = path
+        while True:
+            wd = libc.inotify_add_watch(fd, os.fsencode(path.parent), mask)
+            if wd >= 0:
+                if path != target and os.path.lexists(path):
+                    raise OSError("Stop controls changed during launch")
+                names.setdefault(wd, set()).add(os.fsencode(path.name))
+                break
+            if ctypes.get_errno() != errno.ENOENT or path.parent == path:
+                raise OSError("Cannot pin stop controls")
+            path = path.parent
+
+
+    header = struct.Struct("iIII")
+
+    def changed():
+        while True:
+            try:
+                data = os.read(fd, io.DEFAULT_BUFFER_SIZE)
+            except BlockingIOError:
+                return False
+            offset = 0
+            while offset + header.size <= len(data):
+                wd, _, _, size = header.unpack_from(data, offset)
+                offset += header.size
+                # No name means the pinned directory itself changed,
+                # an overflow, or removal of a watch. Fail closed.
+                if (not size or wd not in names or
+                        data[offset:offset+size].rstrip(b"\0") in names[wd]):
+                    return True
+                offset += size
+            if not offset or offset != len(data):
+                return True
+    return changed
+
+
 def run(root, session, until, allowance, permitted, standby, reader, event, *,
         stops=(), youtube_ongoing=False, login_home=None, mix=None, report_attempted=None,
         report_end=None):
@@ -171,9 +224,14 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
     Splicer(standby)  # Refuse an unusable emergency loop before asking for any key.
     handlers = {}
     locked = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    markers = -1
     secret = None
     try:
         fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        markers = ctypes.CDLL(None).inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if markers < 0:
+            window.end("control_unreadable")
+        window.stopped = _stop_latch(markers, paths)
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             handlers[signum] = signal.signal(signum, lambda *_: cancelled.set())
         window.check()
@@ -217,9 +275,11 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
     finally:
         if secret is not None:
             secret[:] = bytes(len(secret))
+        if markers >= 0:
+            os.close(markers)
         os.close(locked)
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
         if report_end is not None:
-            report_end(window.end_reason, window.slow_resamples)
+            report_end(window.end_reason)
     return window.attempted
