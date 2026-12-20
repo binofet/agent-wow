@@ -263,7 +263,7 @@ def shared_prefix(proton, shared):
     return prefix, saved["updateTimestamp"]
 
 
-def prepare_prefix(work, proton, shared=None):
+def prepare_prefix(work, proton, shared=None, *, private_input=False):
     prefix = work / ".proton/pfx"
     if shared is None:
         runtime, source = _installed_prefix(proton)
@@ -295,6 +295,10 @@ def prepare_prefix(work, proton, shared=None):
     drives.mkdir()
     (drives / "c:").symlink_to("../drive_c", target_is_directory=True)
     (drives / "z:").symlink_to("/", target_is_directory=True)
+    if private_input:
+        # The filtered recorder uses its own X server for input and focus
+        # events only. The D3D shim still takes the image before presentation.
+        return
     registry = prefix / "user.reg"
     if registry.is_symlink():
         raise ValueError("the copied default user registry is a symbolic link")
@@ -335,14 +339,14 @@ class GpuCapture:
         self.copy_sum, self.copy_max = 0.0, 0.0
         self.recent = deque(maxlen=240)
 
-    def stage(self, proton):
+    def stage(self, proton, *, private_input=False):
         layer = self.work / ".gpu"
         layer.mkdir()
         for name in GPU_FILES:
             target = self.work / name if name in ("d3d9.dll", "wb-scoped-input.exe") else layer / name
             shutil.copyfile(self.package / "gpu" / name, target)
         copy_asset(proton.parent / "files/lib/wine/dxvk/i386-windows/d3d9.dll", self.work / "wb-dxvk-d3d9.dll")
-        prepare_prefix(self.work, proton, self.shared_prefix)
+        prepare_prefix(self.work, proton, self.shared_prefix, private_input=private_input)
         copied_profile_is_private(self.work)
 
     def renderer_environment(self, env, video):
@@ -363,7 +367,7 @@ class GpuCapture:
             result["WB_GPU_CAPTURE_BITRATE"] = os.environ["WB_GPU_CAPTURE_BITRATE"]
         return result
 
-    def poll(self):
+    def poll(self, on_frame=None):
         if self.log.exists():
             with self.log.open() as stream:
                 stream.seek(self.offset)
@@ -396,6 +400,8 @@ class GpuCapture:
                     self.copy_sum += latency
                     self.copy_max = max(self.copy_max, latency)
                     self.recent.append((sequence, pts))
+                    if on_frame is not None:
+                        on_frame(sequence, pts)
                 if match := CLOSED.search(line):
                     self.closed = {"frames": int(match[1]), "outputClosed": True, "reason": "stop_requested"}
         return self.health()
