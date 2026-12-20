@@ -148,6 +148,26 @@ class Delivery(unittest.TestCase):
         self.assertFalse(self.assets.exists())
         self.assertFalse(self.take.exists())
 
+    def test_ongoing_muted_idle_requires_explicit_coverage_and_owner_clearance(self):
+        self.reserve["stop"] = "owner-stop"
+        self.current = self.reserve.copy()
+        with self.assertRaises(ValueError):
+            self.deliver()
+        self.assertFalse(self.source.exists())
+        self.take.rename(self.root / "prior")
+        self.zero.update(until="owner-stop", sceneCovered=True, gameAudio=False,
+                         audio="muted stereo 48000 Hz PCM", audioSource="muted",
+                         panel="none", content="PvP camera")
+
+        def revoke(_):
+            self.assertEqual(json.loads(self.source.read_bytes()), self.binding())
+            self.stop(None)
+
+        self.sleep.side_effect = revoke
+        self.deliver()
+        self.sleep.assert_called_once()
+        self.assertFalse(self.source.exists())
+
     def test_revoked_during_staging_does_not_commit(self):
         def clearance():
             return None if list(self.assets.glob(".source-*")) else self.current

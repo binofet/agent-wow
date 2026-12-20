@@ -103,6 +103,32 @@ class Pairs(unittest.TestCase):
                 pvp.prepare(*self.args, 3)
             codec.assert_not_called()
 
+    def test_explicit_ongoing_idle_contract_does_not_relax_the_original_reader(self):
+        args = (*self.args[:-1], "owner-stop", 2)
+        original = json.loads((self.root / "000002.json").read_bytes())
+        row = dict(original, panel="none", content="PvP camera", gameAudio=False,
+                   audioSource="muted", audio="muted stereo 48000 Hz PCM",
+                   sceneCovered=True, until="owner-stop")
+        self.save(2, "json", json.dumps(row).encode())
+        with patch.object(pvp.time, "time", return_value=self.now), patch.object(pvp, "encode", return_value=PROGRAM) as codec:
+            self.assertEqual(pvp.prepare(*args, lane="PVP").flv, PROGRAM)
+            codec.assert_called_once_with(self.media, covered=True, muted=True)
+            codec.reset_mock()
+            with self.assertRaises(ValueError):
+                pvp.prepare(*args)
+            with self.assertRaises(ValueError):
+                pvp.prepare(*self.args, 2, lane="PVP")
+            for change in (dict(sceneCovered=1), dict(until=self.until), dict(privacyCleared=False),
+                           dict(panel="WORLD"), dict(audioSource="PVP"), dict(gameAudio=True),
+                           dict(audio=original["audio"]), dict(content="Warsong camera")):
+                self.save(2, "json", json.dumps(dict(row, **change)).encode())
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    pvp.prepare(*args, lane="PVP")
+            self.save(2, "json", json.dumps(dict(original, panel="PVP", audioSource="PVP")).encode())
+            with self.assertRaises(ValueError):
+                pvp.prepare(*args, lane="PVP")
+            codec.assert_not_called()
+
     def test_lost_privacy_or_replaced_pair_withholds_both_tracks(self):
         media = self.root / "000003.mkv"
         manifest = self.root / "000003.json"
