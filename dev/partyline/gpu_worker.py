@@ -45,8 +45,9 @@ def planes(frame):
 
 class Lane:
     """One decoder per active source. Leave all delayed media compressed."""
-    def __init__(self, host, lane, av, registration, *, private):
+    def __init__(self, host, lane, av, registration, cadence, *, private):
         self.private = private
+        self.cadence = cadence
         self.host, self.lane, self.registration = host, lane, registration
         self.stop = threading.Event()
         self.codec = pvp._LiveCodec(av, self.stop)
@@ -94,7 +95,9 @@ class Lane:
 
         def picture(raw, muted):
             frames, pcm = self.codec.source(raw, muted)
-            decoded.append((tuple(planes(frames[(3*i + 1)//2]) for i in range(mux.FRAMES)), bytes(pcm)))
+            pictures = tuple(planes(frames[self.cadence.source_index(i)])
+                             for i in range(self.cadence.frames))
+            decoded.append((pictures, bytes(pcm)))
 
         last = pvp._convert(*camera.args, n, self.lane, decode=picture)
         for prepared in (first, last):
@@ -129,7 +132,8 @@ class Lane:
 
 
 class Selector:
-    def __init__(self, host, av, lanes, private):
+    def __init__(self, host, av, lanes, private, cadence):
+        self.cadence = cadence
         self.host, self.av, self.defaults, self.private = host, av, lanes, private
         self.inputs, self.high = {}, {}
         self.current = None
@@ -147,7 +151,7 @@ class Selector:
                 del self.inputs[lane]
         for lane, registration in mapping.items():
             if lane not in self.inputs:
-                self.inputs[lane] = Lane(self.host, lane, self.av, registration, private=self.private)
+                self.inputs[lane] = Lane(self.host, lane, self.av, registration, self.cadence, private=self.private)
 
     def select(self, dual):
         self.refresh()
@@ -207,7 +211,7 @@ def strip(av, selected, ready):
     return tuple(memoryview(p)[:p.width*p.height] for p in result.planes)
 
 
-def encoder(dual):
+def encoder(dual, cadence):
     # Pack all surfaces for one instant in a single raw frame. The filter
     # graph cannot await an absent lane or read a second capture clock.
     height = 1476 if dual else 756
@@ -223,22 +227,29 @@ def encoder(dual):
         graph += ["[a]crop=1280:720:0:0,hwupload,scale_cuda=1216:684[first]",
                   "[base][first]overlay_cuda=x=32:y=0[picture]"]
     graph += ["[picture][title]overlay_cuda=x=0:y=684[out]"]
+    # Bound the VBV below one worker message. Actual tag and fragment sizes
+    # are checked separately for the slate and each camera before delivery.
+    rate = (["-rc", "cbr", "-b:v", "8000k", "-minrate", "8000k", "-maxrate", "8000k",
+             "-bufsize", "1600k"]
+            if cadence is mux.Cadence.HD30 else
+            ["-b:v", "1350k", "-maxrate", "1350k", "-bufsize", "1500k"])
     return subprocess.Popen([
         "ffmpeg", "-nostdin", "-nostats", "-v", "error", "-xerror",
         "-init_hw_device", "cuda=stage:0,primary_ctx=1", "-filter_hw_device", "stage",
         "-filter_complex_threads", "1", "-protocol_whitelist", "pipe", "-f", "rawvideo",
-        "-pixel_format", "yuv420p", "-video_size", f"1280x{height}", "-framerate", "20",
+        "-pixel_format", "yuv420p", "-video_size", f"1280x{height}", "-framerate", str(cadence.value),
         "-threads", "1", "-i", "pipe:0", "-filter_complex", ";".join(graph),
         "-map", "[out]", "-an", "-c:v", "h264_nvenc", "-gpu", "0", "-preset", "p4",
         "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-profile:v", "main",
-        "-g", str(mux.FRAMES), "-forced-idr", "1", "-force_key_frames", f"expr:eq(mod(n,{mux.FRAMES}),0)",
-        "-bf", "0", "-b:v", "1350k", "-maxrate", "1350k", "-bufsize", "1500k",
+        "-g", str(cadence.frames), "-forced-idr", "1", "-force_key_frames",
+        f"expr:eq(mod(n,{cadence.frames}),0)",
+        "-bf", "0", *rate,
         "-fps_mode", "passthrough", "-f", "flv", "-flvflags", "no_duration_filesize",
         "-flush_packets", "1", "pipe:1"
     ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, close_fds=True)
 
 
-def output(pipe):
+def output(pipe, cadence):
     """Check every tag from the continuous, video-only FLV encoder."""
     head = pipe.read(len(mux.HEADER))
     require(head == mux.HEADER[:4] + b"\x01" + mux.HEADER[5:])
@@ -258,11 +269,11 @@ def output(pipe):
             require((not count and ms == 0) or config == body)
             config = body
             continue
-        require(config and body[1] == 1 and ms == (count * mux.FRAME_MS & 0x7fffffff))
+        require(config and body[1] == 1 and ms == (cadence.ms(count) & 0x7fffffff))
         require(mux.idr(body) == (body[0] == 0x17) == (not group))
         group.append(body)
         count += 1
-        if len(group) == mux.FRAMES:
+        if len(group) == cadence.frames:
             yield config, group
             group = []
 
@@ -288,11 +299,11 @@ def soundtrack(av, pcm, slate):
     return frames[1:]
 
 
-def fragment(slate, config, video, audio):
+def fragment(slate, config, video, audio, cadence):
     buf = bytearray(mux.HEADER)
     buf.extend(mux.packet(mux.VIDEO, 0, config))
     buf.extend(mux.packet(mux.AUDIO, 0, slate.config[mux.AUDIO]))
-    packets = [(i*mux.FRAME_MS, mux.VIDEO, body) for i, body in enumerate(video)]
+    packets = [(cadence.ms(i), mux.VIDEO, body) for i, body in enumerate(video)]
     packets.extend((mux.audio_ms(i), mux.AUDIO, body) for i, body in enumerate(audio))
     for ms, kind, body in sorted(packets, key=lambda t: t[0]):
         buf.extend(mux.packet(kind, ms, body))
@@ -405,7 +416,7 @@ def render(av, resident, dual, selector, pipe, pending, sound):
                 previous = prepared, tuple((k, c.pin, c.pair) for k, c in chosen.items())
             reply = sound.submit(chosen) if sound else None
             pending.put((prepared, chosen, ready, idle, reply))
-            for i in range(mux.FRAMES):
+            for i in range(selector.cadence.frames):
                 for component in range(3):
                     for view in views:
                         pipe.write(view[i][component])
@@ -448,7 +459,8 @@ def completed(stream, pending, sound):
         yield group
 
 
-def run(dual, lanes, private):
+def run(dual, lanes, private, cadence):
+    require(not private or cadence is mux.Cadence.STANDARD)
     host = cli.Host(Path.home())
     av = pvp._reader_library()
     require(av is not None)
@@ -459,27 +471,32 @@ def run(dual, lanes, private):
         source.codec_context.thread_count = 1
         frames = tuple(planes(frame) for frame in src.decode(video=0))
     require(len(frames) == 4 * mux.FRAMES)
-    resident = tuple(frames[i:i + mux.FRAMES] for i in range(0, len(frames), mux.FRAMES))
-    selector = Selector(host, av, lanes, private)
+    # Only the pinned 20 fps artwork is rate-adapted. Leave all source
+    # clocks alone, including every original 30 Hz camera presentation.
+    artwork = tuple(frames[i * mux.FRAMES // cadence.frames]
+                    for i in range(4 * cadence.frames))
+    resident = tuple(artwork[i:i + cadence.frames]
+                     for i in range(0, len(artwork), cadence.frames))
+    selector = Selector(host, av, lanes, private, cadence)
     checker = pvp._LiveCodec(av, threading.Event())
     pending = Queue(maxsize=0 if private else 2)
     sound = None if private else Sound(av, slate)
     last_sent = None
     silence = [slate.silence] * 94
-    proc = encoder(dual)
+    proc = encoder(dual, cadence)
     try:
         threading.Thread(target=render, args=(av, resident, dual, selector, proc.stdin, pending, sound),
                          daemon=True).start()
-        for pos, group in enumerate(completed(output(proc.stdout), pending, sound)):
+        for pos, group in enumerate(completed(output(proc.stdout, cadence), pending, sound)):
             config, video, prepared, chosen, ready, idle, audio = group
             primary = next(iter(chosen.values()), None)
             if pos < 4:
-                flv = fragment(slate, config, video, silence)
+                flv = fragment(slate, config, video, silence, cadence)
                 if pos == 0:
                     with av.open(BytesIO(flv), format="flv", options=pvp._INPUT) as decoded:
                         v = decoded.streams.video[0].codec_context
                         print("NVENC program", v.width, v.height, file=sys.stderr, flush=True)
-                checker.verify(flv, True)
+                checker.verify(flv, True, cadence)
                 send({"slate": pos}, flv)
                 continue
             empty = dict(pins=[], ready=ready)
@@ -505,14 +522,14 @@ def run(dual, lanes, private):
                         audio = silence
                 else:
                     audio = silence if muted else soundtrack(av, primary.pcm, slate)
-                flv = fragment(slate, config, video, audio)
-                checker.verify(flv, muted)
+                flv = fragment(slate, config, video, audio, cadence)
+                checker.verify(flv, muted, cadence)
             except Exception:
                 # A soundtrack failure must never gate a good picture. A bad
                 # video still fails independent verification with silence.
                 muted = True
-                flv = fragment(slate, config, video, silence)
-                checker.verify(flv, True)
+                flv = fragment(slate, config, video, silence, cadence)
+                checker.verify(flv, True, cadence)
             rows = [cut.row(lane) for lane, cut in chosen.items()]
             rows[0][-1] = muted
             if (all(c.valid() for c in chosen.values())
@@ -528,7 +545,7 @@ def run(dual, lanes, private):
 
 if __name__ == "__main__":
     try:
-        run(sys.argv[1] == "dual", sys.argv[3:], sys.argv[2] == "private")
+        run(sys.argv[1] == "dual", sys.argv[4:], sys.argv[2] == "private", mux.Cadence(int(sys.argv[3])))
     except Exception as exc:
         import traceback
         print("Compositor", type(exc).__name__,

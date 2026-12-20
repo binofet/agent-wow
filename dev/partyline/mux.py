@@ -1,6 +1,7 @@
 """Splice already encoded, independently decodable 2 s GOPs on one FLV clock."""
 
 from dataclasses import dataclass
+from enum import Enum
 import hashlib
 import subprocess
 
@@ -19,6 +20,28 @@ STANDBY_SHA = "c4c2fa16c042d768e390470673452d7635011b376da13897e7a635151abe3e00"
 def require(ok):
     if not ok:
         raise ValueError("invalid Party Line fragment")
+
+
+class Cadence(Enum):
+    STANDARD = 20
+    HD30 = 30
+
+    @property
+    def frames(self):
+        return self.value * BLOCK_MS // 1000
+
+    def ms(self, index):
+        # Never accumulate a rounded 33 ms tick. Every GOP is exactly 2 s.
+        return (index * 1000 + self.value // 2) // self.value
+
+    def source_index(self, index):
+        # Both profiles consume verified 60-picture camera groups.
+        return (index * 30 + self.value // 2) // self.value
+
+    @property
+    def tick(self):
+        # Use the shorter video interval for stop and freshness guards.
+        return (1000 // self.value) / 1000
 
 
 def latest_eligible(origin, now):
@@ -71,7 +94,7 @@ def idr(video):
     return picture == 5
 
 
-def parse(raw, blocks):
+def parse(raw, blocks, cadence=Cadence.STANDARD):
     require(len(raw) <= 3 << 20)
     config, videos, audio = {}, [], []
     origin = {}
@@ -94,16 +117,23 @@ def parse(raw, blocks):
         first = origin.setdefault(kind, ms)
         require(0 <= first < 50)
         if kind == VIDEO:
-            require(len(body) > 5 and abs(ms-first-len(videos)*FRAME_MS) <= 1)
+            delta = ms - first - cadence.ms(len(videos))
+            require(len(body) > 5 and abs(delta) <= (0 if cadence is Cadence.HD30 else 1))
+            if cadence is Cadence.HD30:
+                # Even a joined transition can contain at most three video
+                # tags plus the adjacent AAC. Reserve space including framing.
+                require(first == 0 and len(body) + 15 <= (1 << 18))
             key = idr(body)
             require(key == (body[0] == 0x17))
-            if len(videos) % FRAMES == 0:
+            if len(videos) % cadence.frames == 0:
                 require(key)
             videos.append(body)
         else:
+            if cadence is Cadence.HD30:
+                require(first == 0 and len(body) + 15 <= 8192)
             require(abs(ms-first-audio_ms(len(audio))) <= 1)
             audio.append(body)
-    require(len(videos) == FRAMES*blocks and len(audio) in (375*blocks//4, (375*blocks+3)//4))
+    require(len(videos) == cadence.frames*blocks and len(audio) in (375*blocks//4, (375*blocks+3)//4))
     return config, videos, audio
 
 
@@ -122,15 +152,17 @@ class Block:
 class Splicer:
     def __init__(self, standby, mix=None):
         require(hashlib.sha256(standby).hexdigest() == STANDBY_SHA)
+        # Always check the pinned artwork in its native 20 fps format.
+        self.cadence = Cadence.STANDARD
         self.config, v, a = parse(standby, 4)
         self.header = HEADER + b"".join(packet(k, 0, self.config[k]) for k in (VIDEO, AUDIO))
         self.mix = mix
         self.silence = a[-1]
-        self.loop = tuple(Block(tuple(v[i*40:(i+1)*40]), ())
+        self.loop = tuple(Block(tuple(v[i*FRAMES:(i+1)*FRAMES]), ())
                           for i in range(4))
 
     def program(self, raw):
-        config, video, audio = parse(raw, 1)
+        config, video, audio = parse(raw, 1, self.cadence)
         require(config == self.config)
         return Block(tuple(video), tuple(audio))
 
@@ -145,7 +177,9 @@ class Splicer:
     def packets(self, block, position):
         """Start each connection at IDR zero, keep the same clock across every cut."""
         first = position * BLOCK_MS
-        video = ((first+i*FRAME_MS, VIDEO, b) for i, b in enumerate(block.video))
+        require(len(block.video) == self.cadence.frames)
+        video = ((self.cadence.ms(position * self.cadence.frames + i), VIDEO, b)
+                 for i, b in enumerate(block.video))
         # 93.75 AAC frames per GOP. Align to the outgoing stream phase. At
         # most one extra packet is omitted or filled with encoded silence.
         lo = (position * 375 + 3) // 4
@@ -156,8 +190,34 @@ class Splicer:
         for ms, k, body in sorted((*video, *audio), key=lambda tag: tag[0]):
             yield ms, packet(k, ms, body)
 
+    def groups30(self, block, position):
+        """Keep both AAC packets before each guard boundary uncommitted.
+
+        A 33/34 ms interval has one or two AAC starts. If only one follows
+        this picture, the *preceding* AAC also overlaps the next picture.
+        Hold the intervening picture with the audio in FLV order, including
+        at the end of a GOP. Two adjacent intervals always have >= 3 AAC
+        starts, so a write holds at most two pictures plus one prior tail.
+        """
+        require(self.cadence is Cadence.HD30)
+        packets = list(self.packets(block, position))
+        # Check the delivered audio too, including a replacement program mix.
+        require(all(len(tag) <= (8192 if tag[0] == AUDIO else 1 << 18)
+                    for _, tag in packets))
+        indices = [i for i, (_, tag) in enumerate(packets) if tag[0] == VIDEO]
+        groups, first = [], 0
+        for i, following in zip(indices, indices[1:] + [len(packets)]):
+            require(following - i in (2, 3))
+            if following - i == 3:
+                groups.append(packets[first:i+1])
+                first = i + 1
+        tail = packets[first:]
+        require([tag[0] for _, tag in tail] in ([AUDIO, AUDIO], [AUDIO, AUDIO, VIDEO, AUDIO]))
+        return groups, tail
+
     def playout(self, block, position, tail, *, continuous):
         """Resolve the previous GOP's audio only once the next shot is known."""
+        require(self.cadence is Cadence.STANDARD)
         # An AAC packet can straddle the picture cut and the decoder overlaps
         # one more packet. Hold both until the boundary (at most 43 ms). In
         # every phase both start AFTER the last video frame at 1950 ms.
