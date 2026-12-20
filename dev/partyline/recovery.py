@@ -137,6 +137,7 @@ class Handoff:
                     and cli.owned(current) and record(self.pointer) == current.name.encode())
         end = receipt(self.run)
         require(end.get("stopClear") is True and end["senderStarted"] is True
+                and end.get("programMode") in ("standard", "gpu")
                 and end["endReason"] == "sender_failure"
                 and type(end["attemptedBytes"]) is int and end["attemptedBytes"] > 0
                 and type(end["began"]) is float and type(end["ended"]) is float
@@ -163,7 +164,7 @@ class Handoff:
         # normal one-use sender marker or replaced the session pointer.
         cli.write(self.host.state / ("claimed-" + self.run.name), b"recovery attempted\n")
         os.fsync(self.locks[0][1])
-        self.reconcile()
+        return self.reconcile()["programMode"]
 
     def before_launch(self, current, locked):
         self.confirm_event(self.reconcile(current, locked))

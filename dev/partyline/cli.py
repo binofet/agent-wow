@@ -102,7 +102,7 @@ class Host:
                 [c / "day/YOUTUBE-HOLD", c / "morning/YOUTUBE-HOLD",
                  self.state / "STOP", self.state / "YOUTUBE-HOLD"])
 
-    def check(self):
+    def check(self, *, local=False):
         for stop in self.stops():
             if not terminal._clear([stop]):
                 raise Problem(f"Operator hold active at {stop}")
@@ -115,7 +115,8 @@ class Host:
         if hashlib.sha256(raw).hexdigest() != mux.STANDBY_SHA:
             raise Problem(f"Wrong standby clip at {path}")
         mux.Splicer(raw)
-        output._AV()
+        if not local:
+            output._AV()
         return raw
 
 
@@ -232,6 +233,7 @@ class BoundShot(sender.Verified):
 
 # Each source owner can publish and revoke independently. Do not search
 # the incoming tree or accept a path or a display label from a descriptor.
+CAMERA_SCAN = .25  # Original input discovery cadence.
 CONTROLS = {"WORLD": "source-WORLD.json", "INSTANCE": "source-INSTANCE.json", "PVP": "source.json"}
 
 
@@ -241,7 +243,8 @@ class Camera:
         from partyline import pvp
         self.pvp = pvp
         self.lane = lane
-        self.control = private(host.assets) / CONTROLS[lane]
+        pvp.content_for(lane)
+        self.control = private(host.assets) / CONTROLS.get(lane, f"source-{lane}.json")
         self.version = stamp(self.control)
         data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
         now = time.time()
@@ -264,7 +267,7 @@ class Camera:
 
     def probe(self, slate):
         _, _, _, origin, _ = self.args
-        start = int((time.time() - origin - 30) // 2) - 2
+        start = mux.first_playable(origin, time.time())
         splicer = mux.Splicer(slate)
         for n in (start, start + 1):
             item = self.pvp.prepare(*self.args, n, lane=self.lane)
@@ -334,7 +337,7 @@ class Input:
         while not self.cancelled.is_set():
             source = camera(self.host, self.lane, quiet=True)
             if source is None:
-                self.cancelled.wait(.25)
+                self.cancelled.wait(CAMERA_SCAN)
                 continue
             # Re-publication of the same take cannot change its origin, extend
             # the hard stop, or un-latch its monotonic cutoff on a clock rollback.
@@ -480,7 +483,7 @@ def program_mix(host):
     return music.Mixer(pcm, controls)
 
 
-def start(host, slate, mix=None):
+def start(host, slate, mix=None, *, lanes=None, dual=False):
     runs = create(host.state / "runs")
     run = runs / ("run-" + uuid.uuid4().hex)
     run.mkdir(mode=0o700)
@@ -489,18 +492,20 @@ def start(host, slate, mix=None):
     fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_sender(host, runs, run, slate, mix)
+        run_sender(host, runs, run, slate, mix, lanes=lanes, dual=dual)
     finally:
         os.close(fd)
 
 
-def run_sender(host, runs, run, slate, mix=None):
+def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
     write(run / "status.log", b"")
     pointer = run / "pointer"
     write(pointer, run.name.encode())
     pointer.replace(host.state / "current")
     lock = threading.Lock()
     receipt = dict(began=time.time(), attemptedBytes=None)
+    if mix is None and not dual and (lanes is None or tuple(lanes) == tuple(CONTROLS)):
+        receipt["programMode"] = "standard" if lanes is None else "gpu"
 
     def report_attempted(total):
         receipt["attemptedBytes"] = total
@@ -520,9 +525,14 @@ def run_sender(host, runs, run, slate, mix=None):
 
     print("YouTube can go live immediately. Recombobulating plays first. "
           "Ctrl+C or ./connect stop ends this run.", flush=True)
+    program = None
     try:
-        folder = create(run / "input")
-        feed = {lane: Input(host, folder, lane, event) for lane in CONTROLS}
+        if lanes is None:
+            folder = create(run / "input")
+            feed = {lane: Input(host, folder, lane, event) for lane in CONTROLS}
+        else:
+            from partyline.gpu import Program
+            program = feed = Program(host, lanes, dual, event)
         identity = host.state.stat()
 
         def permitted():
@@ -530,7 +540,7 @@ def run_sender(host, runs, run, slate, mix=None):
                     and (host.recovery is None or host.recovery.intact()))
 
         terminal.run(runs, run.name, None, None, permitted, slate, feed,
-                     event, stops=host.stops(), youtube_ongoing=True,
+                     event, stops=[*host.stops(), host.state / ("cancel-" + run.name)], youtube_ongoing=True,
                      login_home=host.home, mix=mix, report_attempted=report_attempted,
                      report_end=report_end, recovery=host.recovery)
     except sender.Ended:
@@ -541,8 +551,12 @@ def run_sender(host, runs, run, slate, mix=None):
         receipt.setdefault("endReason", "sender_failure")
         raise
     finally:
-        receipt.update(ended=time.time(), senderStarted=(run / "sender.started").exists())
-        write(run / "ended.json", json.dumps(receipt).encode())
+        try:
+            if program is not None:
+                program.cancel()
+        finally:
+            receipt.update(ended=time.time(), senderStarted=(run / "sender.started").exists())
+            write(run / "ended.json", json.dumps(receipt).encode())
 
 
 def main():
@@ -554,33 +568,64 @@ def main():
         epilog="check verifies standby and probes each released camera offline. "
                "Standby plays until an approved camera is ready. Ctrl+C or stop ends just this run. "
                "check, status, stop and help never read the key.")
-    parser.add_argument("command", choices=("check", "status", "stop"), nargs="?")
+    parser.add_argument("command", choices=("check", "status", "stop", "preview", "preview-add", "preview-remove"), nargs="?")
     parser.add_argument("--mix", action="store_true", help=(
         "Opt into private mix.json beside the standby clip. Set music (true loads a private "
         "48 kHz mono PCM16 music.wav), musicDb and gameDb (dB up to 0), muteMusic and muteGame "
         "(booleans). Atomically replace this 0600 file for level and mute changes at block boundaries."))
     parser.add_argument("--recover-from", nargs=5, metavar=("RUN", "UNIT", "INVOCATION", "CHANNEL", "VIDEO"),
                         help="Operator-pinned systemd OnFailure handoff for a confirmed public sender failure.")
+    parser.add_argument("--gpu", action="store_true", help=(
+        "Use one persistent CUDA compositor and NVENC video encoder. Verify the resident "
+        "fallback before accessing the saved key. Cleared game feeds can join later."))
+    parser.add_argument("--camera", action="append", default=[], metavar="SLOT",
+                        help="Enable another explicitly assigned source slot with --gpu.")
+    parser.add_argument("--dual", action="store_true",
+                        help="With --gpu, show two cleared views side by side with primary audio.")
+    parser.add_argument("--slot", help="Operator-assigned input for preview-add or preview-remove.")
+    parser.add_argument("--directory", help="Explicit private preview handoff for preview-add.")
     args = parser.parse_args()
+    if args.recover_from and (args.command or args.mix or args.gpu or args.camera
+                              or args.dual or args.slot or args.directory):
+        parser.error("recovery uses only the original public sender configuration")
+    if args.command == "preview":
+        args.gpu = True
+    if args.command in ("preview-add", "preview-remove"):
+        if not args.slot:
+            parser.error("supply the source --slot")
+        from partyline import preview
+        return preview.change(Host(Path.home()), args.slot, args.directory, args.command == "preview-remove")
+    if args.slot or args.directory:
+        parser.error("--slot and --directory require a preview command")
+    if (args.dual or args.camera) and not args.gpu:
+        parser.error("additional slots and dual view require --gpu")
+    if args.gpu and args.command == "check":
+        parser.error("check is for the original isolated camera path")
     host = Host(Path.home())
     if args.recover_from:
-        if args.command or args.mix:
-            parser.error("failure recovery is only for the standard public sender")
         from partyline import recovery
         try:
-            with ownership(host, checking=True) as locks, recovery.confirmed(host, locks, *args.recover_from) as guarded:
+            with (ownership(host, checking=True) as locks,
+                  recovery.confirmed(host, locks, *args.recover_from) as guarded):
                 slate = guarded.check()
-                guarded.recovery.claim()
-                return start(guarded, slate)
+                mode = guarded.recovery.claim()
+                return start(guarded, slate, lanes=tuple(CONTROLS) if mode == "gpu" else None)
         except recovery.Refused:
             raise Problem("Could not confirm the failed sender, live event and exclusive custody.") from None
     if args.command in ("status", "stop"):
         return control(host, args.command == "stop")
+    if args.command == "preview":
+        from partyline import preview
+        if args.mix:
+            parser.error("preview uses isolated game audio or mute")
+        with ownership(host, checking=True):
+            return preview.run(host, host.check(local=True), (*CONTROLS, *args.camera), args.dual)
     with ownership(host, args.command == "check"):
         slate = host.check()
         mix = program_mix(host) if args.mix else None
         if args.command is None:
-            return start(host, slate, mix)
+            lanes = (*CONTROLS, *args.camera) if args.gpu else None
+            return start(host, slate, mix, lanes=lanes, dual=args.dual)
         if mix:
             try:
                 silence = mux.Splicer(slate).silence
