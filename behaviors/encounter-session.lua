@@ -370,8 +370,14 @@ local function heal_clearance_fallback(obs, frame, support)
     return {reason="walk_to_clear_reach",to=H.walkTo,id=wid}
 end
 local function proposal(obs, kind, target, spell)
-    return {capability=kind, sessionId=obs.sessionId, selfGuid=obs.selfGuid,
+    local action = {capability=kind, sessionId=obs.sessionId, selfGuid=obs.selfGuid,
             targetGuid=target, spellId=spell, visitId=obs.visitId, observationSequence=state.sequence}
+    if kind=="offense" and obs.mapId==489 and (obs.hostilePlayers or {})[target] and
+       ((obs.spells or {})[tostring(spell)] or {}).capability=="generic" then
+        action.capability="cast_spell"
+        action.targets={mask=2,objectGuid=target}
+    end
+    return action
 end
 
 local function known_runner(target)
@@ -429,6 +435,11 @@ local function damage_spell(obs, target, options)
     end
     local radius=target and pulse_radius(obs,tostring(target.guid))
     if radius then options.ranged_only=true;options.minimum_max_range=radius end
+    if obs.mapId==489 and target and target.player and not guid(obs.activeMeleeTargetGuid) and
+       not options.genericDamageFamily then
+        local class=classes.for_player((obs.players or {})[obs.selfGuid])
+        if class then options.genericDamageFamily=class.wsg_damage_family end
+    end
     if ranged_config and target and target.entry==ranged_config.creatureEntry then
         options.ranged_only=true;options.minimum_max_range=ranged_config.minRangeYards+2*ranged_config.clearanceYards
     end

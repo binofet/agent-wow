@@ -1,0 +1,97 @@
+"""Synthetic coverage for the five classes absent from the recorded pair."""
+import unittest
+
+import test_encounter_kite as kite
+
+
+@unittest.skipUnless(kite.BINARY, 'requires luapolicy')
+class OtherClasses(unittest.TestCase):
+    setUpClass = classmethod(kite.Kite.setUpClass.__func__)
+    play = kite.Kite.play
+
+    def test_ranged_choice_needs_a_learned_rank(self):
+        # The catalog classifies Lightning Bolt and Fire Blast for offense.
+        # Compound Frostbolt is generic and covered by test_encounter_kite.
+        for cls, spell, family, cast, damage, reach in ((7, 548, 403, 2500, 49, 30),
+                                                       (8, 2137, 2136, 0, 64, 20)):
+            o = kite.observation()
+            me = o['players']['4']
+            me.update(classId=cls, level=19)
+            o['hostilePlayers']['9'].update(x=me['x'] + 15)
+            o['hostilePlayers']['9'].pop('meleeHitSelfAgeMs')
+            o['targetMovement']['rangeYards'] = reach
+            o['spells'] = {str(spell): dict(kite.spell(family, cast, damage), maxRange=reach)}
+            first, = self.play(o)
+            self.assertEqual((first['action']['capability'], first['action']['spellId']), ('offense', spell))
+            o['spells'][str(spell)]['known'] = False
+            without, = self.play(o)
+            self.assertNotEqual((without.get('action') or {}).get('spellId'), spell)
+
+    def test_hunter_arcane_shot_uses_generic_player_target(self):
+        # The equipped-weapon requirement keeps this family out of offense.
+        o = kite.observation()
+        me = o['players']['4']
+        me.update(classId=3, level=19)
+        enemy = o['hostilePlayers']['9']
+        enemy.update(x=me['x'] + 19)
+        enemy.pop('meleeHitSelfAgeMs')
+        o['targetMovement']['rangeYards'] = 35
+        o['spells'] = {str(spell): dict(kite.spell(3044, 0, dmg), capability='generic', rank=rank,
+                                       maxRange=35, categoryCooldownMs=6000,
+                                       auraEffects=[dict(kind=2, a=6, b=0, aura=0)])
+                       for spell, rank, dmg in ((3044, 1, 15), (14281, 2, 23))}
+        a = self.play(o)[0]['action']
+        self.assertEqual((a['capability'], a['spellId'], a['targets']),
+                         ('cast_spell', 14281, dict(mask=2, objectGuid='9')))
+        o['spells']['14281']['known'] = False
+        self.assertEqual(self.play(o)[0]['action']['spellId'], 3044)
+        for field, value in (('known', False), ('available', False), ('familyId', 1978),
+                             ('metadataKnown', False), ('cost', '151')):
+            row = o['spells']['3044']
+            before, row[field] = row[field], value
+            self.assertNotEqual(self.play(o)[0].get('action', {}).get('spellId'), 3044)
+            row[field] = before
+        enemy['x'] = me['x'] + 42
+        o.pop('targetMovement')
+        self.assertEqual(self.play(o)[0]['action']['capability'], 'approach_target')
+        enemy['x'] = me['x'] + 19
+        o['mapId'] = me['mapId'] = enemy['mapId'] = 429
+        self.assertNotEqual(self.play(o)[0].get('action', {}).get('spellId'), 3044)
+
+    def test_shaman_and_paladin_share_direct_triage(self):
+        # Lesser Healing Wave is a classified direct heal at 20. Level 19
+        # Healing Wave is generic (selector 45), absent from HealingOptions.
+        for cls, level, spell, cast, amount in ((7, 20, 8004, 1500, 174), (2, 19, 635, 2500, 55)):
+            o = kite.observation(True)
+            me = o['players']['4']
+            me.update(classId=cls, level=level, health=105)
+            o['hostilePlayers'] = {}
+            h = o['healing']
+            h['caster'].update(mana=100)
+            h['patients'] = [dict(guid='4', health=105, maxHealth=500, distance=0)]
+            h['spells'][0].update(spellId=spell, castMs=cast, amount=amount, level=20 if cls == 7 else 1)
+            o['spells'] = {str(spell): dict(o['spells']['2050'], castTimeMs=cast)}
+            first, = self.play(o, role='healer', engage=False)
+            a = first['action']
+            self.assertEqual((a['capability'], a['spellId'], a['targetGuid']), ('heal', spell, '4'))
+            h['patients'][0]['health'] = me['health'] = 500
+            healthy, = self.play(o, role='healer', engage=False)
+            self.assertNotEqual((healthy.get('action') or {}).get('capability'), 'heal')
+
+    def test_death_knight_uses_shared_swing_and_control_recovery(self):
+        # A higher bracket. No level 19 Death Knight or invented rune spell.
+        o = kite.observation()
+        me = o['players']['4']
+        me.update(classId=6, level=59, raceKnown=True, raceId=1, powerType=6, power=0)
+        o['hostilePlayers']['9'].update(x=me['x'] + 3, level=59)
+        o['targetMovement']['rangeYards'] = 3.5
+        o.update(meleeKnown=True, activeMeleeTargetGuid='0',
+                 spells={'59752': dict(known=True, available=True, metadataKnown=True, familyId=59752)})
+        first, = self.play(o)
+        self.assertEqual(first['action']['capability'], 'melee_start')
+        o['support']['playerAuras'][0]['auras'] = [dict(negative=True, auraTypes=[12])]
+        controlled, = self.play(o)
+        self.assertEqual(controlled['action']['spellId'], 59752)
+        o['spells']['59752']['known'] = False
+        missing, = self.play(o)
+        self.assertNotEqual((missing.get('action') or {}).get('spellId'), 59752)
