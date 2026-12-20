@@ -127,13 +127,24 @@ def ownership(host, checking=False):
         yield
 
 
+def unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise Problem("Duplicate camera field")
+        fields[key] = value
+    return fields
+
+
 @dataclass(frozen=True, kw_only=True)
 class BoundShot(sender.Verified):
+    revocable = True
     control: Path
     version: tuple
     until: int
     directory: Path
     identity: tuple
+    original: sender.Verified
 
     def current(self, now):
         try:
@@ -141,7 +152,7 @@ class BoundShot(sender.Verified):
             return (self.oldest is not None and now + mux.BLOCK_MS / 1000 <= self.until
                     and (info.st_dev, info.st_ino) == self.identity
                     and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
-                    and super().current(now) and stamp(self.control) == self.version)
+                    and self.original.current(now) and stamp(self.control) == self.version)
         except (OSError, Problem):
             return False
 
@@ -153,7 +164,7 @@ class Camera:
         self.pvp = pvp
         self.control = host.assets / "source.json"
         self.version = stamp(self.control)
-        data = json.loads(self.control.read_bytes())
+        data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
         if (stamp(self.control) != self.version or not isinstance(data, dict)
                 or set(data) != {"take", "device", "inode", "origin", "until"}
                 or not isinstance(data["take"], str)
@@ -192,7 +203,7 @@ class Camera:
     def bound(self, item):
         return BoundShot(item.sequence, item.captured, item.flv, item.oldest,
                          control=self.control, version=self.version, until=self.args[-1],
-                         directory=Path(self.args[0]), identity=self.args[1])
+                         directory=Path(self.args[0]), identity=self.args[1], original=item)
 
     def __call__(self):
         if stamp(self.control) != self.version:
@@ -272,7 +283,7 @@ def control(host, stop):
     run = private(root / "runs" / name)
     if (run / "ended.json").is_file():
         print("Stopped.", run)
-    elif not owned(root):
+    elif not owned(run):
         print("No launcher running. Last run has no end receipt.", run)
     elif stop:
         # Stop only this exact run. No PID signalling or persistent global stop.
@@ -282,7 +293,7 @@ def control(host, stop):
             pass
         print("Stop requested for", run, flush=True)
         deadline = time.monotonic() + 8
-        while owned(root) and path.read_text().strip() == name:
+        while owned(run) or (owned(root) and path.read_text().strip() == name):
             if time.monotonic() >= deadline:
                 raise Problem("Stop pending. Check ./connect status before restarting.")
             time.sleep(.05)
@@ -307,6 +318,17 @@ def start(host, slate, source):
     runs = create(host.state / "runs")
     run = runs / ("run-" + uuid.uuid4().hex)
     run.mkdir(mode=0o700)
+    # A preflight can hold the outer lock while current still points at a
+    # crashed predecessor. Only this exact directory identifies the sender.
+    fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_sender(host, runs, run, slate, source)
+    finally:
+        os.close(fd)
+
+
+def run_sender(host, runs, run, slate, source):
     write(run / "status.log", b"")
     pointer = run / "pointer"
     write(pointer, run.name.encode())

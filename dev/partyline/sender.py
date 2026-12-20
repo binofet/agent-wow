@@ -7,7 +7,7 @@ import threading
 import time
 
 from .link import Link
-from .mux import BLOCK_MS, FRAME_MS, Block, Splicer
+from .mux import BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
 _TAG_TICK = .001  # FLV timestamps advance in milliseconds.
 _FLV_CLOCK_MS = 1 << 32
@@ -132,6 +132,9 @@ class Verified:
     captured: float  # End of the block, for minimum delay.
     flv: bytes
     oldest: float | None = None
+
+    # A live owner can revoke a block even after its first picture.
+    revocable = False
 
     def current(self, now):
         # Legacy approved readers supply just the end of a fixed-length
@@ -355,7 +358,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 
                 def emit(block, selected=None):
-                    nonlocal tail, tail_source
+                    nonlocal tail, tail_source, previous, slate
                     # Prepare the safe prefix first. A continuous, still-current
                     # tail can replace it only in the same worker write as the
                     # first picture. No wait can separate those decisions.
@@ -375,8 +378,25 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                         tail = []  # Never replay the prefix on a late fallback.
                         if not send(ms, picture, selected):
                             return False
-                    for t, raw in packets[prefix+1:]:
-                        send(t, raw)
+                    live = selected if selected and selected.item.revocable else None
+                    for i in range(prefix+1, len(packets)):
+                        t, raw = packets[i]
+                        if send(t, raw, live):
+                            continue
+                        # Start the loop at an IDR on the very next video
+                        # timestamp. Mute every unsent AAC tag including the
+                        # held pair, without resetting the connection clock.
+                        discard()
+                        tail, tail_source = [], None
+                        fallback = iter(mux.loop[slate % len(mux.loop)].video)
+                        slate += 1
+                        previous = "standby"
+                        report("standby", position)
+                        for stamp, tag in packets[i:] + next_tail:
+                            kind = tag[0]
+                            body = next(fallback) if kind == VIDEO else mux.silence
+                            send(stamp, packet(kind, stamp, body))
+                        return True
                     tail = next_tail
                     tail_source = selected.item if selected else None
                     return True

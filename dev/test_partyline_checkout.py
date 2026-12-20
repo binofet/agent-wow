@@ -210,6 +210,18 @@ class Checkout(unittest.TestCase):
         self.assertIn("Wrong standby", self.command(self.a, "check", ok=False))
         self.assertEqual(old.joinpath("air-test").read_text(), "preserve")
 
+    def test_diagnostic_cannot_revive_an_orphan(self):
+        name = "run-" + "1"*32
+        old = cli.create(self.host.state / "runs" / name)
+        self.host.state.chmod(0o700)
+        pointer = self.host.state / "current"
+        pointer.touch(mode=0o600)
+        pointer.write_text(name)
+        with cli.ownership(self.host, checking=True):
+            for command in ("status", "stop"):
+                self.assertIn("No launcher running", self.command(self.b, command))
+        self.assertEqual(list(old.iterdir()), [])
+
     def test_camera_withdrawal_expires_queued_blocks(self):
         control = self.host.assets / "source.json"
         control.touch(mode=0o600)
@@ -217,7 +229,8 @@ class Checkout(unittest.TestCase):
         info = directory.stat()
         shot = cli.BoundShot(1, 60, b"example", 58, control=control,
                              version=cli.stamp(control), until=110,
-                             directory=directory, identity=(info.st_dev, info.st_ino))
+                             directory=directory, identity=(info.st_dev, info.st_ino),
+                             original=cli.sender.Verified(1, 60, b"example", 58))
         self.assertTrue(shot.current(100))
         self.assertFalse(shot.current(109))
         directory.chmod(0o755)
@@ -227,6 +240,12 @@ class Checkout(unittest.TestCase):
         self.assertFalse(shot.current(100))
 
     def test_program_then_owner_withdrawal_without_reconnecting(self):
+        self.cut_on_first_picture("control.unlink()")
+
+    def test_program_then_owner_replacement_without_reconnecting(self):
+        self.cut_on_first_picture("control.with_suffix('.new').replace(control)")
+
+    def cut_on_first_picture(self, withdraw):
         reader = self.a.parent / "dev/partyline/pvp.py"
         video = clip().replace(b"\x65\x00", b"\x65\xee")
         self.assertNotEqual(clip(), video)
@@ -240,8 +259,23 @@ class Checkout(unittest.TestCase):
         control.touch(mode=0o600)
         control.write_text(json.dumps(dict(metadata, inode=info.st_ino+1)))
         self.assertIn("Standby only", self.command(self.a, "check"))
+        for field, other in [("take", "other"), ("inode", info.st_ino+1), ("until", now-1)]:
+            duplicate = json.dumps({field: other})[1:-1]
+            original = json.dumps(metadata)[1:-1]
+            for pair in [(duplicate, original), (original, duplicate)]:
+                control.write_text("{" + ",".join(pair) + "}")
+                self.assertIn("Standby only", self.command(self.a, "check"))
         control.write_text(json.dumps(metadata))
         self.assertIn("Two delayed gameplay blocks verified", self.command(self.a, "check"))
+        shutil.copy(control, control.with_suffix(".new"))
+        # Cut at the first program picture before the worker acknowledges it.
+        output = reader.with_name("output.py")
+        output.write_text(output.read_text().replace("self.sink.flush()", f"""self.sink.flush()
+        if packet[0] == 9 and int.from_bytes(packet[4:7], 'big') == 2000:
+            control = Path({str(control)!r})
+            {withdraw}
+        if packet[0] == 9 and int.from_bytes(packet[4:7], 'big') == 4000:
+            (Path.home() / 'complete').touch()"""))
         approved = control.with_suffix(".pending")
         control.rename(approved)
         with self.terminal(self.a) as (fd, wait):
@@ -252,13 +286,18 @@ class Checkout(unittest.TestCase):
             approved.rename(control)
             wait(b"program 1")
             sink = self.home / "sent.flv"
-            deadline = time.monotonic() + 1
-            while b"\x65\xee" not in sink.read_bytes() and time.monotonic() < deadline:
-                time.sleep(.01)
-            self.assertIn(b"\x65\xee", sink.read_bytes())
-            control.unlink()
-            wait(b"standby 2")
+            wait(b"standby 1")
+            deadline = time.monotonic() + 5
+            while not (self.home / "complete").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.03)
             self.command(self.b, "stop")
             wait(b"broadcast ended")
         self.assertEqual(sink.read_bytes().count(mux.HEADER), 1)
         self.assertEqual(sink.read_bytes().count(b"\x65\xee"), 1)
+        _, pictures, silence = mux.parse(self.slate, 4)
+        rows = list(mux.tags(sink.read_bytes()))
+        video = [(ms, b) for k, ms, b in rows if k == mux.VIDEO and 2000 < ms < 4000]
+        audio = [(ms, b) for k, ms, b in rows if k == mux.AUDIO and 2000 < ms < 4000]
+        self.assertEqual(video, list(zip(range(2050, 4000, 50), pictures[40:79])))
+        self.assertEqual(audio, [(mux.audio_ms(i), silence[-1]) for i in range(94, 188)])
