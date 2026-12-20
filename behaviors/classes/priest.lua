@@ -7,6 +7,7 @@ M.cloth_caster=true
 M.prefer_behind=false
 M.gear={}
 M.spells={mana_reserve_fraction=.15}
+M.wsg_periodic_heal=139 -- Renew
 M.buffs={reserve_fraction=.30}
 -- Prayer and single-target Fortitude have separate rank chains. Their
 -- corresponding levels grant the same base Stamina, regardless of caster.
