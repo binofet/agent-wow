@@ -124,6 +124,21 @@ class DesktopCaptureTest(unittest.TestCase):
         self.assertEqual(events, [(23, 1), (23, 0)])
         conn.x11.XSetInputFocus.assert_not_called()
 
+    def test_frame_clock_selects_native_backing_for_cli_size_list(self):
+        # Stop at the first geometry check. The native window must reject
+        # resize even when the output dimensions came from argparse.
+        for size, clock, scaled in (([1280, 720], StringIO(), False), ((1280, 720), StringIO(), False),
+                                    ([640, 360], StringIO(), True), ([1280, 720], None, True)):
+            with (self.subTest(size=size, clock=clock), patch.object(capture, "Connection") as open_x,
+                  patch.object(capture, "owned_process", return_value=(1, 2)),
+                  patch.object(capture, "require_window", side_effect=capture.WindowClosed) as geometry):
+                conn = open_x.return_value.__enter__.return_value
+                conn.title.return_value = capture.WOW_TITLE
+                with self.assertRaises(capture.WindowClosed):
+                    capture.capture(":1", Path("/fixture"), 7, 1280, 720, 30, 1,
+                                    timestamped=True, frame_clock=clock, output_size=size)
+                geometry.assert_called_once_with(conn, 7, 1280, 720, allow_resize=scaled)
+
     def test_private_monitor_allows_only_one_ordered_pair_of_submissions(self):
         for cancel in (False, True):
             with (self.subTest(cancel=cancel), patch.object(capture.signal, "signal"),

@@ -851,7 +851,8 @@ def capture(display, work, window, width, height, fps, output_fd, *,
             raise CaptureError("selected WoW window is not owned by the copied viewer prefix")
         # Strict native captures must end on resize. Avoid an extra full-size
         # XRender copy, but still name the current backing on every read.
-        native = frame_clock is not None and output_size == (width, height)
+        # argparse's nargs=2 supplies a list. Compare dimensions, not container types.
+        native = frame_clock is not None and output_size is not None and tuple(output_size) == (width, height)
         scaled = output_size is not None and not native
         attrs = require_window(conn, window, width, height, allow_resize=scaled)
         validate_visual(attrs)
