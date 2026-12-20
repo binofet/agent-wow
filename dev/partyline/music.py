@@ -92,8 +92,9 @@ class Encoder:
         if self.audio:
             chain += (f"[bed];[1:a]adelay={SAMPLES}S,volume={self.levels.game}[game];"
                       "[bed][game]amix=inputs=2:duration=first:normalize=0")
-        # A memoryless soft peak limit cannot carry a peak across a cut.
-        return chain + ",asoftclip=type=tanh:threshold=0.95[out]"
+        # Leave 3 dB for overlapping AAC windows across independently
+        # encoded cuts. A memoryless limiter cannot carry a peak across.
+        return chain + ",asoftclip=type=tanh:threshold=0.7071[out]"
 
     def write(self, bed):
         self.pcm.write(bed)
@@ -148,6 +149,14 @@ class Encoder:
 def index(ms):
     """First AAC start at or after an exact picture timestamp."""
     return (ms * 48 + SAMPLES - 1) // SAMPLES
+
+
+def warm(levels, bed=None, *, camera=False):
+    # A missing next encoder must never silence an already prepared bed.
+    try:
+        return Encoder(levels, bed, camera=camera)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 class Mixer:
@@ -235,20 +244,22 @@ class Mixer:
                     job, self.spare = self.spare or Encoder(levels), None
                     job.levels = levels
                     requests.append((job, (count, self.samples(first, self.end))))
-            if game and levels.game and not levels.passthrough:
-                job, self.game_job = self.game_job or Encoder(levels, camera=True), None
-                job.levels = levels
-                requests.append((job, (count, self.samples(first, self.end), game)))
+            camera_mix = game and levels.game and not levels.passthrough
+            if camera_mix:
+                camera, self.game_job = self.game_job or warm(levels, camera=True), None
+                if camera:
+                    camera.levels = levels
+                    requests.append((camera, (count, self.samples(first, self.end), game)))
             results = self.render(start if position else None, requests)
-            if game and levels.game and not levels.passthrough:
-                self.cue = game, results.pop()
+            if camera_mix:
+                self.cue = game, results.pop() if camera else None
             frames = results[0] if levels.music else (silence,) * count
             if levels.music:
-                self.bed_job = Encoder(levels, self.samples(self.end, index(start + 2 * BLOCK_MS)))
+                self.bed_job = warm(levels, self.samples(self.end, index(start + 2 * BLOCK_MS)))
             if self.spare is None:
-                self.spare = Encoder(levels)
+                self.spare = warm(levels)
             if self.game_job is None:
-                self.game_job = Encoder(levels, camera=True)
+                self.game_job = warm(levels, camera=True)
         except (OSError, ValueError, subprocess.SubprocessError):
             frames = None
         self.ready = frames is not None
@@ -279,7 +290,8 @@ class Mixer:
             self.cue = None
         else:  # Mid-block alternate. The bed is already at this timestamp.
             try:
-                job, self.game_job = self.game_job, Encoder(self.levels, camera=True)
+                job = self.game_job or Encoder(self.levels, camera=True)
+                self.game_job = warm(self.levels, camera=True)
                 job.levels = self.levels
                 args = self.end - first, self.samples(first, self.end), game
                 frames, = self.render(ms, [(job, args)])

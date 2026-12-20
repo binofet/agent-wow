@@ -23,8 +23,8 @@ TONE = {"WORLD": 800, "INSTANCE": 1200, "PVP": 1600, "replacement": 2000}
 NORMAL = music.Levels(0, 0, False, False)
 
 
-def score():
-    return array("h", (round(5000 * math.sin(2*math.pi*MUSIC*i/HZ))
+def score(peak=5000):
+    return array("h", (round(peak * math.sin(2*math.pi*MUSIC*i/HZ))
                        for i in range(3*HZ))).tobytes()
 
 
@@ -385,6 +385,30 @@ class Program(unittest.TestCase):
         clean, standby, _ = self.output([], 4)
         self.assertTrue(pcm == clean)
         self.assertTrue(pictures == standby)
+
+    def test_camera_encoder_start_failure_keeps_the_music(self):
+        encoder = music.Encoder
+
+        def unavailable(*args, **kwargs):
+            if kwargs.get("camera"):
+                raise OSError("camera encoder unavailable")
+            return encoder(*args, **kwargs)
+
+        with patch.object(music, "Encoder", side_effect=unavailable):
+            pcm, pictures, _ = self.output([(1, "WORLD", "WORLD", 100)], 6)
+        bed, standby, _ = self.output([], 6)
+        self.assertTrue(pcm == bed)
+        self.assertEqual(pictures, standby)
+
+    def test_full_scale_bed_leaves_headroom_for_decoded_camera_cuts(self):
+        with patch.object(self, "pcm", score(32767)):
+            for start in (2, 4, 6, 8):
+                with self.subTest(start=start):
+                    plan = [(start-1, "WORLD", "WORLD", 100)]
+                    pcm, _, _ = self.output(plan, start+6)
+                    self.assertLess(max(map(abs, pcm)), 32767)
+                    active = pcm[(start+1)*HZ:(start+2)*HZ]
+                    self.assertGreater(tone_level(active, TONE["WORLD"]), 1000)
 
     def test_hold_withdraws_game_only(self):
         plan = [(1, "WORLD", "WORLD", 100)]
