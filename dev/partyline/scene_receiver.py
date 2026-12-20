@@ -78,7 +78,21 @@ class _Control(warsong._Handoff):
         if not self.recheck():
             self.retired = True
             return
-        super()._reveal(stopped)
+        # POSIX record locks belong to the process. flock would share
+        # ownership with the guard through the inherited open description.
+        # Hold it over the last loss poll AND chmod. Neither polling for
+        # clearance nor starting the guard requires holding this lock.
+        with self._withdrawals:
+            if self.retired:
+                return
+            gate = os.dup(self.published[0])
+        try:
+            fcntl.lockf(gate, fcntl.LOCK_EX)
+            super()._reveal(stopped)
+        finally:
+            # Closing the descriptor (also on process death) releases the
+            # record lock, so the guard always gets its final mode check.
+            os.close(gate)
 
     def _disable(self):
         super()._disable()
