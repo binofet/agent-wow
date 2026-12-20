@@ -324,6 +324,21 @@ class Sender(unittest.TestCase):
         self.assertEqual([row[1:] for row in self.events if row[1] in ("program", "standby")],
                          [("standby", 0), ("program", 1), ("standby", 3)])
 
+    def test_live_block_starting_after_four_seconds_keeps_playing_until_cut(self):
+        class Live(sender.Verified):
+            revocable = True
+
+        for n in (1, 2):
+            self.feed.offer(Live(n, self.t()-35, PROGRAM), self.feed.epoch)
+        sink = memory_sink()
+        with patch.object(sender, "Feed", return_value=self.feed):
+            sender.broadcast(self.key, SLATE, None, self.t.window(6), self.log, connect=sink)
+        rows = mux.tags(b"".join(c.args[0] for c in sink.write.call_args_list))
+        current = [(k, t, b) for k, t, b in rows if 5000 <= t < 5940]
+        ref = self.splicer.packets(self.splicer.program(PROGRAM), 2)
+        self.assertEqual(current, [(raw[0], t, raw[11:-4]) for t, raw in ref if 5000 <= t < 5940])
+        self.assertNotIn(("standby", 2), [e[1:] for e in self.events])
+
     def test_uninterrupted_cut_is_one_worker_attempt_with_three_original_tags(self):
         self.offer(1)
         self.offer(2)
