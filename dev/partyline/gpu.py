@@ -98,7 +98,9 @@ class ProgramFeed(sender.Feed):
 
 class Program:
     """Own only the isolated compositor group, never a second transport."""
-    def __init__(self, host, lanes, dual, event, *, private=False):
+    def __init__(self, host, lanes, dual, event, *, private=False, cadence=mux.Cadence.STANDARD):
+        require(isinstance(cadence, mux.Cadence) and (not private or cadence is mux.Cadence.STANDARD))
+        self.cadence = cadence
         self.private = private
         self.host, self.lanes, self.dual, self.event = host, tuple(lanes), dual, event
         require(self.lanes and len(set(self.lanes)) == len(self.lanes))
@@ -116,7 +118,8 @@ class Program:
             env = {k: os.environ[k] for k in ("HOME", "PATH", "LD_LIBRARY_PATH") if k in os.environ}
             self.child = subprocess.Popen(
                 [sys.executable, "-IB", str(Path(__file__).with_name("gpu_worker.py")),
-                 "dual" if self.dual else "single", "private" if self.private else "output", *self.lanes],
+                 "dual" if self.dual else "single", "private" if self.private else "output",
+                 str(self.cadence.value), *self.lanes],
                 env=env, close_fds=True, start_new_session=True, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=None if self.private else subprocess.DEVNULL)
 
@@ -151,7 +154,9 @@ class Program:
                 # the key. No expiry on the owner's live input or startup.
                 if check is not None:
                     check()
-                    if not select.select([fd], [], [], sender.CONTROL_INTERVAL)[0]:
+                    interval = (self.cadence.tick if self.cadence is mux.Cadence.HD30
+                                else sender.CONTROL_INTERVAL)
+                    if not select.select([fd], [], [], interval)[0]:
                         continue
                 part = os.read(fd, size - len(data))
                 if not part:
@@ -165,6 +170,34 @@ class Program:
         require(hashlib.sha256(payload).digest() == digest)
         return json.loads(payload[:meta], object_pairs_hook=pvp.unique_fields), bytes(payload[meta:])
 
+    def _check_framing(self, blocks, check):
+        # Before any connection, confirm the transport accepts the actual
+        # resident tags. Four GOPs span all 375 AAC packets and every cut
+        # phase. No camera, mixer or extra encoding is involved.
+        from copy import copy
+        from .worker import packets
+        clock = copy(self.mux)
+        clock.cadence, clock.mix = self.cadence, None
+        held = []
+        for position, block in enumerate(blocks):
+            if check is not None:
+                check()
+            groups, tail = clock.groups30(block, position)
+            for group in groups:
+                tags = tuple(raw for _, raw in group)
+                require(packets(b"".join(tags)) == tags)
+            opening = groups[0]
+            if held:
+                tags = tuple(raw for _, raw in held + opening)
+                require(packets(b"".join(tags)) == tags)
+            for _, tag in tail:  # Muted discontinuities send individual tags.
+                require(packets(tag) == (tag,))
+            held = tail
+        # Wrap on the *next* 8 s boundary, never reset timestamps at a join.
+        opening, _ = clock.groups30(blocks[0], len(blocks))
+        tags = tuple(raw for _, raw in held + opening[0])
+        require(packets(b"".join(tags)) == tags)
+
     def _loop(self, check=None):
         # Reuse the original verified silent AAC. Pin the *actual* sequence
         # header and four new IDRs made from the hash-pinned resident artwork.
@@ -172,12 +205,14 @@ class Program:
         for i in range(4):
             meta, raw = self._record(check)
             require(meta == {"slate": i})
-            headers, video, audio = mux.parse(raw, 1)
+            headers, video, audio = mux.parse(raw, 1, self.cadence)
             require(headers[mux.AUDIO] == self.mux.config[mux.AUDIO]
                     and all(a == self.mux.silence for a in audio))
             require(config is None or config == headers)
             config = headers
             blocks.append(mux.Block(tuple(video), ()))
+        if self.cadence is mux.Cadence.HD30:
+            self._check_framing(blocks, check)
         return config, tuple(blocks)
 
     def _picture(self, check=None):
@@ -255,6 +290,7 @@ class Program:
         self._start()
         headers, loop = self._loop(check)
         self.mux.config, self.mux.loop = headers, loop
+        self.mux.cadence = self.cadence
         self.mux.header = mux.HEADER + b"".join(mux.packet(k, 0, headers[k])
                                                  for k in (mux.VIDEO, mux.AUDIO))
         # The verified resident loop is sufficient for startup. Real inputs

@@ -339,9 +339,9 @@ class _LiveCodec(threading.local):
                     dst.mux(packet)
         return target.getvalue()
 
-    def verify(self, flv, muted):
+    def verify(self, flv, muted, cadence=mux.Cadence.STANDARD):
         self.stage("PL-check")
-        _, _, audio = mux.parse(flv, 1)
+        _, _, audio = mux.parse(flv, 1, cadence)
         pictures, sound = 0, bytearray()
         # Decode the actual muxed bytes independently, never source frames
         # or codec references from a previous block. Parent still pins headers.
@@ -362,7 +362,7 @@ class _LiveCodec(threading.local):
                         sound.extend(bytes(part.planes[0])[:part.samples * 2])
             for part in to_pcm.resample(None):
                 sound.extend(bytes(part.planes[0])[:part.samples * 2])
-        require(pictures == mux.FRAMES and len(sound) == len(audio) * 1024 * 2 and any(sound) != muted)
+        require(pictures == cadence.frames and len(sound) == len(audio) * 1024 * 2 and any(sound) != muted)
 
     def convert(self, raw, muted):
         frames, pcm = self.source(raw, muted)
