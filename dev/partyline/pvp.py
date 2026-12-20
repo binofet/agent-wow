@@ -3,7 +3,7 @@
 The operator pins one cleared take, its directory identity, sequence-zero UTC
 and the source owner's stop in the adapter. No capture, playlist or new writer.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -19,13 +19,29 @@ from .mux import require
 SECONDS = mux.BLOCK_MS // 1000
 
 
+class Cutoff:
+    """One stop for all worker restarts and queued shots in a take."""
+    def __init__(self, until):
+        self.until = until
+        self.deadline = sender.boot() + (until - time.time())
+        self.stopped = False
+
+    def allows(self, now):
+        if now + SECONDS > self.until or sender.boot() + SECONDS > self.deadline:
+            self.stopped = True
+        return not self.stopped
+
+
 @dataclass(frozen=True)
 class Shot(sender.Verified):
+    revocable = True
     until: float = 0
+    cutoff: Cutoff | None = field(default=None, compare=False)
 
     def current(self, now):
         # A whole cut must fit before the source stop, even after queuing.
-        return self.oldest is not None and now + SECONDS <= self.until and super().current(now)
+        return ((self.cutoff is None or self.cutoff.allows(now))
+                and self.oldest is not None and now + SECONDS <= self.until and super().current(now))
 
 
 class Reader(release.Reader):
@@ -33,25 +49,44 @@ class Reader(release.Reader):
     def __init__(self, adapter, digest, *, until):
         super().__init__(adapter, digest)
         self.until = until
+        self.cutoff = Cutoff(until)
 
     def __call__(self):
-        if time.time() + SECONDS > self.until:
+        if not self.cutoff.allows(time.time()):
             return
         for item in super().__call__():
-            shot = Shot(item.sequence, item.captured, item.flv, item.oldest, self.until)
+            shot = Shot(item.sequence, item.captured, item.flv, item.oldest, self.until, self.cutoff)
             require(shot.current(time.time()))
             yield shot
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result)
+        result[key] = value
+    return result
+
+
+def _version(s):
+    require(stat.S_ISREG(s.st_mode) and stat.S_IMODE(s.st_mode) == 0o600
+            and s.st_uid == os.getuid() and s.st_nlink == 1)
+    return s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns, s.st_size
 
 
 def _read(directory, name):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as file:
-        s = os.fstat(fd)
-        require(stat.S_ISREG(s.st_mode) and stat.S_IMODE(s.st_mode) == 0o600
-                and s.st_uid == os.getuid() and s.st_nlink == 1)
+        version = _version(os.fstat(fd))
         data = file.read()
-        require(0 < len(data) == s.st_size and os.fstat(fd).st_ctime_ns == s.st_ctime_ns)
-        return data
+        require(0 < len(data) == version[-1] and _version(os.fstat(fd)) == version)
+        return data, version
+
+
+def _directory(s, identity):
+    # A live producer adds other files here. Its directory timestamps advance.
+    require(stat.S_ISDIR(s.st_mode) and (s.st_dev, s.st_ino) == tuple(identity)
+            and s.st_uid == os.getuid() and stat.S_IMODE(s.st_mode) == 0o700)
 
 
 def _probe(raw):
@@ -74,6 +109,16 @@ def _probe(raw):
             require(p["pts"] == round(samples/48) and size > 0 and size % 4 == 0)
             samples += size // 4
     require(samples == 96000)
+    # Lossy H.264 can introduce apparent motion in a perfectly frozen input.
+    # Check the decoded source before sending it through the lossy encoder.
+    pixels = subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
+        "-threads", "3", "-filter_threads", "1", "-f", "matroska", "-i", "pipe:0",
+        "-map", "0:v:0", "-vf", "scale=160:90,format=gray", "-fps_mode", "passthrough",
+        "-threads", "1", "-f", "rawvideo", "pipe:1"
+    ], input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+    size = 160 * 90
+    require(len(pixels) == 60 * size and pixels != pixels[:size] * 60)
 
 
 def encode(raw):
@@ -121,21 +166,23 @@ def prepare(root, identity, take, origin, until, n):
     require(Shot(n, end, b"", start, until).current(time.time()))
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        s = os.fstat(directory)
-        require((s.st_dev, s.st_ino) == tuple(identity) and s.st_uid == os.getuid()
-                and stat.S_IMODE(s.st_mode) == 0o700)
+        _directory(os.fstat(directory), identity)
         name = f"{n:06d}.json"
-        manifest = _read(directory, name)
-        m = json.loads(manifest)
+        media = f"{n:06d}.mkv"
+        manifest, version = _read(directory, name)
+        m = json.loads(manifest, object_pairs_hook=unique_fields)
         require(m["source"] == "PVP" and m["take"] == take and type(m["sequence"]) is int
                 and m["sequence"] == n and m["startUtc"] == _utc(start) and m["endUtc"] == _utc(end)
                 and m["durationMs"] == mux.BLOCK_MS and m["privacyCleared"] is True
                 and m["gameAudio"] is True and m["recorded"] is False and m["live"] is True
                 and m["audio"] == "game-only stereo 48000 Hz PCM" and m["content"] == "Warsong camera")
-        raw = _read(directory, f"{n:06d}.mkv")
+        raw, media_version = _read(directory, media)
         require(hashlib.sha256(raw).hexdigest() == m["sha256"])
         item = Shot(n, end, encode(raw), start, until)
-        require(os.path.samestat(s, root.lstat()) and _read(directory, name) == manifest)
+        require(_version(os.stat(media, dir_fd=directory, follow_symlinks=False)) == media_version)
+        require(_read(directory, name) == (manifest, version))
+        require(root.resolve() == root)
+        _directory(root.lstat(), identity)
         require(item.current(time.time()))
         return item
     finally:

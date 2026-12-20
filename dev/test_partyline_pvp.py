@@ -73,7 +73,62 @@ class Pairs(unittest.TestCase):
         with patch.object(pvp.time, "time", return_value=self.until):
             with patch.object(pvp.release.subprocess, "Popen") as child:
                 self.assertEqual(list(reader()), [])
+                with patch.object(pvp.time, "time", return_value=self.now):
+                    self.assertEqual(list(reader()), [])
                 child.assert_not_called()
+
+    def test_monotonic_stop_cuts_queued_shots_and_prevents_reopen(self):
+        adapter = self.root / "fixture.py"
+        adapter.touch()
+        with patch.object(pvp.time, "time", return_value=self.now), \
+                patch.object(sender, "boot", return_value=100) as clock:
+            reader = pvp.Reader(adapter, "unused", until=self.until)
+            blocks = [sender.Verified(n, self.now-34+2*n, PROGRAM, self.now-36+2*n) for n in (1, 2)]
+            with patch.object(pvp.release.Reader, "__call__", return_value=blocks) as start:
+                first, second = list(reader())
+                self.assertTrue(first.current(self.now))
+                clock.return_value = 138
+                self.assertTrue(second.current(self.now))
+                clock.return_value += .001
+                self.assertFalse(first.current(self.now))
+                self.assertFalse(second.current(self.now))
+                self.assertEqual(list(reader()), [])
+                start.assert_called_once()
+
+    def test_duplicate_clearance_is_rejected_before_decode(self):
+        manifest = self.root / "000003.json"
+        manifest.write_bytes(b'{"privacyCleared":false,' + manifest.read_bytes()[1:])
+        with patch.object(pvp.time, "time", return_value=self.now), patch.object(pvp, "encode") as codec:
+            with self.assertRaises(ValueError):
+                pvp.prepare(*self.args, 3)
+            codec.assert_not_called()
+
+    def test_lost_privacy_or_replaced_pair_withholds_both_tracks(self):
+        media = self.root / "000003.mkv"
+        manifest = self.root / "000003.json"
+        def replace(path):
+            copy = self.root / "replacement"
+            copy.write_bytes(path.read_bytes())
+            copy.chmod(0o600)
+            copy.replace(path)
+
+        for change in (media.unlink, lambda: media.chmod(0o644), lambda: self.root.chmod(0o755),
+                       lambda: replace(media), lambda: replace(manifest), lambda: media.write_bytes(b"changed"),
+                       lambda: manifest.chmod(0o644)):
+            with self.subTest(change=change):
+                def during(raw):
+                    change()
+                    return PROGRAM
+                self.root.chmod(0o700)
+                self.save(3, "mkv", self.media)
+                manifest.chmod(0o600)
+                out = io.BytesIO()
+                with patch.object(pvp.time, "time", return_value=self.now), \
+                        patch.object(pvp, "encode", side_effect=during), patch.object(pvp.sys, "stdout") as stdout:
+                    stdout.buffer = out
+                    with self.assertRaises((OSError, ValueError)):
+                        pvp.serve(*self.args)
+                self.assertEqual(out.getvalue(), b"")
 
     def test_delay_age_and_independent_source_stop(self):
         item = pvp.Shot(1, 102, PROGRAM, 100, 300)
@@ -131,13 +186,19 @@ class Pairs(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
 class Codec(unittest.TestCase):
-    def pair(self, video, audio):
+    def pair(self, video, audio, *options):
         return subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", video + "=s=1280x720:r=30",
             "-f", "lavfi", "-i", audio, "-t", "2", "-c:v", "libx264", "-preset", "ultrafast",
-            "-threads", "3", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
+            "-threads", "3", "-pix_fmt", "yuv420p", *options, "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
             "-f", "matroska", "pipe:1"
         ], stdout=subprocess.PIPE, check=True).stdout
+
+    def test_textured_freeze_with_audio_fails_before_lossy_conversion(self):
+        raw = self.pair("testsrc2", "sine=sample_rate=48000", "-vf", "loop=loop=-1:size=1:start=0",
+                        "-qp", "0")
+        with self.assertRaises(ValueError):
+            pvp._probe(raw)
 
     def test_mono_program_frozen_video_and_mute(self):
         tone = "sine=sample_rate=48000"
