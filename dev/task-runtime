@@ -774,7 +774,11 @@ class Runner:
         packed(params,MAX_INPUT)
         fingerprint = hashlib.sha256(packed(dict(method=method, params=params))).hexdigest()
         require(not any(r['requestSHA256'] == fingerprint for r in self.data['pending']), 'pending_request_no_retry')
-        self.bind()
+        # Only pure observations have no reservation and no stored reply.
+        # They still bind immediately before dispatch and after the reply.
+        pure_observation = observation and effect == 'read'
+        if not pure_observation:
+            self.bind()
         self.active()
         row = None
         if effect in ('query', 'mutation'):
@@ -818,6 +822,10 @@ class Runner:
             self.persist()
             if observation or str(error) == 'body_changed': raise
             return None
+        if pure_observation:
+            # Nothing changed in the controller record. The tick persists the
+            # observation errors before Lua, then its progress before effects.
+            return response
         # Construct and size-check the next record before replacing uncertain evidence.
         next_data = copy.deepcopy(self.data)
         if not observation: next_data['last'] = last
