@@ -380,6 +380,18 @@ local function proposal(obs, kind, target, spell)
     return action
 end
 
+-- An accepted heal still awaiting its result does not own movement. Keep
+-- the observed range decision even when such a receipt is outstanding.
+local function only_heal_receipts(obs,frame)
+    if frame.pending_truncated then return false end
+    for _,row in ipairs(frame.pending) do
+        local a=row.action or {}
+        if row.outcome~="transport_accepted" or a.capability~="heal" or
+           a.sessionId~=obs.sessionId or a.selfGuid~=obs.selfGuid or a.visitId~=obs.visitId then return false end
+    end
+    return true
+end
+
 local function known_runner(target)
     return target.unitFlagsKnown == true and type(target.unitFlags) == "number" and
            math.floor(target.unitFlags / 8388608) % 2 == 1 and target.healthKnown == true and
@@ -937,7 +949,8 @@ local function decide_encounter(frame)
        alive(players[support.targetGuid]) and same_map(players[support.targetGuid], obs.mapId) and
        usable_spell(obs, support.spellId, "heal") then
         task_support_action=true
-        if pending_custody then
+        if pending_custody and not (obs.mapId==489 and support.needsApproach and
+           not active_melee and only_heal_receipts(obs,frame)) then
             out.action = proposal(obs, "heal", support.targetGuid, support.spellId)
         elseif active_melee then
             out.action = proposal(obs, "melee_stop", active_melee)

@@ -247,7 +247,7 @@ local function instant_for(w, patient, selfGuid)
   if not rank or not patient.periodicOpen then return end
   if patient.guid==selfGuid then
     if rank.selfCastSupported then return rank end
-  elseif patient.distance and range_allows_cast(rank, patient.distance) then
+  elseif type(patient.distance)=="number" and range_allows_cast(rank, patient.distance) then
     return rank
   end
 end
@@ -305,6 +305,21 @@ local function choose_cast(view, explicit, allow_busy, stationary, cast)
   end
   if not target then return nil, nil end
   local direct = choose_rank(target, caster.guid, spells)
+  -- While moving toward a distant routine injury, help an injured ally
+  -- already in reach. Reassess the original patient on the next observation.
+  -- Keep emergencies, falling health, escorts and directed heals first.
+  if w and w.moving and w.periodic and direct and not explicit and not target.carrier and
+     target.guid~=caster.guid and target.distance and target.distance>direct.maxRange and
+     patient_priority(target,caster.guid)==4 then
+    local nearby
+    for _, patient in ipairs(view.patients) do
+      if needs_heal(patient,false) and (patient.weight or 0)>=(target.weight or 0) and
+         instant_for(w,patient,caster.guid) and prefer_patient(patient,nearby,caster.guid) then
+        nearby = patient
+      end
+    end
+    if nearby then return nearby, w.periodic end
+  end
   if w and (not direct or w.moving and direct.castMs>0) then
     return target, instant_for(w,target,caster.guid) or direct
   end

@@ -223,3 +223,38 @@ class Triage(unittest.TestCase):
                 self.assertEqual([(r['action']['targetGuid'], r['action']['spellId'])
                                   for r in (urgent, mobile, overlap)],
                                  [('8', direct), ('8', periodic), ('8', direct)])
+
+    def test_range_is_not_lost_while_an_earlier_heal_is_in_flight(self):
+        for cls, direct in ((5, 2054), (11, 5187)):
+            far = sample(cls, hp=72, moving=True, yards=56)
+            near = sample(cls, hp=72, yards=27)
+            held = kite.pending(13, 'heal', 'transport_accepted')
+            held['action'].update(spellId=direct, targetGuid='5')
+            a, b = self.play(far, dict(now=350, obs=near, pending=[held], reload=True),
+                             role='healer', engage=False, pending=[held])
+            reach = a['action']
+            self.assertEqual((reach['capability'], reach['targetGuid'], reach['rangeYards']),
+                             ('approach_target', '5', 40))
+            self.assertEqual((b['action']['capability'], b['action']['spellId']), ('heal', direct))
+            # Do not take over an outstanding movement or alter shared PvE.
+            move = kite.pending(14, 'approach_target', 'transport_accepted')
+            self.assertEqual(self.decide(far, pending=[held, move])['action']['capability'], 'heal')
+            pve = sample(cls, hp=72, moving=True, yards=56, area=429)
+            self.assertEqual(self.decide(pve, pending=[held])['action']['capability'], 'heal')
+
+    def test_mobile_help_in_reach_yields_to_urgent_patients_and_the_carrier(self):
+        for cls, instant in ((5, 6074), (11, 1430)):
+            o = sample(cls, moving=True, hp=252, yards=56)
+            patient(o, '6', hp=296, yards=17)
+            a = self.decide(o)['action']
+            self.assertEqual((a['capability'], a['targetGuid'], a['spellId']), ('cast_spell', '6', instant))
+            for case in ('urgent', 'carrier', 'covered'):
+                n = copy.deepcopy(o)
+                if case == 'urgent':
+                    n['players']['5']['health'] = n['healing']['patients'][0]['health'] = 72
+                elif case == 'carrier':
+                    n['support']['playerAuras'][1]['auras'].append(dict(spellId=23333))
+                else:
+                    n['support']['playerAuras'][2]['auras'].append(dict(spellId=instant))
+                a = self.decide(n)['action']
+                self.assertEqual((a['capability'], a['targetGuid']), ('approach_target', '5'))
