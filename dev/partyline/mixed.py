@@ -105,10 +105,25 @@ class Segment:
         return tuple(pts)
 
 
-class _Producer(world._Producer):
-    def __init__(self, host, take, observe, stack, graph, *, staged=False, legacy=False):
-        self.last = None
+class _RecorderClock:
+    """All takes from a pinned viewer must agree on its latest confirmed frame."""
+    def __init__(self):
+        self.lock = threading.Lock()
         self.confirmed = None
+
+    def confirm(self, count, through):
+        with self.lock:
+            if self.confirmed is not None:
+                prior, prior_ns = self.confirmed
+                require(count >= prior and (through == prior_ns if count == prior else through > prior_ns))
+            self.confirmed = count, through
+
+
+class _Producer(world._Producer):
+    def __init__(self, host, take, observe, stack, graph, *, recorder=None, legacy=False):
+        self.last = None
+        self.recorder = recorder if recorder is not None else _RecorderClock()
+        self.ends = None
         self.coverage_lock = threading.Lock()
         self.legacy = legacy
 
@@ -133,7 +148,7 @@ class _Producer(world._Producer):
             return take, sample, status
 
         super().__init__(host, take, current, stack, rotation=take.lane,
-                         muted=graph is None, overlay=take.overlay, staged=staged)
+                         muted=graph is None, overlay=take.overlay, staged=recorder is not None)
 
     def _covered(self, sample, now):
         take = self.take
@@ -150,16 +165,15 @@ class _Producer(world._Producer):
             ends.append(sample.sound_through_ns)
         require(all(type(t) is int and first <= t <= now_ns for t in ends))
         with self.coverage_lock:
-            if self.confirmed is not None:
-                prior, prior_ns, prior_ends = self.confirmed
-                require(count >= prior and (through == prior_ns if count == prior else through > prior_ns)
-                        and all(end >= old for end, old in zip(ends, prior_ends)))
+            if self.ends is not None:
+                require(all(end >= old for end, old in zip(ends, self.ends)))
             if self.last is not None:
                 stop, frames = self.last
                 readback = frames[-1][0]
                 require(count >= stop and (through == readback if count == stop else through > readback)
                         and min(ends) >= first + stop // _FPS * _NS)
-            self.confirmed = count, through, ends
+            self.recorder.confirm(count, through)
+            self.ends = ends
         return True
 
     def _receive(self, segment, raw):
@@ -239,70 +253,115 @@ class Show:
 class _Lane:
     """One writer. Prepare disjoint generations ahead of the reader's delay.
 
-    receive() can append cuts to the latest take or start its successor.
-    check() on owner events advances to a fresh pair. No timer, replay or
-    extension of an existing binding. A lost viewer retires the entire lane.
+    Append consecutive cuts to a still-cleared take for continuous playout.
+    Across disjoint takes, fall back between the first missing reader request
+    and the successor's eligible pair. Never stretch a take to fill the gap.
+    check() runs on owner events. A lost viewer retires the entire lane.
     """
     def __init__(self, show, take, observe, graph, legacy):
         self.show, self.first, self.observe = show, take, observe
         self.graph, self.legacy = graph, legacy
         self.stop = pvp.Cutoff(take.until)
+        self.recorder = _RecorderClock()
         self.live = None
         self.retired = False
         self.writing = threading.Lock()
-        self.lock = threading.RLock()
+        self.lock = threading.Lock()
+        self.checking = 0
+        self.publishing = False
         self.queue = []
         self._stage(take)
 
-    def _stage(self, take):
+    def _stage(self, take, predecessor=None):
         def current():
             require(not self.retired and self.stop.allows(time.time()))
-            return self.observe(take)
+            sample = self.observe(take)
+            require(not self.retired and self.stop.allows(time.time()))
+            return sample
 
+        # Opening the writer includes its first owner observation. Do not
+        # hold the transition lock or expose a half-initialized writer.
         with ExitStack() as stack:
             writer = _Producer(self.show.host, take, current, stack, self.graph,
-                               staged=True, legacy=self.legacy)
-            self.queue.append((writer, stack.pop_all()))
+                               recorder=self.recorder, legacy=self.legacy)
+            if predecessor is not None:
+                self._validate()
+            with self.lock:
+                require(not self.retired and (self.queue[-1][0] if self.queue else None) is predecessor)
+                self.queue.append((writer, stack.pop_all()))
+            return writer
 
     def withdraw(self):
         # Never wait for a successor's encode, observation or directory lock.
         self.retired = True
-        if self.live is not None:
-            self.live.withdraw()
+        current = self.live
+        if current is not None:
+            current.withdraw()
 
     def close(self):
-        with ExitStack() as stack:
-            for _, resources in self.queue:
-                stack.callback(resources.close)
+        try:
             self.withdraw()
+        finally:
+            with self.lock:
+                queue, self.queue = self.queue, []
+            with ExitStack() as stack:
+                for _, resources in queue:
+                    stack.callback(resources.close)
 
     def _validate(self):
-        require(not self.retired)
-        for writer, _ in self.queue:
-            writer.check()
+        # Pin the open writers against retirement by a competing promotion.
+        # A slow observation must never serialize a separate loss check.
+        with self.lock:
+            require(not self.retired)
+            snapshot = tuple(self.queue)
+            self.checking += 1
+        try:
+            for writer, _ in snapshot:
+                writer.check()
+            return snapshot
+        except BaseException:
+            self.withdraw()
+            raise
+        finally:
+            with self.lock:
+                self.checking -= 1
+
+    @staticmethod
+    def _latest(writer, now):
+        # pvp.serve asks for n, n+1 after the existing 30 s minimum delay.
+        return int((now - writer.take.origin - 30) // pvp.SECONDS) - 1
 
     def check(self):
         try:
+            snapshot = self._validate()
             with self.lock:
-                self._validate()
-                index = int(self.live is not None)
-                if index == len(self.queue):
+                require(not self.retired)
+                if self.checking or self.publishing or tuple(self.queue) != snapshot:
                     return
-                candidate, _ = self.queue[index]
-                # Match pvp.serve: it opens the two latest eligible GOPs.
-                # Never displace the current binding for an unready pair.
                 now = time.time()
-                n = int((now - candidate.take.origin - 30) // pvp.SECONDS) - 2
-                if n < 1 or not candidate.sequence or candidate.writing.locked():
-                    return
-                require(n + 1 < candidate.sequence)
                 if self.live is not None:
+                    if len(self.queue) == 1 or self._latest(self.live, now) < self.live.sequence:
+                        return
+                    # The next cut belongs to another take. Revoke queued
+                    # media when the reader reaches the hole, even if the
+                    # next pair is still too young to replace it.
                     _, old = self.queue.pop(0)
                     old.close()
+                    self.live = None
+                candidate, _ = self.queue[0]
+                latest = self._latest(candidate, now)
+                if latest < 2 or not candidate.sequence or candidate.writing.locked():
+                    return
+                require(latest < candidate.sequence)
                 self.live = candidate
                 require(not self.retired)
                 candidate.staged = False
+                self.publishing = True
+            try:
                 candidate._publish()
+            finally:
+                with self.lock:
+                    self.publishing = False
         except BaseException:
             self.withdraw()
             raise
@@ -311,22 +370,19 @@ class _Lane:
         try:
             require(self.writing.acquire(blocking=False))
             try:
-                with self.lock:
-                    require(not self.retired and type(segment) is Segment and type(segment.take) is Take)
-                    self._validate()
-                    writer, _ = self.queue[-1]
-                    take = segment.take
-                    if take != writer.take:
-                        first = writer.take.first_frame + writer.sequence * pvp.SECONDS * _FPS
-                        require(writer.sequence and take.name != writer.take.name and
-                                take == replace(self.first, generation=take.generation, name=take.name,
-                                                first_frame=first,
-                                                origin=self.first.origin + (first-self.first.first_frame)//_FPS))
-                        with self.show.lock:
-                            require(take.generation not in self.show.generations)
-                            self.show.generations.add(take.generation)
-                        self._stage(take)
-                        writer, _ = self.queue[-1]
+                require(type(segment) is Segment and type(segment.take) is Take)
+                writer, _ = self._validate()[-1]
+                take = segment.take
+                if take != writer.take:
+                    first = writer.take.first_frame + writer.sequence * pvp.SECONDS * _FPS
+                    require(writer.sequence and take.name != writer.take.name and
+                            take == replace(self.first, generation=take.generation, name=take.name,
+                                            first_frame=first,
+                                            origin=self.first.origin + (first-self.first.first_frame)//_FPS))
+                    with self.show.lock:
+                        require(take.generation not in self.show.generations)
+                        self.show.generations.add(take.generation)
+                    writer = self._stage(take, writer)
                 writer.receive(segment, raw)
                 self.check()
             finally:

@@ -4,12 +4,14 @@ from contextlib import ExitStack
 from dataclasses import replace
 import hashlib
 import json
+from pathlib import Path
 import shutil
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
-from partyline import cli, mixed, mux, release, world
+from partyline import cli, mixed, mux, pvp, release, sender, world
 from test_partyline_mixed import Viewers
 from test_partyline_music import ffmpeg
 from test_partyline_world import standby
@@ -18,6 +20,14 @@ NS = 10**9
 
 
 class Clocks(Viewers):
+    def setUp(self):
+        super().setUp()
+        # The fixture manually advances UTC through reader requests. Advance
+        # the take's monotonic stop by the same amount, independently of how
+        # long FFmpeg takes on the test machine. The isolated worker and
+        # release.Reader continue to use their real I/O clocks.
+        self.enterContext(patch.object(sender, "boot", self.clock))
+
     def sequence(self, lane, *, until=release.OWNER_STOP):
         base = self.takes[lane]
         # Neither the first UTC nor the next readback is on a whole second.
@@ -28,8 +38,10 @@ class Clocks(Viewers):
         for take in (first, second):
             end = take.first_frame + 240
             sample = self.samples[base]
-            status = dict(sample.status, firstFrameUtcNs=utc, firstUncoveredFrame=end,
-                          viewerThroughUtcNs=utc + (end-1)*NS//30)
+            # Both observations describe one recorder. Owner clearances
+            # below still end at their respective cuts.
+            status = dict(sample.status, firstFrameUtcNs=utc, firstUncoveredFrame=480,
+                          viewerThroughUtcNs=utc + 479*NS//30)
             self.samples[take] = mixed.Coverage(take, utc+end*NS//30, take, utc+end*NS//30, status, True)
         return first, second
 
@@ -176,6 +188,30 @@ class Evidence(Clocks):
                 self.assertTrue(lane.retired)
                 self.assertFalse(self.control.exists())
 
+    def test_promotion_rejects_recorder_rollback_and_conflicting_utc_at_same_count(self):
+        for i, (count, delta) in enumerate(((480, 0), (510, -1), (510, 1))):
+            take = self.viewer("WORLD", 10+i)
+            new = replace(take, name=f"next{i}", generation=f"batch{i}",
+                          first_frame=240, origin=take.origin+8)
+            sample = self.samples[take]
+            origin = take.first_frame_utc_ns
+            sample.status.update(firstUncoveredFrame=480, viewerThroughUtcNs=origin+479*NS//30)
+            self.samples[new] = mixed.Coverage(new, origin+16*NS, new, origin+16*NS, sample.status.copy(), True)
+            self.clock.now = 0
+            with self.subTest(count=count, delta=delta), self.open_lane(take) as lane:
+                self.stage(lane, take)
+                self.stage(lane, new)
+                self.assertEqual(lane.live.take, take)
+                sample.status.update(firstUncoveredFrame=510, viewerThroughUtcNs=origin+509*NS//30)
+                self.samples[new].status.update(firstUncoveredFrame=count,
+                                                viewerThroughUtcNs=origin+(count-1)*NS//30+delta)
+                self.clock.now = 8
+                with patch.object(world._Producer, "_publish") as publish, self.assertRaises(ValueError):
+                    lane.check()
+                publish.assert_not_called()
+                self.assertTrue(lane.retired)
+                self.assertFalse(self.control.exists())
+
 
 def cuts(root, lane):
     alias = "world" if lane == "WORLD" else "west"
@@ -205,20 +241,70 @@ def recorded(case, take, cut):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
 class Renewal(Clocks):
+    @classmethod
+    def setUpClass(cls):
+        cls.slate = standby()
+        cls.enterClassContext(patch.object(mux, "STANDBY_SHA", hashlib.sha256(cls.slate).hexdigest()))
+        with tempfile.TemporaryDirectory() as tmp:
+            cls.generated = {lane: cuts(Path(tmp), lane) for lane in ("WORLD", "INSTANCE")}
+
+    def test_blocked_successor_observation_cannot_hold_playing_or_queued_shots(self):
+        first, new = self.sequence("WORLD")
+        a, b, _ = self.generated["WORLD"]
+        entered, resume = threading.Event(), threading.Event()
+
+        def observe(take):
+            if take == new and not entered.is_set():
+                entered.set()
+                resume.wait()
+            return self.samples[take]
+
+        with self.show.renewable(first, observe=observe, legacy=False) as lane, ThreadPoolExecutor(1) as pool:
+            lane.receive(*recorded(self, first, a))
+            old = cli.Camera(self.host, "WORLD")
+            feed = sender.Feed(mux.Splicer(self.slate), self.clock, self.now)
+            playing, queued = self.read_pair(old)
+            for item in (playing, queued):
+                feed.offer(item, feed.epoch)
+            selected = feed.select()
+            self.assertTrue(feed.still_playing(selected))
+            self.assertEqual(len(feed.pending), 1)
+            job = pool.submit(lane.receive, *recorded(self, new, b))
+            job.add_done_callback(lambda _: entered.set())
+            entered.wait()
+            try:
+                self.assertFalse(job.done())
+                self.samples[first].status["observationOnly"] = False
+                # Fail deterministically instead of deadlocking the test if
+                # the observer again runs under the lane's transition lock.
+                self.assertTrue(lane.lock.acquire(blocking=False))
+                lane.lock.release()
+                with self.assertRaises(ValueError):
+                    lane.check()
+                self.assertFalse(old.active())
+                self.assertFalse(feed.still_playing(selected))
+                self.assertFalse(queued.current(self.now()))
+                self.assertIsNone(feed.select())
+                self.assertFalse(feed.pending)
+                self.assertFalse(job.done())
+            finally:
+                resume.set()
+            with self.assertRaises(ValueError):
+                job.result()
+            self.assertFalse(self.control.exists())
+
     def test_actual_two_cuts_per_lane_handoff_withdrawal_and_finite_stop(self):
-        slate = standby()
-        self.enterContext(patch.object(mux, "STANDBY_SHA", hashlib.sha256(slate).hexdigest()))
         lanes = {}
         prior = {}
         with ExitStack() as stack:
             for key in ("WORLD", "INSTANCE"):
                 stop = release.OWNER_STOP if key == "WORLD" else self.origin+50
                 first, new = self.sequence(key, until=stop)
-                a, b, tail = cuts(self.home, key)
+                a, b, tail = self.generated[key]
                 lane = lanes[key] = stack.enter_context(self.open_lane(first))
                 lane.receive(*recorded(self, first, a))
                 cam = cli.Camera(self.host, key)
-                cam.probe(slate)
+                cam.probe(self.slate)
                 prior[key] = cam, self.read_pair(cam)
                 self.assertEqual(cam.args[3:], (first.origin, self.origin+71 if key == "WORLD" else stop))
                 lane.receive(*recorded(self, new, b))
@@ -228,6 +314,26 @@ class Renewal(Clocks):
                     world._clocks(tail[1], 240)
                 with self.assertRaises(ValueError):
                     world._clocks(a[1], 240, pts=recorded(self, new, b)[0].clocks(240))
+            # The original reader asks for shot 3 at +38 and shot 4 at
+            # +40. A disjoint successor cannot fill the old take's hole.
+            self.clock.now = 2
+            for key, lane in lanes.items():
+                lane.check()
+                cam, _ = prior[key]
+                self.assertTrue(cam.bound(pvp.prepare(*cam.args, 3, lane=key)).current(self.now()))
+            self.clock.now = 4
+            for key, lane in lanes.items():
+                cam, shots = prior[key]
+                with self.assertRaises(FileNotFoundError):
+                    pvp.prepare(*cam.args, 4, lane=key)
+                lane.check()
+                self.assertFalse(cam.active())
+                self.assertFalse(any(item.current(self.now()) for item in shots))
+                self.assertIsNone(cli.camera(self.host, key, quiet=True))
+            self.clock.now = 6
+            for key, lane in lanes.items():
+                lane.check()
+                self.assertIsNone(cli.camera(self.host, key, quiet=True))
             self.clock.now = 8
             for key, lane in lanes.items():
                 lane.check()
@@ -251,3 +357,18 @@ class Renewal(Clocks):
             with self.assertRaises(ValueError):
                 safe.check()
             self.assertIsNone(cli.camera(self.host, "WORLD", quiet=True))
+
+    def test_continuous_append_serves_intervening_requests_without_a_switch(self):
+        first, next_cut = self.sequence("WORLD")
+        a, b, _ = self.generated["WORLD"]
+        with self.open_lane(first) as lane:
+            lane.receive(*recorded(self, first, a))
+            cam = cli.Camera(self.host, "WORLD")
+            sample = self.samples[next_cut]
+            self.samples[first] = replace(sample, scene=first, sound=first)
+            receipt, raw = recorded(self, next_cut, b)
+            lane.receive(replace(receipt, take=first), raw)
+            for self.clock.now in (4, 6, 8):
+                lane.check()
+                self.assertTrue(cam.active())
+                cam.probe(self.slate)
