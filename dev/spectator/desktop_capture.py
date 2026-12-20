@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
+import socket
 import sys
 import time
 
@@ -26,11 +28,13 @@ BAD_WINDOW = 3
 BAD_MATCH = 8
 PICT_OP_SRC = 1
 PICT_STANDARD_RGB24 = 1
+FOCUS_OUT = 10
 DESTROY_NOTIFY = 17
 UNMAP_NOTIFY = 18
 MAP_NOTIFY = 19
 CONFIGURE_NOTIFY = 22
 STRUCTURE_NOTIFY_MASK = 1 << 17
+FOCUS_CHANGE_MASK = 1 << 21
 
 Display = ct.c_void_p
 XID = ct.c_ulong
@@ -135,6 +139,7 @@ class Connection:
         if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", display):
             raise CaptureError("desktop capture requires a local X11 display")
         self.display_name = display
+        self.focus_window = None
         self.x11 = load_library("libX11.so.6", (
             ("XOpenDisplay", Display, (ct.c_char_p,)),
             ("XCloseDisplay", ct.c_int, (Display,)),
@@ -148,6 +153,8 @@ class Connection:
             ("XFreePixmap", ct.c_int, (Display, XID)),
             ("XSync", ct.c_int, (Display, ct.c_int)),
             ("XSelectInput", ct.c_int, (Display, XID, ct.c_long)),
+            ("XGetInputFocus", ct.c_int, (Display, XIDPtr, IntPtr)),
+            ("XSetInputFocus", ct.c_int, (Display, XID, ct.c_int, XID)),
             ("XPending", ct.c_int, (Display,)),
             ("XNextEvent", ct.c_int, (Display, ct.POINTER(XEvent))),
             ("XGetImage", ImagePtr, (Display, XID, ct.c_int, ct.c_int, ct.c_uint, ct.c_uint, ct.c_ulong, ct.c_int)),
@@ -226,18 +233,28 @@ class Connection:
             if values:
                 self.res.XResClientIdsDestroy(count.value, values)
 
-    def select_structure_events(self, window):
+    def select_structure_events(self, window, *, focus=False):
         self.error_code = 0
-        self.x11.XSelectInput(self.display, window, STRUCTURE_NOTIFY_MASK)
+        self.focus_window = window if focus else None
+        mask = STRUCTURE_NOTIFY_MASK | (FOCUS_CHANGE_MASK if focus else 0)
+        self.x11.XSelectInput(self.display, window, mask)
         self.x11.XSync(self.display, 0)
         if self.error_code:
             raise CaptureError(f"could not monitor owned viewer window changes (X11 error {self.error_code})")
 
-    def check_structure_events(self, width, height, border, *, allow_resize=False):
+    def check_structure_events(self, width, height, border, *, allow_resize=False, on_event=None):
+        if self.focus_window is not None:
+            focus, revert = XID(), ct.c_int()
+            if (not self.x11.XGetInputFocus(self.display, ct.byref(focus), ct.byref(revert))
+                    or focus.value != self.focus_window):
+                raise CaptureError("private viewer lost focus")
         event = XEvent()
         replaced = False
         while self.x11.XPending(self.display):
             self.x11.XNextEvent(self.display, ct.byref(event))
+            # Querying current focus alone misses a loss followed by a return.
+            if event.type == FOCUS_OUT:
+                raise CaptureError("private viewer lost focus")
             if event.type == DESTROY_NOTIFY:
                 raise WindowClosed("owned viewer window closed")
             if event.type in (UNMAP_NOTIFY, MAP_NOTIFY):
@@ -252,6 +269,8 @@ class Connection:
                     require_size(width, height, changed.width, changed.height)
                     if changed.border_width != border:
                         raise CaptureError("owned viewer window changed border width")
+            elif on_event is not None:
+                on_event(event)
         return replaced
 
     def redirect_window(self, window):
@@ -333,6 +352,169 @@ def find_owned_window(display: str, work: Path) -> str | None:
         return match
 
 
+class PrivateViewer:
+    """Keep one event subscription from initial focus through the last frame."""
+
+    def __init__(self, conn, window, work, size):
+        self.conn, self.window, self.work, self.size = conn, window, work, size
+        self.owner = owned_process(conn.owner_pid(window), work)
+        if not self.owner or conn.title(window) != WOW_TITLE or window == conn.root:
+            raise CaptureError("private entry requires the copied viewer")
+        self.border = require_window(conn, window, *size).border_width
+        conn.select_structure_events(window)
+        self.damage = load_library("libXdamage.so.1", (
+            ("XDamageQueryExtension", ct.c_int, (Display, IntPtr, IntPtr)),
+            ("XDamageCreate", XID, (Display, XID, ct.c_int)),
+            ("XDamageSubtract", None, (Display, XID, XID, XID)),
+        ))
+        event_base, error_base = ct.c_int(), ct.c_int()
+        if not self.damage.XDamageQueryExtension(conn.display, ct.byref(event_base), ct.byref(error_base)):
+            raise CaptureError("private viewer requires XDamage for entry")
+        self.damage_event = event_base.value
+        self.painted = False
+        # NonEmpty coalesces rectangles until acknowledged. The connection
+        # owns this handle and releases it on close.
+        self.handle = self.damage.XDamageCreate(conn.display, window, 3)
+        conn.x11.XSync(conn.display, 0)
+        if not self.handle or conn.error_code:
+            raise CaptureError("could not monitor private viewer paints")
+
+    def _event(self, event):
+        if event.type == self.damage_event and not event.configure.send_event:
+            self.painted = True
+
+    def verify(self):
+        conn = self.conn
+        attrs = require_window(conn, self.window, *self.size)
+        if (attrs.border_width != self.border or conn.title(self.window) != WOW_TITLE
+                or owned_process(conn.owner_pid(self.window), self.work) != self.owner):
+            raise CaptureError("private viewer changed")
+        conn.check_structure_events(*self.size, self.border, on_event=self._event)
+
+    def reset_paint(self):
+        # Discard initial damage and any draw preceding this checkpoint.
+        self.verify()
+        self.painted = False
+        self.damage.XDamageSubtract(self.conn.display, self.handle, 0, 0)
+        self.conn.x11.XSync(self.conn.display, 0)
+        if self.conn.error_code:
+            raise CaptureError("lost private viewer drawing surface")
+
+    def acquire_focus(self):
+        conn = self.conn
+        if conn.focus_window is not None:
+            raise CaptureError("private focus already acquired")
+        self.verify()
+        # Queue the subscription just after acquisition, so focus transitions
+        # from the initial pointer root do not count as losing our focus.
+        conn.x11.XSetInputFocus(conn.display, self.window, 1, 0)
+        conn.select_structure_events(self.window, focus=True)
+        self.verify()
+
+    def type_keys(self, names, check_stop):
+        # Check the owner's cancellation channel after the X round trips.
+        # Never reacquire focus or repeat a key.
+        conn = self.conn
+        if conn.focus_window != self.window:
+            raise CaptureError("private focus has not been acquired")
+        keys = load_library("libX11.so.6", (
+            ("XStringToKeysym", XID, (ct.c_char_p,)),
+            ("XKeysymToKeycode", ct.c_ubyte, (Display, XID)),
+        ))
+        fake = load_library("libXtst.so.6", (
+            ("XTestFakeKeyEvent", ct.c_int, (Display, ct.c_uint, ct.c_int, ct.c_ulong)),
+        )).XTestFakeKeyEvent
+        for name in names:
+            code = keys.XKeysymToKeycode(conn.display, keys.XStringToKeysym(name.encode("ascii")))
+            if not code:
+                raise CaptureError("private viewer key unavailable")
+            self.verify()
+            check_stop()
+            if not fake(conn.display, code, 1, 0):
+                raise CaptureError("private viewer key press refused")
+            try:
+                conn.x11.XSync(conn.display, 0)
+                if conn.error_code:
+                    raise CaptureError("private viewer key press uncertain")
+                time.sleep(.025)  # Match isolated_input.py's key cadence.
+            finally:
+                # A stop or loss after key-down still owes exactly one up.
+                released = fake(conn.display, code, 0, 0)
+                conn.x11.XSync(conn.display, 0)
+                if not released or conn.error_code:
+                    raise CaptureError("private viewer key release uncertain")
+            check_stop()
+            time.sleep(.025)
+        self.verify()
+
+
+def watch_private_viewer(channel, viewer, marker):
+    """One X connection in a disposable process. No general input commands."""
+    cancelled = False
+
+    def cancel(*_):
+        nonlocal cancelled
+        cancelled = True
+        # Also wake a blocking recv. Never raise through a held key.
+        try:
+            channel.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def check_cancel():
+        # The owner waits for each reply. Readability mid-command is either
+        # cancellation (including owner exit) or an invalid pipelined command.
+        if cancelled or marker.exists() or select.select([channel], [], [], 0)[0]:
+            raise CaptureError("private viewer input cancelled")
+
+    signal.signal(signal.SIGINT, cancel)
+    signal.signal(signal.SIGTERM, cancel)
+    phase = "waiting"
+    pending = []
+    while command := channel.recv(64):
+        answer = b"ok"
+        if command == b"verify":
+            viewer.verify()
+            if viewer.painted:
+                answer = b"painted"
+        elif command == b"reset":
+            viewer.reset_paint()
+        elif phase == "waiting" and re.fullmatch(rb"focus:[0-9a-f]{16}", command):
+            check_cancel()
+            viewer.acquire_focus()
+            pending = [*"observer", "Tab", *command[6:].decode("ascii")]
+            phase = "typing"
+        elif phase == "typing" and command == b"type":
+            # One acknowledged press per owner check. Neither Return can be
+            # buffered behind these keys, even if the source drops mid-entry.
+            viewer.type_keys([pending.pop(0)], check_cancel)
+            if pending:
+                answer = b"more"
+            else:
+                phase = "login"
+        elif phase in ("login", "selection") and command == phase.encode("ascii"):
+            viewer.type_keys(["Return"], check_cancel)
+            phase = "selection" if phase == "login" else "watching"
+        else:
+            raise CaptureError("unexpected private viewer command")
+        channel.sendall(answer)
+
+
+def private_watch(fd, display, work, window, width, height):
+    # Xlib can exit the process even during XCloseDisplay. The owner of
+    # withdrawal, observer and encoder cleanup must never open this display.
+    if (os.environ.get("DISPLAY") != display or os.environ.get("XAUTHORITY") != str(work / "capture.xauth")
+            or not work.is_absolute() or work != Path.cwd()):
+        raise CaptureError("expected the launcher's private display")
+    with socket.socket(fileno=fd) as channel:
+        if (channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET
+                or channel.getsockname() or channel.getpeername()):
+            raise CaptureError("expected the launcher's private socket pair")
+        with Connection(display) as conn:
+            viewer = PrivateViewer(conn, window, work, (width, height))
+            watch_private_viewer(channel, viewer, work.parent / "STOP_RECORDING")
+
+
 def write_all(fd, data):
     pending = memoryview(data)
     while pending:
@@ -360,12 +542,44 @@ def uint_element(element_id, value):
     return element(element_id, unsigned_bytes(value))
 
 
+def capture_slot(fps, elapsed_ns, utc_delta_ns):
+    """Convert both measured clocks to the same global presentation slot."""
+    slot = (elapsed_ns * fps + 500_000_000) // 1_000_000_000
+    if slot != (utc_delta_ns * fps + 500_000_000) // 1_000_000_000:
+        raise CaptureError("readback clocks disagree on the capture slot")
+    return slot
+
+
+class CoveredSlots:
+    """Track only complete writes covered by a subsequent verified scene."""
+
+    def __init__(self, fps):
+        self.fps = fps
+        self.first = 0
+        self.last = -1
+        self.missed = 0
+
+    def confirm(self, elapsed_ns, utc_delta_ns, pts):
+        slot = capture_slot(self.fps, elapsed_ns, utc_delta_ns)
+        if (slot <= self.last or self.last < 0 and slot != 0
+                or pts != (slot * 1000 + self.fps // 2) // self.fps):
+            raise CaptureError("invalid confirmed capture slot")
+        if slot > self.last + 1:
+            self.missed += slot - self.last - 1
+            self.first = slot
+        self.last = slot
+        return dict(firstContinuousSlot=self.first, lastCoveredSlot=self.last, missedSlots=self.missed)
+
+
 class TimestampedFrames:
     """Stream uncompressed BGR0 with capture-clock PTS through one video pipe."""
 
-    def __init__(self, fd, width, height, fps):
+    def __init__(self, fd, width, height, fps, *, recover_gaps=False):
         self.fd = fd
         self.fps = fps
+        self.recover_gaps = recover_gaps
+        self.last_utc_ns = 0
+        self.last_elapsed_ns = -1
         self.next_slot = 0
         self.origin_ns = None
         self.last_timestamp_ms = -1
@@ -392,13 +606,23 @@ class TimestampedFrames:
     def write_frame(self, pixels, captured_ns, *, frame_clock=None, utc_ns=None):
         if self.origin_ns is None:
             self.origin_ns = captured_ns
+            self.origin_utc_ns = utc_ns
         elapsed_ns = captured_ns - self.origin_ns
         if frame_clock is not None:
-            # Map measured readbacks to their nearest presentation slots before
-            # rounding to Matroska milliseconds. A gap or collision ends the take.
-            slot = (elapsed_ns * self.fps + 500_000_000) // 1_000_000_000
-            if slot != self.next_slot:
-                raise CaptureError(f"expected capture slot {self.next_slot}, got {slot}")
+            if self.recover_gaps:
+                if utc_ns <= self.last_utc_ns or elapsed_ns <= self.last_elapsed_ns:
+                    raise CaptureError("readback clock did not advance")
+                self.last_utc_ns, self.last_elapsed_ns = utc_ns, elapsed_ns
+                slot = capture_slot(self.fps, elapsed_ns, utc_ns - self.origin_utc_ns)
+                if slot < self.next_slot:
+                    return False  # Already wrote this slot. Never write a duplicate.
+                if slot > self.next_slot:
+                    print(f"capture gap: missing slots [{self.next_slot},{slot})", file=sys.stderr, flush=True)
+            else:
+                slot = (elapsed_ns * self.fps + 500_000_000) // 1_000_000_000
+                if slot != self.next_slot:
+                    raise CaptureError(f"expected capture slot {self.next_slot}, got {slot}")
+            # Never renumber a late picture to hide the missing time.
             self.last_timestamp_ms = (slot * 1000 + self.fps // 2) // self.fps
         else:
             # Ordinary desktop recordings retain sparse capture-clock PTS.
@@ -411,7 +635,8 @@ class TimestampedFrames:
         if frame_clock is not None:
             # Only complete writes count. Keep both measured clocks distinct from PTS.
             print(f"{utc_ns},{self.last_timestamp_ms},{elapsed_ns}", file=frame_clock, flush=True)
-            self.next_slot += 1
+            self.next_slot = slot + 1
+        return True
 
 
 class CaptureHealth:
@@ -613,7 +838,10 @@ class ScaledWindow:
 
 
 def capture(display, work, window, width, height, fps, output_fd, *,
-            timestamped=False, one_frame=False, output_size=None, frame_clock=None):
+            timestamped=False, one_frame=False, output_size=None, frame_clock=None, require_focus=False,
+            recover_gaps=False):
+    if recover_gaps and not (timestamped and require_focus and frame_clock is not None):
+        raise CaptureError("gap recovery requires focused timestamped capture and a frame clock")
     with Connection(display) as conn:
         if window <= 0 or window == conn.root or conn.title(window) != WOW_TITLE:
             raise CaptureError("selected X11 window is not the copied WoW viewer")
@@ -621,11 +849,17 @@ def capture(display, work, window, width, height, fps, output_fd, *,
         owner = owned_process(conn.owner_pid(window), work)
         if not owner:
             raise CaptureError("selected WoW window is not owned by the copied viewer prefix")
-        scaled = output_size is not None
+        # Strict native captures must end on resize. Avoid an extra full-size
+        # XRender copy, but still name the current backing on every read.
+        # argparse's nargs=2 supplies a list. Compare dimensions, not container types.
+        native = frame_clock is not None and output_size is not None and tuple(output_size) == (width, height)
+        scaled = output_size is not None and not native
         attrs = require_window(conn, window, width, height, allow_resize=scaled)
         validate_visual(attrs)
         border, depth = attrs.border_width, attrs.depth
-        conn.select_structure_events(window)
+        conn.select_structure_events(window, focus=require_focus)
+        if require_focus:
+            conn.check_structure_events(width, height, border)
         composite = conn.redirect_window(window)
         if scaled:
             scaler = ScaledWindow(conn, window, output_size, composite)
@@ -633,12 +867,13 @@ def capture(display, work, window, width, height, fps, output_fd, *,
             frame_width, frame_height = output_size
         else:
             scaler = None
-            pixmap = conn.name_pixmap(window, composite)
+            pixmap = 0 if native else conn.name_pixmap(window, composite)
             frame_width, frame_height = width, height
         health = CaptureHealth()
         health.source_size = attrs.width, attrs.height
         try:
-            stream = TimestampedFrames(output_fd, frame_width, frame_height, fps) if timestamped else None
+            stream = (TimestampedFrames(output_fd, frame_width, frame_height, fps, recover_gaps=recover_gaps)
+                      if timestamped else None)
             interval = 1.0 / fps
             deadline = time.monotonic()
             while True:
@@ -661,6 +896,8 @@ def capture(display, work, window, width, height, fps, output_fd, *,
                         raise CaptureError("owned viewer window changed border width or pixel depth")
                     ready = True
                 if ready:
+                    if native:
+                        pixmap = conn.name_pixmap(window, composite)
                     read_started_ns = time.monotonic_ns()
                     image = conn.x11.XGetImage(conn.display, pixmap, border, border, frame_width, frame_height,
                                               ct.c_ulong(-1).value, Z_PIXMAP)
@@ -679,14 +916,18 @@ def capture(display, work, window, width, height, fps, output_fd, *,
                             pipe_started_ns = time.monotonic_ns()
                             try:
                                 if stream is not None:
-                                    stream.write_frame(pixels, captured_ns, frame_clock=frame_clock, utc_ns=utc_ns)
+                                    if stream.write_frame(pixels, captured_ns, frame_clock=frame_clock, utc_ns=utc_ns):
+                                        health.frames += 1
                                 else:
                                     write_all(output_fd, pixels)
-                                health.frames += 1
+                                    health.frames += 1
                             finally:
                                 health.pipe_ns += time.monotonic_ns() - pipe_started_ns
                     finally:
                         conn.x11.XDestroyImage(image)
+                        if native:
+                            conn.x11.XFreePixmap(conn.display, pixmap)
+                            pixmap = 0
                     if one_frame and health.frames:
                         return
                 health.report(scaled_size=output_size)
@@ -695,7 +936,7 @@ def capture(display, work, window, width, height, fps, output_fd, *,
         finally:
             if scaler is not None:
                 scaler.close()
-            else:
+            elif pixmap:
                 conn.x11.XFreePixmap(conn.display, pixmap)
             health.report(final=True, scaled_size=output_size)
 
@@ -710,6 +951,10 @@ def main():
     mode.add_argument("--find-window", action="store_true", help="print the unique owned XID, if present")
     mode.add_argument("--timestamped", action="store_true", help="stream BGR0 frames in Matroska with capture-clock PTS")
     mode.add_argument("--one-frame", action="store_true", help="write one verified BGR0 frame")
+    mode.add_argument("--private-watch", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--require-focus", action="store_true", help="stop on any loss of private viewer focus")
+    parser.add_argument("--recover-gaps", action="store_true",
+                        help="keep actual global slots after a missed readback on a focused private viewer")
     parser.add_argument("--frame-clock", action="store_true",
                         help="require consecutive slots and record readback UTC ns, PTS ms and measured elapsed ns")
     parser.add_argument("--output-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
@@ -724,17 +969,26 @@ def main():
     capture_args = (args.window, args.width, args.height, args.fps)
     if args.frame_clock and not args.timestamped:
         parser.error("--frame-clock requires --timestamped")
+    if args.recover_gaps and not (args.frame_clock and args.require_focus):
+        parser.error("--recover-gaps requires --frame-clock and --require-focus")
     if args.output_size is not None and (args.find_window or
             not all(2 <= value <= 16384 and value % 2 == 0 for value in args.output_size)):
         parser.error("--output-size requires capture and even dimensions from 2 to 16384")
-    if args.find_window:
+    if args.private_watch is not None:
+        if (args.private_watch < 3 or args.fps is not None or args.output_size or args.require_focus
+                or None in capture_args[:3] or not 0 < args.window <= 0xFFFFFFFF
+                or not (1 <= args.width <= 16384 and 1 <= args.height <= 16384)):
+            parser.error("invalid private watch arguments")
+    elif args.find_window:
         if any(value is not None for value in capture_args):
             parser.error("--find-window accepts only DISPLAY and WORK")
     elif (None in capture_args or not (0 < args.window <= 0xFFFFFFFF and 1 <= args.width <= 16384
                                       and 1 <= args.height <= 16384 and 1 <= args.fps <= 240)):
         parser.error("capture requires a valid X11 window ID, size and frame rate")
     try:
-        if args.find_window:
+        if args.private_watch is not None:
+            private_watch(args.private_watch, args.display, args.work, args.window, args.width, args.height)
+        elif args.find_window:
             window = find_owned_window(args.display, args.work)
             if window is not None:
                 print(window)
@@ -742,9 +996,12 @@ def main():
             signal.signal(signal.SIGTERM, interrupt_capture)
             with ((args.work / "frame-clock.csv").open("x") if args.frame_clock else nullcontext()) as clock:
                 capture(args.display, args.work, *capture_args, sys.stdout.fileno(), timestamped=args.timestamped,
-                        one_frame=args.one_frame, output_size=args.output_size, frame_clock=clock)
+                        one_frame=args.one_frame, output_size=args.output_size, frame_clock=clock,
+                        require_focus=args.require_focus, recover_gaps=args.recover_gaps)
     except WindowClosed as error:
         print(f"desktop capture: {error}", file=sys.stderr)
+        if args.private_watch is not None:
+            return 1
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     except (CaptureError, OSError) as error:
