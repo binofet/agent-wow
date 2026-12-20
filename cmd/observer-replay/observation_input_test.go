@@ -1,0 +1,349 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+// Both endpoints are disposable loopback fixtures. Only the viewer's normal
+// HTTP reader talks to the input. The synthetic source accepts two fixed reads.
+type observationFixture struct {
+	source, input   *httptest.Server
+	viewer          *liveBuddy
+	calls, frames   atomic.Int32
+	fault           atomic.Value
+	arrived, resume chan struct{}
+}
+
+func fixturePort(s *httptest.Server) int { return s.Listener.Addr().(*net.TCPAddr).Port }
+
+func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint32) *observationFixture {
+	t.Helper()
+	f := &observationFixture{arrived: make(chan struct{}), resume: make(chan struct{})}
+	f.fault.Store("")
+	f.source = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.calls.Add(1)
+		var req struct {
+			Method, JSONRPC string
+			ID              int
+			Params          json.RawMessage
+		}
+		if r.Method != "POST" || r.RequestURI != "/rpc" || json.NewDecoder(r.Body).Decode(&req) != nil ||
+			req.JSONRPC != "2.0" || req.ID != 1 || string(req.Params) != "{}" || r.Header.Get("X-Probe") != "" {
+			t.Error("unexpected upstream request")
+			w.WriteHeader(400)
+			return
+		}
+		fault := f.fault.Load().(string)
+		var result string
+		switch req.Method {
+		case "session.describe":
+			id, body := session, guid
+			if fault == "session" {
+				id = "changed"
+			}
+			if fault == "body" {
+				body++
+			}
+			result = fmt.Sprintf(`{"sessionId":%q,"characterGuid":"%d","hostMethods":["PRIVATE"],"account":"PRIVATE"}`, id, body)
+		case "buddy-world.snapshot":
+			x := f.frames.Add(1)
+			body := guid
+			switch fault {
+			case "mid-read":
+				f.fault.Store("session")
+				close(f.arrived)
+				select {
+				case <-f.resume:
+				case <-r.Context().Done():
+					return
+				}
+			case "self":
+				body++
+			case "error":
+				fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"PRIVATE"}}`)
+				return
+			case "redirect":
+				http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+				return
+			}
+			result = fmt.Sprintf(`{
+    "self":{"guid":"%d","present":true,"mapKnown":true,"mapId":%d,"positionKnown":true,
+     "x":%d,"y":2,"z":3,"orientation":0.5,"raceId":1,"classId":5,"level":40,"health":71,"maxHealth":100,
+     "name":"PRIVATE","appearance":{"genderKnown":true,"displayId":49,"other":"PRIVATE",
+       "visibleItems":[{"slot":4,"entryId":123,"itemGuid":"PRIVATE"}]}},
+    "owner":{"guid":"3","present":true,"mapKnown":true,"mapId":%d,"positionKnown":true,"x":4,
+     "raceId":1,"classId":1,"name":"PRIVATE","appearance":{"genderKnown":true}},
+    "nearbyPlayers":[{"guid":"4","name":"PRIVATE","present":true,"mapKnown":true,"mapId":%d,
+      "positionKnown":true,"raceId":1,"classId":1,"appearance":{"genderKnown":true}},
+      {"guid":"5","present":true,"mapKnown":true,"mapId":999,"positionKnown":true,
+       "raceId":1,"classId":5,"appearance":{"genderKnown":true}}],
+    "nearbyCreatures":[{"guid":"17379390962022744065","entry":123,"displayId":321,"present":true,
+     "mapKnown":true,"mapId":%d,"positionKnown":true,"x":6,"name":"PRIVATE","trajectory":"PRIVATE"}],
+    "selfEquipment":[{"slotKnown":true,"slot":5,"entry":99,"itemGuid":"PRIVATE"}],
+    "events":["PRIVATE"],"chat":"PRIVATE","packets":"PRIVATE","partyMembers":["PRIVATE"],
+    "inventoryBags":["PRIVATE"],"commands":["PRIVATE"]
+   }`, body, mapID, x, mapID, mapID, mapID)
+			switch fault {
+			case "duplicate":
+				result = strings.Replace(result, `"self":{`, `"self":{"guid":"21",`, 1)
+			case "missing":
+				result = `{}`
+			case "pose":
+				result = strings.Replace(result, `"positionKnown":true`, `"positionKnown":false`, 1)
+			case "map":
+				result = strings.Replace(result, `"mapKnown":true`, `"mapKnown":false`, 1)
+			case "absent":
+				result = strings.Replace(result, `"present":true`, `"present":false`, 1)
+			case "invalid":
+				result = strings.Replace(result, `"y":2`, `"y":"PRIVATE"`, 1)
+			}
+		default:
+			t.Error("optional or unrecognized method reached source")
+			w.WriteHeader(400)
+			return
+		}
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%s}`, result)
+	}))
+	t.Cleanup(f.source.Close)
+	adapter, err := newObservationInput(fixturePort(f.source), session, guid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.input = httptest.NewServer(adapter)
+	t.Cleanup(f.input.Close)
+	f.viewer, err = openLiveBuddy(t.Context(), fixturePort(f.input), ViewCharacter{Name: "Camera", GUID: guid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := f.viewer
+	if !b.observationOnly || b.session != session || b.initial.actor.GUID != guid || b.initial.pose.MapID != mapID ||
+		b.initial.pose.X != 1 || b.initial.actor.Health != 71 || b.initial.actor.VisibleItems[4] != 123 || b.initial.actor.VisibleItemsKnown[5] ||
+		len(b.initial.scene) != 3 || !b.initial.scene[3].player || !b.initial.scene[4].player || b.initial.scene[17379390962022744065].character.DisplayID != 321 {
+		t.Fatal("wrong scene, binding, or public appearance")
+	}
+	return f
+}
+
+func (f *observationFixture) assertEnded(t *testing.T) {
+	t.Helper()
+	f.fault.Store("") // restoring the former source must not revive this binding
+	before := f.calls.Load()
+	for _, method := range []string{"session.describe", "buddy-world.snapshot"} {
+		var result json.RawMessage
+		var rpc *liveRPCError
+		if err := f.viewer.read(t.Context(), method, &result); !errors.As(err, &rpc) || rpc.code != -32000 || result != nil {
+			t.Fatalf("%s did not stay closed: %v", method, err)
+		}
+	}
+	if f.calls.Load() != before || !bytes.Equal(f.viewer.characterList(), []byte{0}) || f.viewer.initial.actor.GUID != 0 {
+		t.Fatal("closed input retried or offered an old character")
+	}
+}
+
+func TestObservationInputTwoLanes(t *testing.T) {
+	world := newObservationFixture(t, "world", 11, 0)
+	instance := newObservationFixture(t, "instance", 22, 429)
+	world.fault.Store("mid-read")
+	done := make(chan error, 1)
+	go func() {
+		_, err := world.viewer.sample(t.Context())
+		done <- err
+	}()
+	select {
+	case <-world.arrived:
+	case err := <-done:
+		t.Fatalf("World read ended before snapshot: %v", err)
+	}
+	// Keep the World request in flight while Instance advances. No shared
+	// reader, cached result, cross-lane lock or dependence on clock delays.
+	next, err := instance.viewer.sample(t.Context())
+	close(world.resume)
+	if err != nil || next.actor.GUID != 22 || next.pose.MapID != 429 || next.pose.X != 2 {
+		t.Fatal("Instance failed during World read", err)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("World returned a frame across a session change")
+	}
+	world.assertEnded(t)
+	next, err = instance.viewer.sample(t.Context())
+	if err != nil || next.pose.X != 3 || next.actor.GUID != 22 {
+		t.Fatal("World loss affected Instance", err)
+	}
+	instance.source.Close()
+	if _, err := instance.viewer.sample(t.Context()); err == nil {
+		t.Fatal("served frame after Instance disconnected")
+	}
+	instance.assertEnded(t)
+}
+
+func TestObservationInputLoss(t *testing.T) {
+	for _, fault := range []string{"session", "body", "self", "missing", "pose", "map", "absent", "invalid", "duplicate", "error", "redirect", "disconnect"} {
+		t.Run(fault, func(t *testing.T) {
+			world := newObservationFixture(t, "world", 11, 0)
+			f := newObservationFixture(t, "instance", 22, 429)
+			if fault == "disconnect" {
+				f.source.Close()
+			}
+			f.fault.Store(fault)
+			frame, err := f.viewer.sample(t.Context())
+			if err == nil || frame.actor.GUID != 0 || frame.scene != nil {
+				t.Fatal("failed observation returned a scene")
+			}
+			f.assertEnded(t)
+			if next, err := world.viewer.sample(t.Context()); err != nil || next.actor.GUID != 11 || next.pose.X != 2 {
+				t.Fatal("Instance loss affected World", err)
+			}
+		})
+	}
+}
+
+func TestObservationInputViewer(t *testing.T) {
+	f := newObservationFixture(t, "scene", 11, 0)
+	b := f.viewer
+	if list := b.characterList(); len(list) == 0 || list[0] != 1 {
+		t.Fatal("no character selection")
+	}
+	// Run the normal viewer including optional feed probes, wholly in memory.
+	// Drop the input after scene entry and check that the next read ends it.
+	server, client := net.Pipe()
+	defer client.Close()
+	wire := &worldWire{Conn: server}
+	done := make(chan error, 1)
+	go func() {
+		done <- b.send(t.Context(), wire)
+		server.Close()
+	}()
+	if _, err := client.Read(make([]byte, 1)); err != nil {
+		t.Fatal("viewer never entered the scene", err)
+	}
+	f.input.Close()
+	if n, err := io.Copy(io.Discard, client); err != nil || n == 0 {
+		t.Fatal("no scene", err)
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "live buddy feed stopped") || !b.ended {
+		t.Fatal("viewer did not stop on transport loss", err)
+	}
+	if len(wire.liveNames) != 1 || wire.liveNames[11].Name != "Camera" || b.initial.actor.GUID != 0 {
+		t.Fatal("unexpected names or stale scene")
+	}
+}
+
+func TestObservationInputAllowlist(t *testing.T) {
+	f := newObservationFixture(t, "scene", 11, 0)
+	request := func(method string) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"params":{},"method":%q}`, method)
+	}
+	post := func(body string, status int) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/rpc", strings.NewReader(body))
+		req.Host = f.input.Listener.Addr().String()
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Probe", "PRIVATE")
+		w := httptest.NewRecorder()
+		f.input.Config.Handler.ServeHTTP(w, req)
+		if w.Code != status || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "PRIVATE") {
+			t.Fatalf("unexpected status, caching or private data (status %d)", w.Code)
+		}
+		return w.Body.String()
+	}
+	before := f.calls.Load()
+	for _, method := range []string{"session.visual_events", "buddy-party.state", "buddy-chat.poll", "buddy-inventory.loot_events", "session.send_event", "session.logout", "buddy-actions.cast", "PRIVATE"} {
+		if !strings.Contains(post(request(method), 200), `"code":-32601`) {
+			t.Fatal("accepted unsupported method")
+		}
+	}
+	good := request("buddy-world.snapshot")
+	for _, body := range []string{
+		strings.Replace(good, "{}", `{"includePartyMembers":true}`, 1),
+		strings.Replace(good, "{}", `{"source":"PRIVATE"}`, 1),
+		strings.Replace(good, "{}", "null", 1),
+		strings.Replace(good, `"id":1`, `"id":"PRIVATE"`, 1),
+		strings.Replace(good, `"id":1`, `"id":1,"method":"session.logout"`, 1),
+		strings.Replace(good, `"id":1`, `"id":1,"route":"PRIVATE"`, 1),
+		"[" + good + "]", good + good,
+	} {
+		post(body, 400)
+	}
+	if f.calls.Load() != before {
+		t.Fatal("refused request reached source")
+	}
+	if got := post(request("session.describe"), 200); got != `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"scene","characterGuid":"11","observationOnly":true}}` {
+		t.Fatal("description was not confined to the binding")
+	}
+	raw := post(good, 200)
+	for _, field := range []string{"owner", "partyMembers", "selfEquipment", "itemGuid", "name", "inventoryBags", "chat", "events", "packets", "commands", "trajectory"} {
+		if strings.Contains(raw, `"`+field+`"`) {
+			t.Fatalf("unexpected field %s", field)
+		}
+	}
+	if f.calls.Load() != before+4 || !strings.Contains(raw, `"nearbyCreatures"`) || !strings.Contains(raw, `"entryId":123`) {
+		t.Fatal("missing bracketed reads or visible scene")
+	}
+	f.fault.Store("error")
+	if got := post(good, 200); strings.Contains(got, `"result"`) || !strings.Contains(got, `"code":-32000`) {
+		t.Fatal("failed read returned a result")
+	}
+}
+
+func TestObservationInputRequiresBinding(t *testing.T) {
+	for _, tc := range []struct {
+		port    int
+		session string
+		guid    uint64
+	}{
+		{0, "scene", 11}, {65536, "scene", 11}, {1, "", 11}, {1, "auto", 11}, {1, "scene", 0}, {1, "scene", 1 << 48},
+	} {
+		if _, err := newObservationInput(tc.port, tc.session, tc.guid); err == nil {
+			t.Fatal("accepted invalid binding")
+		}
+	}
+	f := newObservationFixture(t, "scene", 11, 0)
+	for _, wrong := range []struct {
+		session string
+		guid    uint64
+	}{{"other", 11}, {"scene", 12}} {
+		adapter, err := newObservationInput(fixturePort(f.source), wrong.session, wrong.guid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := httptest.NewServer(adapter)
+		_, err = openLiveBuddy(t.Context(), fixturePort(input), ViewCharacter{Name: "Camera", GUID: wrong.guid})
+		input.Close()
+		if err == nil || f.frames.Load() != 1 {
+			t.Fatal("observed a different initial session or body")
+		}
+	}
+}
+
+func TestObservationInputLocalHTTPOnly(t *testing.T) {
+	f := newObservationFixture(t, "scene", 11, 0)
+	before := f.calls.Load()
+	for _, alter := range []func(*http.Request){
+		func(r *http.Request) { r.Method = "GET" },
+		func(r *http.Request) { r.RequestURI = "/rpc?target=other" },
+		func(r *http.Request) { r.Host = "other.invalid" },
+		func(r *http.Request) { r.Header.Set("Origin", "null") },
+		func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-origin") },
+		func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") },
+	} {
+		req := httptest.NewRequest("POST", "/rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"params":{},"method":"session.describe"}`))
+		req.Host = f.input.Listener.Addr().String()
+		req.Header.Set("Content-Type", "application/json")
+		alter(req)
+		w := httptest.NewRecorder()
+		f.input.Config.Handler.ServeHTTP(w, req)
+		if w.Code < 400 || f.calls.Load() != before {
+			t.Fatal("unexpected HTTP request admitted")
+		}
+	}
+}

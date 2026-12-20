@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,8 @@ type liveBuddy struct {
 	client          *http.Client
 	character       ViewCharacter
 	session         string
+	observationOnly bool
+	ended           bool
 	initial         liveFrame
 	presentation    viewPresentation
 	partyChat       bool
@@ -51,8 +54,9 @@ type liveSequence struct {
 }
 
 type buddySession struct {
-	SessionID     string
-	CharacterGUID string
+	SessionID       string `json:"sessionId"`
+	CharacterGUID   string `json:"characterGuid"`
+	ObservationOnly bool   `json:"observationOnly,omitempty"`
 }
 
 type liveSnapshot struct {
@@ -116,23 +120,28 @@ func bindLiveBuddy(ctx context.Context, port int, profile ViewCharacter) (*liveB
 	if port <= 0 || port > 65535 || profile.GUID == 0 || profile.GUID>>48 != 0 || !validCharacterName(profile.Name) {
 		return nil, errors.New("live buddy requires a valid local RPC port, character name and player GUID")
 	}
-	buddy := &liveBuddy{
+	buddy := loopbackReader(port, profile)
+	buddy.client.Timeout = 1500 * time.Millisecond
+	session, err := buddy.describe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	buddy.session = session.SessionID
+	buddy.observationOnly = session.ObservationOnly
+	return buddy, nil
+}
+
+func loopbackReader(port int, profile ViewCharacter) *liveBuddy {
+	return &liveBuddy{
 		url: "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) + "/rpc",
 		client: &http.Client{
 			Transport: &http.Transport{MaxIdleConnsPerHost: 1, IdleConnTimeout: 30 * time.Second},
-			Timeout:   1500 * time.Millisecond,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
 		character: profile,
 	}
-	session, err := buddy.describe(ctx)
-	if err != nil {
-		return nil, err
-	}
-	buddy.session = session.SessionID
-	return buddy, nil
 }
 
 func (b *liveBuddy) describe(ctx context.Context) (buddySession, error) {
@@ -142,13 +151,27 @@ func (b *liveBuddy) describe(ctx context.Context) (buddySession, error) {
 		return result, err
 	}
 	guid := strconv.FormatUint(b.character.GUID, 10)
-	if result.CharacterGUID != guid || result.SessionID == "" {
+	if result.CharacterGUID != guid || result.SessionID == "" || b.observationOnly && !result.ObservationOnly {
 		return result, errBuddySessionChanged
 	}
 	return result, nil
 }
 
 func (b *liveBuddy) sample(ctx context.Context) (liveFrame, error) {
+	if b.ended {
+		return liveFrame{}, errBuddySessionChanged
+	}
+	frame, err := b.readFrame(ctx)
+	if err != nil && b.observationOnly {
+		// This input is bound once. Never offer an earlier character selection
+		// or resume sampling after losing the input, even on a transport error.
+		b.ended = true
+		b.initial = liveFrame{}
+	}
+	return frame, err
+}
+
+func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 	var snapshot liveSnapshot
 	if err := b.read(ctx, "buddy-world.snapshot", &snapshot); err != nil {
 		return liveFrame{}, err
@@ -252,9 +275,13 @@ func (b *liveBuddy) readWithParams(ctx context.Context, method string, params an
 		Version string          `json:"jsonrpc"`
 		ID      int             `json:"id"`
 		Result  json.RawMessage `json:"result"`
-		Error   *struct{ Code int }
+		Error   *struct {
+			Code int `json:"code"`
+		} `json:"error"`
 	}
-	if err := json.Unmarshal(raw, &reply); err != nil || reply.Version != "2.0" || reply.ID != 1 {
+	// Reject duplicate members throughout the reply. A second sessionId or
+	// self.guid must not silently supersede a conflicting binding.
+	if err := jsonv2.Unmarshal(raw, &reply); err != nil || reply.Version != "2.0" || reply.ID != 1 {
 		return fmt.Errorf("%s: invalid RPC reply", method)
 	}
 	if reply.Error != nil {
@@ -269,6 +296,13 @@ func (b *liveBuddy) readWithParams(ctx context.Context, method string, params an
 func (b *liveBuddy) characterGUID() uint64 { return b.character.GUID }
 
 func (b *liveBuddy) characterList() []byte {
+	if b.observationOnly {
+		frame, err := b.sample(context.Background())
+		if err != nil {
+			return []byte{0}
+		}
+		b.initial = frame
+	}
 	return liveCharacterList(b.selectionCharacter(), b.initial.pose)
 }
 
@@ -323,7 +357,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				return err
 			}
 			if err != nil {
-				if time.Since(lastGood) > 6*time.Second {
+				if b.observationOnly || time.Since(lastGood) > 6*time.Second {
 					return fmt.Errorf("live buddy feed stopped: %w", err)
 				}
 				continue
