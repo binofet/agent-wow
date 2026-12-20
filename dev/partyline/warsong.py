@@ -342,7 +342,8 @@ def _verify_files(directory, files):
             raise ValueError("Warsong seal changed")
 
 
-def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stopping, admitted):
+def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stopping, admitted,
+             approvals=None):
     owner = _owner(reservation)
     take, until = owner["take"], owner["stop"]
     share = Path.home() / ".local/share"
@@ -418,6 +419,8 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
                 raise PermissionError("Warsong release withdrawn")
 
         stack.callback(handoff.close)
+        if approvals is not None:
+            stack.enter_context(approvals._bound(handoff))
         i = 0
         while active():
             k = first + i
@@ -440,7 +443,7 @@ def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stop
             if admitted is None:
                 process(k, i)
             else:
-                receipt = process(k, i, directory, writable)
+                receipt = process(k, i, directory, writable, handoff.withdraw)
                 if handoff.published is None:
                     seals[i] = receipt
                     # Bound pending metadata to the initial and delayed pairs
@@ -464,6 +467,60 @@ def _positive(value):
     if not re.fullmatch(r"[1-9][0-9]*", str(value)):
         raise ValueError("invalid Warsong observation")
     return int(value)
+
+
+class MatchApprovals:
+    """One take, two independent decisions and a shared withdrawal path.
+
+    The owner calls clear with its exact reservation. Production calls qualify
+    with its verified take and sequence-zero digest. Either calls withdraw on
+    loss, including during observation, validation and publication. A later
+    grant cannot rearm this take. No callbacks run under the decision lock.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._owner = self._production = self._handoff = None
+        self._retired = False
+
+    def clear(self, reservation):
+        with self._lock:
+            if self._retired or self._owner is not None:
+                raise PermissionError("Warsong owner decision already closed")
+            self._owner = _owner(reservation)
+
+    def qualify(self, take, zero_digest):
+        with self._lock:
+            if self._retired or self._production is not None:
+                raise PermissionError("Warsong production decision already closed")
+            self._production = take, zero_digest
+
+    def withdraw(self):
+        with self._lock:
+            self._retired = True
+            if self._handoff is not None:
+                self._handoff.withdraw()
+
+    @contextmanager
+    def _bound(self, handoff):
+        with self._lock:
+            if self._retired or self._handoff is not None:
+                raise PermissionError("Warsong approvals unavailable")
+            self._handoff = handoff
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._retired = True
+                self._handoff = None
+
+    def _current(self, owner, zero_digest):
+        with self._lock:
+            if (self._retired or self._owner not in (None, owner)
+                    or self._production not in (None, (owner["take"], zero_digest))):
+                raise PermissionError("Warsong approvals withdrawn or mismatched")
+            if self._owner is not None and self._production is not None:
+                return owner
 
 
 class MatchSeries:
@@ -535,14 +592,13 @@ class MatchSeries:
         return ident
 
     def deliver(self, target, reservation, *, observe, safe, closed, validate,
-                publish, cleared, qualified):
+                publish, approvals):
         """Use the existing owner's validator and atomic publish(name, bytes).
 
         validate(k, i, start) returns the checked MKV bytes and observed
         panel/audio/privacy attestations for that interval. An open-ended or
-        muted take requires explicit continuous scene coverage. cleared() supplies
-        the owner's exact reservation. qualified(take, zero_digest) checks the
-        separate production verdict for these bytes. None means still pending.
+        muted take requires explicit continuous scene coverage. Pass a fresh
+        MatchApprovals per take. Missing decisions allow only private staging.
         """
         if self.held:
             raise PermissionError("Warsong series held")
@@ -565,24 +621,9 @@ class MatchSeries:
             guard()
 
         def clearance():
-            current = cleared()
-            if current is None:
-                return None
-            if _owner(current) != owner:
-                raise PermissionError("different Warsong clearance")
-            verdict = qualified(owner["take"], zero)
-            if verdict is None:
-                return None
-            if verdict is not True:
-                raise PermissionError("Warsong input disqualified")
-            # Qualification can block or itself revoke the owner. The
-            # pre-qualification snapshot cannot authorize the rename.
-            fresh = cleared()
-            if fresh is None or _owner(fresh) != owner:
-                raise PermissionError("Warsong owner withdrew during qualification")
-            return fresh
+            return approvals._current(owner, zero)
 
-        def process(k, i, directory, writable):
+        def process(k, i, directory, writable, withdraw):
             nonlocal zero
             start = self.start + k * _SECONDS
             if start + _SECONDS > time.time():
@@ -617,12 +658,23 @@ class MatchSeries:
                 name = f"{i:06d}.{ext}"
                 if publish(name, data) is False:
                     raise ValueError("Warsong publish failed")
-                writable()
+                # A new slot must withdraw the release immediately, but
+                # cannot turn an incomplete write into a clean boundary.
+                exited = False
+                try:
+                    writable()
+                except _MatchEnded:
+                    withdraw()
+                    exited = True
+                _check(directory, target)
                 actual, files[name] = pvp._read(directory, name)
                 if actual != data:
                     raise ValueError("unconfirmed Warsong seal")
-                writable()
                 _verify_files(directory, files)
+                _check(directory, target)
+                if exited:
+                    raise _MatchEnded
+                writable()
             if not i:
                 zero = digest
             return files
@@ -636,7 +688,8 @@ class MatchSeries:
             zero = None
             try:
                 _deliver(target, {"start": self.start}, owner, closed=closed, process=process,
-                         guard=check, cleared=clearance, admitted=admitted, stopping=stopping)
+                         guard=check, cleared=clearance, admitted=admitted, stopping=stopping,
+                         approvals=approvals)
             except _MatchEnded:
                 if not _clear([Path.home() / ".local/share/party-line" / _SOURCE]):
                     raise PermissionError("Warsong boundary held")
