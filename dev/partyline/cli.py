@@ -420,8 +420,10 @@ def run_sender(host, runs, run, slate, mix=None):
     write(pointer, run.name.encode())
     pointer.replace(host.state / "current")
     lock = threading.Lock()
-    began = time.time()
-    used = None
+    receipt = dict(began=time.time(), attemptedBytes=None)
+
+    def report_attempted(total):
+        receipt["attemptedBytes"] = total
 
     def event(*args):
         with lock:
@@ -436,15 +438,14 @@ def run_sender(host, runs, run, slate, mix=None):
         folder = create(run / "input")
         feed = {lane: Input(host, folder, lane, event) for lane in CONTROLS}
         identity = host.state.stat()
-        used = terminal.run(runs, run.name, None, None,
-                            lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
-                            event, stops=host.stops(), youtube_ongoing=True,
-                            login_home=host.home, mix=mix)
+        terminal.run(runs, run.name, None, None,
+                     lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
+                     event, stops=host.stops(), youtube_ongoing=True,
+                     login_home=host.home, mix=mix, report_attempted=report_attempted)
     except sender.Ended:
         print("Cancelled before broadcast.")
     finally:
-        receipt = dict(began=began, ended=time.time(), attemptedBytes=used,
-                       senderStarted=(run / "sender.started").exists())
+        receipt.update(ended=time.time(), senderStarted=(run / "sender.started").exists())
         write(run / "ended.json", json.dumps(receipt).encode())
 
 

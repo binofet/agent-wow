@@ -297,6 +297,63 @@ class Program(unittest.TestCase):
         self.assertEqual(window.attempted, 0)
         self.assertFalse(any(key))
 
+    def test_failed_preflight_keeps_the_final_receipt(self):
+        with patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()):
+            header = mux.Splicer(self.slate).header
+            for saved in (False, True):
+                for stage, total in (("stop", None), ("initial", 0), ("open", 65536),
+                                     ("write", 65536 + len(header))):
+                    with self.subTest(saved=saved, stage=stage):
+                        self.check_receipt(saved, stage, total, header)
+
+    def check_receipt(self, saved, stage, total, header):
+        key, sink, encoder = secret(), Mock(), music.Encoder
+
+        def launch(*args, **kwargs):
+            if stage == "initial" or sink.called:
+                raise OSError("synthetic encoder unavailable")
+            return encoder(*args, **kwargs)
+
+        def fail_write(raw, *, begin):
+            self.assertEqual(raw, header)
+            self.assertTrue(begin())
+            raise BrokenPipeError
+
+        def simulate(*args, **kwargs):
+            sender.broadcast(*args, **kwargs, connect=sink)
+
+        if stage == "open":
+            sink.side_effect = ConnectionResetError
+        sink.return_value.put.side_effect = fail_write
+        terminal = cli.terminal
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print"), \
+                patch.object(cli, "Input", return_value=None), patch.object(terminal, "secure_process"), \
+                patch.object(terminal, "_saved_key", return_value=key if saved else None) as lookup, \
+                patch.object(terminal.os, "isatty", return_value=True), \
+                patch.object(terminal, "open", create=True), \
+                patch.object(terminal, "read_key", return_value=key) as prompt, \
+                patch.object(terminal, "broadcast", simulate), patch.object(music, "Encoder", launch):
+            host = cli.Host(Path(tmp).resolve())
+            runs = cli.create(host.state / "runs")
+            session = cli.create(runs / "synthetic")
+            mix = music.Mixer(self.pcm, lambda: NORMAL)
+            if stage == "stop":
+                (session / "STOP").touch()
+                cli.run_sender(host, runs, session, self.slate, mix)
+                lookup.assert_not_called()
+            else:
+                with self.assertRaises(music.Unavailable):
+                    cli.run_sender(host, runs, session, self.slate, mix)
+                lookup.assert_called_once()
+                self.assertFalse(any(key))
+            self.assertEqual(prompt.call_count, int(not saved and stage != "stop"))
+            self.assertEqual(sink.call_count, int(stage in ("open", "write")))
+            self.assertEqual(sink.return_value.close.call_count, int(stage == "write"))
+            self.assertEqual((session / "sender.started").exists(), stage != "stop")
+            receipt = json.loads((session / "ended.json").read_text())
+            self.assertEqual(receipt["senderStarted"], stage != "stop")
+            self.assertEqual(receipt["attemptedBytes"], total)
+
     def test_stop_while_encoder_cannot_return(self):
         entered, release, exited = threading.Event(), threading.Event(), threading.Event()
 

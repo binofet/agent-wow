@@ -131,7 +131,7 @@ def _directory(path):
 
 
 def run(root, session, until, allowance, permitted, standby, reader, event, *,
-        stops=(), youtube_ongoing=False, login_home=None, mix=None):
+        stops=(), youtube_ongoing=False, login_home=None, mix=None, report_attempted=None):
     """Only an explicitly ongoing YouTube session can omit both limits.
 
     root is shared across runs. session is a fresh private child directory.
@@ -202,7 +202,13 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
         finally:
             os.close(parent)
         options = {"mix": mix} if mix is not None else {}
-        broadcast(secret, standby, reader, window, event, hold=hold, **options)
+        try:
+            broadcast(secret, standby, reader, window, event, hold=hold, **options)
+        finally:
+            # Only a started session has a measured total. A failed mix
+            # preflight can follow earlier charged attempts on this window.
+            if report_attempted is not None:
+                report_attempted(window.attempted)
     finally:
         if secret is not None:
             secret[:] = bytes(len(secret))
