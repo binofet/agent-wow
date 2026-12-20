@@ -49,13 +49,13 @@ class Reader(release.Reader):
     def __init__(self, *args, until):
         super().__init__(*args)
 
-def prepare(root, identity, take, origin, until, n):
+def prepare(root, identity, take, origin, until, n, *, lane):
     return sender.Verified(n, origin + 2*n + 2, {flv!r}, origin + 2*n)
 
-def serve(root, identity, take, origin, until):
+def serve(root, identity, take, origin, until, *, lane):
     start = int((time.time() - origin - 30) // 2) - 2
     for n in [start, start+1]:
-        item = prepare(root, identity, take, origin, until, n)
+        item = prepare(root, identity, take, origin, until, n, lane=lane)
         data = release._OLDEST.pack(item.oldest) + item.flv
         sys.stdout.buffer.write(release._RECORD.pack(
             n, item.captured, len(item.flv) | release._HAS_OLDEST, hashlib.sha256(data).digest()))
