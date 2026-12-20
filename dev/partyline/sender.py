@@ -11,7 +11,7 @@ from .link import Link
 from .music import Unavailable
 from .mux import AUDIO, BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
-_TAG_TICK = .001  # FLV timestamps advance in milliseconds.
+_TAG_TICK = .001  # Existing finite-session sampling rule. Never bounds ongoing YouTube.
 _FLV_CLOCK_MS = 1 << 32
 
 
@@ -25,7 +25,8 @@ class Ended(Exception):
 
 class Window:
     def __init__(self, until, allowance, permitted, *, local_clear=lambda: True,
-                 control_version=lambda: None, youtube_ongoing=False,
+                 control_version=lambda: None, cancelled=lambda: False, stopped=lambda: False,
+                 youtube_ongoing=False,
                  clock=boot, wall=time.time, sleep=time.sleep):
         if not callable(permitted) or type(youtube_ongoing) is not bool:
             raise ValueError("invalid broadcast authority")
@@ -41,7 +42,18 @@ class Window:
         self.attempted = 0
         self.local_clear = local_clear
         self.control_version = control_version
+        self.cancelled = cancelled
         self.ended = False
+        self.end_reason = None
+        self.stopped = stopped
+
+    def end(self, reason):
+        # Only fixed codes go to the receipt. In particular, never serialize
+        # exception text, operator paths or the value returned by a callback.
+        if not self.ended:
+            self.end_reason = reason
+        self.ended = True
+        raise Ended from None
 
     def check(self, cost=0):
         self.charge(cost)
@@ -49,11 +61,15 @@ class Window:
     def _check_time(self):
         if self.ended or (self.until is not None and
                           (self.wall() >= self.until or self.clock() >= self.deadline)):
-            raise Ended
+            self.end("time_limit")
+        # Signals can arrive during the last directory lookup or selection.
+        # Read the latch without doing any more filesystem work.
+        if self.cancelled():
+            self.end("signal")
 
     def _check_local(self):
         if self.ended or self.local_clear() is not True:
-            raise Ended
+            self.end("local_stop")
         self._check_time()
 
     def snapshot(self):
@@ -61,14 +77,11 @@ class Window:
             return self.control_version()
         except Exception:
             # Missing control directories also make STOP unverifiable.
-            self.ended = True
-            raise Ended from None
+            self.end("control_unreadable")
 
     def cut_clear(self, hold, sampled, version):
-        # Check both sides of the standby read after waiting for the feed.
-        # Reject a change even if the marker is already gone. A delayed
-        # scan also gets one fresh sample for unreadable paths and controls
-        # outside the two directories. Neither sample attempts a write.
+        # Keep the original two-sample freshness rule for bounded shows.
+        # A stable ongoing scan always returns on its first pass.
         for _ in range(2):
             start = self.clock()
             self.check()
@@ -80,39 +93,80 @@ class Window:
             now = self.clock()
             if held or now >= sampled + FRAME_MS/1000:
                 return False
-            if now < start + _TAG_TICK:
+            if self.until is None or now < start + _TAG_TICK:
                 return True
         return False
 
-    def charge(self, cost, *, current=None):
-        try:
-            self._check_local()
-            if (type(cost) is not int or cost < 0
-                    or (self.remaining is not None and cost > self.remaining)):
-                raise Ended
-            # STOP can arrive during the owner check. Conversely, a slow
-            # local lookup can miss a revocation or an earlier STOP path.
-            # Cover plain packets and continuations as well as new shots.
+    def _scan(self, version):
+        if self.until is not None:
+            # Preserve the finite, metered launcher's original fail-closed
+            # resample, including a zero-cost continuation of a short write.
             for _ in range(2):
                 if self.permitted() is not True:
-                    raise Ended
+                    self.end("owner_revoked")
                 start = self.clock()
                 self._check_local()
                 if self.clock() < start + _TAG_TICK:
                     break
             else:
-                # Neither post-permission sample was current. This also
-                # applies to a zero-cost continuation of a partial tag.
-                raise Ended
-            # Either the owner check or the feed lock can block. Neither
-            # can extend the window, even for a standby replacement.
-            ready = current is None or current()
+                self.end("control_stale")
+            return version is None or version == self.snapshot()
+
+        # Bracket all local lookups with ownership checks. A successful
+        # ongoing scan completes even under sustained scheduling delay.
+        if self.permitted() is not True:
+            self.end("owner_revoked")
+        self._check_local()
+        stable = version is None or version == self.snapshot()
+        if not stable:
+            self._check_local()
+        if self.permitted() is not True:
+            self.end("owner_revoked")
+        if not stable:
+            # A changed STANDBY control discards the cut without ending
+            # the program. STOP is latched separately across all paths.
+            return False
+        return True
+
+    def charge(self, cost, *, current=None, sampled=None, intact=None):
+        try:
+            pin = self.until is None or current is not None
+            version = self.snapshot() if pin and not self.ended else None
+            self._check_local()
+            if (type(cost) is not int or cost < 0
+                    or (self.remaining is not None and cost > self.remaining)):
+                self.end("invalid_cost" if type(cost) is not int or cost < 0 else "byte_limit")
+            stable = self._scan(version)
+            if current is not None:
+                if not stable:
+                    return False
+                # Even a nonblocking feed lock leaves filesystem reads for
+                # the current shot and any prior AAC tail. Close the same
+                # pinned scan AFTER both, including on a short write.
+                ready = current()
+                self._check_time()
+                if not ready:
+                    return False
+                if not self._scan(version):
+                    return False
+            # Check after the last path lookup, including on plain
+            # standby writes and zero-cost continuations.
+            if self.stopped():
+                self.end("stop_marker")
+            if current is not None:
+                # Withdrawal can finish during the closing STOP scan or a
+                # prior audio check. Inspect only already pinned state here.
+                retained = intact is None or intact()
+                now = self.clock()
+                # A slow closing scan must not extend a camera decision.
+                # Reject this cut and let the existing fallback take over.
+                if (not retained
+                        or (sampled is not None and now >= sampled + FRAME_MS/1000)):
+                    self._check_time()
+                    return False
             self._check_time()
         except Exception:
-            self.ended = True
-            raise Ended from None
-        if not ready:
-            return False
+            self.end("control_unreadable")
         # Charge attempted bytes even if the following socket operation fails.
         self.attempted += cost
         if self.remaining is not None:
@@ -138,6 +192,9 @@ class Verified:
 
     # A live owner can revoke a block even after its first picture.
     revocable = False
+
+    def intact(self, now):
+        return Verified.current(self, now)
 
     def current(self, now):
         # Legacy approved readers supply just the end of a fixed-length
@@ -245,6 +302,13 @@ class Feed:
         # Five seconds is the queue limit at the first picture. A block that
         # started inside it still checks owner, clocks and epoch on every tag.
         return self._authorized(selected, wait, queued=False)
+
+    def intact(self, selected, prior=None):
+        # The output thread is the only selector. A new producer epoch
+        # invalidates both picture and held audio even if already refilled.
+        now = self.wall()
+        return ((prior is None or prior.intact(now)) and selected.item.intact(now)
+                and self.primed and selected.epoch == self.epoch)
 
     def _authorized(self, selected, wait, *, queued):
         # No control I/O under the producer lock. Once we have our final
@@ -408,7 +472,8 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                                 return False
                             return valid
 
-                        return window.charge(cost, current=ready)
+                        return window.charge(cost, current=ready, sampled=sampled,
+                                             intact=lambda: feeds[selected.lane].intact(selected, prior))
 
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
 
