@@ -24,14 +24,16 @@ class Viewers(Fixture):
         self.samples = {}
         self.takes = {lane: self.viewer(lane, n) for n, lane in enumerate(("WORLD", "INSTANCE"))}
 
-    def viewer(self, lane, n):
-        graph = cli.create(self.home / f"audio{n}")
+    def viewer(self, lane, n, *, muted=False):
+        graph = None if muted else cli.create(self.home / f"audio{n}")
         take = mixed.Take(f"shot{n}", f"private{n}", 100+n, self.origin, self.take.until,
-                          lane, "Copper" if lane == "WORLD" else "Silver", 200+n, graph)
-        audio = dict(self.status["audio"], runtime=str(graph), format="aac/48000Hz/stereo")
+                          lane, "World" if lane == "WORLD" else "West", 200+n, graph)
+        audio = ({"mode": "none"} if muted else
+                 dict(self.status["audio"], runtime=str(graph), format="aac/48000Hz/stereo"))
         status = dict(self.status, character=take.alias, launcherPid=take.launcher_pid,
                       encoderPid=take.encoder_pid, audio=audio, desktopRecording=True)
-        self.samples[take] = mixed.Coverage(take, self.through, take, self.through, status, observation_only=True)
+        self.samples[take] = mixed.Coverage(take, self.through, None if muted else take,
+                                            None if muted else self.through, status, observation_only=True)
         return take
 
     def open_take(self, take):
@@ -42,6 +44,21 @@ class Viewers(Fixture):
 
 
 class Binding(Viewers):
+    def test_public_alias_must_match_the_lane_even_when_the_recorder_agrees(self):
+        for lane, wrong in (("WORLD", "West"), ("INSTANCE", "World")):
+            with self.subTest(lane=lane), self.assertRaises(ValueError):
+                replace(self.takes[lane], alias=wrong)
+
+    def test_conflicting_recorder_status_refuses_initial_clearance(self):
+        for muted in (False, True):
+            for i, conflict in enumerate((dict(uiProfile="copied"), dict(observationOnly=False),
+                                          dict(observationOnly=1), dict(observationOnly=None))):
+                take = self.viewer("WORLD", 10 + i + 4*muted, muted=muted)
+                self.samples[take].status.update(conflict)
+                with self.subTest(muted=muted, conflict=conflict), self.assertRaises(ValueError), self.open_take(take):
+                    self.fail("accepted conflicting recorder evidence")
+        self.assertFalse(self.control.exists())
+
     def test_missing_stop_does_not_imply_ongoing_or_extend_a_finite_take(self):
         a = self.takes["WORLD"]
         for stop in (None, "", "ongoing", False, 0, self.origin):
@@ -128,6 +145,81 @@ class Binding(Viewers):
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+class MuteCut(Fixture):
+    def test_same_take_mute_discards_aac_overlap_at_every_packet_phase(self):
+        slate = standby()
+        self.enterContext(patch.object(mux, "STANDBY_SHA", hashlib.sha256(slate).hexdigest()))
+        root = cli.create(self.root.parent / "PVP" / "take")
+        info = root.stat()
+        binding = dict(take=root.name, device=info.st_dev, inode=info.st_ino,
+                       origin=self.origin, until=release.OWNER_STOP)
+
+        def write(path, data):
+            cli.write(path, data)
+            path.chmod(0o600)
+
+        for n, color, audio in ((1, "red", "sine=f=900:r=48000"), (2, "lime", "anullsrc=r=48000:cl=stereo")):
+            raw = ffmpeg("-f", "lavfi", "-i", f"color=c={color}:s=1280x720:r=30",
+                         "-f", "lavfi", "-i", audio, "-t", "2", "-c:v", "libx264", "-threads", "3",
+                         "-preset", "ultrafast", "-c:a", "pcm_s16le", "-ac", "2", "-f", "matroska", "pipe:1")
+            start = self.origin + n*pvp.SECONDS
+            row = dict(source="PVP", take=root.name, sequence=n, content="PvP camera", panel="none",
+                       durationMs=mux.BLOCK_MS, startUtc=pvp._utc(start), endUtc=pvp._utc(start+pvp.SECONDS),
+                       sha256=hashlib.sha256(raw).hexdigest(), privacyCleared=True, sceneCovered=True,
+                       recorded=False, live=True, until=release.OWNER_STOP, gameAudio=n == 1,
+                       audioSource="PVP" if n == 1 else "muted", audio=pvp.GAME_AUDIO if n == 1 else pvp.MUTED)
+            write(root / f"{n:06d}.mkv", raw)
+            write(root / f"{n:06d}.json", json.dumps(row).encode())
+        write(self.host.assets / cli.CONTROLS["PVP"], json.dumps(binding).encode())
+        camera = cli.Camera(self.host, "PVP")
+        camera.probe(slate)
+        audible, muted = self.read_pair(camera)
+        self.assertEqual(audible.stream, muted.stream)
+        self.assertIs(audible.muted, False)
+        self.assertIs(muted.muted, True)
+        self.assertFalse(any(ffmpeg("-i", "pipe:0", "-vn", "-f", "s16le", "pipe:1", data=muted.flv)))
+
+        # A 2 s GOP spans 93.75 AAC packets. Exercise all four alignments.
+        for cut in (4, 6, 8, 10):
+            with self.subTest(cut=cut):
+                self.clock.now = 0
+                # Feed and output must see the same UTC. Otherwise the previous
+                # shot looks stale and the test never exercises its audio tail.
+                window = sender.Window(None, None, lambda: self.clock() < cut + 2*pvp.SECONDS,
+                                       youtube_ongoing=True, clock=self.clock, wall=self.now, sleep=self.clock.sleep)
+                feed = sender.Feed(mux.Splicer(slate), window.clock, window.wall)
+                output = bytearray()
+
+                class Sink:
+                    def __init__(self, *_):
+                        self.offered = False
+
+                    def put(self, payload, *, begin, resume=None):
+                        if not begin():
+                            return False
+                        output.extend(payload)
+                        if not self.offered and window.clock() >= cut - 3:
+                            self.offered = True
+                            feed.offer(audible, feed.epoch)
+                            feed.offer(muted, feed.epoch)
+                        return True
+
+                    def close(self):
+                        pass
+
+                with patch.object(sender, "Feed", return_value=feed):
+                    sender.broadcast(secret(), slate, {"PVP": None}, window, lambda *_: None, connect=Sink)
+                pictures = [b for k, ms, b in mux.tags(output) if k == mux.VIDEO and b[1] == 1
+                            and cut*1000 <= ms < (cut+2)*1000]
+                self.assertEqual(pictures, mux.parse(muted.flv, 1)[1])
+                pcm = array("h", ffmpeg("-i", "pipe:0", "-vn", "-f", "s16le", "pipe:1", data=output))
+                offset = cut*48000
+                self.assertGreater(tone_level(pcm[offset-48000:offset-4800], 900), 1000)
+                self.assertGreaterEqual(len(pcm), offset+96000)
+                self.assertEqual(sum(s != 0 for s in pcm[offset:]), 0)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
 class Rotation(Viewers):
     # X of the mark, tone before/after the simultaneous color change.
     signals = {"WORLD": (500, 600, 900), "INSTANCE": (760, 1200, 1500), "fresh": (300, 1800, 2100)}
@@ -144,6 +236,38 @@ class Rotation(Viewers):
 
     def test_west_then_world(self):
         self.rotate("INSTANCE", "WORLD")
+
+    def test_recorder_conflict_withdraws_playing_and_queued_shots_only_on_affected_lane(self):
+        other = self.takes["WORLD"]
+        with self.open_take(other) as safe:
+            safe.receive(self.receipt(other, self.raw["WORLD"]), self.raw["WORLD"])
+            unaffected = self.read_pair(cli.Camera(self.host, "WORLD"))
+            for muted in (False, True):
+                for i, conflict in enumerate((dict(uiProfile="copied"), dict(observationOnly=False))):
+                    take = self.viewer("INSTANCE", 10 + i + 2*muted, muted=muted)
+                    status = self.samples[take].status
+                    status["observationOnly"] = True
+                    with self.subTest(muted=muted, conflict=conflict), self.open_take(take) as writer:
+                        data = self.raw["INSTANCE"]
+                        writer.receive(self.receipt(take, data), data)
+                        camera = cli.Camera(self.host, "INSTANCE")
+                        shots = self.read_pair(camera)
+                        feed = sender.Feed(mux.Splicer(self.slate), self.clock, self.now)
+                        for item in shots:
+                            feed.offer(item, feed.epoch)
+                        selected = feed.select()
+                        self.assertTrue(feed.still_playing(selected))
+                        self.assertEqual(len(feed.pending), 1)
+                        status.update(conflict)
+                        with self.assertRaises(ValueError):
+                            writer.check()
+                        self.assertFalse(camera.active())
+                        self.assertFalse(feed.still_playing(selected))
+                        self.assertFalse(shots[1].current(self.now()))
+                        self.assertIsNone(feed.select())
+                        self.assertFalse(feed.pending)
+                        safe.check()
+                        self.assertTrue(all(item.current(self.now()) for item in unaffected))
 
     def test_idle_video_only_and_discarded_unisolated_sound_until_owner_stop(self):
         idle = ffmpeg("-f", "lavfi", "-i", "color=c=lime:s=1280x720:r=30:d=8",
@@ -266,7 +390,10 @@ class Rotation(Viewers):
             self.assertEqual(row["content"], "West camera" if lane == "INSTANCE" else "World camera")
             self.assertEqual(row["sha256"], hashlib.sha256(raw).hexdigest())
             self.assertEqual(row["startUtc"], pvp._utc(take.origin+2*n))
-            for private in (take.alias, take.generation, str(take.audio_runtime)):
+            # The public labels contain "West" or "World". No private viewer
+            # metadata, including the character field, belongs in a manifest.
+            self.assertFalse({"character", "launcherPid", "encoderPid", "runtime"} & row.keys())
+            for private in (take.generation, str(take.audio_runtime)):
                 self.assertNotIn(private, json.dumps(row))
             pvp._probe(raw)
             self.assert_cue(raw, lane, n)

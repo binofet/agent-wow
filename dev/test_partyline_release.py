@@ -76,6 +76,25 @@ class Release(unittest.TestCase):
         self.assertTrue(item.current(self.stamp+67.99))
         self.assertFalse(item.current(self.stamp+68))
 
+    def test_camera_mute_requires_a_valid_digest_covered_flag_and_both_stamps(self):
+        def record(marker, *, oldest=True):
+            flags = release._HAS_MUTE
+            payload = marker + PROGRAM
+            if oldest:
+                flags |= release._HAS_OLDEST
+                payload = release._OLDEST.pack(self.stamp) + payload
+            return release._RECORD.pack(2, self.stamp + 2, len(PROGRAM) | flags,
+                                        hashlib.sha256(payload).digest()) + payload
+
+        data = record(b"\x01")
+        self.assertIs(self.read_record(data).muted, True)
+        self.assertIs(self.read_record(record(b"\x00")).muted, False)
+        changed = bytearray(data)
+        changed[release._RECORD.size + release._OLDEST.size] = 0
+        for invalid in (bytes(changed), record(b"\x02"), record(b"\x01", oldest=False)):
+            with self.assertRaises(ValueError):
+                self.read_record(invalid, legacy_end_stamped=True)
+
     def test_delay_starts_at_gop_end_and_covers_late_cuts(self):
         for now, extra, accepted in ((31.99, 0, False), (32, 0, True),
                                      (32, .25, False), (32.25, .25, True)):

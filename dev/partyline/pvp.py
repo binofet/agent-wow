@@ -59,7 +59,8 @@ class Reader(release.Reader):
         if not self.cutoff.allows(time.time()):
             return
         for item in super().__call__():
-            shot = Shot(item.sequence, item.captured, item.flv, item.oldest, self.until, self.cutoff)
+            shot = Shot(item.sequence, item.captured, item.flv, item.oldest, self.until, self.cutoff,
+                        muted=item.muted)
             require(shot.current(time.time()))
             yield shot
 
@@ -206,6 +207,7 @@ def prepare(root, identity, take, origin, until, n, *, lane=None):
         if covered:
             muted = scene_muted(m, lane, until)
         else:
+            muted = False
             require(until != release.OWNER_STOP and "until" not in m and m["gameAudio"] is True
                     and m["audio"] == GAME_AUDIO and m["content"] == CONTENT[slot])
             if lane is not None or "panel" in m or "audioSource" in m:
@@ -213,7 +215,7 @@ def prepare(root, identity, take, origin, until, n, *, lane=None):
         raw, media_version = _read(directory, media)
         require(hashlib.sha256(raw).hexdigest() == m["sha256"])
         flv = encode(raw, covered=True, muted=muted) if covered else encode(raw)
-        item = Shot(n, end, flv, start, until)
+        item = Shot(n, end, flv, start, until, muted=muted)
         require(_version(os.stat(media, dir_fd=directory, follow_symlinks=False)) == media_version)
         require(_read(directory, name) == (manifest, version))
         require(root.resolve() == root)
@@ -238,8 +240,13 @@ def serve(root, identity, take, origin, until, *, lane=None):
         if delay > 0:
             time.sleep(delay)
         item = prepare(root, identity, take, origin, until, n, lane=lane)
-        payload = release._OLDEST.pack(item.oldest) + item.flv
-        out.write(release._RECORD.pack(n, item.captured, len(item.flv) | release._HAS_OLDEST,
+        flags = release._HAS_OLDEST
+        metadata = release._OLDEST.pack(item.oldest)
+        if lane is not None:
+            flags |= release._HAS_MUTE
+            metadata += bytes([item.muted])
+        payload = metadata + item.flv
+        out.write(release._RECORD.pack(n, item.captured, len(item.flv) | flags,
                                        hashlib.sha256(payload).digest()))
         out.write(payload)
         out.flush()

@@ -220,7 +220,7 @@ class Camera:
         self.reader = self.pvp.Reader(adapter, digest, until=self.args[-1])
 
     def bound(self, item):
-        return BoundShot(item.sequence, item.captured, item.flv, item.oldest,
+        return BoundShot(item.sequence, item.captured, item.flv, item.oldest, muted=item.muted,
                          control=self.control, version=self.version, until=self.args[-1],
                          directory=Path(self.args[0]), identity=self.args[1], original=item)
 

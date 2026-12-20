@@ -15,6 +15,8 @@ import time
 from . import warsong, world
 from .mux import require
 
+_ALIASES = {"WORLD": "World", "INSTANCE": "West"}
+
 
 @dataclass(frozen=True)
 class Take(world.Take):
@@ -28,8 +30,8 @@ class Take(world.Take):
 
     def __post_init__(self):
         self._validate(ongoing=True)
-        require(type(self.lane) is str and self.lane in ("WORLD", "INSTANCE")
-                and type(self.alias) is str and self.alias.isalpha()
+        require(type(self.lane) is str and self.lane in _ALIASES
+                and type(self.alias) is str and self.alias == _ALIASES[self.lane]
                 and type(self.launcher_pid) is int and self.launcher_pid > 0
                 and self.launcher_pid != self.encoder_pid
                 and type(self.overlay) is bool)
@@ -87,9 +89,12 @@ class Show:
                 sample = observe()
                 require(type(sample) is Coverage and sample.observation_only is True and sample.scene == take)
                 status = sample.status
+                # Older private recorders omit the marker. Independent launch
+                # evidence is always required and cannot override a conflict.
                 require(status["character"] == take.alias and status["desktopRecording"] is True
                         and type(status["launcherPid"]) is int and status["launcherPid"] == take.launcher_pid
-                        and not {"source", "signal", "signum", "marker"} & status.keys())
+                        and status.get("observationOnly", True) is True
+                        and not {"uiProfile", "source", "signal", "signum", "marker"} & status.keys())
                 if muted:
                     require(sample.sound is None and sample.sound_through is None)
                     return take, sample.scene_through, status

@@ -18,8 +18,9 @@ from .sender import Verified, boot
 # release verifier supplies the capture clock, never the download clock.
 _RECORD = struct.Struct("!QdI32s")
 _MAX = 3 << 20
-# Size bit outside the admitted range. Older readers fail closed.
+# Size bits outside the admitted range. Older readers fail closed.
 _HAS_OLDEST = 1 << 31
+_HAS_MUTE = 1 << 30  # One digest-covered byte after the oldest timestamp.
 _OLDEST = struct.Struct("!d")
 
 # Only an explicit owner decision can omit a scheduled camera stop. Missing,
@@ -120,13 +121,18 @@ class Reader:
                 header = _read(fd, _RECORD.size, deadline, self.cancelled, self.active)
                 sequence, captured, size, digest = _RECORD.unpack(header)
                 extra = _OLDEST.size if size & _HAS_OLDEST else 0
-                require(extra or self.legacy_end_stamped)
-                size &= ~_HAS_OLDEST
+                has_mute = bool(size & _HAS_MUTE)
+                require(extra or (self.legacy_end_stamped and not has_mute))
+                if has_mute:
+                    extra += 1
+                size &= ~(_HAS_OLDEST | _HAS_MUTE)
                 require(0 < size <= _MAX)
                 data = _read(fd, size + extra, deadline, self.cancelled, self.active)
                 require(hashlib.sha256(data).digest() == digest)
                 oldest = _OLDEST.unpack_from(data)[0] if extra else None
-                yield Verified(sequence, captured, data[extra:], oldest)
+                muted = data[_OLDEST.size] if has_mute else 0
+                require(muted in (0, 1))
+                yield Verified(sequence, captured, data[extra:], oldest, muted=bool(muted))
         finally:
             child.stdout.close()
             if child.poll() is None:
