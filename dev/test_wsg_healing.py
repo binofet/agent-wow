@@ -195,6 +195,36 @@ class Triage(unittest.TestCase):
         for r in (a, b, c):
             self.assertEqual(r['retainedUnknownActions'], [held])
 
+    def test_owner_instant_presses_keep_distinct_results_through_reload(self):
+        o = sample(5, hp=310, casting=True)
+        earlier = kite.pending(20, 'heal', 'transport_accepted')
+        earlier['action'].update(spellId=2054, targetGuid='5')
+        press = dict(task='cast_spell', id='one', spellId=6074, targets=dict(mask=2, objectGuid='5'))
+        payload = dict(capability='cast_spell', policy_request_id='spell:cast:one', spell_id=6074,
+                       target_guid='5')
+        # Inspect the real policy checkpoint, without changing its decisions.
+        source = self.source.replace('results[i]=output',
+                                     'output.requests=s.export_state().data.spellInvocation.data; results[i]=output')
+        for outcome in ('transport_accepted', 'unknown'):
+            held = kite.pending(21, 'cast_spell', outcome)
+            held['action'].update(spellId=6074, targetGuid='5')
+            result = dict(action_id='21', outcome=outcome, payload=payload)
+            late = dict(action_id='21', outcome='failed', payload=dict(
+                capability='cast_spell', spell_id=6074, server_failure_known=True, server_failure=105))
+            rows = [dict(now=100, obs=o, pending=[earlier], command=press),
+                    dict(now=350, obs=o, pending=[held], command=dict(press, id='two'), receipt=result, reload=True),
+                    dict(now=600, obs=o, receipt=late, command=press, reload=True)]
+            a, b, c = self.bridge.evaluate(source, dict(intent=dict(role='healer'), rows=rows))['results']
+            self.assertEqual([r.get('actionRequestId') for r in (a, b)], ['spell:cast:one', 'spell:cast:two'])
+            self.assertEqual(b['requests']['archived']['one']['actionId'], '21')
+            if outcome == 'unknown':
+                self.assertEqual(b['retainedUnknownActions'], [held])
+                self.assertEqual(b['requests']['archived']['one']['receipt']['outcome'], 'unknown')
+            self.assertEqual(c['requests']['archived']['one']['receipt']['serverFailure'], 105)
+            self.assertEqual(c['requests']['current']['id'], 'two')
+            self.assertNotIn('receipt', c['requests']['current'])
+            self.assertNotEqual(c.get('actionRequestId'), 'spell:cast:one')
+
     def test_new_patients_and_range_edges(self):
         moving = sample(11, moving=True, hp=350, yards=40)
         moving['healing']['spells'] = []

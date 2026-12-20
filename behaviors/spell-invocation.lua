@@ -149,10 +149,21 @@ function M.on_event(event)
             elseif r.outcome=="unknown" then cancel.phase="cancel_transport_unknown" end
         end
     end
-    if task and task.issued and event.receipt then
+    if event.receipt and (event.receipt.payload or {}).capability=="cast_spell" then
         local receipt=event.receipt
         local p=receipt.payload or {}
-        if matches_spell_receipt(task,"cast_spell",receipt) then
+        -- A later manual press can be current when an earlier instant
+        -- receives its result. Only its original request/action can match.
+        local matched=task and task.issued and matches_spell_receipt(task,"cast_spell",receipt)
+        if not matched then
+            for _,old in pairs(state.archived or {}) do
+                if old.awaitingResult and matches_spell_receipt(old,"cast_spell",receipt) then
+                    task,matched=old,true
+                    break
+                end
+            end
+        end
+        if matched then
             task.actionId=receipt.action_id
             local actual={actionId=receipt.action_id,outcome=receipt.outcome,phase=p.phase,grpcStatus=p.grpc_status,
                           grpcMessage=p.grpc_message,admissionPhase=p.admissionPhase,error=p.error,
@@ -165,7 +176,8 @@ function M.on_event(event)
                receipt.outcome=="not_dispatched" or receipt.outcome=="settled_unverified" then
                 -- A receipt outcome is not an invented damage/aura/channel
                 -- effect. Keep the exact observed outcome for inspection.
-                finish("cast_receipt",actual)
+                if task==state.current then finish("cast_receipt",actual)
+                else task.phase,task.receipt,task.awaitingResult="cast_receipt",actual,nil end
             elseif receipt.outcome=="unknown" then
                 task.phase="outcome_unknown";task.receipt=actual
             end
@@ -267,6 +279,18 @@ local function required(task,obs)
     local spell=(obs.spells or {})[tostring(task.spellId)] or {}
     return r.channeled==true or (r.castTimeMs or spell.castTimeMs or 0)>0
 end
+-- A distinct Warsong instant needs no positioning, stationary grant or
+-- channel cleanup. It never consumes the preceding press's reservation.
+local function warsong_instant(task,obs)
+    if not task or not obs or obs.mapId~=489 or task.preparation or state.cancel or state.releasing or
+       not bound(task,obs) or task.binding.visitId~=obs.visitId or required(task,obs) then return false end
+    local spell=(obs.spells or {})[tostring(task.spellId)]
+    return spell and spell.known and spell.metadataKnown and (spell.castTimeMs or 0)==0 and
+        not (task.requirements or {}).channeled
+end
+function M.instant_requested(obs)
+    return state.current and not state.current.issued and warsong_instant(state.current,obs)
+end
 local function status(task)
     return {id=task.id,spellId=task.spellId,phase=task.phase,cancelRequested=task.cancelRequested,ownPoseEstimated=task.ownPoseEstimated,
         receipt=copy(task.receipt),issued=task.issued,actionId=task.actionId,preparation=task.preparation and {phase=task.preparation.phase,
@@ -286,7 +310,7 @@ function M.propose(frame,obs,sequence,geometry)
         finish(task.issued and "body_died_after_dispatch" or "body_died_before_dispatch")
         return nil,copy(state.last)
     end
-    if task.issued or not host_idle(frame) then return nil,status(task) end
+    if task.issued or not host_idle(frame) and not warsong_instant(task,obs) then return nil,status(task) end
     if state.releasing then task.phase="waiting_for_prior_movement_release";return nil,status(task) end
     local position=(task.requirements or {}).position
     local now=(frame.clock or {}).monotonicMs
@@ -455,7 +479,7 @@ function M.maintain(frame,obs,sequence)
     return nil,status(task)
 end
 
-function M.capture(frame)
+function M.capture(frame,current)
     proposed_preparation=nil
     local incoming=state.nextCast
     if not incoming or not frame or (frame.input or {}).kind~="encounter" then return end
@@ -466,7 +490,13 @@ function M.capture(frame)
     local idle=sameBody and encounterSequence and encounterSequence==frame.input.observationSequence and
         idleCastSequence and idleCastSequence==reads.corpse_loot and host_idle(frame) and not state.cancel
     local prep=old and old.preparation
-    if old and old.id==incoming.after and id(old.actionId) and idle and bound(old,obs) and old.binding.visitId==obs.visitId and
+    if old and old.id==incoming.after and old.issued and old.requestId and sameBody and
+       encounterSequence and encounterSequence==frame.input.observationSequence and
+       warsong_instant(old,current) and warsong_instant(incoming,current) then
+        state.archived=state.archived or {}
+        old.awaitingResult=true
+        state.archived[old.id]=old
+    elseif old and old.id==incoming.after and id(old.actionId) and idle and bound(old,obs) and old.binding.visitId==obs.visitId and
        not state.releasing and not (prep and (prep.operation or prep.uncertainUntil or prep.stopWaiting)) then
         -- The current caster is available. No matching terminal result was delivered to this request.
         state.archived=state.archived or {}
@@ -540,7 +570,8 @@ function M.request_status(request)
     end
     if state.archived and state.archived[request] then
         local old=state.archived[request]
-        local out=status(old);out.retired=true;out.targets=copy(old.targets);out.binding=copy(old.binding)
+        local out=status(old);out.retired=not old.awaitingResult;out.current=old.awaitingResult
+        out.targets=copy(old.targets);out.binding=copy(old.binding)
         out.pendingCleanup=state.releasing and state.releasing.id==request or false
         return out
     end

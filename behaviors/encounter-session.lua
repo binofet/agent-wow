@@ -951,9 +951,10 @@ local function decide_encounter(frame)
         return result.action, result.ready
     end
     -- A queued owner request gets one available turn before automatic help.
-    -- Pending/native uncertainty above remains fenced; final outer arbitration
-    -- alone commits the winner, so a close/release/roll cannot lose this task.
-    if spell_invocation and not pending_custody then
+    -- A Warsong instant needs no movement ownership. Only final arbitration
+    -- commits the request, preserving earlier preparations and receipts.
+    if spell_invocation and (not pending_custody or
+       spell_invocation.instant_requested and spell_invocation.instant_requested(obs)) then
         local requested,status=spell_invocation.propose(frame,obs,state.sequence,{movement=movement,ranged=ranged_config and function(current,target,options)
             return commands and commands.ranged_options and commands.ranged_options(current,ranged_config,target,options)
         end})
@@ -2042,7 +2043,7 @@ local function decide_core(frame)
     prior_intent=nil
     prior_requested_spell=nil
     if commands and commands.ranged_stance and observation then ranged_config,ranged_status=commands.ranged_stance(observation,frame) end
-    if spell_invocation then spell_invocation.capture(frame) end
+    if spell_invocation then spell_invocation.capture(frame,observation) end
     local out=decide_encounter(frame)
     out.patrolMonitor=patrol_monitor(frame,policy_observation or observation)
     if transient_tasks and transient_tasks.withholds_assistance and transient_tasks.withholds_assistance() then
