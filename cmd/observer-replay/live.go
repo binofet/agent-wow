@@ -59,31 +59,36 @@ type buddySession struct {
 	ObservationOnly bool   `json:"observationOnly,omitempty"`
 }
 
+// liveSelfState contains only what the viewer uses to draw its own avatar.
+type liveSelfState struct {
+	ViewPose
+	GUID            uint64          `json:"guid,string"`
+	Present         bool            `json:"present,omitempty"`
+	MapKnown        bool            `json:"mapKnown,omitempty"`
+	PositionKnown   bool            `json:"positionKnown,omitempty"`
+	RaceID          uint32          `json:"raceId,omitempty"`
+	ClassID         uint32          `json:"classId,omitempty"`
+	Level           uint32          `json:"level,omitempty"`
+	Health          uint32          `json:"health,omitempty"`
+	MaxHealth       uint32          `json:"maxHealth,omitempty"`
+	Power           uint32          `json:"power,omitempty"`
+	MaxPower        uint32          `json:"maxPower,omitempty"`
+	PowerType       uint32          `json:"powerType,omitempty"`
+	PowerKnown      bool            `json:"powerKnown,omitempty"`
+	FactionTemplate uint32          `json:"factionTemplate,omitempty"`
+	WalkSpeed       float32         `json:"walkSpeed,omitempty"`
+	RunSpeed        float32         `json:"runSpeed,omitempty"`
+	Appearance      *liveAppearance `json:"appearance,omitempty"`
+}
+
 type liveSnapshot struct {
 	Owner           liveObservedUnit
 	NearbyPlayers   []liveObservedUnit
 	NearbyCreatures []liveObservedUnit
 	Self            struct {
-		ViewPose
+		liveSelfState
 		LiveActionVisuals
-		GUID             uint64 `json:"guid,string"`
 		PositionRevision uint64 `json:"positionRevision,string"`
-		Present          bool
-		MapKnown         bool
-		PositionKnown    bool
-		RaceID           uint32
-		ClassID          uint32
-		Level            uint32
-		Health           uint32
-		MaxHealth        uint32
-		Power            uint32
-		MaxPower         uint32
-		PowerType        uint32
-		PowerKnown       bool
-		FactionTemplate  uint32
-		WalkSpeed        float32
-		RunSpeed         float32
-		Appearance       *liveAppearance
 	}
 	DiscoveryAnchor *struct {
 		ViewPose
@@ -165,10 +170,14 @@ func (b *liveBuddy) sample(ctx context.Context) (liveFrame, error) {
 	if err != nil && b.observationOnly {
 		// This input is bound once. Never offer an earlier character selection
 		// or resume sampling after losing the input, even on a transport error.
-		b.ended = true
-		b.initial = liveFrame{}
+		b.endObservation()
 	}
 	return frame, err
+}
+
+func (b *liveBuddy) endObservation() {
+	b.ended = true
+	b.initial = liveFrame{}
 }
 
 func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
@@ -372,7 +381,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			next = b.presentation.frame(next)
 			transferred := next.pose.MapID != previous.pose.MapID
 			if transferred {
-				if err := b.transfer(ctx, world, next, &sequence); err != nil {
+				if err := b.transfer(ctx, world, &next, &sequence); err != nil {
 					return err
 				}
 				log.Printf("Following %s into %s", b.character.Name, maps.MapName(next.pose.MapID))
@@ -480,7 +489,7 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 	return sendLiveScene(world, nil, frame.scene, sequence)
 }
 
-func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next liveFrame, sequence *liveSequence) error {
+func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next *liveFrame, sequence *liveSequence) error {
 	select {
 	case <-world.teleportAck:
 	default:
@@ -494,7 +503,21 @@ func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next liveFra
 	if err := world.waitForWorldport(ctx); err != nil {
 		return err
 	}
-	return b.createSelf(world, next, sequence)
+	if b.observationOnly {
+		// Map loading suspends polling. Never send the pre-load scene, even
+		// as the baseline for the next delta, after the viewer acknowledges.
+		fresh, err := b.sample(ctx)
+		if err != nil {
+			return fmt.Errorf("live buddy feed stopped: %w", err)
+		}
+		if fresh.pose.MapID != next.pose.MapID {
+			b.endObservation()
+			return errors.New("live buddy feed stopped: destination changed during map load")
+		}
+		b.publishNames(world, fresh, livePartyNames{}, nil)
+		*next = b.presentation.frame(fresh)
+	}
+	return b.createSelf(world, *next, sequence)
 }
 
 // worldportWait is how long the viewer may take to load the next map. Loading

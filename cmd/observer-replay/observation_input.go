@@ -72,9 +72,9 @@ func newObservationInput(port int, session string, guid uint64) (*observationInp
 // viewer accepts public visible items and ordinary snapshot movement alone.
 type observationScene struct {
 	Self struct {
-		liveObservedUnit
-		WalkSpeed float32 `json:"walkSpeed,omitempty"`
-		RunSpeed  float32 `json:"runSpeed,omitempty"`
+		liveSelfState
+		UnitFlagsKnown bool   `json:"unitFlagsKnown,omitempty"`
+		UnitFlags      uint32 `json:"unitFlags,omitempty"`
 	} `json:"self"`
 	NearbyPlayers   []liveObservedUnit `json:"nearbyPlayers,omitempty"`
 	NearbyCreatures []liveObservedUnit `json:"nearbyCreatures,omitempty"`
@@ -113,6 +113,10 @@ func (in *observationInput) observe(ctx context.Context, method string) (any, er
 	}
 	if _, err := in.identity(ctx); err != nil {
 		return nil, err
+	}
+	snapshot.Self.UnitFlags = 0
+	if p.UnitFlagsKnown {
+		snapshot.Self.UnitFlags = p.UnitFlags & viewerVisualUnitFlags
 	}
 	// A visible owner is just another player, without a relationship label.
 	snapshot.NearbyPlayers = append(snapshot.NearbyPlayers, snapshot.Owner)

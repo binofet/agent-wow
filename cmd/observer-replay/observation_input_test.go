@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/worldconn"
 )
 
 // Both endpoints are disposable loopback fixtures. Only the viewer's normal
@@ -57,8 +60,18 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 			result = fmt.Sprintf(`{"sessionId":%q,"characterGuid":"%d","hostMethods":["PRIVATE"],"account":"PRIVATE"}`, id, body)
 		case "buddy-world.snapshot":
 			x := f.frames.Add(1)
+			mapID := mapID
 			body := guid
 			switch fault {
+			case "transfer":
+				mapID = 429
+			case "loaded", "stationary":
+				mapID, x = 429, 42
+				if fault == "loaded" {
+					f.fault.Store("stationary")
+				} else {
+					f.fault.Store("pose")
+				}
 			case "mid-read":
 				f.fault.Store("session")
 				close(f.arrived)
@@ -94,6 +107,8 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
     "inventoryBags":["PRIVATE"],"commands":["PRIVATE"]
    }`, body, mapID, x, mapID, mapID, mapID)
 			switch fault {
+			case "flags":
+				result = strings.Replace(result, `"self":{`, `"self":{"unitFlagsKnown":true,"unitFlags":4294967295,"healthKnown":true,"dynamicFlags":123,"unitBytes1":11,"entry":123,`, 1)
 			case "duplicate":
 				result = strings.Replace(result, `"self":{`, `"self":{"guid":"21",`, 1)
 			case "missing":
@@ -345,5 +360,97 @@ func TestObservationInputLocalHTTPOnly(t *testing.T) {
 		if w.Code < 400 || f.calls.Load() != before {
 			t.Fatal("unexpected HTTP request admitted")
 		}
+	}
+}
+
+func TestObservationInputSelfFields(t *testing.T) {
+	f := newObservationFixture(t, "scene", 11, 0)
+	f.fault.Store("flags")
+	var snapshot struct{ Self map[string]json.RawMessage }
+	if err := f.viewer.read(t.Context(), "buddy-world.snapshot", &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"healthKnown", "dynamicFlags", "unitBytes1", "entry"} {
+		if _, ok := snapshot.Self[key]; ok {
+			t.Errorf("unexpected self field %s", key)
+		}
+	}
+	var flags uint32
+	if json.Unmarshal(snapshot.Self["unitFlags"], &flags) != nil || flags != viewerVisualUnitFlags || string(snapshot.Self["unitFlagsKnown"]) != "true" {
+		t.Error("self flags not limited to observed animation bits")
+	}
+}
+
+func TestObservationInputMapLoad(t *testing.T) {
+	for _, fault := range []string{"input", "source", "body", "session", "pose", "different-map", "loaded"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			f := newObservationFixture(t, "scene", 11, 0)
+			server, client := net.Pipe()
+			defer client.Close()
+			world := &worldWire{Conn: server, teleportAck: make(chan struct{}, 1)}
+			playback := &playbackServer{recording: f.viewer}
+			done := make(chan error, 1)
+			go func() { done <- playback.playWorld(t.Context(), world); server.Close() }()
+			viewer := worldconn.New(client)
+			for {
+				op, _, err := viewer.ReadPacket()
+				if err != nil {
+					t.Fatal("viewer failed before transfer", err)
+				}
+				if op == opcode.SMSGLoginVerifyWorld {
+					f.fault.Store("transfer")
+				}
+				if op == opcode.SMSGNewWorld {
+					break
+				}
+			}
+			// Interrupt the input during the load, before the new map is ready.
+			switch fault {
+			case "input":
+				f.input.Close()
+			case "source":
+				f.source.Close()
+			default:
+				f.fault.Store(fault)
+			}
+			if _, err := viewer.WritePacket(opcode.MSGMoveWorldportAck, nil); err != nil {
+				t.Fatal(err)
+			}
+			var updates, moves int
+			for {
+				op, body, err := viewer.ReadPacket()
+				if err != nil {
+					break
+				}
+				if op == opcode.SMSGNewWorld {
+					t.Fatal("unexpected second transfer")
+				}
+				if op == opcode.SMSGUpdateObject {
+					updates++
+					if updates == 1 && fault == "loaded" {
+						pose := liveWorldPosition(ViewPose{MapID: 429, X: 42, Y: 2, Z: 3, Orientation: 0.5})
+						if !bytes.Contains(body, pose[4:]) {
+							t.Error("created avatar at pre-load pose")
+						}
+					}
+				}
+				if op == opcode.SMSGMonsterMove || op == opcode.MSGMoveTeleportAck {
+					moves++
+				}
+			}
+			if err := <-done; err == nil || !f.viewer.ended || f.viewer.initial.actor.GUID != 0 {
+				t.Fatal("selection survived lost input", err)
+			}
+			if fault == "loaded" {
+				// The fresh scene and the following stationary sample agree. Only the
+				// initial facing spline is needed before the final missing pose.
+				if updates != 4 || moves != 1 {
+					t.Fatalf("post-load updates=%d moves=%d", updates, moves)
+				}
+			} else if updates != 0 || moves != 0 {
+				t.Fatalf("stale scene after load: updates=%d moves=%d", updates, moves)
+			}
+		})
 	}
 }
