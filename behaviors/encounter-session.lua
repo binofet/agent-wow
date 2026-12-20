@@ -978,6 +978,12 @@ local function decide_encounter(frame)
         out.action = interrupt
         return out
     end
+    -- Self-defense can matter on flag duty even without a selected enemy.
+    local class=obs.mapId==489 and classes.for_player(self)
+    if class and class.wsg_defense and encounter_kite and encounter_kite.under_melee_pressure then
+        local defense=class.wsg_defense(obs,self,state.sequence,encounter_kite.under_melee_pressure,classes.control_kinds,spells)
+        if defense then out.action=defense;task_support_action=true;return out end
+    end
     local support
     local heal_sequence = obs.healingSequence
     if obs.worldObservationRevision and obs.healing then heal_sequence = state.sequence end
