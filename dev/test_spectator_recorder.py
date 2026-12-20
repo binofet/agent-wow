@@ -278,6 +278,52 @@ class SpectatorPackageTest(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("-segment_list") + 1], str(self.root / "closed-segments.csv"))
             self.assertEqual(encoder.kwargs["pass_fds"], ())
 
+    def test_observation_withdrawal_during_probe_or_health_prevents_positive_status(self):
+        for step in ("probe", "health"):
+            for loss in ("feed_ended", "stop_marker"):
+                with self.subTest(step=step, loss=loss), tempfile.TemporaryDirectory() as tmp:
+                    r = self.run_launcher("World", "127.0.0.2", "--observation-only", "--output-root", tmp,
+                                          display="private", session="fixture-world")
+                    r["WORK"].mkdir()
+                    log = r["WORK"] / ".viewer-playback.log"
+                    log.touch()
+                    phases = []
+
+                    def withdraw():
+                        if loss == "feed_ended":
+                            log.write_text("live buddy feed stopped\n")
+                        else:
+                            (r["ROOT"] / "STOP_RECORDING").touch()
+                        return True
+
+                    def probe(_):
+                        return withdraw() if step == "probe" else True
+
+                    def health(_):
+                        return withdraw() if step == "health" else True
+
+                    def wait_for(predicate, *_):
+                        self.assertTrue(predicate())
+
+                    def spawn(role, *_):
+                        r["children"][role] = Mock(pid=42, poll=Mock(return_value=None))
+
+                    def status(phase, **fields):
+                        phases.append((phase, fields.get("reason")))
+
+                    settings = SimpleNamespace(apply_video_settings=Mock(return_value=Mock(status=Mock(return_value={}))))
+                    overrides = dict(status=status, spawn=spawn, prepare=Mock(), start_private_display=lambda *_: (":1", 1),
+                                     wait_for=wait_for, viewer_in_world=lambda _: True, desktop_window=lambda _: "0x1",
+                                     window_rect=lambda *_: (0, 0, 1280, 720), desktop_framing_checkpoint=Mock(),
+                                     start_encoder=lambda *_args, **_kwargs: spawn("encoder"),
+                                     recorded_video=probe, update_capture_health=health, cleanup=Mock(return_value={}))
+                    log.write_text("Loopback login fixture\n")
+                    with patch.dict(r["record"].__globals__, overrides), patch.dict(sys.modules, {"video_settings": settings}), \
+                            patch.object(r["time"], "sleep", side_effect=AssertionError("missed withdrawal")):
+                        r["record"]({"XAUTHORITY": "fixture"})
+                    self.assertEqual(phases[-1][1], loss)
+                    self.assertEqual(phases.count(("recording", None)), int(step == "health"))
+
     def test_display_exit_takes_precedence_over_capture_exit(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
         recorder["children"].update(display=Mock(poll=Mock(return_value=-9)),

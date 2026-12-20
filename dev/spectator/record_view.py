@@ -778,6 +778,13 @@ def start_recording(active, env, video, audio, logfile, video_segment, audio_seg
 
         wait_for(track_ready, 12, "encoder did not produce game audio packets", logfile)
     active["recordingStartedAt"] = time.time()
+    report_recording(active, logfile)
+
+
+def report_recording(active, logfile):
+    # An encoder probe or capture health read can finish after withdrawal.
+    if args.observation_only:
+        check_stop(logfile)
     status("recording", **active)
 
 
@@ -1174,7 +1181,7 @@ def record(env):
             if (RECORD_WINDOW and "recordingStartedAt" in active
                     and not {"recordingError", "recordingEnded"} & active["video"].keys()
                     and (update_capture_health(active["video"]) or args.observation_only)):
-                status("recording", **active)
+                report_recording(active, logfile)
             time.sleep(1)
     except RecordingEnded as ending:
         terminal = ending.fields
