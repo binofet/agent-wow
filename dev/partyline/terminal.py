@@ -238,6 +238,12 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
         used = run_dir / "sender.started"
         if os.path.lexists(used):
             raise FileExistsError("broadcast session already used")
+        from .gpu import Program
+        if isinstance(reader, Program):
+            if reader.private or not youtube_ongoing or login_home is None:
+                raise ValueError("GPU program requires the ongoing operator launcher")
+            reader.prime(standby, mix, window.check)
+            window.check()
         # Only the checkout launcher opts in. Other callers remain prompt-only.
         if login_home is not None:
             secret = _saved_key(login_home, window.check)

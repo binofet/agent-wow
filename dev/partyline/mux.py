@@ -38,8 +38,8 @@ def packet(kind, ms, data):
             + b"\0\0\0" + data + (len(data) + 11).to_bytes(4, "big"))
 
 
-def tags(raw):
-    require(raw.startswith(HEADER))
+def tags(raw, *, flags=5):
+    require(flags in (4, 5) and raw.startswith(HEADER[:4] + bytes([flags]) + HEADER[5:]))
     pos = len(HEADER)
     while pos < len(raw):
         head = raw[pos:pos+11]
