@@ -1,0 +1,404 @@
+"""Keyless, one-clock Party Line production. No network input or output."""
+from dataclasses import dataclass, replace
+from fractions import Fraction
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import subprocess
+import sys
+import threading
+import time
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from partyline import cli, director, gpu, mux, pvp, release, sender
+from partyline.mux import require
+
+
+@dataclass(frozen=True)
+class Cut:
+    pin: object
+    pair: tuple
+    frames: tuple
+    pcm: bytes
+    first_ns: int | None = None
+    registration: tuple | None = None
+
+    def valid(self):
+        return self.pin.current(time.time())
+
+    def row(self, lane):
+        pin = self.pin
+        return [lane, pin.version, pin.identity, pin.sequence,
+                self.first_ns, self.registration, pin.muted]
+
+
+def planes(frame):
+    frame = frame.reformat(width=1280, height=720, format="yuv420p")
+    require(all(p.line_size == p.width for p in frame.planes))
+    return tuple(memoryview(p)[:p.line_size * p.height] for p in frame.planes)
+
+
+class Lane:
+    """One decoder per active source. Leave all delayed media compressed."""
+    def __init__(self, host, lane, av, registration):
+        self.host, self.lane, self.registration = host, lane, registration
+        self.stop = threading.Event()
+        self.codec = pvp._LiveCodec(av, self.stop)
+        self.ready = None
+        self.takes = {}
+        self.last = None
+        self.sparse = None
+        self.av = av
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def read(self):
+        directory, _ = self.registration
+        if directory is not None:
+            from partyline.preview import Sparse
+            if self.sparse is None:
+                self.sparse = Sparse(directory, self.lane)
+            return self.sparse.picture(self.av, planes, Cut)
+        camera = cli.Camera(self.host, self.lane)
+        root, identity, _, origin, until = camera.args
+        key = camera.args[:3]
+        if key not in self.takes:
+            self.takes[key] = origin, pvp.Cutoff(until)
+        anchor, cutoff = self.takes[key]
+        now = time.time()
+        require(anchor == origin and cutoff.until == until and cutoff.allows(now))
+        n = mux.latest_eligible(origin, now)
+        require(n >= 2)
+        previous = self.ready
+        if previous is not None and (previous.pin.version != camera.version
+                                     or previous.pin.identity != identity or not previous.valid()):
+            previous = self.ready = None
+        if previous and previous.pin.sequence == n:
+            for prepared in previous.pair:
+                prepared.checked(root, identity)
+            return previous
+        if self.last != camera.args:
+            self.codec.decoder = None
+            self.last = camera.args
+        start = origin + n * pvp.SECONDS
+        pin = camera.bound(pvp.Shot(n, start + pvp.SECONDS, b"", start, until, cutoff))
+        require(pin.current(now))
+        first = (previous.pair[-1] if previous and previous.pin.sequence == n-1 else
+                 pvp._convert(*camera.args, n-1, self.lane, decode=self.codec.source))
+        decoded = []
+
+        def picture(raw, muted):
+            frames, pcm = self.codec.source(raw, muted)
+            decoded.append((tuple(planes(frames[(3*i + 1)//2]) for i in range(mux.FRAMES)), bytes(pcm)))
+
+        last = pvp._convert(*camera.args, n, self.lane, decode=picture)
+        for prepared in (first, last):
+            prepared.checked(root, identity)
+        require(pin.current(time.time()))
+        frames, pcm = decoded[0]
+        pin = camera.bound(pvp.Shot(n, start + pvp.SECONDS, b"", start, until, cutoff,
+                                    muted=last.item.muted or not any(pcm)))
+        require(pin.current(time.time()))
+        return Cut(pin, (first, last), frames, pcm)
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self.ready = self.read()
+                self.error = None
+            except Exception as exc:
+                if not isinstance(exc, FileNotFoundError) and getattr(self, "error", None) != type(exc):
+                    self.error = type(exc)
+                    print("Unavailable", self.lane, type(exc).__name__, threading.current_thread().name,
+                          file=sys.stderr, flush=True)
+                self.ready = None
+                self.sparse = None
+                self.codec.decoder = None
+            self.stop.wait(cli.CAMERA_SCAN)
+
+
+class Selector:
+    def __init__(self, host, av, lanes, private):
+        self.host, self.av, self.defaults, self.private = host, av, lanes, private
+        self.inputs, self.high = {}, {}
+        self.current = None
+        self.played = 0
+        self.refresh()
+
+    def refresh(self):
+        mapping = dict.fromkeys(self.defaults, (None, None))
+        if self.private:
+            from partyline.preview import registered
+            mapping = registered(self.host, self.defaults)
+        for lane, source in list(self.inputs.items()):
+            if lane not in mapping or mapping[lane] != source.registration:
+                source.stop.set()
+                del self.inputs[lane]
+        for lane, registration in mapping.items():
+            if lane not in self.inputs:
+                self.inputs[lane] = Lane(self.host, lane, self.av, registration)
+
+    def select(self, dual):
+        self.refresh()
+        order = list(self.inputs)
+        available = {}
+        for lane, source in self.inputs.items():
+            cut = source.ready
+            if cut and cut.pin.sequence > self.high.get(cut.pin.stream, 0) and cut.valid():
+                # Keep the actual registration used to decode the cut, even
+                # across a registry refresh while the encoder is working.
+                available[lane] = replace(cut, registration=source.registration[1])
+        if self.current in order:
+            first = order.index(self.current) + int(self.played >= director.SHOT_SECONDS)
+            order = order[first:] + order[:first]
+        chosen = [k for k in order if k in available][:(2 if dual else 1)]
+        selected = {k: available[k] for k in chosen}
+        for cut in selected.values():
+            self.high[cut.pin.stream] = cut.pin.sequence
+        primary = next(iter(selected), None)
+        self.played = (self.played if self.current == primary else 0) + pvp.SECONDS
+        self.current = primary
+        return selected, list(available)
+
+
+def strip(av, selected, ready):
+    """Render trusted titles in a reserved strip. No producer text or cropped UI."""
+    from PIL import Image, ImageDraw, ImageFont
+    names = {"WORLD": "World PvE", "INSTANCE": "Dire Maul West", "PVP": "Warsong team"}
+    image = Image.new("RGB", (1280, 36), "#0b1728")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 15)
+    primary = next(iter(selected), None)
+    # Lead with the visible sources in screen order. A custom secondary
+    # must never overwrite the primary or displace a team's status.
+    slots = [*selected, *(key for key in names if key not in selected)]
+    width = image.width // len(slots)
+    stacked = len(slots) > len(names)
+    for i, key in enumerate(slots):
+        title = names.get(key, "Camera " + key)
+        if draw.textlength(title, font=font) > width - 48:
+            suffix = hashlib.sha256(key.encode()).hexdigest()[:8]
+            title = key[:8] + "…" + suffix
+        if key in selected:
+            status = "Main view" if key == primary else "Second view"
+            if key != primary or selected[key].pin.muted:
+                status += "  /  Muted"
+        else:
+            status = "Ready" if key in ready else "Picture unavailable"
+        x = 12 + i * width
+        draw.ellipse((x, 14, x + 8, 22), fill="#54e0b4" if key in selected else "#899bb5")
+        draw.text((x + 18, 9 if stacked else 18), title, font=font, fill="#edf5ff", anchor="lm")
+        label = (x + 18, 26) if stacked else (x + 215, 18)
+        draw.text(label, status, font=font, fill="#bad1ec", anchor="lm")
+    frame = av.VideoFrame(1280, 36, "rgb24")
+    frame.planes[0].update(image.tobytes())
+    result = frame.reformat(format="yuv420p")
+    return tuple(memoryview(p)[:p.width*p.height] for p in result.planes)
+
+
+def encoder(dual):
+    # Pack all surfaces for one instant in a single raw frame. The filter
+    # graph cannot await an absent lane or read a second capture clock.
+    height = 1476 if dual else 756
+    graph = ["[0:v]split=4[a][b][bar][canvas]" if dual else "[0:v]split=3[a][bar][canvas]",
+             "[canvas]crop=1280:720:0:0,drawbox=color=black:t=fill,hwupload[base]",
+             f"[bar]crop=1280:36:0:{height-36},hwupload[title]"]
+    if dual:
+        graph += ["[a]crop=1280:720:0:0,hwupload,scale_cuda=640:360[first]",
+                  "[base][first]overlay_cuda=x=0:y=162[left]",
+                  "[b]crop=1280:720:0:720,hwupload,scale_cuda=640:360[right]",
+                  "[left][right]overlay_cuda=x=640:y=162[picture]"]
+    else:
+        graph += ["[a]crop=1280:720:0:0,hwupload,scale_cuda=1216:684[first]",
+                  "[base][first]overlay_cuda=x=32:y=0[picture]"]
+    graph += ["[picture][title]overlay_cuda=x=0:y=684[out]"]
+    return subprocess.Popen([
+        "ffmpeg", "-nostdin", "-nostats", "-v", "error", "-xerror",
+        "-init_hw_device", "cuda=stage:0,primary_ctx=1", "-filter_hw_device", "stage",
+        "-filter_complex_threads", "1", "-protocol_whitelist", "pipe", "-f", "rawvideo",
+        "-pixel_format", "yuv420p", "-video_size", f"1280x{height}", "-framerate", "20",
+        "-threads", "1", "-i", "pipe:0", "-filter_complex", ";".join(graph),
+        "-map", "[out]", "-an", "-c:v", "h264_nvenc", "-gpu", "0", "-preset", "p4",
+        "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-profile:v", "main",
+        "-g", str(mux.FRAMES), "-forced-idr", "1", "-force_key_frames", f"expr:eq(mod(n,{mux.FRAMES}),0)",
+        "-bf", "0", "-b:v", "1350k", "-maxrate", "1350k", "-bufsize", "1500k",
+        "-fps_mode", "passthrough", "-f", "flv", "-flvflags", "no_duration_filesize",
+        "-flush_packets", "1", "pipe:1"
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, close_fds=True)
+
+
+def output(pipe):
+    """Check every tag from the continuous, video-only FLV encoder."""
+    head = pipe.read(len(mux.HEADER))
+    require(head == mux.HEADER[:4] + b"\x01" + mux.HEADER[5:])
+    config, count, group = None, 0, []
+    while True:
+        header = pipe.read(11)
+        require(len(header) == 11 and not any(header[8:]))
+        size = int.from_bytes(header[1:4], "big")
+        require(0 < size <= 1048561)
+        body, end = pipe.read(size), pipe.read(4)
+        require(len(body) == size and end == (size+11).to_bytes(4, "big"))
+        if header[0] == 18:
+            continue
+        ms = int.from_bytes(header[4:7], "big") + (header[7] << 24)
+        require(header[0] == mux.VIDEO and len(body) > 5 and not any(body[2:5]))
+        if body[1] == 0:
+            require((not count and ms == 0) or config == body)
+            config = body
+            continue
+        require(config and body[1] == 1 and ms == (count * mux.FRAME_MS & 0x7fffffff))
+        require(mux.idr(body) == (body[0] == 0x17) == (not group))
+        group.append(body)
+        count += 1
+        if len(group) == mux.FRAMES:
+            yield config, group
+            group = []
+
+
+def soundtrack(av, pcm, slate):
+    # A new audio context at a cut prevents any other camera's PCM or AAC
+    # history entering the mix. Only the visible primary may supply sound.
+    buf = BytesIO()
+    with av.open(buf, "w", format="flv", options={"flvflags": "no_duration_filesize"}) as dst:
+        stream = dst.add_stream("aac", rate=48000, bit_rate=96000, time_base=Fraction(1, 48000))
+        stream.codec_context.layout = "mono"
+        stream.codec_context.thread_count = 1
+        samples = av.AudioFrame("s16", "stereo", 96000)
+        samples.sample_rate, samples.time_base, samples.pts = 48000, Fraction(1, 48000), 0
+        samples.planes[0].update(pcm)
+        for pkt in stream.encode(samples) + stream.encode(None):
+            if pkt.pts >= 0:
+                dst.mux(pkt)
+    raw = buf.getvalue()
+    require(raw[:len(mux.HEADER)] == mux.HEADER[:4] + b"\x04" + mux.HEADER[5:])
+    frames = [body for kind, _, body in mux.tags(raw, flags=4) if kind == mux.AUDIO]
+    require(len(frames) == 95 and frames[0] == slate.config[mux.AUDIO])
+    return frames[1:]
+
+
+def fragment(slate, config, video, audio):
+    buf = bytearray(mux.HEADER)
+    buf.extend(mux.packet(mux.VIDEO, 0, config))
+    buf.extend(mux.packet(mux.AUDIO, 0, slate.config[mux.AUDIO]))
+    packets = [(i*mux.FRAME_MS, mux.VIDEO, body) for i, body in enumerate(video)]
+    packets.extend((mux.audio_ms(i), mux.AUDIO, body) for i, body in enumerate(audio))
+    for ms, kind, body in sorted(packets, key=lambda t: t[0]):
+        buf.extend(mux.packet(kind, ms, body))
+    return bytes(buf)
+
+
+def send(meta, media=b""):
+    header = json.dumps(meta, separators=(",", ":")).encode()
+    payload = header + media
+    out = sys.stdout.buffer
+    out.write(gpu.RECORD.pack(len(header), len(media), hashlib.sha256(payload).digest()))
+    out.write(payload)
+    out.flush()
+
+
+def render(av, resident, dual, selector, pipe, pending):
+    try:
+        # Initialize the four resident fallback GOPs on the same encoder,
+        # before accepting any camera. Never send a capture as fallback.
+        pos = 0
+        edge = None
+        while True:
+            if pos >= 4:
+                if edge is not None:
+                    time.sleep(max(0, edge - sender.boot()))
+                # Keep the same two-second phase through normal scheduler jitter.
+                # On an overrun select from the current edge, never catch up by replay.
+                now = sender.boot()
+                edge = now + pvp.SECONDS if edge is None or now >= edge + pvp.SECONDS else edge + pvp.SECONDS
+                chosen, ready = selector.select(dual)
+            else:
+                chosen, ready = {}, []
+            fallback = resident[pos % 4]
+            panel = strip(av, chosen, ready)
+            views = [c.frames for c in chosen.values()]
+            while len(views) < (2 if dual else 1):
+                views.append(fallback)
+            pending.put((sender.boot(), chosen, ready))
+            for i in range(mux.FRAMES):
+                for component in range(3):
+                    for view in views:
+                        pipe.write(view[i][component])
+                    pipe.write(panel[component])
+            pipe.flush()
+            pos += 1
+    finally:
+        pipe.close()
+
+
+def run(dual, lanes, private):
+    host = cli.Host(Path.home())
+    av = pvp._reader_library()
+    require(av is not None)
+    raw = (cli.private(host.assets) / "recombobulating.flv").read_bytes()
+    slate = mux.Splicer(raw)
+    with av.open(BytesIO(raw), format="flv", options=pvp._INPUT) as src:
+        source = src.streams.video[0]
+        source.codec_context.thread_count = 1
+        frames = tuple(planes(frame) for frame in src.decode(video=0))
+    require(len(frames) == 4 * mux.FRAMES)
+    resident = tuple(frames[i:i + mux.FRAMES] for i in range(0, len(frames), mux.FRAMES))
+    selector = Selector(host, av, lanes, private)
+    checker = pvp._LiveCodec(av, threading.Event())
+    pending = Queue()
+    silence = [slate.silence] * 94
+    proc = encoder(dual)
+    try:
+        threading.Thread(target=render, args=(av, resident, dual, selector, proc.stdin, pending),
+                         daemon=True).start()
+        for pos, (config, video) in enumerate(output(proc.stdout)):
+            prepared, chosen, ready = pending.get_nowait()
+            primary = next(iter(chosen.values()), None)
+            if pos < 4:
+                flv = fragment(slate, config, video, silence)
+                if pos == 0:
+                    with av.open(BytesIO(flv), format="flv", options=pvp._INPUT) as decoded:
+                        v = decoded.streams.video[0].codec_context
+                        print("NVENC program", v.width, v.height, file=sys.stderr, flush=True)
+                checker.verify(flv, True)
+                send({"slate": pos}, flv)
+                continue
+            empty = dict(pins=[], ready=ready)
+            if not primary or not all(c.valid() for c in chosen.values()):
+                send(empty)
+                continue
+            muted = primary.pin.muted
+            try:
+                audio = silence if muted else soundtrack(av, primary.pcm, slate)
+                flv = fragment(slate, config, video, audio)
+                checker.verify(flv, muted)
+            except Exception:
+                # A soundtrack failure must never gate a good picture. A bad
+                # video still fails independent verification with silence.
+                muted = True
+                flv = fragment(slate, config, video, silence)
+                checker.verify(flv, True)
+            rows = [cut.row(lane) for lane, cut in chosen.items()]
+            rows[0][-1] = muted
+            if all(c.valid() for c in chosen.values()):
+                send(dict(pins=rows, ready=ready, prepared=prepared), flv)
+            else:
+                send(empty)
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+if __name__ == "__main__":
+    try:
+        run(sys.argv[1] == "dual", sys.argv[3:], sys.argv[2] == "private")
+    except Exception as exc:
+        import traceback
+        print("Compositor", type(exc).__name__,
+              [(Path(f.filename).name, f.lineno) for f in traceback.extract_tb(exc.__traceback__)],
+              file=sys.stderr, flush=True)
+        sys.exit(1)
