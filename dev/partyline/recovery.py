@@ -137,7 +137,7 @@ class Handoff:
                     and cli.owned(current) and record(self.pointer) == current.name.encode())
         end = receipt(self.run)
         require(end.get("stopClear") is True and end["senderStarted"] is True
-                and end.get("programMode") in ("standard", "gpu")
+                and end.get("programMode") in ("standard", "gpu", "gpu-commentary")
                 and end["endReason"] == "sender_failure"
                 and type(end["attemptedBytes"]) is int and end["attemptedBytes"] > 0
                 and type(end["began"]) is float and type(end["ended"]) is float
@@ -145,6 +145,19 @@ class Handoff:
         require(self.version == tuple(map(cli.stamp, self.paths))
                 and terminal._clear([*self.host.stops(), *self.stops]) and self.intact())
         return end
+
+    def restore_mix(self, guarded):
+        # Resolve the original private mix before committing the one-use claim.
+        # The same stamped receipt is rechecked at claim and launch.
+        end = self.reconcile()
+        if end["programMode"] != "gpu-commentary":
+            return None
+        settings = end.get("commentary")
+        require(isinstance(settings, dict)
+                and set(settings) == {"use_mix", "key", "voice_db", "duck_db", "track"})
+        mix = cli.commentary_mix(guarded, **{k: v for k, v in settings.items() if k != "track"})
+        require(mix.settings == settings)
+        return mix
 
     def confirm_event(self, end):
         channel, video = self.channel, self.video

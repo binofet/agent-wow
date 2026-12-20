@@ -8,6 +8,7 @@ from functools import cached_property
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -434,7 +435,7 @@ def control(host, stop):
             print("No transport event recorded.")
 
 
-def program_mix(host):
+def program_mix(host, factory=music.Mixer):
     """An explicit private mix. No auto-discovery, retargeting or file watcher."""
     import wave
 
@@ -480,7 +481,30 @@ def program_mix(host):
         # Withdrawal, a partial edit or a different asset never unmutes a bus.
         return music.Levels(0, 0, True, True)
 
-    return music.Mixer(pcm, controls)
+    mix = factory(pcm, controls)
+    mix.track = list(version) if enabled else None
+    return mix
+
+
+def commentary_mix(host, *, use_mix, key, voice_db, duck_db):
+    from partyline.commentary import Commentary
+
+    if (type(use_mix) is not bool or not isinstance(key, str)
+            or not re.fullmatch(r"(?:(?:CTRL|SHIFT|ALT|LOGO|NUM)\+)*[a-zA-Z0-9_]+", key)):
+        raise Problem("Use an XDG shortcut such as grave or CTRL+space.")
+    if (not all(type(x) in (float, int) and math.isfinite(x) for x in (voice_db, duck_db))
+            or voice_db > 0 or duck_db >= 0):
+        raise Problem("Voice gain must be nonpositive and ducking must be negative, both finite dB.")
+
+    def create_mix(pcm, controls):
+        return Commentary(pcm, controls, key, voice_db, duck_db)
+
+    mix = (program_mix(host, create_mix) if use_mix else
+           create_mix(b"\0\0", lambda: music.Levels(0, 0, True, False)))
+    # No capture state, arm, press or samples can cross a process boundary.
+    mix.settings = dict(use_mix=use_mix, key=key, voice_db=voice_db, duck_db=duck_db,
+                        track=getattr(mix, "track", None))
+    return mix
 
 
 def start(host, slate, mix=None, *, lanes=None, dual=False):
@@ -506,6 +530,8 @@ def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
     receipt = dict(began=time.time(), attemptedBytes=None)
     if mix is None and not dual and (lanes is None or tuple(lanes) == tuple(CONTROLS)):
         receipt["programMode"] = "standard" if lanes is None else "gpu"
+    elif not dual and lanes == tuple(CONTROLS) and hasattr(mix, "settings"):
+        receipt.update(programMode="gpu-commentary", commentary=mix.settings)
 
     def report_attempted(total):
         receipt["attemptedBytes"] = total
@@ -573,6 +599,13 @@ def main():
         "Opt into private mix.json beside the standby clip. Set music (true loads a private "
         "48 kHz mono PCM16 music.wav), musicDb and gameDb (dB up to 0), muteMusic and muteGame "
         "(booleans). Atomically replace this 0600 file for level and mute changes at block boundaries."))
+    parser.add_argument("--commentary", action="store_true", help=(
+        "On a public --gpu launch, show the muted Party Line panel. GNOME may prompt "
+        "when you set up the shortcut. Select AirPods Max mSBC in Sound before arming "
+        "(lower playback quality). Hold grave below Esc to speak. Add --mix for music."))
+    parser.add_argument("--talk-key", help="Preferred XDG shortcut, default grave. Confirm GNOME's actual binding.")
+    parser.add_argument("--voice-db", type=float, help="Commentary gain in dB, default 0, maximum 0.")
+    parser.add_argument("--duck-db", type=float, help="Music adjustment while held, default -12 dB.")
     parser.add_argument("--recover-from", nargs=5, metavar=("RUN", "UNIT", "INVOCATION", "CHANNEL", "VIDEO"),
                         help="Operator-pinned systemd OnFailure handoff for a confirmed public sender failure.")
     parser.add_argument("--gpu", action="store_true", help=(
@@ -585,6 +618,14 @@ def main():
     parser.add_argument("--slot", help="Operator-assigned input for preview-add or preview-remove.")
     parser.add_argument("--directory", help="Explicit private preview handoff for preview-add.")
     args = parser.parse_args()
+    if args.commentary:
+        if args.command or args.recover_from or not args.gpu:
+            parser.error("--commentary requires a public --gpu launch")
+        key = "grave" if args.talk_key is None else args.talk_key
+        voice_db = 0 if args.voice_db is None else args.voice_db
+        duck_db = -12 if args.duck_db is None else args.duck_db
+    elif any(value is not None for value in (args.talk_key, args.voice_db, args.duck_db)):
+        parser.error("talk settings require --commentary")
     if args.recover_from and (args.command or args.mix or args.gpu or args.camera
                               or args.dual or args.slot or args.directory):
         parser.error("recovery uses only the original public sender configuration")
@@ -608,8 +649,9 @@ def main():
             with (ownership(host, checking=True) as locks,
                   recovery.confirmed(host, locks, *args.recover_from) as guarded):
                 slate = guarded.check()
+                mix = guarded.recovery.restore_mix(guarded)
                 mode = guarded.recovery.claim()
-                return start(guarded, slate, lanes=tuple(CONTROLS) if mode == "gpu" else None)
+                return start(guarded, slate, mix, lanes=None if mode == "standard" else tuple(CONTROLS))
         except recovery.Refused:
             raise Problem("Could not confirm the failed sender, live event and exclusive custody.") from None
     if args.command in ("status", "stop"):
@@ -622,7 +664,10 @@ def main():
             return preview.run(host, host.check(local=True), (*CONTROLS, *args.camera), args.dual)
     with ownership(host, args.command == "check"):
         slate = host.check()
-        mix = program_mix(host) if args.mix else None
+        if args.commentary:
+            mix = commentary_mix(host, use_mix=args.mix, key=key, voice_db=voice_db, duck_db=duck_db)
+        else:
+            mix = program_mix(host) if args.mix else None
         if args.command is None:
             lanes = (*CONTROLS, *args.camera) if args.gpu else None
             return start(host, slate, mix, lanes=lanes, dual=args.dual)

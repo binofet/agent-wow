@@ -134,7 +134,7 @@ class Window:
             return False
         return True
 
-    def charge(self, cost, *, current=None, sampled=None, intact=None):
+    def charge(self, cost, *, current=None, sampled=None, intact=None, audible=None):
         try:
             pin = self.until is None or current is not None
             version = self.snapshot() if pin and not self.ended else None
@@ -159,6 +159,8 @@ class Window:
             # standby writes and zero-cost continuations.
             if self.stopped():
                 self.end("stop_marker")
+            if audible is not None and not audible():
+                return False
             if current is not None:
                 # Withdrawal can finish during the closing STOP scan or a
                 # prior audio check. Inspect only already pinned state here.
@@ -399,6 +401,7 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
             raise ValueError("wrong program destination")
         from .gpu import PROGRAM, Program, ProgramFeed
         program = isinstance(reader, Program)
+        commentary = mix if mix is not None and hasattr(mix, "render") else None
         mux = reader.mux if program else Splicer(standby, mix)
         window.check()
         if program:
@@ -446,6 +449,8 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                 link = connect(secret, window.check)
                 link.put(mux.header, begin=lambda: window.charge(len(mux.header)))
                 report("transport opened")
+                if commentary:
+                    commentary.connected(report)
                 start = window.clock()
                 if mix:
                     mix.start = start
@@ -469,10 +474,9 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                     if window.clock()-target > 2:
                         raise TimeoutError("connection fell behind")
 
-                    if selected is None:
-                        return link.put(raw, begin=lambda: window.charge(len(raw)))
-
-                    def authorize(cost):
+                    def authorize(cost, audible=None):
+                        if selected is None:
+                            return window.charge(cost, audible=audible)
                         # Time the entire scan, including the first path in
                         # each control set and the wait for the feed lock.
                         sampled = window.clock()
@@ -498,10 +502,28 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                                 return False
                             return valid
 
-                        return window.charge(cost, current=ready, sampled=sampled,
+                        return window.charge(cost, current=ready, sampled=sampled, audible=audible,
                                              intact=lambda: feeds[selected.lane].intact(selected, prior))
 
-                    return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
+                    resume = (lambda: authorize(0)) if selected is not None else None
+                    if commentary and raw[0] == AUDIO:
+                        raw, released, live = commentary.render(raw, selected)
+                        if live:
+                            # Link returns False only before the first byte.
+                            # Preserve camera withdrawal and never replay a
+                            # partial or uncertain write on a mic release.
+                            revoked = False
+
+                            def audible():
+                                nonlocal revoked
+                                revoked = not live()
+                                return not revoked
+
+                            sent = link.put(raw, begin=lambda: authorize(len(raw), audible), resume=resume)
+                            if not revoked:
+                                return sent
+                            raw = released()
+                    return link.put(raw, begin=lambda: authorize(len(raw)), resume=resume)
 
                 def changed(cut):
                     nonlocal previous
@@ -630,6 +652,8 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
             except OSError as exc:
                 report("transport lost", type(exc).__name__, delay)
             finally:
+                if commentary:
+                    commentary.disconnected()
                 if link is not None:
                     link.close()
             discard()
