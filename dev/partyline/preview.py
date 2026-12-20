@@ -14,6 +14,7 @@ import uuid
 
 from . import cli, gpu, mux, pvp, release, sender, terminal
 from .mux import require
+from .worker import packets
 
 NS = 1_000_000_000
 
@@ -130,7 +131,7 @@ class Sparse:
         finally:
             os.close(fd)
         # Sample and hold real images only within this program GOP. The
-        # original signed timestamps remain distinct from output frame PTS.
+        # original readback timestamps remain distinct from output frame PTS.
         frames = []
         j = 0
         for i in range(mux.FRAMES):
@@ -171,14 +172,18 @@ class Local:
             self.waiting.add(client)
         except BlockingIOError:
             pass
-        idr = data[0] == mux.VIDEO and data[11:13] == b"\x17\x01"
+        # A continuous program cut may prepend two held AAC packets.
+        # A new viewer needs its first picture without the prior sound.
+        first = packets(data)[-1] if self.waiting else data
+        idr = first[0] == mux.VIDEO and first[11:13] == b"\x17\x01"
         # Never buffer a slow viewer in the program path. It may reconnect
         # for the next cleared IDR without influencing any other viewer.
         if not begin():
             return False
         for client in tuple(self.clients | self.waiting):
             try:
-                if client in self.waiting:
+                joining = client in self.waiting
+                if joining:
                     if not idr:
                         continue
                     request = client.recv(8192, socket.MSG_PEEK)
@@ -193,7 +198,7 @@ class Local:
                     self.clients.add(client)
                 if resume and not resume():
                     raise ConnectionError
-                client.sendall(data)
+                client.sendall(first if joining else data)
             except OSError:
                 self.clients.discard(client)
                 self.waiting.discard(client)

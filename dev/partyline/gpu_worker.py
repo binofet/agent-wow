@@ -176,8 +176,9 @@ def strip(av, selected, ready):
     for i, key in enumerate(slots):
         title = names.get(key, "Camera " + key[:12])
         if key in selected:
-            status = "Game audio" if key == primary and not selected[key].pin.muted else "Muted"
-            status = ("Main" if key == primary else "Second") + "  /  " + status
+            status = "Main view" if key == primary else "Second view"
+            if key != primary or selected[key].pin.muted:
+                status += "  /  Muted"
         else:
             status = "Ready" if key in ready else "Picture unavailable"
         x = 16 + i * 422
@@ -301,7 +302,10 @@ def render(av, resident, dual, selector, pipe, pending):
             if pos >= 4:
                 if edge is not None:
                     time.sleep(max(0, edge - sender.boot()))
-                edge = sender.boot() + pvp.SECONDS
+                # Keep the same two-second phase through normal scheduler jitter.
+                # On an overrun select from the current edge, never catch up by replay.
+                now = sender.boot()
+                edge = now + pvp.SECONDS if edge is None or now >= edge + pvp.SECONDS else edge + pvp.SECONDS
                 chosen, ready = selector.select(dual)
             else:
                 chosen, ready = {}, []
