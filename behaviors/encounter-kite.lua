@@ -63,6 +63,25 @@ function M.clear(obs)
         #(obs.groundEffects or {})==0
 end
 
+-- Share the same witnessed hit and reach with class defenses. A defense
+-- doesn't need a clear escape lane or a pose for every other opponent.
+local function hit_in_reach(me,p)
+    local age=tonumber(p.meleeHitSelfAgeMs)
+    if living(p) and p.positionKnown and fresh(p) and p.combatKnown and p.inCombat and
+       age and age>=0 and age<=window_ms then
+        local d=distance2(me,p)
+        if d<=4^2 then return d end
+    end
+end
+
+function M.under_melee_pressure(obs,me)
+    if not living(me) or not fresh(me,true) or not me.combatKnown or not me.inCombat then return false end
+    for _,p in pairs(obs.hostilePlayers or {}) do
+        if hit_in_reach(me,p) then return true end
+    end
+    return false
+end
+
 -- The closest pressing melee player sets the direction. No movement through
 -- a second nearby enemy, or into a lane we cannot assess.
 local function pressure(obs,me)
@@ -70,10 +89,8 @@ local function pressure(obs,me)
     for g,p in pairs(obs.hostilePlayers or {}) do
         if p.present and p.alive~=false then
             if not living(p) or not p.positionKnown then return end
-            local d=distance2(me,p)
-            local age=tonumber(p.meleeHitSelfAgeMs)
-            if d<=4^2 and fresh(p) and p.combatKnown and p.inCombat and age and age>=0 and age<=window_ms and
-               (not dist or d<dist or d==dist and g<id) then
+            local d=hit_in_reach(me,p)
+            if d and (not dist or d<dist or d==dist and g<id) then
                 id,dist=g,d
             end
         end
