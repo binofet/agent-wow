@@ -450,6 +450,11 @@ def run_sender(host, runs, run, slate, mix=None):
                      report_end=report_end)
     except sender.Ended:
         print("Cancelled before broadcast.")
+    except BaseException:
+        # Preserve the exception and any specific control decision. Never
+        # copy an arbitrary exception message into the accounting receipt.
+        receipt.setdefault("endReason", "sender_failure")
+        raise
     finally:
         receipt.update(ended=time.time(), senderStarted=(run / "sender.started").exists())
         write(run / "ended.json", json.dumps(receipt).encode())

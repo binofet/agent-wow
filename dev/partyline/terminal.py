@@ -156,8 +156,6 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
             window.end("directory_replaced")
         if not _clear(paths):
             window.end("stop_marker")
-        if cancelled.is_set():
-            window.end("signal")
         return True
 
     def hold():
@@ -168,7 +166,7 @@ def run(root, session, until, allowance, permitted, standby, reader, event, *,
         # Sample the containing directories, without opening any files.
         return root.lstat().st_ctime_ns, run_dir.lstat().st_ctime_ns
 
-    window = Window(until, allowance, permitted, local_clear=local_clear,
+    window = Window(until, allowance, permitted, local_clear=local_clear, cancelled=cancelled.is_set,
                     control_version=control_version, youtube_ongoing=youtube_ongoing)
     Splicer(standby)  # Refuse an unusable emergency loop before asking for any key.
     handlers = {}

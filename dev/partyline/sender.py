@@ -25,7 +25,7 @@ class Ended(Exception):
 
 class Window:
     def __init__(self, until, allowance, permitted, *, local_clear=lambda: True,
-                 control_version=lambda: None, youtube_ongoing=False,
+                 control_version=lambda: None, cancelled=lambda: False, youtube_ongoing=False,
                  clock=boot, wall=time.time, sleep=time.sleep):
         if not callable(permitted) or type(youtube_ongoing) is not bool:
             raise ValueError("invalid broadcast authority")
@@ -41,6 +41,7 @@ class Window:
         self.attempted = 0
         self.local_clear = local_clear
         self.control_version = control_version
+        self.cancelled = cancelled
         self.ended = False
         self.end_reason = None
         self.slow_resamples = 0
@@ -60,6 +61,10 @@ class Window:
         if self.ended or (self.until is not None and
                           (self.wall() >= self.until or self.clock() >= self.deadline)):
             self.end("time_limit")
+        # Signals can arrive during the last directory lookup or selection.
+        # Read the latch without doing any more filesystem work.
+        if self.cancelled():
+            self.end("signal")
 
     def _check_local(self):
         if self.ended or self.local_clear() is not True:
@@ -109,7 +114,7 @@ class Window:
                     self.end("owner_revoked")
                 start = self.clock()
                 self._check_local()
-                if slow and version is not None and version != self.snapshot():
+                if version is not None and version != self.snapshot():
                     self.end("control_changed")
                 if self.clock() < start + _TAG_TICK:
                     break

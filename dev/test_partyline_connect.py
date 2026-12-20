@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from partyline import mux, sender, terminal
+from partyline import link, mux, sender, terminal
 from test_partyline import Clock, SLATE, secret
 
 
@@ -153,6 +153,74 @@ class Connect(unittest.TestCase):
                     checks = 0
                     self.assertTrue(window.charge(0))
                     self.assertEqual(window.attempted, 21)
+
+    def test_stop_or_signal_before_first_write_or_continuation(self):
+        for cause in ("stop", "signal", "selection"):
+            for partial in (False, True):
+                with self.subTest(cause=cause, partial=partial):
+                    self.session = self.root / f"{cause}-{int(partial)}"
+                    self.session.mkdir(mode=0o700)
+                    self.read.return_value = secret()
+                    with patch.object(terminal, "broadcast", self.race_write):
+                        self.race = cause, partial
+                        cost = self.launch()
+                    self.assertEqual(cost, len(self.frame) if partial else 0)
+                    self.assertEqual(self.window.end_reason, "control_changed" if cause == "stop" else "signal")
+
+    def race_write(self, key, standby, reader, window, event, **kwargs):
+        cause, partial = self.race
+        self.frame = mux.Splicer(standby).header
+        wire = bytearray()
+        output = link.Link.__new__(link.Link)
+        output.sock, output.check = Mock(), window.check
+        output.sock.recv.return_value = b"."
+        signal = terminal.signal
+        cancel = signal.getsignal(signal.SIGTERM)
+        clear, snapshot = terminal._clear, window.control_version
+        scans = 0
+        changed = False
+
+        def send(buf):
+            wire.extend(buf[:3] if partial and not wire else buf)
+            return 3 if len(wire) == 3 else len(buf)
+
+        def check_paths(paths):
+            nonlocal scans, changed
+            scans += 1
+            result = clear(paths)
+            if cause == "stop" and scans == 2:
+                # Session STOP was absent when scanned. It arrives before
+                # the last extra path check returns, in the same media tick.
+                (self.session / "STOP").touch()
+                changed = True
+            if cause == "signal" and scans in (2, 3):
+                self.clock.sleep(2 * sender._TAG_TICK)
+            return result
+
+        def version():
+            stamp = snapshot()
+            if cause == "signal" and scans == 4:
+                cancel(signal.SIGTERM, None)
+            # Model the directory change even on a coarse filesystem.
+            return stamp, changed
+
+        def select():
+            if cause == "selection":
+                cancel(signal.SIGTERM, None)
+            return True
+
+        def attempt(cost):
+            if partial and cost:
+                return window.charge(cost)
+            with patch.object(terminal, "_clear", check_paths), patch.object(window, "control_version", version):
+                return window.charge(cost, current=select)
+
+        output.sock.send.side_effect = send
+        with patch.object(link.select, "select", side_effect=lambda r, w, *args: (r, w, [])), \
+                self.assertRaises(sender.Ended):
+            output.put(self.frame, begin=lambda: attempt(len(self.frame)), resume=lambda: attempt(0))
+        self.assertEqual(wire, len(self.frame).to_bytes(4, "big")[:3] if partial else b"")
+        self.assertEqual(scans, 4 if cause == "signal" else 2)
 
     @patch.object(terminal, "_saved_key")
     def test_stops_permission_and_exclusive_ownership_precede_key_lookup(self, saved):
