@@ -327,6 +327,109 @@ class Program(unittest.TestCase):
                 self.assertEqual(pictures[40][1], mux.parse(self.slate, 4)[1][40])
                 self.assertTrue(any(pcm[6*HZ:]))
 
+    def test_slow_local_setup_never_replaces_a_healthy_output(self):
+        popen = subprocess.Popen
+        for stage in ("controls", "launch", "failed launch", "alternate"):
+            clock, delayed = Clock(), []
+
+            def stall():
+                delayed.append(clock())
+                clock.now += mux.BLOCK_MS/1000 + sender._TAG_TICK
+
+            def controls():
+                if stage == "controls" and clock() >= 2 and not delayed:
+                    stall()
+                return NORMAL
+
+            def launch(args, *pos, **kwargs):
+                if (stage != "controls" and not delayed and args.count("-i") == 2
+                        and clock() >= (2.35 if stage == "alternate" else 2)):
+                    stall()
+                    if stage == "failed launch":
+                        raise OSError("synthetic delayed launch failure")
+                return popen(args, *pos, **kwargs)
+
+            plan = [(1, "WORLD", "WORLD", 100)]
+            if stage == "alternate":
+                plan = [(1, "WORLD", "WORLD", 2.35), (1.25, "PVP", "PVP", 100)]
+            with self.subTest(stage=stage), patch.object(subprocess, "Popen", launch):
+                pcm, _, _ = self.output(plan, 8, controls, clock=clock)
+                self.assertEqual(len(delayed), 1)
+                self.assertTrue(any(pcm[6*HZ:]))
+
+    def test_stop_during_blocked_control_or_process_start(self):
+        for stage in ("controls", "launch"):
+            entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+
+            def stall(*args, **kwargs):
+                entered.set()
+                release.wait()
+                exited.set()
+                raise OSError("finished after STOP")
+
+            clock, sink = Clock(), Mock()
+            window = clock.window(guard=lambda: not entered.is_set())
+            mix = music.Mixer(self.pcm, stall if stage == "controls" else lambda: NORMAL)
+            try:
+                with self.subTest(stage=stage), patch.object(subprocess, "Popen", stall), \
+                        patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()):
+                    sender.broadcast(secret(), self.slate, {}, window, lambda *a: None,
+                                     mix=mix, connect=sink)
+                    self.assertTrue(entered.is_set())
+                    sink.assert_not_called()
+                    self.assertEqual(window.attempted, 0)
+            finally:
+                release.set()
+                if entered.is_set():
+                    exited.wait()
+
+    def test_actual_output_stall_is_still_a_transport_loss(self):
+        clock, events = Clock(), []
+        window = clock.window()
+
+        class Slow:
+            def __init__(self, *_):
+                pass
+
+            def put(self, data, *, begin):
+                if begin() and not data.startswith(mux.HEADER):
+                    clock.now += mux.BLOCK_MS/1000 + mux.FRAME_MS/1000
+                return True
+
+            def close(self):
+                pass
+
+        def record(*args):
+            events.append(args)
+            if args[0] == "transport lost":
+                window.ended = True
+
+        with patch.object(mux, "STANDBY_SHA", sha256(self.slate).hexdigest()):
+            sender.broadcast(secret(), self.slate, {}, window, record,
+                             mix=music.Mixer(self.pcm, lambda: NORMAL), connect=Slow)
+        self.assertIn(("transport lost", "TimeoutError", 0.), events)
+
+    def test_music_edits_preserve_the_continuous_game_at_every_phase(self):
+        for cut in (4, 6, 8, 10):
+            for db in (0, -6):
+                plan = [(cut-3, "WORLD", "WORLD", 100)]
+                after = music.Levels(-6, db, True, False)
+                clean, video, _ = self.output(plan, cut+2, lambda: after)
+                for muted in (True, False):
+                    clock = Clock()
+
+                    def controls():
+                        return music.Levels(0, db, muted, False) if clock() < cut else after
+
+                    with self.subTest(cut=cut, db=db, muted=muted):
+                        pcm, pictures, _ = self.output(plan, cut+2, controls, clock=clock)
+                        self.assertTrue(pictures == video)
+                        self.assertTrue(pcm[cut*HZ:] == clean[cut*HZ:])
+                        if muted:
+                            self.assertTrue(pcm == clean)
+                        else:
+                            self.assertNotEqual(pcm[:cut*HZ], clean[:cut*HZ])
+
     def test_mute_has_no_decoded_overlap_at_any_block_phase(self):
         for cut in (2, 4, 6, 8, 10):
             for active in (False, True):

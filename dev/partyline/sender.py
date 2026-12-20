@@ -435,11 +435,12 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     prefix = len(tail)
                     ms, picture = packets[prefix]
                     committed = False
-                    if (prefix and selected and selected.continuous and not levels_changed
-                            and tail_source.current(window.wall())):
-                        joined = b"".join(raw for _, raw in tail) + picture
+                    if (prefix and selected and selected.continuous and keep_tail
+                            and tail_source.item.current(window.wall())):
+                        audio = mix.continuation(tail) if mix else b"".join(raw for _, raw in tail)
+                        joined = audio + picture
                         if len(joined) <= 1 << 20:  # Respect the worker's existing limit.
-                            committed = send(ms, joined, selected, tail_source)
+                            committed = send(ms, joined, selected, tail_source.item)
                     if not committed:
                         if selected and not feed.still_current(selected):
                             return False
@@ -480,7 +481,7 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                             send(stamp, packet(kind, stamp, body))
                         return True
                     tail = next_tail
-                    tail_source = selected.item if selected else None
+                    tail_source = selected
                     return True
 
                 while True:
@@ -492,10 +493,12 @@ def broadcast(secret, standby, reader, window, event, *, connect=Link, hold=lamb
                     if window.snapshot() != version:
                         discard()
                     selected = None if on_hold() or position == 0 else feed.select()
-                    levels_changed = False
+                    keep_tail = True
                     if mix and position:
                         game = selected.block.audio if selected else ()
-                        levels_changed = mix.prepare(position, mux.silence, game)
+                        previous_audio = (tail_source.block.audio if tail and selected
+                                          and selected.continuous else ())
+                        keep_tail = mix.prepare(position, mux.silence, game, previous_audio)
                         window.check()
                         if not mix.ready:
                             report("input unavailable", "program audio")
