@@ -346,8 +346,6 @@ def control(host, stop):
 
 
 def start(host, slate):
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise Problem("Run ./connect in a local terminal. Use ./connect check for a keyless test.")
     runs = create(host.state / "runs")
     run = runs / ("run-" + uuid.uuid4().hex)
     run.mkdir(mode=0o700)
@@ -377,14 +375,15 @@ def run_sender(host, runs, run, slate):
                 print(f"{time.time():.3f}", line, file=f)
             print(line, flush=True)
 
-    print("Recombobulating plays first. Leave this terminal open. Ctrl+C stops this run.", flush=True)
+    print("YouTube can go live immediately. Recombobulating plays first. "
+          "Ctrl+C or ./connect stop ends this run.", flush=True)
     try:
         folder = create(run / "input")
         feed = {lane: Input(host, folder, lane, event) for lane in CONTROLS}
         identity = host.state.stat()
         used = terminal.run(runs, run.name, None, None,
                             lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
-                            event, stops=host.stops(), youtube_ongoing=True)
+                            event, stops=host.stops(), youtube_ongoing=True, login_home=host.home)
     except sender.Ended:
         print("Cancelled before broadcast.")
     finally:
@@ -395,10 +394,13 @@ def run_sender(host, runs, run, slate):
 
 def main():
     parser = argparse.ArgumentParser(
-        prog="./connect", description="Party Line on YouTube. Run with no arguments in a terminal.",
+        prog="./connect",
+        description="Party Line on YouTube. Running with no arguments can go live immediately "
+                    "using your private ~/.config/yt/.key (0400 or 0600), even without a terminal. "
+                    "Only a missing file allows hidden entry in a local terminal.",
         epilog="check verifies standby and probes each released camera offline. "
                "Standby plays until an approved camera is ready. Ctrl+C or stop ends just this run. "
-               "Run ./connect again to restart. No keys in arguments or files. See docs/party-line.md.")
+               "check, status, stop and help never read the key.")
     parser.add_argument("command", choices=("check", "status", "stop"), nargs="?")
     args = parser.parse_args()
     host = Host(Path.home())
@@ -433,7 +435,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     try:
         main()
-    except Problem as exc:
+    except (Problem, terminal.KeyProblem) as exc:
         sys.exit(f"Party Line: {exc}")
     except Exception as exc:
         # Avoid echoing library errors in a credential-bearing process.
