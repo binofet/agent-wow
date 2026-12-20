@@ -349,6 +349,10 @@ class ObservationClock:
 observation_clock = ObservationClock() if args.observation_only else None
 
 
+class PlaybackLogError(ValueError):
+    """Fixed check names only. Keep the private log out of the stop receipt."""
+
+
 class PlaybackLog:
     """Follow the one observer's output from byte zero for this recording."""
 
@@ -358,22 +362,51 @@ class PlaybackLog:
     def __init__(self):
         self.previous = None
         self.boundary = b""
+        self.history = sha256()
         self.decoder = codecs.getincrementaldecoder("utf-8")()
         self.partial = ""
         self.terminal = None
 
     @staticmethod
     def check_append(old, new):
+        """Return whether timestamps changed without visible growth."""
         if not S_ISREG(new.st_mode):
-            raise ValueError
+            raise PlaybackLogError("not_regular")
         if old is None:
-            return
-        if (not os.path.samestat(old, new) or new.st_size < old.st_size
-                or new.st_mtime_ns < old.st_mtime_ns):
-            raise ValueError
-        if new.st_size == old.st_size and (new.st_mtime_ns != old.st_mtime_ns
-                                           or new.st_ctime_ns != old.st_ctime_ns):
-            raise ValueError
+            return False
+        if not os.path.samestat(old, new):
+            raise PlaybackLogError("replaced")
+        if new.st_size < old.st_size:
+            raise PlaybackLogError("shortened")
+        if new.st_mtime_ns < old.st_mtime_ns or new.st_ctime_ns < old.st_ctime_ns:
+            raise PlaybackLogError("time_regressed")
+        return new.st_size == old.st_size and (new.st_mtime_ns != old.st_mtime_ns
+                                               or new.st_ctime_ns != old.st_ctime_ns)
+
+    def verify_growth(self, path, fd, after, offset, added):
+        # A stat during a write can see the timestamp before the new size.
+        # Only resolve this ambiguity with positive growth and an exact
+        # prefix check. A stable metadata-only change still ends the feed.
+        grown = path.lstat()
+        if self.check_append(after, grown) or grown.st_size <= offset + len(added):
+            raise PlaybackLogError("metadata_only")
+        previous = sha256()
+        pos = 0
+        while pos < offset:
+            size = min(grown.st_blksize, offset - pos)
+            block = os.pread(fd, size, pos)
+            if len(block) != size:
+                raise PlaybackLogError("short_read")
+            previous.update(block)
+            pos += size
+        if previous.digest() != self.history.digest():
+            raise PlaybackLogError("prefix_changed")
+        tail = os.pread(fd, grown.st_size - offset, offset)
+        if len(tail) != grown.st_size - offset or not tail.startswith(added):
+            raise PlaybackLogError("append_changed")
+        if self.check_append(grown, path.lstat()):
+            raise PlaybackLogError("metadata_only")
+        return grown, tail
 
     def read(self, path, *, final=False):
         # The observer inherits a single sequential output file. Never follow a
@@ -383,23 +416,29 @@ class PlaybackLog:
 
         with open(path, "rb", buffering=0, opener=regular_file) as stream:
             current = os.fstat(stream.fileno())
-            self.check_append(self.previous, current)
+            changed = self.check_append(self.previous, current)
             offset = self.previous.st_size if self.previous else 0
             start = offset - len(self.boundary)
             data = os.pread(stream.fileno(), current.st_size - start, start)
             after = path.lstat()
-            self.check_append(current, after)
+            changed |= self.check_append(current, after)
             if final and after.st_size != current.st_size:
-                raise ValueError
-            if len(data) != current.st_size - start or not data.startswith(self.boundary):
-                raise ValueError
+                raise PlaybackLogError("growth_after_exit")
+            if len(data) != current.st_size - start:
+                raise PlaybackLogError("short_read")
+            if not data.startswith(self.boundary):
+                raise PlaybackLogError("boundary_changed")
+            added = data[len(self.boundary):]
+            if changed:
+                if final:
+                    raise PlaybackLogError("metadata_only")
+                current, added = self.verify_growth(path, stream.fileno(), after, offset, added)
 
-        # A fixed filesystem block checks continuity. Only new bytes enter the
-        # decoder. The last unfinished line may contain a split stop or date.
-        added = data[len(self.boundary):]
+        # Only new bytes enter the decoder, including on a verified append.
         text = self.decoder.decode(added, final=final)
+        self.history.update(added)
         self.previous = current
-        self.boundary = data[-current.st_blksize:]
+        self.boundary = (self.boundary + added)[-current.st_blksize:]
         if not text and not final:
             return ""
         log = self.partial + text.replace("\r\n", "\n").replace("\r", "\n")
@@ -444,7 +483,13 @@ def check_stop(logfile=None):
         else:
             try:
                 log = playback_log.read(logfile, final="observer" in exited)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as error:
+                if isinstance(error, PlaybackLogError):
+                    request["observerLogCheck"] = str(error)
+                elif isinstance(error, UnicodeDecodeError):
+                    request["observerLogCheck"] = "invalid_utf8"
+                else:
+                    request["observerLogCheck"] = "io_error"
                 raise RecordingEnded("feed_ended", detail="unverifiable observer log", **request) from None
         failures = ("live buddy feed stopped", "buddy session changed")
         if observation_clock is not None:

@@ -189,7 +189,55 @@ class OffscreenRecorderTest(unittest.TestCase):
                     path.write_bytes({"shorter": b"", "rewritten": b"other\n", "regrown": b"other\nmore\n"}[change])
                 with self.assertRaises(recorder["RecordingEnded"]) as end:
                     recorder["check_stop"](path)
-                self.assertEqual(end.exception.fields, {"reason": "feed_ended", "detail": "unverifiable observer log"})
+                code = {"missing": "io_error", "rotated": "replaced", "shorter": "shortened",
+                        "rewritten": "boundary_changed", "regrown": "boundary_changed",
+                        "invalid": "invalid_utf8"}[change]
+                self.assertEqual(end.exception.fields, {
+                    "reason": "feed_ended", "detail": "unverifiable observer log", "observerLogCheck": code})
+
+    def test_stop_scan_checks_entire_prefix_when_append_metadata_precedes_size(self):
+        path = self.root / "observer.log"
+        history = b"frame\n" * self.root.stat().st_blksize + b"buddy session ch"
+        for change in ("append", "rewrite", "metadata", "exit"):
+            with self.subTest(change=change):
+                recorder = self.launcher()
+                check = recorder["check_stop"]
+                path.write_bytes(history)
+                # Give the original sample a distinct timestamp on coarse filesystems.
+                os.utime(path, ns=(0, 0))
+                check(path)
+                old = path.stat()
+                if change == "exit":
+                    recorder["children"]["observer"] = Mock(poll=Mock(return_value=0))
+
+                def during_write():
+                    if change == "rewrite":
+                        with path.open("r+b") as file:
+                            file.write(b"other\n")  # Before the boundary block.
+                    if change == "metadata":
+                        os.utime(path, None)
+                    else:
+                        with path.open("ab") as file:
+                            file.write(b"anged\n")
+                    grown = path.stat()
+                    return SimpleNamespace(st_mode=grown.st_mode, st_size=old.st_size,
+                                           st_dev=grown.st_dev, st_ino=grown.st_ino,
+                                           st_mtime_ns=grown.st_mtime_ns, st_ctime_ns=grown.st_ctime_ns)
+
+                def snapshot():
+                    yield during_write()
+                    yield path.stat()
+                    yield path.stat()
+
+                with patch.object(Path, "lstat", side_effect=snapshot()), self.assertRaises(recorder["RecordingEnded"]) as end:
+                    check(path)
+                fields = end.exception.fields
+                self.assertEqual(fields["reason"], "feed_ended")
+                if change == "append":
+                    self.assertEqual(fields["detail"], "buddy session changed")
+                else:
+                    self.assertEqual(fields["observerLogCheck"],
+                                     "prefix_changed" if change == "rewrite" else "metadata_only")
 
     def test_existing_observer_party_chat_route_and_identity_are_preserved(self):
         source = self.launcher("--party-chat")
