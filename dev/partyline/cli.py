@@ -75,6 +75,7 @@ def stamp(path):
 @dataclass(frozen=True)
 class Host:
     home: Path
+    recovery: object = None
 
     @property
     def assets(self):
@@ -96,7 +97,8 @@ class Host:
         old = [night.parent, night, night / "yt", night / "yt2", night / "regular", c]
         for folder in (c / "morning", c / "day"):
             old.extend([folder, folder / "air", folder / "youtube"])
-        return ([d / "STOP" for d in old] + [self.state / "runs/STOP"] +
+        extra = list(self.recovery.stops) if self.recovery else []
+        return (extra + [d / "STOP" for d in old] + [self.state / "runs/STOP"] +
                 [c / "day/YOUTUBE-HOLD", c / "morning/YOUTUBE-HOLD",
                  self.state / "STOP", self.state / "YOUTUBE-HOLD"])
 
@@ -124,6 +126,7 @@ def ownership(host, checking=False):
     with ExitStack() as stack:
         c = host.legacy
         state = host.state if checking else create(host.state)
+        locks = []
         for path in (state, c / "morning", c / "day", c / "day/youtube"):
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -136,7 +139,8 @@ def ownership(host, checking=False):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Problem(f"Party Line already has an owner at {path}") from None
-        yield
+            locks.append((path, fd))
+        yield locks
 
 
 def unique_fields(pairs):
@@ -383,6 +387,11 @@ def control(host, stop):
         raise Problem("Bad session pointer")
     run = private(root / "runs" / name)
     if (run / "ended.json").is_file():
+        if stop:
+            # A stop can race an OnFailure handoff while the old pointer
+            # is still current. Cancel only recovery of that exact failure.
+            from partyline.recovery import cancel_failed
+            cancel_failed(root, run, write)
         print("Stopped.", run)
     elif not owned(run):
         print("No launcher running. Last run has no end receipt.", run)
@@ -504,8 +513,12 @@ def run_sender(host, runs, run, slate, mix=None):
         folder = create(run / "input")
         feed = {lane: Input(host, folder, lane, event) for lane in CONTROLS}
         identity = host.state.stat()
-        terminal.run(runs, run.name, None, None,
-                     lambda: os.path.samestat(identity, host.state.lstat()), slate, feed,
+
+        def permitted():
+            return (os.path.samestat(identity, host.state.lstat())
+                    and (host.recovery is None or host.recovery.intact()))
+
+        terminal.run(runs, run.name, None, None, permitted, slate, feed,
                      event, stops=host.stops(), youtube_ongoing=True,
                      login_home=host.home, mix=mix, report_attempted=report_attempted,
                      report_end=report_end)
@@ -535,8 +548,21 @@ def main():
         "Opt into private mix.json beside the standby clip. Set music (true loads a private "
         "48 kHz mono PCM16 music.wav), musicDb and gameDb (dB up to 0), muteMusic and muteGame "
         "(booleans). Atomically replace this 0600 file for level and mute changes at block boundaries."))
+    parser.add_argument("--recover-from", nargs=5, metavar=("RUN", "UNIT", "INVOCATION", "CHANNEL", "VIDEO"),
+                        help="Operator-pinned systemd OnFailure handoff for a confirmed public sender failure.")
     args = parser.parse_args()
     host = Host(Path.home())
+    if args.recover_from:
+        if args.command or args.mix:
+            parser.error("failure recovery is only for the standard public sender")
+        from partyline import recovery
+        try:
+            with ownership(host, checking=True) as locks, recovery.confirmed(host, locks, *args.recover_from) as guarded:
+                slate = guarded.check()
+                guarded.recovery.claim()
+                return start(guarded, slate)
+        except recovery.Refused:
+            raise Problem("Could not confirm the failed sender, live event and exclusive custody.") from None
     if args.command in ("status", "stop"):
         return control(host, args.command == "stop")
     with ownership(host, args.command == "check"):
