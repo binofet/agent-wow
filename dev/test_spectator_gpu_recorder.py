@@ -42,12 +42,14 @@ class OffscreenRecorderTest(unittest.TestCase):
         wine_inf.write_text("synthetic installed Wine initialization recipe")
         return wine_inf
 
-    def launcher(self, *options, session="aw-synthetic", observed=True):
+    def launcher(self, *options, session="aw-synthetic", observed=True, display="offscreen"):
         argv = [str(self.package / "record_view.py"), "Nvenc", "20001", "10001", session,
-                "offscreen", "127.0.0.52", *options]
+                display, "127.0.0.52", *options]
         if observed:
             argv += ["--observed-packets", str(self.root / "synthetic-source.ndjson")]
         env = {"WB_VIEWER_TEMPLATE": str(self.root / "template"), "WB_PROTON": str(self.root / "proton/proton")}
+        if display == "desktop":
+            env["DISPLAY"] = ":212"
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", argv):
             return runpy.run_path(str(self.package / "record_view.py"))
 
@@ -57,6 +59,185 @@ class OffscreenRecorderTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.launcher("--party-chat", observed=observed, session=session)
         self.assertFalse(list(self.package.glob("view-*")))
+
+    def test_stop_scan_starts_at_zero_then_reads_only_boundary_and_append(self):
+        recorder = self.launcher()
+        check = recorder["check_stop"]
+        path = self.root / "observer.log"
+        block = self.root.stat().st_blksize
+        history = b"frame\n" * block + b"\xe2"
+        path.write_bytes(history)
+        with patch.object(os, "pread", wraps=os.pread) as read:
+            check(path)
+            self.assertEqual(read.call_args.args[1:], (len(history), 0))
+            check(path)
+            self.assertEqual(read.call_args.args[1:], (block, len(history) - block))
+            added = b"\x98\x83\r\n2026/12/20 18:01:00 observed source sess"
+            with path.open("ab") as stream:
+                stream.write(added)
+            check(path)
+            self.assertEqual(read.call_args.args[1:], (block + len(added), len(history) - block))
+            with path.open("ab") as stream:
+                stream.write(b"ion ended\r\n")
+            with self.assertRaises(recorder["RecordingEnded"]) as end:
+                check(path)
+        self.assertEqual(end.exception.fields["reason"], "observed_source_ended")
+
+    def test_stop_scan_preserves_feed_failure_precedence_and_exit_evidence(self):
+        path = self.root / "observer.log"
+        recorder = self.launcher()
+        path.write_bytes(b"observed local viewer disconnected\nbuddy session changed\n" + b"frame\n" * 4096)
+        recorder["children"]["observer"] = Mock(poll=Mock(return_value=1))
+        recorder["stop"](signal.SIGTERM, None)
+        (recorder["ROOT"] / "STOP_RECORDING").touch()
+        with self.assertRaises(recorder["RecordingEnded"]) as end:
+            recorder["check_stop"](path)
+        self.assertEqual(end.exception.fields, {
+            "reason": "feed_ended", "detail": "buddy session changed",
+            "exitedChildren": {"observer": 1}, "marker": "STOP_RECORDING",
+            "signal": "SIGTERM", "signum": signal.SIGTERM,
+        })
+
+    def test_stop_scan_carries_split_records_without_inventing_line_starts(self):
+        path = self.root / "observer.log"
+        for before, after, reason in (
+            (b"live buddy feed sto", b"pped", "feed_ended"),
+            (b"buddy session ch", b"anged", "feed_ended"),
+            (b"invalid obs", b"erved packet", "feed_ended"),
+            (b"observed source session ended with", b"out a terminal packet record", "feed_ended"),
+            (b"2026/12/20 18:", b"01:00 observed local viewer disconnected\n", "viewer_disconnected"),
+        ):
+            with self.subTest(before=before):
+                recorder = self.launcher()
+                check = recorder["check_stop"]
+                path.write_bytes(b"x" * (path.parent.stat().st_blksize * 2) + b"observed source ")
+                check(path)
+                with path.open("ab") as stream:
+                    stream.write(b"session ended\n" + before)
+                check(path)
+                with path.open("ab") as stream:
+                    stream.write(after)
+                with self.assertRaises(recorder["RecordingEnded"]) as end:
+                    check(path)
+                self.assertEqual(end.exception.fields["reason"], reason)
+
+    def test_stop_scan_waits_for_the_rest_of_a_possible_packet_failure(self):
+        path = self.root / "observer.log"
+        prefix = "observed source session ended"
+        for suffix in (" without a terminal packet record", " with an incomplete packet prefix"):
+            with self.subTest(suffix=suffix):
+                recorder = self.launcher()
+                recorder["children"]["observer"] = Mock(poll=Mock(return_value=None))
+                path.write_text("2026/12/20 18:01:00 " + prefix)
+                recorder["check_stop"](path)
+                with path.open("a") as stream:
+                    stream.write(suffix)
+                with self.assertRaises(recorder["RecordingEnded"]) as end:
+                    recorder["check_stop"](path)
+                self.assertEqual(end.exception.fields, {"reason": "feed_ended", "detail": prefix + suffix})
+
+    def test_stop_scan_confirms_unterminated_final_record_on_observer_exit(self):
+        path = self.root / "observer.log"
+        for marker, reason in (("observed source session ended", "observed_source_ended"),
+                               ("observed local viewer disconnected", "viewer_disconnected")):
+            with self.subTest(marker=marker):
+                recorder = self.launcher()
+                recorder["children"]["observer"] = Mock(poll=Mock(side_effect=[None, 0]))
+                path.write_text(marker)
+                recorder["check_stop"](path)
+                with self.assertRaises(recorder["RecordingEnded"]) as end:
+                    recorder["check_stop"](path)
+                self.assertEqual(end.exception.fields["reason"], reason)
+
+    def test_stop_scan_retains_source_end_across_recoverable_desktop_exit(self):
+        path = self.root / "observer.log"
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                recorder = self.launcher("--record-desktop", display="desktop")
+                children = recorder["children"]
+                children.update(observer=Mock(poll=Mock(return_value=0)), renderer=Mock(poll=Mock(return_value=None)),
+                                desktop_capture=Mock(poll=Mock(return_value=0)))
+                path.write_text("observed source session ended\n")
+                with self.assertRaises(recorder["RecordingEnded"]) as first:
+                    recorder["check_stop"](path)
+                self.assertEqual(first.exception.fields["reason"], "viewer_window_closed")
+                self.assertTrue(recorder["desktop_recording_child_failed"](first.exception))
+                del children["desktop_capture"]
+                if failure:
+                    with path.open("a") as stream:
+                        stream.write("buddy session changed\n")
+                with self.assertRaises(recorder["RecordingEnded"]) as second:
+                    recorder["check_stop"](path)
+                self.assertEqual(second.exception.fields["reason"], "feed_ended" if failure else "observed_source_ended")
+
+    def test_stop_scan_rejects_lost_or_ambiguous_history(self):
+        path = self.root / "observer.log"
+        for change in ("missing", "rotated", "shorter", "rewritten", "regrown", "invalid"):
+            with self.subTest(change=change):
+                recorder = self.launcher()
+                path.write_bytes(b"frame\n")
+                recorder["check_stop"](path)
+                if change == "missing":
+                    path.unlink()
+                elif change == "rotated":
+                    path.rename(self.root / "old.log")
+                    path.write_bytes(b"frame\nframe\n")
+                elif change == "invalid":
+                    with path.open("ab") as stream:
+                        stream.write(b"\xff")
+                else:
+                    path.write_bytes({"shorter": b"", "rewritten": b"other\n", "regrown": b"other\nmore\n"}[change])
+                with self.assertRaises(recorder["RecordingEnded"]) as end:
+                    recorder["check_stop"](path)
+                code = {"missing": "io_error", "rotated": "replaced", "shorter": "shortened",
+                        "rewritten": "boundary_changed", "regrown": "boundary_changed",
+                        "invalid": "invalid_utf8"}[change]
+                self.assertEqual(end.exception.fields, {
+                    "reason": "feed_ended", "detail": "unverifiable observer log", "observerLogCheck": code})
+
+    def test_stop_scan_checks_entire_prefix_when_append_metadata_precedes_size(self):
+        path = self.root / "observer.log"
+        history = b"frame\n" * self.root.stat().st_blksize + b"buddy session ch"
+        for change in ("append", "rewrite", "metadata", "exit"):
+            with self.subTest(change=change):
+                recorder = self.launcher()
+                check = recorder["check_stop"]
+                path.write_bytes(history)
+                # Give the original sample a distinct timestamp on coarse filesystems.
+                os.utime(path, ns=(0, 0))
+                check(path)
+                old = path.stat()
+                if change == "exit":
+                    recorder["children"]["observer"] = Mock(poll=Mock(return_value=0))
+
+                def during_write():
+                    if change == "rewrite":
+                        with path.open("r+b") as file:
+                            file.write(b"other\n")  # Before the boundary block.
+                    if change == "metadata":
+                        os.utime(path, None)
+                    else:
+                        with path.open("ab") as file:
+                            file.write(b"anged\n")
+                    grown = path.stat()
+                    return SimpleNamespace(st_mode=grown.st_mode, st_size=old.st_size,
+                                           st_dev=grown.st_dev, st_ino=grown.st_ino,
+                                           st_mtime_ns=grown.st_mtime_ns, st_ctime_ns=grown.st_ctime_ns)
+
+                def snapshot():
+                    yield during_write()
+                    yield path.stat()
+                    yield path.stat()
+
+                with patch.object(Path, "lstat", side_effect=snapshot()), self.assertRaises(recorder["RecordingEnded"]) as end:
+                    check(path)
+                fields = end.exception.fields
+                self.assertEqual(fields["reason"], "feed_ended")
+                if change == "append":
+                    self.assertEqual(fields["detail"], "buddy session changed")
+                else:
+                    self.assertEqual(fields["observerLogCheck"],
+                                     "prefix_changed" if change == "rewrite" else "metadata_only")
 
     def test_existing_observer_party_chat_route_and_identity_are_preserved(self):
         source = self.launcher("--party-chat")
