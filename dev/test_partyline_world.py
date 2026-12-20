@@ -190,6 +190,88 @@ class Delivery(Fixture):
             self.assertFalse(list(producer.target.glob(".world-*")))
             self.assertFalse(self.control.exists())
 
+    def test_denied_link_rollback_cannot_expose_a_single_link_manifest(self):
+        link, unlink = os.link, os.unlink
+        with self.delivery() as producer:
+            name = "000003.json"
+
+            def interrupted(tmp, final, **kwargs):
+                link(tmp, final, **kwargs)
+                raise OSError(errno.EIO, "after link")
+
+            def deny(final, **kwargs):
+                if final == name:
+                    raise PermissionError("rollback denied")
+                unlink(final, **kwargs)
+
+            with patch.object(os, "link", interrupted), patch.object(os, "unlink", deny), \
+                    self.assertRaisesRegex(PermissionError, "rollback denied"):
+                world._commit(producer.directory, name, b"failed", producer.check)
+            self.assertEqual((producer.target / name).stat().st_mode & 0o777, 0)
+            with self.assertRaises((PermissionError, ValueError)):
+                pvp._read(producer.directory, name)
+
+    def test_uncertain_link_rollback_preserves_replacement_and_existing_files(self):
+        link = os.link
+        with self.delivery() as producer:
+            path = producer.target / "000003.json"
+
+            def replace_link(tmp, name, **kwargs):
+                link(tmp, name, **kwargs)
+                other = producer.target / "other"
+                other.write_bytes(b"successor")
+                other.chmod(0o600)
+                other.replace(path)
+                raise OSError(errno.EIO, "after replacement")
+
+            with patch.object(os, "link", replace_link), self.assertRaisesRegex(OSError, "after replacement"):
+                world._commit(producer.directory, path.name, b"old", producer.check)
+            version = cli.stamp(path)
+            with self.assertRaises(FileExistsError):
+                world._commit(producer.directory, path.name, b"other", producer.check)
+            self.assertEqual(cli.stamp(path), version)
+            self.assertEqual(path.read_bytes(), b"successor")
+            self.assertEqual(list(producer.target.iterdir()), [path])
+
+    def test_world_can_revoke_its_own_pin_during_rename(self):
+        rename = os.replace
+        for after in (False, True):
+            self.current = self.take = replace(self.take, name=f"paused{after}")
+            with self.subTest(after=after), self.delivery() as producer:
+                waiting = threading.Event()
+                writer = threading.get_ident()
+                lock = producer.handoff.lock
+
+                class DirectoryLock:
+                    def __enter__(self):
+                        if threading.get_ident() != writer:
+                            waiting.set()
+                        lock.acquire()
+
+                    def __exit__(self, *args):
+                        lock.release()
+
+                def interrupted(src, dst, **kwargs):
+                    nonlocal loss
+                    if after:
+                        rename(src, dst, **kwargs)
+                    self.current = None
+                    loss = pool.submit(producer.check)
+                    loss.add_done_callback(lambda _: waiting.set())
+                    waiting.wait()
+                    if not after:
+                        rename(src, dst, **kwargs)
+                    self.assertIsNone(cli.camera(self.host, "WORLD", quiet=True))
+
+                loss = None
+                with ThreadPoolExecutor(max_workers=1) as pool, \
+                        patch.object(producer.handoff, "lock", DirectoryLock()), \
+                        patch.object(os, "replace", interrupted), self.assertRaises(ValueError):
+                    producer.handoff.update(producer.binding, producer._allowed)
+                with self.assertRaises(ValueError):
+                    loss.result()
+                self.assertEqual(list(self.host.assets.iterdir()), [])
+
     def test_world_can_withdraw_inside_warsong_clearance(self):
         with self.delivery() as producer, ExitStack() as stack:
             with patch.object(world, "_compose", self.compose), patch.object(pvp, "encode"):
@@ -258,6 +340,45 @@ class Delivery(Fixture):
             self.assertEqual(reused, pin)
         self.assertTrue(os.path.samestat(os.fstat(reused), self.control.stat()))
         self.assertEqual(cli.stamp(self.control), version)
+
+    def test_interrupted_disable_is_reconciled_once_before_a_fresh_take(self):
+        chmod, fstat = os.fchmod, os.fstat
+        for name in (self.control.name, "source.json"):
+            for failure in ("chmod", "stat"):
+                with self.subTest(name=name, failure=failure), ExitStack() as stack:
+                    path = self.host.assets / name
+                    folder = warsong._pin(stack, self.host.assets)
+                    handoff = warsong._Handoff(folder, name)
+                    handoff.update({"take": "old"}, lambda: True)
+                    pin, _ = handoff.published
+                    disabled = False
+
+                    def disable(fd, mode):
+                        nonlocal disabled
+                        self.assertEqual((fd, mode), (pin, 0))
+                        self.assertFalse(disabled, "repeated an uncertain chmod")
+                        chmod(fd, mode)
+                        disabled = True
+                        if failure == "chmod":
+                            raise OSError(errno.EIO, "chmod result lost")
+
+                    def inspect(fd):
+                        if fd == pin and disabled and failure == "stat":
+                            raise OSError(errno.EIO, "could not read disabled version")
+                        return fstat(fd)
+
+                    with patch.object(os, "fchmod", disable):
+                        with patch.object(os, "unlink", side_effect=PermissionError), \
+                                patch.object(os, "fstat", inspect), self.assertRaises(OSError):
+                            handoff.withdraw()
+                        self.assertTrue(disabled)
+                        self.assertEqual(path.stat().st_mode & 0o777, 0)
+                        handoff.close()
+                    self.assertFalse(path.exists())
+                    fresh = warsong._Handoff(folder, name)
+                    stack.callback(fresh.close)
+                    fresh.update({"take": "fresh"}, lambda: True)
+                    self.assertEqual(json.loads(path.read_bytes()), {"take": "fresh"})
 
     def test_persistent_removal_failure_is_reported_with_unusable_control_and_no_pin_leak(self):
         with patch.object(os, "unlink", side_effect=PermissionError("still denied")), \
@@ -380,6 +501,89 @@ class Pipeline(Fixture):
 
     def test_withdraw_during_warsong_control_flush(self):
         self.withdraw_during_flush("warsong")
+
+    def test_loss_invalidates_world_before_waiting_for_warsong_rename(self):
+        rename, flock = os.replace, fcntl.flock
+        waiting = threading.Event()
+        with self.delivery() as producer, ExitStack() as stack:
+            producer.receive(self.segment(self.good), self.good)
+            original = self.control.read_bytes()
+            camera = cli.Camera(self.host, "WORLD")
+            first, second = self.read_pair(camera)
+            feed = sender.Feed(mux.Splicer(self.slate), self.clock, self.now)
+            for shot in (first, second):
+                feed.offer(shot, feed.epoch)
+            cut = feed.select()
+            self.assertTrue(feed.still_playing(cut))
+            self.assertTrue(second.current(self.now()))
+            other = warsong._Handoff(warsong._pin(stack, self.host.assets))
+            stack.callback(other.close)
+            other_path = self.host.assets / other.name
+
+            def lock(fd, operation):
+                if fd == producer.handoff.folder and operation == fcntl.LOCK_EX:
+                    waiting.set()
+                return flock(fd, operation)
+
+            def publish(src, dst, **kwargs):
+                nonlocal loss, version, other_version
+                rename(src, dst, **kwargs)
+                other_version = cli.stamp(other_path)
+                # Warsong still holds the real exclusive directory lock.
+                with self.assertRaises(BlockingIOError):
+                    flock(producer.handoff.folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.current = None
+                loss = pool.submit(producer.check)
+                loss.add_done_callback(lambda _: waiting.set())
+                waiting.wait()
+                self.assertFalse(camera.active())
+                self.assertFalse(feed.still_playing(cut))
+                self.assertFalse(second.current(self.now()))
+                self.assertIsNone(feed.select())
+                self.assertIsNone(cli.camera(self.host, "WORLD", quiet=True))
+                with self.assertRaises(cli.Problem):
+                    camera.probe(self.slate)
+                # Another owner installs identical bytes before cleanup gets
+                # the lock. The old pin must not invalidate the successor.
+                successor = self.host.assets / "successor"
+                successor.write_bytes(original)
+                successor.chmod(0o600)
+                rename(successor, self.control)
+                version = cli.stamp(self.control)
+
+            loss = version = other_version = None
+            with ThreadPoolExecutor(max_workers=1) as pool, patch.object(fcntl, "flock", lock), \
+                    patch.object(os, "replace", publish):
+                other.update({"take": "other"}, lambda: True)
+                with self.assertRaises(ValueError):
+                    loss.result()
+            self.assertEqual(cli.stamp(other_path), other_version)
+        self.assertEqual(cli.stamp(self.control), version)
+
+    def test_loss_and_uncertain_manifest_link_cannot_commit_a_late_block(self):
+        link = os.link
+        with self.delivery() as producer:
+            manifest = producer.target / "000003.json"
+
+            def interrupted(tmp, name, **kwargs):
+                link(tmp, name, **kwargs)
+                if name == manifest.name:
+                    self.assertEqual(manifest.stat().st_nlink, 2)
+                    self.assertTrue(self.control.exists())
+                    producer.withdraw()
+                    raise OSError(errno.EIO, "link result lost")
+
+            with patch.object(os, "link", interrupted), self.assertRaisesRegex(OSError, "link result lost"):
+                producer.receive(self.segment(self.good), self.good)
+        self.assertFalse(self.control.exists())
+        self.assertTrue(manifest.with_suffix(".mkv").exists())
+        self.assertFalse(list(producer.target.glob(".world-*")))
+        self.clock.sleep(2)  # Block 3 now meets the reader's existing delay.
+        identity = producer.binding["device"], producer.binding["inode"]
+        with self.assertRaises(FileNotFoundError):
+            pvp.prepare(str(producer.target), identity, self.take.name, self.origin,
+                        self.take.until, 3, lane="WORLD")
+        self.assertFalse(manifest.exists())
 
     def test_loss_with_failed_lock_or_unlink_disables_shots_and_reconciles_on_exit(self):
         for error in (errno.ENOLCK, errno.EACCES):

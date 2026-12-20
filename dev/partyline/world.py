@@ -151,10 +151,12 @@ def _commit(directory, name, data, check):
         check()
         require(pvp._version(os.fstat(fd)) == pvp._version(os.stat(
             tmp, dir_fd=directory, follow_symlinks=False)))
-        os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-        # Unwind the new name first while the reader still sees two links.
-        # Keep its inode pinned for rollback across the final unlink too.
+        # link() may install the name and then report failure. Arm rollback
+        # first. Invalidate the pinned inode before dropping either link so a
+        # denied final unlink cannot turn a failed write into readable media.
         pending.callback(discard, name)
+        pending.callback(os.fchmod, fd, 0)
+        os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
         check()
         discard(tmp)
         check()

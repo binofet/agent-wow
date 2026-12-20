@@ -49,9 +49,10 @@ def _check(fd, path):
         raise ValueError("private directory replaced")
 
 
-def _stamp(info):
-    # Rename changes ctime, but preserves the pinned inode and its contents.
-    identity = (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+def _stamp(info, *, disabled=False):
+    # Rename changes ctime. Revocation additionally clears the permission bits.
+    mode = stat.S_IFMT(info.st_mode) if disabled else info.st_mode
+    identity = (info.st_dev, info.st_ino, info.st_uid, mode, info.st_nlink,
                 info.st_size, info.st_mtime_ns)
     return identity, info.st_ctime_ns
 
@@ -64,8 +65,8 @@ def _version(info):
 
 
 def _matches(info, version):
-    # Only an interrupted rename can lack a post-rename timestamp. The open
-    # descriptor prevents reuse of the staged inode until reconciliation.
+    # A pending rename or chmod has no observed post-operation ctime yet.
+    # The open descriptor prevents inode reuse during reconciliation.
     identity, ctime = version
     return _stamp(info)[0] == identity and (ctime is None or info.st_ctime_ns == ctime)
 
@@ -122,17 +123,20 @@ class _Handoff:
     def __init__(self, folder, name=_SOURCE):
         self.folder = folder
         self.name = name
-        # flock serializes separate opens of the directory. A source event
-        # and the writer sharing this same descriptor also need a local lock.
+        # flock serializes separate opens. Serialize use of our own directory
+        # descriptor too, but let loss revoke the pin even *during* rename.
         self.lock = threading.RLock()
+        self._withdrawals = threading.RLock()
         self.previous = _current(folder, name)
         self.published = None
+        self.disabled = None
         self.retired = False
 
     def _release_pin(self):
         if self.published is not None:
             fd, _ = self.published
             self.published = None
+            self.disabled = None
             os.close(fd)
 
     def close(self):
@@ -141,34 +145,57 @@ class _Handoff:
         try:
             self.withdraw()
         finally:
-            with self.lock:
+            with self._withdrawals, self.lock:
                 self._release_pin()
+
+    def _disable(self):
+        # Readers require mode 0600. Invalidate the pinned control before
+        # waiting for either lane's directory lock, even on normal exit.
+        if self.published is None or self.disabled is not None:
+            return
+        fd, version = self.published
+        info = os.fstat(fd)
+        if _matches(info, version) and stat.S_IMODE(info.st_mode) == 0o600:
+            # Either the chmod or the following stat may report an error
+            # after the change. Remember both possible versions, never replay.
+            self.disabled = _stamp(info, disabled=True)[0], None
+            os.fchmod(fd, 0)
+            current = os.fstat(fd)
+            # A concurrent rename may still change ctime. In that case
+            # reconcile under the directory lock after the rename finishes.
+            if version[1] is not None and _matches(current, self.disabled):
+                self.disabled = _stamp(current)
+
+    def _remove(self):
+        with _locked(self.folder):
+            current = _lookup(self.folder, self.name)
+            if current is None:
+                return False
+            if self.disabled is not None and _matches(current, self.disabled):
+                self.disabled = _stamp(current)
+            elif not _matches(current, self.published[1]):
+                return False  # A different version belongs to its new owner.
+            os.unlink(self.name, dir_fd=self.folder)
+            return True
 
     def withdraw(self):
         self.retired = True
-        with self.lock:
-            if self.published is None:
-                return
-            fd, version = self.published
-            removed = False
-            try:
-                with _locked(self.folder):
-                    current = _lookup(self.folder, self.name)
-                    if current is not None and _matches(current, version):
-                        os.unlink(self.name, dir_fd=self.folder)
-                        removed = True
-            except OSError:
-                # Lock or removal failed. Revoke through the exact pinned file,
-                # never through the pathname. Readers require mode 0600. Keep
-                # the new version for a fresh comparison on context exit.
-                info = os.fstat(fd)
-                if _matches(info, version) and stat.S_IMODE(info.st_mode) == 0o600:
-                    os.fchmod(fd, 0)
-                    self.published = fd, _stamp(os.fstat(fd))
-                raise
-            self._release_pin()
-        if removed:
-            os.fsync(self.folder)
+        removed = False
+        try:
+            # Only withdrawal can release the pin. The writer never waits for
+            # this lock and can finish a competing rename while we revoke it.
+            with self._withdrawals:
+                try:
+                    self._disable()
+                finally:
+                    with self.lock:
+                        if self.published is not None:
+                            # A failed removal retains the pin until close().
+                            removed = self._remove()
+                            self._release_pin()
+        finally:
+            if removed:
+                os.fsync(self.folder)
 
     @contextmanager
     def _publication(self, allowed):
@@ -226,6 +253,11 @@ class _Handoff:
                 pin, fd = fd, None
                 pending = staged[0], None
                 self.published = pin, pending
+                # If withdrawal saw no pin, it set retired before this check.
+                # Otherwise it can disable the pinned inode across the rename.
+                if self.retired:
+                    self._discard(tmp, pin)
+                    return
                 try:
                     os.replace(tmp, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
                     installed = _version(os.fstat(pin))
