@@ -1,0 +1,249 @@
+"""Accept only the explicit, revocable offers of one filtered PvE writer.
+
+The source owner supplies one SceneReceiver to one scene_delivery.stage call.
+Offer and context exit run on its commit thread. A stop callback may run on
+any thread, including recursively from the owner's clearance check.
+"""
+from contextlib import ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+from . import cli, mux, pvp, terminal, warsong
+from .mux import require
+
+
+class _Control(warsong._Handoff):
+    """Arm revocation while the ordinary single-writer pin is still hidden."""
+    def __init__(self, folder, lane, revoked, stop):
+        super().__init__(folder, cli.CONTROLS[lane])
+        require(self.previous is None)
+        self.revoked, self.stop = revoked, stop
+        self.child = self.listener = self.recheck = None
+        self.poll = select.poll()
+        self.poll.register(revoked, select.POLLIN)
+
+    def lost(self):
+        return self.retired or self.stop.is_set() or bool(self.poll.poll(0))
+
+    def grant(self, binding, allowed, stopped):
+        self.recheck = allowed
+        try:
+            self.update(binding, allowed, stopped=stopped)
+        finally:
+            self.recheck = None
+
+    def _reveal(self, stopped):
+        with self._withdrawals:
+            if self.retired:
+                return
+            pin = os.dup(self.published[0])
+        try:
+            # Neither the source's write end nor any other owner descriptor
+            # can survive exec. This child can only turn this one pin off.
+            self.child = subprocess.Popen(
+                [sys.executable, "-IBS", str(Path(__file__).with_name("scene_guard.py").resolve()),
+                 str(pin), str(self.revoked)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, env={}, pass_fds=(pin, self.revoked))
+        finally:
+            os.close(pin)
+        child = self.child
+        ready = select.poll()
+        ready.register(child.stdout, select.POLLIN)
+        require(ready.poll(5000) and child.stdout.read(1) == b"1")
+        self.poll.register(child.stdout, select.POLLIN)
+
+        def listen():
+            # A guard failure is itself loss. An owner check may be blocked
+            # or re-enter withdraw, so never wait on the offer thread.
+            try:
+                events = select.poll()
+                events.register(child.stdout, select.POLLIN)
+                events.register(self.revoked, select.POLLIN)
+                events.poll()
+            finally:
+                self.stop.set()
+
+        self.listener = threading.Thread(target=listen, name="scene withdrawal")
+        self.listener.start()
+        if not self.recheck():
+            self.retired = True
+            return
+        super()._reveal(stopped)
+
+    def _disable(self):
+        super()._disable()
+        if self.published is not None and self.child is not None:
+            # Either process may have disabled this exact descriptor first.
+            # Reconcile mode zero under the existing directory lock. Never
+            # adopt a changed inode, owner, data stamp, size or link count.
+            pin, (identity, _) = self.published
+            current = os.fstat(pin)
+            if warsong._stamp(current, permissions=0o600)[0] == identity:
+                self.disabled = warsong._stamp(current, permissions=0)[0], None
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if self.child is not None:
+                with self.child:
+                    self.child.stdin.close()
+                    if self.listener is not None and self.listener.ident is not None:
+                        self.listener.join()
+
+
+def _seal(block, until, directory):
+    n = block.sequence
+    start = block.origin + n * pvp.SECONDS
+    end = start + pvp.SECONDS
+    row = json.loads(block.manifest, object_pairs_hook=pvp.unique_fields)
+    require(row["source"] == block.lane and row["take"] == block.take
+            and type(row["sequence"]) is int and row["sequence"] == n
+            and row["startUtc"] == pvp._utc(start) and row["endUtc"] == pvp._utc(end)
+            and row["durationMs"] == mux.BLOCK_MS and row["privacyCleared"] is True
+            and row["live"] is True and row["recorded"] is False
+            and row["panel"] == "none" and pvp.scene_muted(row, block.lane, until)
+            and row["sha256"] == hashlib.sha256(block.media).hexdigest()
+            and end <= time.time() and len(block.rows) == 60)
+    # The owner verified the packet-to-readback mapping. Preserve its true
+    # upper UTC bound even when a held image occupies several display slots.
+    ns = 1_000_000_000
+    upper = [sample[3] for sample in block.rows]
+    require(upper == sorted(upper) and upper[-1] >= start * ns
+            and all((start * ns + i * ns // 30) - 2 * ns < stamp <= start * ns + i * ns // 30
+                    for i, stamp in enumerate(upper)))
+    files = {}
+    for suffix, data in (("json", block.manifest), ("mkv", block.media)):
+        name = f"{n:06d}.{suffix}"
+        raw, files[name] = pvp._read(directory, name)
+        require(raw == data)
+    return files
+
+class _Take:
+    def __init__(self, stack, host, block, folder, fd):
+        self.name, self.generation, self.origin = block.take, block.generation, block.origin
+        self.until = json.loads(block.manifest, object_pairs_hook=pvp.unique_fields)["until"]
+        self.cutoff = pvp.Cutoff(self.until)
+        self.sequence, self.seals = 0, {}
+        self.target, self.assets = folder, host.assets
+        self.revoked = os.dup(fd)
+        stack.callback(os.close, self.revoked)
+        require(stat.S_ISFIFO(os.fstat(self.revoked).st_mode)
+                and fcntl.fcntl(self.revoked, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
+        self.stop = warsong._Stop()
+        self.stops = host.stops() + warsong._stops(folder)
+        for parent in (folder.parents[2], folder.parents[1], folder.parent):
+            terminal._directory(parent)
+        self.directory = warsong._pin(stack, folder)
+        info = os.fstat(self.directory)
+        self.binding = dict(take=self.name, device=info.st_dev, inode=info.st_ino,
+                            origin=self.origin, until=self.until)
+        assets = warsong._pin(stack, self.assets)
+        self.control = _Control(assets, block.lane, self.revoked, self.stop)
+        stack.enter_context(self.stop.watch(self.stops, self.control))
+        stack.callback(self.control.close)
+
+    def check(self, check):
+        require(not self.control.lost() and self.cutoff.allows(time.time()))
+        require(check() is not False)
+        warsong._check(self.directory, self.target)
+        warsong._check(self.control.folder, self.assets)
+        require(terminal._clear(self.stops) and not self.control.lost())
+
+    def offer(self, block, check, fd):
+        require((block.generation, block.take, block.origin, block.sequence)
+                == (self.generation, self.name, self.origin, self.sequence)
+                and os.path.samestat(os.fstat(self.revoked), os.fstat(fd)))
+        self.check(check)
+        n = self.sequence
+        self.seals[n] = _seal(block, self.until, self.directory)
+        self.check(check)
+        self.sequence += 1
+        latest = mux.latest_eligible(self.origin, time.time())
+        if latest < 2 or latest > n:
+            require(self.control.published is None)
+            return
+
+        def allowed():
+            self.check(check)
+            first = mux.first_playable(self.origin, time.time())
+            for index in (0, first, first + 1):
+                warsong._verify_files(self.directory, self.seals[index])
+            return not self.control.lost()
+
+        def stopped():
+            return self.control.lost() or not self.cutoff.allows(time.time())
+
+        self.control.grant(self.binding, allowed, stopped)
+        require(not stopped() and self.control.published is not None)
+        # Keep the clock anchor and all possibly current seals. A rollback
+        # beyond the retained window must fail rather than revive an old pair.
+        first = mux.first_playable(self.origin, time.time())
+        self.seals = {key: val for key, val in self.seals.items() if key == 0 or key >= first}
+
+
+class SceneReceiver:
+    """Use offer and withdraw together, once per stage and lane, inside with."""
+    def __init__(self, lane):
+        require(lane in ("WORLD", "INSTANCE"))
+        self.host = cli.Host(Path.home())
+        self.output = self.host.home / ".local/share/atlas-fleet/incoming/party-line-goo35" / lane
+        self.lane = lane
+        self.retired = set()
+        self.lock = threading.Lock()
+        self.active = self.stack = None
+
+    def __enter__(self):
+        require(self.stack is None)
+        self.stack = ExitStack()
+        return self
+
+    def __exit__(self, *_):
+        self._finish()
+        self.stack = None
+
+    def _finish(self):
+        with self.lock:
+            if self.active is not None:
+                self.retired.add(self.active.name)
+                self.active.stop.set()
+                self.active = None
+        self.stack.close()
+
+    def withdraw(self, take, reason):
+        # Signal the local latch without waiting on offer or touching another take.
+        with self.lock:
+            self.retired.add(take)
+            if self.active is not None and self.active.name == take:
+                self.active.stop.set()
+
+    def offer(self, block, folder, check, revoked_fd):
+        require(self.stack is not None)
+        try:
+            require(block.lane == self.lane and re.fullmatch("[0-9a-f]{32}", block.take)
+                    and type(block.generation) is str and block.generation.strip()
+                    and folder == self.output / block.take and type(block.origin) is int
+                    and block.origin > 0 and type(block.sequence) is int)
+            if block.sequence == 0:
+                with self.lock:
+                    require(self.active is None or self.active.name in self.retired)
+                self._finish()
+                active = _Take(self.stack, self.host, block, folder, revoked_fd)
+                with self.lock:
+                    require(block.take not in self.retired)
+                    self.active = active
+            require(self.active is not None)
+            self.active.offer(block, check, revoked_fd)
+        except BaseException:
+            self._finish()
+            raise
