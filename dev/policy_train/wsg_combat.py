@@ -56,7 +56,9 @@ def outcome_counts(spell, outcome):
 
 def spell_key(spell, book):
     ext = book.get(spell, {}).get('ext', {})
-    return f"spell/{spell}/family/{ext.get('familyId', '?')}/rank/{ext.get('rank', '?')}"
+    def number(value):
+        return value if type(value) is int and 0 <= value < 2**32 else '?'
+    return f"spell/{number(spell)}/family/{number(ext.get('familyId'))}/rank/{number(ext.get('rank'))}"
 
 
 def carriers(obs):
@@ -66,12 +68,61 @@ def carriers(obs):
                    for a in p.get('auras', []))}
 
 
+def opportunities(raw, facts, tags, action, me, tick_ms):
+    """Count simultaneous observations, without simulating any policy presses."""
+    own = raw['players'][raw['selfGuid']]
+    enemies = raw.get('hostilePlayers', {})
+    flags = carriers(raw)
+    if raw['selfGuid'] in flags:
+        facts['carrying'] += 1
+    if flags:
+        facts['visible_carrier'] += 1
+    patients = raw.get('healing', {}).get('patients', [])
+    if any(p.get('guid') in flags for p in patients):
+        facts['injured_carrier_patient'] += 1
+    if action.get('targetGuid') in flags:
+        tags.append('target_carrier')
+    if any(p.get('casting') for p in enemies.values()):
+        facts['enemy_cast_visible'] += 1
+    interrupts = raw.get('support', {}).get('interrupts', [])
+    if interrupts:
+        facts['interrupt_option'] += 1
+    if any(option.get('targetGuid') in enemies for option in interrupts):
+        facts['player_interrupt_option'] += 1
+    # Same hit recency as encounter-kite. Repeated rows count separately.
+    # This does not establish reach, pose freshness or freedom from control.
+    if me.get('alive') and any(0 <= int(p['meleeHitSelfAgeMs']) <= 1500
+                               for p in enemies.values() if p.get('meleeHitSelfAgeMs') is not None):
+        facts['recent_melee_hit'] += 1
+        evasion = raw.get('spells', {}).get('5277', {})
+        if evasion.get('known') and evasion.get('ready'):
+            facts['melee_hit_evasion_ready'] += 1
+            if evasion.get('selfAuraKnown') and not evasion.get('selfAuraActive'):
+                facts['melee_hit_evasion_ready_aura_clear'] += 1
+    if action.get('capability') != 'heal':
+        return
+    cast = own.get('casting') or {}
+    if cast.get('remainingMs', 0) > 0:
+        tags.append('during_cast')
+        if cast.get('targetGuid') and cast['targetGuid'] == action.get('targetGuid'):
+            tags.append('same_cast_target')
+            if cast['remainingMs'] > tick_ms:
+                tags.append('same_target_beyond_next_tick')
+            rank = raw.get('spells', {}).get(str(cast.get('spellId')), {})
+            if rank.get('capability') == 'heal':
+                tags.append('same_target_direct_heal')
+    if own.get('moving') and own.get('movementKnown'):
+        tags.append('moving')
+    if action.get('needsApproach'):
+        tags.append('needs_approach')
+
+
 def summarize(records):
     """One validated body/session/visit. Resolve by original action ID, never by rank or time."""
     stats = defaultdict(Counter)
     facts = stats['observations']
     final, presses, actions = {}, [], set()
-    header = end = previous = seq = None
+    header = end = previous = seq = segment = None
     raw = {}
     cls = None
     for r in records:
@@ -82,6 +133,9 @@ def summarize(records):
             if not all(identity(r)) or header and (identity(header) != identity(r) or
                                                   r['episode'] != header['episode']):
                 raise ValueError('unbound visit or crossed identity')
+            if header and (segment is None or r.get('segment') != segment + 1):
+                raise ValueError('incomplete segment sequence')
+            segment = r.get('segment')
             header = header or r
             raw, seq = {}, None
         elif kind == 'event' and r['kind'] == 'encounter_observation':
@@ -129,39 +183,7 @@ def summarize(records):
             if seq and seq == r.get('seqs', {}).get('encounter'):
                 if tuple(raw.get(k) for k in ('selfGuid', 'sessionId', 'visitId')) != identity(header):
                     raise ValueError('encounter identity mismatch')
-                own = raw['players'][raw['selfGuid']]
-                enemies = raw.get('hostilePlayers', {}).values()
-                flags = carriers(raw)
-                if raw['selfGuid'] in flags:
-                    facts['carrying'] += 1
-                if flags:
-                    facts['visible_carrier'] += 1
-                if any(p.get('guid') in flags for p in raw.get('healing', {}).get('patients', [])):
-                    facts['injured_carrier_patient'] += 1
-                if action.get('targetGuid') in flags:
-                    tags.append('target_carrier')
-                if any(p.get('casting') for p in enemies):
-                    facts['enemy_cast_visible'] += 1
-                if raw.get('support', {}).get('interrupts'):
-                    facts['interrupt_option'] += 1
-                # Same hit recency as encounter-kite. This screen does not
-                # establish fresh poses, reach, freedom from control or success.
-                if me.get('alive') and any(0 <= int(p.get('meleeHitSelfAgeMs', -1)) <= 1500 for p in enemies):
-                    facts['recent_melee_hit'] += 1
-                    if previous:
-                        facts['melee_hit_evasion_ready'] += 1
-                if cap == 'heal':
-                    cast = own.get('casting') or {}
-                    if cast.get('remainingMs', 0) > 0:
-                        tags.append('during_cast')
-                        if cast.get('targetGuid') and cast['targetGuid'] == action.get('targetGuid'):
-                            tags.append('same_cast_target')
-                            if cast['remainingMs'] > header['tick_ms']:
-                                tags.append('same_target_beyond_next_tick')
-                    if own.get('moving') and own.get('movementKnown'):
-                        tags.append('moving')
-                    if action.get('needsApproach'):
-                        tags.append('needs_approach')
+                opportunities(raw, facts, tags, action, me, header['tick_ms'])
             else:
                 facts['missing_encounter'] += 1
             if spell:

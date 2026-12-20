@@ -60,10 +60,36 @@ class Comparison(unittest.TestCase):
             self.assertEqual(outcome_counts(2054, bad)['effect'], 0)
             self.assertEqual(outcome_counts(2054, bad)['unresolved'], 1)
 
+    def test_hit_cast_and_interrupt_are_separate_observations(self):
+        records = visit()
+        raw = records[1]['value']
+        raw['hostilePlayers'] = {'enemy': dict(meleeHitSelfAgeMs='0', casting=dict(spellId=116))}
+        raw['support']['interrupts'] = [dict(targetGuid='creature')]
+        raw['spells'] = {'5277': dict(known=True, ready=True, selfAuraKnown=True),
+                         '2054': dict(capability='heal')}
+        _, stats = summarize(records)
+        facts = stats['observations']
+        self.assertEqual(facts['enemy_cast_visible'], 1)
+        self.assertEqual(facts['melee_hit_evasion_ready_aura_clear'], 1)
+        self.assertEqual(facts['interrupt_option'], 1)
+        self.assertEqual(facts['player_interrupt_option'], 0)
+        self.assertEqual(stats['heal/same_target_direct_heal']['effect'], 1)
+        raw['support']['interrupts'][0]['targetGuid'] = 'enemy'
+        raw['spells']['5277']['selfAuraActive'] = True
+        _, stats = summarize(records)
+        self.assertEqual(stats['observations']['player_interrupt_option'], 1)
+        self.assertEqual(stats['observations']['melee_hit_evasion_ready_aura_clear'], 0)
+
+    def test_only_numeric_spell_metadata_reaches_totals(self):
+        records = visit()
+        records[2]['obs']['spells'][0]['ext']['rank'] = 'private'
+        self.assertNotIn('private', json.dumps(summarize(records)))
+
     def test_reject_cut_mixed_or_duplicate_inputs(self):
         records = visit()
         for bad in (records[:-1], records + records, records[:-1] + [dict(t='gap')],
                     records[:2] + visit('other'), records[:3] + records[2:],
+                    [dict(records[0], segment=1), dict(records[0], segment=3), *records[1:]],
                     records[:-1] + [dict(t='end', complete=False, rows=2)]):
             with self.assertRaises(ValueError):
                 summarize(bad)
