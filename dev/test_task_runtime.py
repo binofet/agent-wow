@@ -486,6 +486,57 @@ class RuntimeTests(unittest.TestCase):
         self.assertLess((self.folder/'run-status.json').stat().st_size,16384)
         self.assertFalse(m.Store(self.folder).held())
 
+    def launch(self, sleep, *options):
+        goal = self.root / 'goal.json'
+        goal.write_text(json.dumps(self.goal))
+        self.now = 0
+        with patch.object(m, 'Bridge', return_value=self.bridge), patch.object(m, 'RPC', return_value=self.rpc), \
+                patch.object(m.signal, 'signal'), patch.object(m.time, 'monotonic', lambda: self.now), \
+                patch.object(m.time, 'sleep', sleep), patch('sys.stdout', io.StringIO()):
+            self.assertEqual(m.main(['run', '--guid', '87', '--session-id', 'aw-test', '--rpc-url', self.rpc.url,
+                                    '--goal', str(goal), '--source', str(self.source), '--state-dir', str(self.folder),
+                                    '--interval-seconds', '60', *options]), 0)
+        store = m.Store(self.folder)
+        data = store.load()
+        self.assertFalse(store.held())
+        self.assertFalse(data['run']['active'])
+        self.assertIn('stoppedAt', data['run'])
+        return data
+
+    def test_ongoing_crosses_eight_hours_then_honors_bound_stop_during_sleep(self):
+        instances = []
+        def sleep(seconds):
+            store = m.Store(self.folder)
+            instances.append(store.load()['run']['instance'])
+            if len(instances) == 1:
+                self.now += 28801
+                return
+            self.assertEqual(len(instances), 2)
+            self.assertLessEqual(seconds, .05)
+            self.assertTrue(m.request_stop(store, 87, 'aw-test', self.rpc.url)['stopRequested'])
+        data = self.launch(sleep, '--ongoing')
+        self.assertEqual(instances, [data['run']['instance']] * 2)
+        self.assertEqual(data['tick'], 2)
+        self.assertFalse(data['done'])
+
+    def test_ongoing_terminal_completion(self):
+        self.bridge.decide = lambda value: dict(memory={}, phase='complete', done=True)
+        self.assertTrue(self.launch(self.fail, '--ongoing')['done'])
+
+    def test_finite_default_and_explicit_duration(self):
+        def sleep(seconds):
+            self.now += 60
+        self.assertEqual(self.launch(sleep)['tick'], 10)
+        self.assertEqual(self.launch(sleep, '--max-seconds', '60')['tick'], 11)
+
+    def test_duration_choices_are_exclusive_and_finite_bounds_remain(self):
+        with patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit) as error:
+            self.launch(self.fail, '--ongoing', '--max-seconds', '600')
+        self.assertEqual(error.exception.code, 2)
+        for value in ('0', '28801'):
+            with self.assertRaisesRegex(m.Error, 'finite_runtime_bounds_required'):
+                self.launch(self.fail, '--max-seconds', value)
+
     def test_stop_marker_binds_exact_body_instance_and_preserves_all_history(self):
         self.bridge.decide = lambda _: self.buy()
         self.rpc.hook = lambda method, _: (_ for _ in ()).throw(m.Error('lost')) if method == 'vendor.buy' else None

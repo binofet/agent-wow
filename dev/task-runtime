@@ -1012,7 +1012,9 @@ def main(argv=None):
     stop_command.add_argument('--controller-state-bytes',type=int,default=MAX_CONTROLLER_STATE)
     run = commands.add_parser('run')
     for name in ('guid', 'rpc-url', 'session-id', 'goal', 'source', 'state-dir'): run.add_argument('--' + name, required=True)
-    run.add_argument('--max-seconds', type=int, default=600)
+    duration = run.add_mutually_exclusive_group()
+    duration.add_argument('--max-seconds', type=int, default=600, help='finite duration (1–28800, default 600)')
+    duration.add_argument('--ongoing', action='store_true', help='run without an elapsed cutoff until stopped, complete or failed')
     run.add_argument('--interval-seconds', type=float, default=1)
     run.add_argument('--rpc-timeout-seconds', type=float, default=5)
     run.add_argument('--controller-state-bytes',type=int,default=MAX_CONTROLLER_STATE)
@@ -1036,7 +1038,7 @@ def main(argv=None):
     stopped = [False]
     def stop(*_): stopped[0] = True
     signal.signal(signal.SIGINT, stop); signal.signal(signal.SIGTERM, stop)
-    deadline = time.monotonic() + args.max_seconds
+    deadline = None if args.ongoing else time.monotonic() + args.max_seconds
     with Store(args.state_dir,args.controller_state_bytes) as store:
         runner = Runner(store, Bridge(args.policy_binary, ROOT / 'modules',args.source_bytes,value_bytes=args.policy_value_bytes,execution_ms=args.execution_ms,call_timeout_seconds=args.bridge_timeout_seconds,persistent=True), RPC(args.rpc_url), int(args.guid),
             args.session_id, decoded(read_file(args.goal, MAX_INPUT)), args.source, ROOT / 'behaviors/task-stack.lua',
@@ -1047,10 +1049,17 @@ def main(argv=None):
                                   previousInstance=runner.data.get('run',{}).get('instance'))
         try:
             runner.persist()
-            while not runner.stopped() and time.monotonic() < deadline:
+            while not runner.stopped() and (deadline is None or time.monotonic() < deadline):
                 runner.tick()
                 if runner.data['done']: break
-                time.sleep(min(args.interval_seconds, max(0, deadline - time.monotonic())))
+                wake = time.monotonic() + args.interval_seconds
+                if deadline is not None:
+                    wake = min(wake, deadline)
+                # Check the instance stop marker and signals during long intervals.
+                while not runner.stopped():
+                    remaining = wake - time.monotonic()
+                    if remaining <= 0: break
+                    time.sleep(min(.05, remaining))
         except (Error,OSError) as error:
             runner.data['hostError'] = str(error)[:384]
             runner.data['hostErrorInstance'] = runner.data['run']['instance']
