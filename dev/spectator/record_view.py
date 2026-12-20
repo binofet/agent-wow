@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Use the existing isolated spectator harness; no connection to the game realm."""
 import argparse
+import codecs
 from collections import deque
 from contextlib import ExitStack
 from hashlib import sha256
@@ -18,6 +19,7 @@ import struct
 import subprocess
 import sys
 import time
+from stat import S_ISREG
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
@@ -244,6 +246,11 @@ def stop(signum, _frame):
 
 def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=False, pass_fds=()):
     with (WORK / logname).open("wb") as file:
+        if role == "observer" and observation_clock is None:
+            # Pin the empty file before the first child write can race a rename.
+            playback_log.previous = os.fstat(file.fileno())
+            if playback_log.previous.st_size:
+                raise RecordingEnded("feed_ended", detail="unexpected observer log data")
         process = subprocess.Popen([str(x) for x in args], cwd=WORK, env=env,
                                    stdin=stdin, stdout=subprocess.PIPE if stdout_pipe else file,
                                    stderr=file, start_new_session=True, pass_fds=pass_fds)
@@ -342,6 +349,122 @@ class ObservationClock:
 observation_clock = ObservationClock() if args.observation_only else None
 
 
+class PlaybackLogError(ValueError):
+    """Fixed check names only. Keep the private log out of the stop receipt."""
+
+
+class PlaybackLog:
+    """Follow the one observer's output from byte zero for this recording."""
+
+    terminal_line = re.compile(r"(?m)^(?:[0-9/]+ [0-9:]+ )?"
+                               r"(observed source session ended|observed local viewer disconnected)$")
+
+    def __init__(self):
+        self.previous = None
+        self.boundary = b""
+        self.history = sha256()
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.partial = ""
+        self.terminal = None
+
+    @staticmethod
+    def check_append(old, new):
+        """Return whether timestamps changed without visible growth."""
+        if not S_ISREG(new.st_mode):
+            raise PlaybackLogError("not_regular")
+        if old is None:
+            return False
+        if not os.path.samestat(old, new):
+            raise PlaybackLogError("replaced")
+        if new.st_size < old.st_size:
+            raise PlaybackLogError("shortened")
+        if new.st_mtime_ns < old.st_mtime_ns or new.st_ctime_ns < old.st_ctime_ns:
+            raise PlaybackLogError("time_regressed")
+        return new.st_size == old.st_size and (new.st_mtime_ns != old.st_mtime_ns
+                                               or new.st_ctime_ns != old.st_ctime_ns)
+
+    def verify_growth(self, path, fd, after, offset, added):
+        # A stat during a write can see the timestamp before the new size.
+        # Only resolve this ambiguity with positive growth and an exact
+        # prefix check. A stable metadata-only change still ends the feed.
+        grown = path.lstat()
+        if self.check_append(after, grown) or grown.st_size <= offset + len(added):
+            raise PlaybackLogError("metadata_only")
+        previous = sha256()
+        pos = 0
+        while pos < offset:
+            size = min(grown.st_blksize, offset - pos)
+            block = os.pread(fd, size, pos)
+            if len(block) != size:
+                raise PlaybackLogError("short_read")
+            previous.update(block)
+            pos += size
+        if previous.digest() != self.history.digest():
+            raise PlaybackLogError("prefix_changed")
+        tail = os.pread(fd, grown.st_size - offset, offset)
+        if len(tail) != grown.st_size - offset or not tail.startswith(added):
+            raise PlaybackLogError("append_changed")
+        if self.check_append(grown, path.lstat()):
+            raise PlaybackLogError("metadata_only")
+        return grown, tail
+
+    def read(self, path, *, final=False):
+        # The observer inherits a single sequential output file. Never follow a
+        # replacement or silently seek past a gap, even on truncate and regrow.
+        def regular_file(name, flags):
+            return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+        with open(path, "rb", buffering=0, opener=regular_file) as stream:
+            current = os.fstat(stream.fileno())
+            changed = self.check_append(self.previous, current)
+            offset = self.previous.st_size if self.previous else 0
+            start = offset - len(self.boundary)
+            data = os.pread(stream.fileno(), current.st_size - start, start)
+            after = path.lstat()
+            changed |= self.check_append(current, after)
+            if final and after.st_size != current.st_size:
+                raise PlaybackLogError("growth_after_exit")
+            if len(data) != current.st_size - start:
+                raise PlaybackLogError("short_read")
+            if not data.startswith(self.boundary):
+                raise PlaybackLogError("boundary_changed")
+            added = data[len(self.boundary):]
+            if changed:
+                if final:
+                    raise PlaybackLogError("metadata_only")
+                current, added = self.verify_growth(path, stream.fileno(), after, offset, added)
+
+        # Only new bytes enter the decoder, including on a verified append.
+        text = self.decoder.decode(added, final=final)
+        self.history.update(added)
+        self.previous = current
+        self.boundary = (self.boundary + added)[-current.st_blksize:]
+        if not text and not final:
+            return ""
+        log = self.partial + text.replace("\r\n", "\n").replace("\r", "\n")
+        complete = log.rfind("\n") + 1
+        # A live partial "observed source session ended" can still grow into
+        # either packet failure. An observer exit settles even an unchanged
+        # tail. Retain the first terminal across recoverable desktop exits.
+        if self.terminal is None and args.observed_packets is not None:
+            match = self.terminal_line.search(log, 0, len(log) if final else complete)
+            if match:
+                self.terminal = match[1]
+        self.partial = log[complete:]
+        if len(self.partial) > current.st_blksize:
+            # A long unfinished line must not become a second growing log.
+            # Collapse only the optional date/time at the true line start.
+            line = re.sub(r"^[0-9/]+", "0", self.partial)
+            line = re.sub(r"^0 [0-9:]+", "0 0", line)
+            # All literal markers fit in one block. A clipped suffix must
+            # never turn an embedded terminal into an anchored one.
+            self.partial = line if len(line) <= current.st_blksize else "!" + line[-current.st_blksize:]
+        return log
+
+
+playback_log = PlaybackLog()
+
+
 def check_stop(logfile=None):
     request = operator_request()
     exited = exited_children()
@@ -349,11 +472,25 @@ def check_stop(logfile=None):
         request["exitedChildren"] = exited
     if PRIVATE and "display" in exited:
         raise RecordingEnded("display_exit", child="display", returncode=exited["display"], **request)
-    observed_terminal = None
+    detail = None
     if observation_clock is not None and logfile is not None and not logfile.is_file():
         raise RecordingEnded("feed_ended", detail="missing observation evidence", **request)
-    if logfile is not None and logfile.is_file():
-        log = logfile.read_text()
+    if logfile is not None:
+        if observation_clock is not None:
+            # Private viewer verification needs the complete ordered history
+            # up to the first loss, including the last verified frame clock.
+            log = logfile.read_text()
+        else:
+            try:
+                log = playback_log.read(logfile, final="observer" in exited)
+            except (OSError, ValueError) as error:
+                if isinstance(error, PlaybackLogError):
+                    request["observerLogCheck"] = str(error)
+                elif isinstance(error, UnicodeDecodeError):
+                    request["observerLogCheck"] = "invalid_utf8"
+                else:
+                    request["observerLogCheck"] = "io_error"
+                raise RecordingEnded("feed_ended", detail="unverifiable observer log", **request) from None
         failures = ("live buddy feed stopped", "buddy session changed")
         if observation_clock is not None:
             failures += ("Observation map transition",)
@@ -377,12 +514,10 @@ def check_stop(logfile=None):
                 "observed capture record ",
                 "invalid observed ",
             )
-            observed_terminal = re.search(r"(?m)^(?:[0-9/]+ [0-9:]+ )?"
-                                          r"(observed source session ended|observed local viewer disconnected)$", log)
+            detail = playback_log.terminal
         for message in failures:
             if message in log:
                 raise RecordingEnded("feed_ended", detail=message, **request)
-    detail = observed_terminal[1] if observed_terminal else None
     if detail == "observed local viewer disconnected" and exited.get("observer", 0) == 0:
         raise RecordingEnded("viewer_disconnected", detail=detail, **request)
     for role, returncode in exited.items():
