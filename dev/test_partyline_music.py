@@ -308,24 +308,41 @@ class Program(unittest.TestCase):
                 exited.wait()
 
     def test_local_stall_never_replaces_a_healthy_output(self):
-        finish = music.Encoder.finish
+        submit, finish = music.submit, music.Encoder.finish
+        reference, standby, _ = self.output([], 8)
         for camera in (False, True):
             clock = Clock()
             stalled = []
+            ready = threading.Event()
+
+            def schedule(kind, call, now):
+                task = submit(kind, call, now)
+                if kind == ("bed" if camera else "camera") and now() >= 2:
+                    task.add_done_callback(lambda _: ready.set())
+                return task
 
             def late(job, count, bed=None, game=()):
                 if not stalled and clock() >= 2 and bool(game) == camera:
                     job.close()
+                    # Advance only after the healthy sibling has timestamped
+                    # its result. Otherwise one fake stall cancels both jobs
+                    # and the fake clock can outrun real child cleanup.
+                    ready.wait()
                     stalled.append(True)
                     clock.now += mux.BLOCK_MS/1000 + sender._TAG_TICK
                     raise OSError
                 return finish(job, count, bed, game)
 
-            with self.subTest(camera=camera), patch.object(music.Encoder, "finish", late):
+            with self.subTest(camera=camera), patch.object(music, "submit", schedule), \
+                    patch.object(music.Encoder, "finish", late):
                 pcm, pictures, _ = self.output([(1, "WORLD", "WORLD", 100)], 8, clock=clock)
                 self.assertTrue(stalled)
-                self.assertEqual(pictures[40][1], mux.parse(self.slate, 4)[1][40])
-                self.assertTrue(any(pcm[6*HZ:]))
+                self.assertTrue(pictures == standby)
+                if camera:
+                    self.assertTrue(pcm == reference)
+                else:
+                    self.assertFalse(any(pcm[3*HZ:4*HZ]))
+                    self.assertTrue(pcm[6*HZ:] == reference[6*HZ:])
 
     def test_slow_local_setup_never_replaces_a_healthy_output(self):
         popen = subprocess.Popen
