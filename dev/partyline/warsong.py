@@ -18,6 +18,7 @@ import stat
 import threading
 import time
 
+from . import pvp, release
 from .mux import BLOCK_MS
 from .terminal import _clear, _directory
 
@@ -31,8 +32,7 @@ def _owner(reservation):
             or not all(isinstance(reservation.get(k), str) and reservation[k] for k in keys)
             or reservation["source"] != "PVP"
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", reservation["take"])
-            or type(reservation.get("stop")) is not int
-            or not 0 < reservation["stop"] < 2**63):
+            or not release.covers(reservation.get("stop"), 1)):
         raise ValueError("invalid Warsong reservation")
     return {k: reservation[k] for k in (*keys, "stop")}
 
@@ -102,7 +102,7 @@ def _unique_fields(pairs):
     return fields
 
 
-def _verify_zero(directory, take, origin):
+def _verify_zero(directory, take, origin, until):
     # process() has already validated the A/V. Bind to its committed timestamp,
     # never the process start, spool origin or arrival time.
     fd = os.open("000000.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -114,8 +114,12 @@ def _verify_zero(directory, take, origin):
                 or row["source"] != "PVP" or row["take"] != take
                 or type(row["sequence"]) is not int or row["sequence"] != 0
                 or row["startUtc"] != time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(origin))
-                or row["privacyCleared"] is not True or row["gameAudio"] is not True
+                or row["privacyCleared"] is not True
                 or row["live"] is not True or row["recorded"] is not False):
+            raise ValueError("unexpected Warsong sequence zero")
+        if "sceneCovered" in row:
+            pvp.scene_muted(row, "PVP", until)
+        elif row["gameAudio"] is not True or "until" in row or until == release.OWNER_STOP:
             raise ValueError("unexpected Warsong sequence zero")
 
 
@@ -324,7 +328,11 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared):
         raise ValueError("wrong Warsong target or media clock")
     stops = [p / mark for p in (target, root)
              for mark in ("STOP_RECORDING", "STOP_VIEWERS", "STOP", "PAUSE")]
-    if guard() is False or time.time() >= until or not _clear(stops):
+
+    def running():
+        return until == release.OWNER_STOP or time.time() < until
+
+    if guard() is False or not running() or not _clear(stops):
         return
     for parent in (root.parent.parent, root.parent, root):
         _directory(parent)
@@ -341,7 +349,7 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared):
         if first < 0:
             raise ValueError("no complete Warsong start pair")
         origin = spec["start"] + first * _SECONDS
-        if not 0 < origin <= time.time() < until:
+        if not 0 < origin <= time.time() or not running():
             raise ValueError("invalid Warsong media origin")
         binding = dict(take=take, device=info.st_dev, inode=info.st_ino,
                        origin=origin, until=until)
@@ -351,7 +359,7 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared):
                 return False
             _check(directory, target)
             _check(folder, assets)
-            return _clear(stops) and not stopping.is_set() and time.time() < until
+            return _clear(stops) and not stopping.is_set() and running()
 
         def allowed():
             if not active():
@@ -375,5 +383,5 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared):
                 break
             process(k, i)
             if i == 0:
-                _verify_zero(directory, take, origin)
+                _verify_zero(directory, take, origin, until)
             i += 1
