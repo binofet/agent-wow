@@ -41,7 +41,7 @@ class Commentary(music.Mixer):
 
     def reset(self):
         self.source = self.decoder = self.press = None
-        self.overlap = self.clean = self.bed_only = ZERO
+        self.overlap = self.clean = self.bed_only = self.no_game = ZERO
         self.envelope = Duck()
 
     def connected(self, report):
@@ -69,7 +69,7 @@ class Commentary(music.Mixer):
         if self.levels is None:
             self.levels = music.Levels(0, 0, True, True)
         if old != self.levels:
-            self.overlap = self.clean = self.bed_only = ZERO
+            self.overlap = self.clean = self.bed_only = self.no_game = ZERO
         self.ready = True
         return bool(old and old.game and self.levels.game)
 
@@ -80,7 +80,7 @@ class Commentary(music.Mixer):
         return game
 
     def game(self, source, tags):
-        if source is None or not self.levels.game or source.item.muted:
+        if source is None or not self.levels.game or source.muted:
             self.decoder = None
             return ZERO * len(tags)
         if self.decoder is None or source is not self.source:
@@ -98,8 +98,11 @@ class Commentary(music.Mixer):
             pcm.append(bytes(mono.planes[0])[:BYTES])
         return b"".join(pcm)
 
-    def render(self, raw, source):
+    def render(self, raw, selected, prior, due_ms):
         """Return the proposal, a no-speech substitute and a final hold check."""
+        # A continuous join contains two tags from the *prior* block and
+        # only the picture from the new block. Each has its own AAC context.
+        source = prior if prior is not None else (selected.item if selected else None)
         parts = packets(raw)
         tags, picture = (parts, b"") if len(parts) == 1 else (parts[:2], parts[2])
         stamps = [(tag[7] << 24) + int.from_bytes(tag[4:7], "big") for tag in tags]
@@ -113,11 +116,13 @@ class Commentary(music.Mixer):
             first = (stamps[0] * 48 + music.SAMPLES // 2) // music.SAMPLES
             bed = music.loop(self.pcm, first * music.SAMPLES, len(tags) * music.SAMPLES)
             game = self.game(source, tags)
-            press, voice = self.gate.take(len(bed))
+            press, voice = self.gate.take(len(bed), due_ms * 48 - first * music.SAMPLES)
             # The music may cross camera cuts. Game may cross a mic release,
             # but a prior press must never supply even the encoder overlap.
             clean = self.clean if self.source is source else self.bed_only
-            overlap = self.overlap if self.source is source and self.press is press else clean
+            overlap = clean
+            if self.press is press:
+                overlap = self.overlap if self.source is source else self.no_game
             before = copy(self.envelope)
             dry = copy(self.envelope)
             mix = self.envelope.mix(bed, game, voice, self.levels, self.voice_db, self.duck_db)
@@ -126,14 +131,21 @@ class Commentary(music.Mixer):
                                self.levels, self.voice_db, self.duck_db)
             without_voice = (copy(before).mix(bed, game, zero, self.levels,
                                               self.voice_db, self.duck_db) if press else mix)
+            independent = (copy(before).mix(bed, zero, voice, self.levels,
+                                            self.voice_db, self.duck_db) if press else bed_only)
             proposal = replace(encode(self.av, overlap + mix))
             mux.require(len(proposal) <= 1 << 20)
             if self.failed:
-                self.report("commentary", "mix restored")
+                self.gate.restored()
+                self.report("commentary", "music and game mixer restored", "mic muted")
                 self.failed = False
             self.source, self.press = source, press
             self.overlap, self.bed_only = mix[-BYTES:], bed_only[-BYTES:]
             self.clean = without_voice[-BYTES:]
+            self.no_game = independent[-BYTES:]
+            if prior is not None:
+                self.source = self.decoder = None
+                self.overlap, self.clean = self.no_game, self.bed_only
             if press is None:
                 return proposal, safe, None
 
@@ -145,7 +157,8 @@ class Commentary(music.Mixer):
                 self.bed_only = copy(before).mix(bed, zero, None, self.levels,
                                                  self.voice_db, self.duck_db)[-BYTES:]
                 regular = before.mix(bed, game, None, self.levels, self.voice_db, self.duck_db)
-                self.clean = self.overlap = regular[-BYTES:]
+                self.no_game = self.bed_only
+                self.clean = self.overlap = self.bed_only if prior is not None else regular[-BYTES:]
                 try:
                     result = replace(encode(self.av, clean + regular))
                     if len(result) <= 1 << 20:
@@ -161,6 +174,6 @@ class Commentary(music.Mixer):
             self.reset()
             if not self.failed:
                 self.failed = True
-                self.gate.detach()
+                self.gate.fault()
                 self.report("commentary", "mix unavailable")
             return safe, safe, None

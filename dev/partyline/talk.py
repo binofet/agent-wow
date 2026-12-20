@@ -7,10 +7,18 @@ import subprocess
 import sys
 import time
 
+from .music import SAMPLES
 from .mux import FRAME_MS
 
-# One picture of mono 48 kHz PCM16. Never queue a second picture behind it.
+# One input message is at most one picture of mono 48 kHz PCM16.
 SPAN = FRAME_MS * 48 * 2
+# Over 64 pictures / 150 AAC tags the guard can owe two previous
+# frames and one current frame on the same tick. Rounded audio_ms can
+# advance a tag by 16 samples (1024 / 48 has thirds of a millisecond).
+# Reserve one input span for callback phase. Keep the *control* check
+# independent of the sample FIFO. Release always discards the whole FIFO.
+LEAD = SAMPLES + 16
+CAPACITY = SPAN + 2 * (2 * SAMPLES + LEAD)
 STAMP = struct.Struct("!Q")
 TICK_NS = FRAME_MS * 1_000_000
 
@@ -22,6 +30,8 @@ def now():
 class Gate:
     def __init__(self):
         self.sock = self.child = None
+        self.failed = False
+        self.pending_resets = 0
         self.clear()
 
     def clear(self):
@@ -29,9 +39,12 @@ class Gate:
         self.last = 0
         self.pcm = b""
         self.lost = False
+        self.primed = False
 
     def open(self, key):
         self.close()
+        self.failed = False
+        self.pending_resets = 0
         # The desktop never gets the sender's environment, key or output fd.
         runtime = f"/run/user/{os.getuid()}"
         env = dict(HOME=str(Path.home()), PATH="/usr/bin:/bin", XDG_RUNTIME_DIR=runtime,
@@ -60,15 +73,34 @@ class Gate:
             self.child.wait()
             self.child = None
 
-    def stale(self):
-        self.lost = True
-        self.pcm = b""
+    def notify(self, code):
+        if self.sock is None:
+            return
         try:
-            if self.sock.send(b"!") == 1:
+            if self.sock.send(code) == 1:
                 return
         except OSError:
             pass
         self.detach()
+
+    def fault(self):
+        self.clear()
+        self.failed = True
+        self.notify(b"F")
+
+    def restored(self):
+        self.drain()
+        self.clear()
+        self.failed = False
+        # The panel echoes R only after disarming. Its socket is ordered,
+        # so any frames in flight from the failed press precede that echo.
+        self.pending_resets += 1
+        self.notify(b"R")
+
+    def stale(self):
+        self.lost = True
+        self.pcm = b""
+        self.notify(b"!")
 
     def drain(self):
         """Consume through release/EOF before trusting any buffered samples."""
@@ -77,6 +109,14 @@ class Gate:
         try:
             while True:
                 data = self.sock.recv(SPAN + STAMP.size + 1)
+                if not data:
+                    self.detach()
+                    return
+                if self.pending_resets and data == b"R":
+                    self.pending_resets -= 1
+                    continue
+                if self.failed or self.pending_resets:
+                    continue
                 if data == b"-":
                     self.clear()
                 elif data == b"+" and self.press is None:
@@ -92,8 +132,8 @@ class Gate:
                         self.stale()
                         return
                     self.last = stamp
-                    self.pcm = (self.pcm + data[STAMP.size:])[-SPAN:]
-                else:  # Includes EOF, malformed input and repeated starts.
+                    self.pcm = (self.pcm + data[STAMP.size:])[-CAPACITY:]
+                else:  # Malformed input or repeated start.
                     raise ValueError
         except BlockingIOError:
             if not self.lost and self.last and now() - self.last >= TICK_NS:
@@ -106,9 +146,21 @@ class Gate:
         return (press is not None and self.press is press and not self.lost and self.last
                 and 0 <= now() - self.last < TICK_NS)
 
-    def take(self, size):
+    def take(self, size, lag):
         self.drain()
         if not self.current(self.press):
             return None, None
-        part, self.pcm = self.pcm[:size], self.pcm[size:]
-        return self.press, part.ljust(size, b"\0")
+        prefix = 0
+        if not self.primed:
+            # Align the first samples to this AAC/picture phase. Reserve
+            # only the outstanding part of the input callback interval.
+            # Put startup silence *before* speech, never between syllables.
+            age = (now() - self.last) * 48000 // 1_000_000_000
+            target = SPAN + 2 * (LEAD + lag - age)
+            prefix = max(0, min(target, CAPACITY) - len(self.pcm))
+            if prefix >= size:
+                return self.press, bytes(size)
+            self.primed = True
+        count = size - prefix
+        part, self.pcm = self.pcm[:count], self.pcm[count:]
+        return self.press, bytes(prefix) + part.ljust(count, b"\0")

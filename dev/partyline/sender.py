@@ -507,7 +507,7 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
 
                     resume = (lambda: authorize(0)) if selected is not None else None
                     if commentary and raw[0] == AUDIO:
-                        raw, released, live = commentary.render(raw, selected)
+                        raw, released, live = commentary.render(raw, selected, prior, max(ms, position * BLOCK_MS))
                         if live:
                             # Link returns False only before the first byte.
                             # Preserve camera withdrawal and never replay a
@@ -519,7 +519,11 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                                 revoked = not live()
                                 return not revoked
 
-                            sent = link.put(raw, begin=lambda: authorize(len(raw), audible), resume=resume)
+                            # A short write has already been charged. Recheck
+                            # this exact press even on standby. On loss Link
+                            # aborts the incomplete frame without substitution.
+                            sent = link.put(raw, begin=lambda: authorize(len(raw), audible),
+                                            resume=lambda: authorize(0, live))
                             if not revoked:
                                 return sent
                             raw = released()

@@ -55,6 +55,7 @@ def headset(graph):
 class Panel:
     def __init__(self, channel, key):
         self.channel, self.key = channel, key
+        self.failed = False
         self.checking = None
         self.pipe = self.session = self.binding = self.target = self.pending = None
         self.channel.setblocking(False)
@@ -114,9 +115,18 @@ class Panel:
         if condition & (GLib.IO_HUP | GLib.IO_ERR):
             self.exit()
         try:
-            if self.channel.recv(2) != b"!":
+            code = self.channel.recv(2)
+            if code == b"F":
+                self.failed = True
+                self.disarm("Mixer unavailable. Mic off.")
+            elif code == b"R":
+                self.failed = False
+                self.disarm("Mixer restored. Arm again when ready.")
+                self.send(b"R")
+            elif code == b"!":
+                self.disarm("Control lost. Check the headset and arm again.")
+            else:
                 self.exit()
-            self.disarm("Control lost. Check the headset and arm again.")
         except Exception:
             self.exit()
         return True
@@ -142,7 +152,7 @@ class Panel:
         self.state.set_markup('<span size="x-large"><b>MIC MUTED</b></span>')
         self.note.set_text(note)
         self.button.set_label(label)
-        self.button.set_sensitive(self.pending is None)
+        self.button.set_sensitive(self.pending is None and not self.failed)
 
     def disarm(self, note):
         self.target = None
@@ -163,6 +173,8 @@ class Panel:
         self.pending = result.unpack()[0]
 
     def click(self, *_):
+        if self.failed:
+            return
         if self.target:
             self.disarm("Disarmed. A new press will be required.")
             return
