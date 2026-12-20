@@ -136,7 +136,7 @@ def index(ms):
     return (ms * 48 + SAMPLES - 1) // SAMPLES
 
 
-def submit(call, clock):
+def submit(kind, call, clock):
     """One private operation. It has no reference to the output or its sink."""
     result = Future()
 
@@ -150,7 +150,7 @@ def submit(call, clock):
             return
         result.set_result((clock(), value))
 
-    threading.Thread(target=run, daemon=True).start()
+    threading.Thread(target=run, name=f"partyline-{kind}", daemon=True).start()
     return result
 
 
@@ -172,6 +172,9 @@ class Mixer:
         self.levels = self.window = self.cue = self.clean_tail = None
         self.ready = False
         self.local_ready = 0.
+        # A stuck read or process launch can outlive both a picture and a
+        # connection. Never submit another of its kind until it returns.
+        self.unfinished = {}
 
     def close(self):
         for job in (self.game_job, self.bed_job, self.spare, self.tail_job):
@@ -185,22 +188,40 @@ class Mixer:
     def samples(self, first, end):
         return loop(self.pcm, (first - 1) * SAMPLES, (end - first + 2) * SAMPLES)
 
+    def busy(self, kind):
+        task = self.unfinished.get(kind)
+        if task is None:
+            return False
+        if not task.done():
+            return True
+        del self.unfinished[kind]
+        return False
+
     def work(self, stamp, calls):
         """Apply the same picture clock to control reads, setup and encoding."""
         if not calls:
-            return []
+            return {}
         if not self.window:  # Offline launcher diagnostic.
-            return [call() for call, _ in calls]
+            return {kind: call() for kind, (call, _) in calls.items()}
         window = self.window
         before = window.clock()
         # The next picture needs its own authorization. Before connection
         # only STOP, owner and the existing output window apply.
         tick = FRAME_MS / 1000
         due = None if stamp is None else self.start + (stamp + FRAME_MS)/1000
-        pending = {}
+        pending, results = {}, dict.fromkeys(calls)
         try:
-            for call, cancel in calls:
-                pending[submit(call, window.clock)] = cancel
+            for kind, (call, encoder) in calls.items():
+                if not self.busy(kind):
+                    try:
+                        task = submit(kind, call, window.clock)
+                    except (OSError, RuntimeError):
+                        pass  # Local thread creation failed. No handoff.
+                    else:
+                        pending[task] = kind, encoder
+                        continue
+                if encoder is not None:
+                    encoder.close()
             remaining = set(pending)
             while remaining:
                 window.check()
@@ -214,25 +235,24 @@ class Mixer:
                 # Exclude only time spent here. A preceding blocked output
                 # still owes its full lag, even if local work follows it.
                 self.local_ready = max(self.local_ready, min(before, due-tick)) + (now-before)
-            results = []
             for task in list(pending):
-                value = None
                 if task.done():
                     finished, answer = task.result()
                     if due is None or finished < due:
-                        value = answer
-                        del pending[task]
-                results.append(value)
+                        kind, _ = pending.pop(task)
+                        results[kind] = answer
             return results
         finally:
-            for task, cancel in pending.items():
-                if cancel:
-                    cancel()
+            for task, (kind, encoder) in pending.items():
+                if not task.done():
+                    self.unfinished[kind] = task
+                if encoder is not None:
+                    encoder.cancel()
                 task.add_done_callback(discard)
 
     def launch(self, stamp, levels, bed=None, *, camera=False):
         call = partial(Encoder, levels, bed, camera=camera)
-        return self.work(stamp, [(call, None)])[0]
+        return self.work(stamp, {"launch": (call, None)})["launch"]
 
     def prepare(self, position, silence, game=(), previous=()):
         """Keep a camera-independent replacement for every outstanding tag."""
@@ -245,7 +265,7 @@ class Mixer:
         self.cue = self.clean_tail = None
         self.bed = {k: v for k, v in self.bed.items() if k >= first - 2}
         old = self.levels
-        levels = self.work(stamp, [(self.controls, None)])[0]
+        levels = self.work(stamp, {"controls": (self.controls, None)})["controls"]
         if levels is None:
             if not position:
                 raise Unavailable("cannot read program audio controls")
@@ -255,29 +275,33 @@ class Mixer:
             self.bed = dict.fromkeys(self.bed, silence)
         if self.bed_job and old.music != levels.music:
             stale, self.bed_job = self.bed_job, None
-            self.work(stamp, [(stale.close, None)])
+            self.work(stamp, {"close": (stale.close, stale)})
 
         # Keep every idle child owned by close() until all fallible setup
         # is done. STOP during another launch must not strand an encoder.
         camera_mix = game and levels.game and not levels.passthrough
-        if levels.music and self.bed_job is None and self.spare is None:
+        if levels.music and self.bed_job is None and self.spare is None and not self.busy("bed"):
+            if position:
+                # After a launch outage a cold encode can miss this picture.
+                # Warm the spare alongside it so the next cut can recover.
+                self.bed_job = self.launch(stamp, levels, self.samples(first, self.end))
             self.spare = self.launch(stamp, levels)
-        if camera_mix and self.game_job is None:
+        if camera_mix and self.game_job is None and not self.busy("camera"):
             self.game_job = self.launch(stamp, levels, camera=True)
         calls = {}
-        if levels.music:
+        if levels.music and not self.busy("bed"):
             if self.bed_job:
                 bed, self.bed_job = self.bed_job, None
-                calls["bed"] = partial(bed.finish, count), bed.cancel
+                calls["bed"] = partial(bed.finish, count), bed
             elif self.spare:
                 bed, self.spare = self.spare, None
                 bed.levels = levels
-                calls["bed"] = partial(bed.finish, count, self.samples(first, self.end)), bed.cancel
+                calls["bed"] = partial(bed.finish, count, self.samples(first, self.end)), bed
         if camera_mix and self.game_job:
             camera, self.game_job = self.game_job, None
             camera.levels = levels
             args = count, self.samples(first, self.end), game
-            calls["camera"] = partial(camera.finish, *args), camera.cancel
+            calls["camera"] = partial(camera.finish, *args), camera
 
         # The same camera may still be authorized through a music mute.
         # Reconstruct just its contribution to the guarded pair. Never
@@ -291,9 +315,9 @@ class Mixer:
                 job, self.tail_job = self.tail_job, None
                 job.levels = Levels(0, old.game_db, True, False)
                 args = n, self.samples(first-n, first), previous
-                calls["tail"] = partial(job.finish, *args), job.cancel
+                calls["tail"] = partial(job.finish, *args), job
 
-        results = dict(zip(calls, self.work(stamp, calls.values())))
+        results = self.work(stamp, calls)
         if camera_mix:
             self.cue = game, results.get("camera")
         if unmix and old.game != 1:
@@ -314,9 +338,9 @@ class Mixer:
             self.bed_job = self.launch(stamp, levels, ahead)
         if self.spare is None:
             self.spare = self.launch(stamp, levels)
-        if self.game_job is None:
+        if self.game_job is None and not self.busy("camera"):
             self.game_job = self.launch(stamp, levels, camera=True)
-        if self.tail_job is None and levels.music and 0 < levels.game < 1:
+        if self.tail_job is None and levels.music and 0 < levels.game < 1 and not self.busy("tail"):
             self.tail_job = self.launch(stamp, levels, camera=True)
         return bool(old and old.game and levels.game and self.clean_tail != ())
 
@@ -342,14 +366,17 @@ class Mixer:
             frames = self.cue[1]
             self.cue = None
         else:  # Mid-block alternate. The bed is already at this timestamp.
+            if self.busy("camera"):
+                raise Unavailable("camera encoder has not returned")
             job = self.game_job or self.launch(ms, self.levels, camera=True)
             self.game_job = None
             frames = None
             if job:
                 job.levels = self.levels
                 args = self.end - first, self.samples(first, self.end), game
-                frames, = self.work(ms, [(partial(job.finish, *args), job.cancel)])
-            self.game_job = self.launch(ms, self.levels, camera=True)
+                frames = self.work(ms, {"camera": (partial(job.finish, *args), job)})["camera"]
+            if not self.busy("camera"):
+                self.game_job = self.launch(ms, self.levels, camera=True)
         if frames is None:
             raise Unavailable("cannot mix camera audio")
         return frames

@@ -383,6 +383,89 @@ class Program(unittest.TestCase):
                 if entered.is_set():
                     exited.wait()
 
+    def test_persistent_stall_has_one_outstanding_operation_and_recovers(self):
+        popen, finish = subprocess.Popen, music.Encoder.finish
+        reference = self.output([], 16)[0]
+        for stage in ("controls", "launch", "bed"):
+            clock, stalled, release = Clock(), [], threading.Event()
+            opened = {}
+
+            def block(kind):
+                if (stage == kind and clock() >= 2 and not release.is_set()
+                        and threading.current_thread().name.startswith("partyline-")):
+                    stalled.append(threading.current_thread())
+                    clock.now += mux.FRAME_MS/1000 + sender._TAG_TICK
+                    release.wait()
+                    return True
+                return False
+
+            def controls():
+                if block("controls"):
+                    return music.Levels(0, 0, True, True)  # Late, never reusable.
+                return NORMAL
+
+            def launch(*args, **kwargs):
+                block("launch")
+                child = popen(*args, **kwargs)
+                opened[child] = clock()
+                return child
+
+            def encode(job, *args):
+                block("bed")
+                frames = finish(job, *args)
+                # Model a cold encoder that cannot meet the next picture
+                # after process creation becomes available again.
+                if stage == "launch" and release.is_set() and opened[job.job] == clock():
+                    clock.now += mux.FRAME_MS/1000 + sender._TAG_TICK
+                return frames
+
+            def resume():
+                release.set()
+                for thread in stalled:
+                    thread.join()
+
+            def hold(t):
+                if t >= 12 and not release.is_set():
+                    resume()
+                return False
+
+            with self.subTest(stage=stage), patch.object(subprocess, "Popen", launch), \
+                    patch.object(music.Encoder, "finish", encode):
+                try:
+                    pcm, _, _ = self.output([], 16, controls, hold, clock)
+                    self.assertEqual(len(stalled), 1)
+                    self.assertFalse(any(pcm[9*HZ:11*HZ]))
+                    self.assertTrue(pcm[15*HZ:] == reference[15*HZ:])
+                finally:
+                    resume()
+
+    def test_worker_start_failure_does_not_lose_the_output_or_encoders(self):
+        start, init = threading.Thread.start, music.Encoder.__init__
+        for stage in ("controls", "bed", "camera", "launch", "all"):
+            clock, encoders, refused = Clock(), [], []
+
+            def opened(job, *args, **kwargs):
+                init(job, *args, **kwargs)
+                encoders.append(job)
+
+            def submit(thread):
+                if 2 <= clock() < 6 and thread.name.startswith("partyline-"):
+                    if stage == "all" or (not refused and thread.name == f"partyline-{stage}"):
+                        refused.append(thread.name)
+                        raise RuntimeError("synthetic worker start failure")
+                return start(thread)
+
+            with self.subTest(stage=stage), patch.object(music.Encoder, "__init__", opened), \
+                    patch.object(threading.Thread, "start", submit):
+                pcm, _, _ = self.output([(1, "WORLD", "WORLD", 100)], 8, clock=clock)
+                self.assertTrue(refused)
+                self.assertTrue(any(pcm[7*HZ:]))
+                for encoder in encoders:
+                    self.assertIsNotNone(encoder.job.poll())
+                    self.assertTrue(encoder.pcm.closed)
+                    if encoder.audio:
+                        self.assertTrue(encoder.audio.closed)
+
     def test_actual_output_stall_is_still_a_transport_loss(self):
         clock, events = Clock(), []
         window = clock.window()
