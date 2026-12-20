@@ -1,8 +1,10 @@
 """Private source-owner fixtures only. No client, real capture or sender."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import tempfile
 import time
 import unittest
@@ -15,6 +17,10 @@ from test_partyline_warsong import private
 
 class Matches(unittest.TestCase):
     def setUp(self):
+        # Most race tests exercise file custody with short byte strings. The
+        # reader integration below runs the real codec on generated media.
+        self.encode = pvp.encode
+        self.codec = self.enterContext(patch.object(pvp, "encode"))
         self.fixture()
 
     def fixture(self, *, stop=1700000097):
@@ -55,10 +61,10 @@ class Matches(unittest.TestCase):
 
     def advance(self, _):
         self.now = self.base + 2 * (len(self.closed()) + 1)
-        if len(self.written) == 3:
+        if len(self.written) == 3 and self.approved is None:
             self.assertFalse(self.release.exists())
             self.approved = dict(self.reserve)
-        if len(self.written) == 17:
+        if len(self.written) == 17 and self.qualified is None:
             self.assertFalse(self.release.exists())
             self.qualified = True
         if len(self.written) == 18:
@@ -233,6 +239,7 @@ class Matches(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
     def test_ongoing_seals_prime_rotating_reader_and_withdraw_on_exit(self):
+        self.codec.side_effect = self.encode
         self.fixture(stop=release.OWNER_STOP)
         self.approved, self.qualified = self.reserve.copy(), True
         self.proof.update(sceneCovered=True)
@@ -272,6 +279,126 @@ class Matches(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_take()
         self.assertEqual(list(self.target.iterdir()), [])
+        self.fixture(stop=release.OWNER_STOP)
+        self.validate = lambda *_: (quiet, dict(self.proof, sceneCovered=True))
+        with self.assertRaises(ValueError):
+            self.run_take()
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_owner_withdrawal_during_qualification_prevents_rename(self):
+        self.fixture(stop=release.OWNER_STOP)
+        self.proof.update(sceneCovered=True)
+
+        def qualify(*_):
+            if list(self.release.parent.glob(".source-*")):
+                self.approved = None
+            return self.qualified
+
+        self.qualification = qualify
+        with patch.object(os, "replace", wraps=os.replace) as rename:
+            with self.assertRaises(PermissionError):
+                self.run_take()
+            rename.assert_not_called()
+        self.assertTrue(self.series.held)
+        self.assertEqual(list(self.release.parent.iterdir()), [])
+
+    def test_lost_prime_file_during_clearance_prevents_release(self):
+        for name in ("000000.json", "000001.mkv", "000002.json", "000004.mkv"):
+            self.fixture()
+
+            def qualify(*_):
+                if list(self.release.parent.glob(".source-*")):
+                    if name == "000004.mkv":
+                        # Qualification finished late. The reader now needs
+                        # intervals 3 and 4 even though 1 and 2 are intact.
+                        self.now = self.base + 6 + 40
+                    (self.target / name).unlink()
+                return self.qualified
+
+            self.qualification = qualify
+            with self.subTest(name=name), patch.object(os, "replace", wraps=os.replace) as rename:
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self.run_take()
+                rename.assert_not_called()
+                self.assertTrue(self.series.held)
+
+    @unittest.skipUnless(signal.getsignal(signal.SIGTERM) == signal.SIG_DFL, "runner owns SIGTERM")
+    def test_termination_wins_during_validation_write_or_boundary(self):
+        for at in ("validate", "media", "exit", "cleanup"):
+            self.fixture()
+            self.approved, self.qualified = self.reserve.copy(), True
+
+            def stop():
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+            def validate(k, i, start):
+                if i == 3 and at == "validate":
+                    stop()
+                return Matches.validate(self, k, i, start)
+
+            def publish(name, data):
+                Matches.publish(self, name, data)
+                if name == "000003.mkv" and at in ("media", "exit"):
+                    stop()
+                    if at == "exit":
+                        self.end_match()
+
+            unlink = os.unlink
+
+            def remove(name, **kwargs):
+                if name == "source.json" and at == "cleanup":
+                    stop()
+                unlink(name, **kwargs)
+
+            self.validate, self.publish = validate, publish
+            with self.subTest(at=at), patch.object(os, "unlink", side_effect=remove):
+                with self.assertRaises(PermissionError):
+                    self.run_take()
+                self.assertTrue(self.series.held)
+                self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+                if at != "cleanup":
+                    self.assertFalse((self.target / "000003.json").exists())
+                if at == "validate":
+                    self.assertFalse((self.target / "000003.mkv").exists())
+
+    def test_swapped_directory_cannot_receive_other_takes_media(self):
+        self.approved, self.qualified = self.reserve.copy(), True
+
+        def validate(k, i, start):
+            if i == 3:
+                self.assertTrue(self.release.exists())
+                self.target.rename(self.root / "previous")
+                self.target.mkdir(mode=0o700)
+            return Matches.validate(self, k, i, start)
+
+        self.validate = validate
+        with self.assertRaisesRegex(ValueError, "replaced"):
+            self.run_take()
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_active_release_must_survive_media_write_before_manifest(self):
+        for change in ("owner", "production", "release", "media"):
+            self.fixture()
+            self.approved, self.qualified = self.reserve.copy(), True
+
+            def publish(name, data):
+                Matches.publish(self, name, data)
+                if name == "000003.mkv":
+                    self.assertTrue(self.release.exists())
+                    if change == "owner":
+                        self.approved = None
+                    elif change == "production":
+                        self.qualified = None
+                    elif change == "release":
+                        self.release.unlink()
+                    else:
+                        (self.target / name).unlink()
+
+            self.publish = publish
+            with self.subTest(change=change), self.assertRaises((PermissionError, ValueError, FileNotFoundError)):
+                self.run_take()
+            self.assertFalse((self.target / "000003.json").exists())
+            self.assertTrue(self.series.held)
 
     def test_conflicting_proof_is_not_relabelled(self):
         for change in (dict(source="WORLD"), dict(take="retired"), dict(until=release.OWNER_STOP),

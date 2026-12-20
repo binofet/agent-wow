@@ -324,13 +324,25 @@ def _termination():
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
-def deliver(target, spec, reservation, *, closed, process, guard, cleared, admitted=None):
+def deliver(target, spec, reservation, *, closed, process, guard, cleared):
     """Run in the sole writer. guard() raises on a producer hold or lost custody.
 
     The private owner passes its existing encoder spec, reservation and callbacks.
-    Legacy takes start at the penultimate closed input. A match admission
-    instead starts at the first whole interval after positive observation.
+    Start at the penultimate closed input, numbered zero in the new take.
     """
+    with _termination() as stopping:
+        _deliver(target, spec, reservation, closed=closed, process=process,
+                 guard=guard, cleared=cleared, stopping=stopping, admitted=None)
+
+
+def _verify_files(directory, files):
+    for name, version in files.items():
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if pvp._version(info) != version:
+            raise ValueError("Warsong seal changed")
+
+
+def _deliver(target, spec, reservation, *, closed, process, guard, cleared, stopping, admitted):
     owner = _owner(reservation)
     take, until = owner["take"], owner["stop"]
     share = Path.home() / ".local/share"
@@ -344,7 +356,6 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
     for parent in (root.parent.parent, root.parent, root):
         _directory(parent)
     with ExitStack() as stack:
-        stopping = stack.enter_context(_termination())
         assets.mkdir(mode=0o700, exist_ok=True)
         folder = _pin(stack, assets)
         handoff = _Handoff(folder)
@@ -367,6 +378,12 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
             raise ValueError("invalid Warsong media origin")
         binding = dict(take=take, device=info.st_dev, inode=info.st_ino,
                        origin=origin, until=until)
+        seals = {}
+
+        def first_playable():
+            # pvp.serve starts at the newest pair whose last frame has the
+            # required 30 s delay. Before that, verify the first positive pair.
+            return max(1, int((time.time() - origin - 30) // _SECONDS) - 2)
 
         def active():
             if guard() is False:
@@ -379,7 +396,26 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
             if not active():
                 return False
             current = cleared()
-            return current is not None and _owner(current) == owner and active()
+            if current is None or _owner(current) != owner or not active():
+                return False
+            if admitted is not None and handoff.published is None:
+                # Check after qualification, including the final check while
+                # the binding is staged. Never expose a missing or swapped pair.
+                first_cut = first_playable()
+                for seq in {0, 1, 2, first_cut, first_cut + 1}:
+                    if seq not in seals:
+                        raise ValueError("missing Warsong prime interval")
+                    _verify_files(directory, seals[seq])
+            return not stopping.is_set()
+
+        def writable():
+            # Before release, staging is private. After release every step
+            # requires both approvals and the same pinned control.
+            published = handoff.published
+            if (handoff.retired or not (allowed() if published else active())
+                    or _current(folder) != (published[1] if published else None)
+                    or stopping.is_set()):
+                raise PermissionError("Warsong release withdrawn")
 
         stack.callback(handoff.close)
         i = 0
@@ -401,7 +437,20 @@ def deliver(target, spec, reservation, *, closed, process, guard, cleared, admit
                 continue
             if not active():
                 break
-            process(k, i)
+            if admitted is None:
+                process(k, i)
+            else:
+                receipt = process(k, i, directory, writable)
+                if handoff.published is None:
+                    seals[i] = receipt
+                    # Bound pending metadata to the initial and delayed pairs
+                    # plus the intervals that have not yet reached the reader.
+                    oldest = first_playable()
+                    for seq in list(seals):
+                        if 2 < seq < oldest:
+                            del seals[seq]
+                else:
+                    seals.clear()
             if i == 0:
                 _verify_zero(directory, take, origin, until)
             i += 1
@@ -506,14 +555,9 @@ class MatchSeries:
         stops = _stops(target)
 
         def guard():
-            if safe() is not True or not _running(self.stop) or not _clear(stops):
+            if (safe() is not True or not _running(self.stop) or not _clear(stops)
+                    or stopping.is_set()):
                 raise PermissionError("Warsong source held")
-            return True
-
-        guard()
-        match = self._match(*observe(), None)
-        admitted = time.time()
-        zero = None
 
         def check():
             guard()
@@ -531,14 +575,20 @@ class MatchSeries:
                 return None
             if verdict is not True:
                 raise PermissionError("Warsong input disqualified")
-            return current
+            # Qualification can block or itself revoke the owner. The
+            # pre-qualification snapshot cannot authorize the rename.
+            fresh = cleared()
+            if fresh is None or _owner(fresh) != owner:
+                raise PermissionError("Warsong owner withdrew during qualification")
+            return fresh
 
-        def process(k, i):
+        def process(k, i, directory, writable):
             nonlocal zero
             start = self.start + k * _SECONDS
             if start + _SECONDS > time.time():
                 raise ValueError("incomplete Warsong interval")
             raw, proof = validate(k, i, start)
+            writable()
             audio_source = proof.get("audioSource")
             game_audio = audio_source == "PVP"
             covered = proof.get("sceneCovered") is True
@@ -549,9 +599,9 @@ class MatchSeries:
                     or proof.get("until", self.stop) != self.stop
                     or (not covered and ("sceneCovered" in proof or not game_audio or self.stop == release.OWNER_STOP))):
                 raise PermissionError("unverified Warsong picture or sound")
-            if not game_audio:
-                # Do not even stage a purportedly silent block with audible PCM.
-                pvp._probe(raw, covered=True, muted=True)
+            # Run the reader's actual checks before staging these exact bytes,
+            # including the decoded game track or verified stereo silence.
+            pvp.encode(raw, covered=covered, muted=not game_audio)
             digest = hashlib.sha256(raw).hexdigest()
             row = dict(source="PVP", panel="PVP", audioSource=audio_source, take=owner["take"],
                        sequence=i, content=pvp.CONTENT["PVP"], audio=pvp.GAME_AUDIO if game_audio else pvp.MUTED,
@@ -560,25 +610,37 @@ class MatchSeries:
                        recorded=False, live=True)
             if covered:
                 row.update(sceneCovered=True, until=self.stop)
+            files = {}
             for ext, data in (("mkv", raw), ("json", json.dumps(row).encode())):
-                check()
+                writable()
+                _verify_files(directory, files)
                 name = f"{i:06d}.{ext}"
                 if publish(name, data) is False:
                     raise ValueError("Warsong publish failed")
-                path = target / name
-                version = _version(path.lstat())
-                if path.read_bytes() != data or version != _version(path.lstat()):
+                writable()
+                actual, files[name] = pvp._read(directory, name)
+                if actual != data:
                     raise ValueError("unconfirmed Warsong seal")
+                writable()
+                _verify_files(directory, files)
             if not i:
                 zero = digest
+            return files
 
-        try:
-            deliver(target, {"start": self.start}, owner, closed=closed, process=process,
-                    guard=check, cleared=clearance, admitted=admitted)
-        except _MatchEnded:
+        # Keep termination latched through final revocation and cleanup. A
+        # witnessed boundary cannot rearm the series over an owner stop.
+        with _termination() as stopping:
             guard()
-            if not _clear([Path.home() / ".local/share/party-line" / _SOURCE]):
-                raise PermissionError("Warsong boundary held")
-            self.held = False
-            return "match_ended"
+            match = self._match(*observe(), None)
+            admitted = time.time()
+            zero = None
+            try:
+                _deliver(target, {"start": self.start}, owner, closed=closed, process=process,
+                         guard=check, cleared=clearance, admitted=admitted, stopping=stopping)
+            except _MatchEnded:
+                if not _clear([Path.home() / ".local/share/party-line" / _SOURCE]):
+                    raise PermissionError("Warsong boundary held")
+                guard()
+                self.held = False
+                return "match_ended"
         return "held"
