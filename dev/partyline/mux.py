@@ -8,6 +8,10 @@ HEADER = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
 FRAME_MS = 50
 FRAMES = 40
 BLOCK_MS = FRAMES * FRAME_MS
+# Joel's December 20 program delay, measured from the real capture clock.
+# The separate maximum age is the original Party Line withdrawal rule.
+PROGRAM_DELAY_SECONDS = 15
+MAX_CAMERA_AGE_SECONDS = 70
 VIDEO, AUDIO = 9, 8
 STANDBY_SHA = "c4c2fa16c042d768e390470673452d7635011b376da13897e7a635151abe3e00"
 
@@ -15,6 +19,11 @@ STANDBY_SHA = "c4c2fa16c042d768e390470673452d7635011b376da13897e7a635151abe3e00"
 def require(ok):
     if not ok:
         raise ValueError("invalid Party Line fragment")
+
+
+def latest_eligible(origin, now):
+    """Index of the last complete block whose newest frame is delayed."""
+    return int((now - origin - PROGRAM_DELAY_SECONDS) // (BLOCK_MS // 1000)) - 1
 
 
 def packet(kind, ms, data):

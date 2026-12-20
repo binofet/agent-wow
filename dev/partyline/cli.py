@@ -260,7 +260,7 @@ class Camera:
 
     def probe(self, slate):
         _, _, _, origin, _ = self.args
-        start = int((time.time() - origin - 30) // 2) - 2
+        start = mux.latest_eligible(origin, time.time()) - 1
         splicer = mux.Splicer(slate)
         for n in (start, start + 1):
             item = self.pvp.prepare(*self.args, n, lane=self.lane)

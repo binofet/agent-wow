@@ -484,12 +484,12 @@ def serve(root, identity, take, origin, until, *, lane=None):
     # slots before spending resources on any subsequent block.
     width = 2 if camera is not None else 1
     pending = deque()
-    n = int((time.time() - origin - 30) // SECONDS) - 2
+    n = mux.latest_eligible(origin, time.time()) - 1
     with open(os.devnull, "wb") as sink, ThreadPoolExecutor(max_workers=width) as pool:
         try:
             while release.covers(until, time.time() + SECONDS):
                 while len(pending) < width:
-                    due = origin + (n + 1) * SECONDS + 30
+                    due = origin + (n + 1) * SECONDS + mux.PROGRAM_DELAY_SECONDS
                     if not release.covers(until, due + SECONDS):
                         break
                     pending.append(pool.submit(convert, n, due))

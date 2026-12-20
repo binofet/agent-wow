@@ -9,6 +9,7 @@ import time
 from .director import AudioGuard, Director, finish_cut
 from .link import Link
 from .music import Unavailable
+from .mux import MAX_CAMERA_AGE_SECONDS, PROGRAM_DELAY_SECONDS
 from .mux import AUDIO, BLOCK_MS, FRAME_MS, VIDEO, Block, Splicer, packet
 
 _TAG_TICK = .001  # Existing finite-session sampling rule. Never bounds ongoing YouTube.
@@ -200,7 +201,7 @@ class Verified:
         # Legacy approved readers supply just the end of a fixed-length
         # block. A cut ledger can show that it actually took longer.
         start = self.captured - BLOCK_MS/1000 if self.oldest is None else self.oldest
-        return 30 <= now - self.captured <= now - start < 70
+        return PROGRAM_DELAY_SECONDS <= now - self.captured <= now - start < MAX_CAMERA_AGE_SECONDS
 
 
 @dataclass(frozen=True)

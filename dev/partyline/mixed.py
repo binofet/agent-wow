@@ -11,7 +11,7 @@ from pathlib import Path
 import threading
 import time
 
-from . import pvp, release, warsong, world
+from . import mux, pvp, release, warsong, world
 from .mux import require
 
 _ALIASES = {"WORLD": "World", "INSTANCE": "West"}
@@ -246,7 +246,7 @@ class _Producer(world._Producer):
             # zero cannot play. Bound the binding by the actual oldest
             # readback of block one, rounded down, even when we rounded
             # the delay clock up. This never ends the owner's commission.
-            until = starts[1] + 70
+            until = starts[1] + mux.MAX_CAMERA_AGE_SECONDS
             self.media_cutoff = pvp.Cutoff(until)
             if self.take.until != release.OWNER_STOP:
                 until = min(until, self.take.until)
@@ -399,8 +399,7 @@ class _Lane:
 
     @staticmethod
     def _latest(writer, now):
-        # pvp.serve asks for n, n+1 after the existing 30 s minimum delay.
-        return int((now - writer.take.origin - 30) // pvp.SECONDS) - 1
+        return mux.latest_eligible(writer.take.origin, now)
 
     def _spend(self, candidate):
         # Keep the viewer and the exact next frame, never the old control.
