@@ -289,6 +289,7 @@ class ObservationClock:
         self.offset = 0
         self.verified_ns = 0
         self.last_pts = -1
+        self.last_elapsed_ns = -1
         self.fields = {"firstUncoveredFrame": 0}
 
     def update(self, log, path):
@@ -306,9 +307,9 @@ class ObservationClock:
                 raise RuntimeError("Frame clock was truncated")
             rows.seek(self.offset)
             while (line := rows.readline()).endswith(b"\n"):
-                utc, pts = map(int, line.split(b","))
+                utc, pts, elapsed_ns = map(int, line.split(b","))
                 if (utc <= self.fields.get("viewerThroughUtcNs", 0) or pts <= self.last_pts
-                        or not self.offset and pts != 0):
+                        or elapsed_ns <= self.last_elapsed_ns or not self.offset and (pts or elapsed_ns)):
                     raise RuntimeError("Invalid frame clock")
                 if utc > self.verified_ns:
                     break  # Revisit this frame only after another verified scene.
@@ -316,6 +317,7 @@ class ObservationClock:
                 self.fields["viewerThroughUtcNs"] = utc
                 self.fields["firstUncoveredFrame"] += 1
                 self.last_pts = pts
+                self.last_elapsed_ns = elapsed_ns
                 self.offset = rows.tell()
 
 

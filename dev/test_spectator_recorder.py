@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from spectator.audio_capture import GameAudio
-from spectator.desktop_capture import TimestampedFrames
+from spectator.desktop_capture import CaptureError, TimestampedFrames
 from spectator.package_recorder import stage
 from spectator.ui_profile import import_ui_profile, lua_literal, read_recount_settings
 
@@ -259,6 +259,63 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertEqual(status["viewerThroughUtcNs"], last)
         self.assertEqual(status["firstUncoveredFrame"], 52)
         self.assertNotIn("fixture-west", json.dumps(status))
+
+    def test_observation_rejects_missing_or_duplicate_slots_before_writing(self):
+        # On either side of the 50 ms midpoint, millisecond rounding alone
+        # cannot distinguish slot 1 from slot 2.
+        for at, slot in ((49_999_999, 1), (83_333_334, 3)):
+            with self.subTest(slot=slot), tempfile.TemporaryFile() as frames:
+                clock = StringIO()
+                stream = TimestampedFrames(frames.fileno(), 2, 2, 30)
+                first = 1700000000123456789
+                for ns in (0, 33_000_000):
+                    stream.write_frame(bytes(16), ns, frame_clock=clock, utc_ns=first + ns)
+                before = frames.tell(), clock.getvalue()
+                with self.assertRaisesRegex(CaptureError, f"expected capture slot 2, got {slot}"):
+                    stream.write_frame(bytes(16), at, frame_clock=clock, utc_ns=first + at)
+                self.assertEqual((frames.tell(), clock.getvalue()), before)
+
+    @unittest.skipUnless(os.environ.get("WB_TEST_FFMPEG"), "set WB_TEST_FFMPEG for the offline FFmpeg fixture")
+    def test_observation_jitter_preserves_measured_clocks_and_exact_encoded_cuts(self):
+        ffmpeg = Path(os.environ["WB_TEST_FFMPEG"])
+        for mode in ("none", "game"):
+            with self.subTest(mode=mode), tempfile.TemporaryFile() as frames, tempfile.TemporaryFile() as sound:
+                out = self.root / mode
+                out.mkdir()
+                r = self.run_launcher("West", "127.0.0.3", "--observation-only", "--audio", mode,
+                                      display="private", session="fixture-west")
+                stream = TimestampedFrames(frames.fileno(), 64, 48, 30)
+                clock = StringIO()
+                first = 1700000000123456789
+                for i in range(540):
+                    ns = 7_997_000_000 if i == 240 else round(i * 1e9 / 30)
+                    stream.write_frame(bytes((i % 256, 40, 90, 0)) * (64 * 48), ns,
+                                       frame_clock=clock, utc_ns=first + ns)
+                self.assertEqual(clock.getvalue().splitlines()[240], f"{first + 7_997_000_000},8000,7997000000")
+                frames.seek(0)
+                sound.write(struct.pack("<hh", 1200, -900) * (18 * 48000))
+                sound.seek(0)
+                audio = Mock(monitor=Mock(return_value=sound)) if mode == "game" else None
+                start = r["start_encoder"]
+                def spawn(role, command, _log, _env, **options):
+                    if role == "desktop_capture":
+                        return SimpleNamespace(stdout=frames)
+                    self.assertEqual(role, "encoder")
+                    subprocess.run(command, stdin=options["stdin"], pass_fds=options["pass_fds"],
+                                   check=True, capture_output=True)
+
+                with patch.dict(start.__globals__, {"spawn": spawn, "FFMPEG": ffmpeg}):
+                    start("0x1", out / "cut-%03d.mkv", {}, audio,
+                          SimpleNamespace(record_fps=30, record_width=None), desktop_size=(64, 48))
+                cuts = sorted(out.glob("cut-*.mkv"))
+                self.assertEqual(len(cuts), 3)
+                for cut, count in zip(cuts, (240, 240, 60)):
+                    probe = subprocess.check_output([ffmpeg.with_name("ffprobe"), "-v", "error", "-show_entries",
+                                                     "frame=stream_index,pts", "-of", "json", cut])
+                    decoded = json.loads(probe)["frames"]
+                    self.assertEqual(any(f["stream_index"] == 1 for f in decoded), mode == "game")
+                    pts = [f["pts"] for f in decoded if f["stream_index"] == 0]
+                    self.assertEqual([t - pts[0] for t in pts], [round(i * 1000 / 30) for i in range(count)])
 
     def test_muted_observation_uses_closed_segments_and_no_audio_graph(self):
         r = self.run_launcher("World", "127.0.0.2", "--observation-only", "--audio", "none",
