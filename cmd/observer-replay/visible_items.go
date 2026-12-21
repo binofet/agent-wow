@@ -19,7 +19,12 @@ import (
 var equipmentData []byte
 
 var equipmentTemplates = sync.OnceValues(func() (map[uint32][]byte, error) {
-	z, err := gzip.NewReader(bytes.NewReader(equipmentData))
+	return decodeVisibleTemplates(equipmentData)
+})
+
+// Both offline tables use a length prefix and start each reply with its entry.
+func decodeVisibleTemplates(compressed []byte) (map[uint32][]byte, error) {
+	z, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, err
 	}
@@ -33,20 +38,20 @@ var equipmentTemplates = sync.OnceValues(func() (map[uint32][]byte, error) {
 		n := binary.LittleEndian.Uint32(data)
 		data = data[4:]
 		if n < 4 || uint64(n) > uint64(len(data)) {
-			return nil, fmt.Errorf("invalid equipment template length %d", n)
+			return nil, fmt.Errorf("invalid viewer template length %d", n)
 		}
 		id := binary.LittleEndian.Uint32(data)
 		if id == 0 || id&recordedQueryMissing != 0 || result[id] != nil {
-			return nil, fmt.Errorf("invalid equipment entry %d", id)
+			return nil, fmt.Errorf("invalid viewer template entry %d", id)
 		}
 		result[id] = data[:n:n]
 		data = data[n:]
 	}
 	if len(data) != 0 || len(result) == 0 {
-		return nil, fmt.Errorf("incomplete equipment table")
+		return nil, fmt.Errorf("incomplete viewer template table")
 	}
 	return result, nil
-})
+}
 
 // Replace the entire connection-local set before sending the corresponding
 // creates or deltas. Serialize replies with replacement, including worldports.
