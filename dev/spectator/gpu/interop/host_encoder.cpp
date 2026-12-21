@@ -133,6 +133,26 @@ static_assert([] {
     return true;
 }());
 
+// Both observation profiles need independently decodable pictures, including
+// the first one after entry. Only the masked profile changes any pixels.
+struct SceneProfile {
+    const char* name{};
+    bool masked{};
+    bool all_idr() const { return name != nullptr; }
+};
+
+SceneProfile scene_profile(const char* name, const WbHostEncoderInfo& info) {
+    if (!name) return {};
+    constexpr const char* masked = "filtered-720p-idr-v2";
+    constexpr const char* full = "full-ui-720p-idr-v1";
+    if (info.width != 1280 || info.height != 720 || info.pitch != 1280 * 4 ||
+        info.output_format != WB_HOST_ENCODER_MATROSKA)
+        throw std::runtime_error("unsupported filtered GPU layout");
+    if (std::strcmp(name, masked) == 0) return {masked, true};
+    if (std::strcmp(name, full) == 0) return {full, false};
+    throw std::runtime_error("unknown GPU scene profile");
+}
+
 struct Cuda {
     Library driver{"libcuda.so.1"};
     tcuGetErrorName* error_name = driver.load<tcuGetErrorName>("cuGetErrorName");
@@ -151,6 +171,7 @@ struct Cuda {
     // cuMemsetD2D32Async is not declared in the vendored subset of the driver API.
     typedef CUresult CUDAAPI Fill32(CUdeviceptr, size_t, unsigned int, size_t, size_t, CUstream);
     Fill32* fill_scene{};
+    SceneProfile scene{};
     CUcontext context{};
     CUstream stream{};
     CUexternalMemory external{};
@@ -222,13 +243,8 @@ struct Cuda {
     }
 
     void configure_privacy(const WbHostEncoderInfo& info) {
-        const char* profile = std::getenv("WB_GPU_CAPTURE_PRIVACY");
-        if (!profile) return;
-        if (std::strcmp(profile, "filtered-720p-idr-v2") != 0 ||
-            info.width != 1280 || info.height != 720 || info.pitch != 1280 * 4 ||
-            info.output_format != WB_HOST_ENCODER_MATROSKA)
-            throw std::runtime_error("unsupported filtered GPU privacy layout");
-        fill_scene = driver.load<Fill32>("cuMemsetD2D32Async");
+        scene = scene_profile(std::getenv("WB_GPU_CAPTURE_PRIVACY"), info);
+        if (scene.masked) fill_scene = driver.load<Fill32>("cuMemsetD2D32Async");
     }
 
     void transfer(size_t pitch, size_t height) const {
@@ -472,8 +488,8 @@ struct Encoder {
         auto& config = preset.presetCfg;
         // Only the filtered viewer is paced from individual compressed pictures.
         // No picture may reference entry UI or a skipped presentation slot.
-        config.frameIntervalP = cuda.fill_scene ? 0 : 1;
-        config.gopLength = cuda.fill_scene ? 1 : info.fps;
+        config.frameIntervalP = cuda.scene.all_idr() ? 0 : 1;
+        config.gopLength = cuda.scene.all_idr() ? 1 : info.fps;
         config.rcParams.enableLookahead = 0;
         config.rcParams.zeroReorderDelay = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
@@ -658,13 +674,13 @@ extern "C" int wb_host_encoder_encode(WbHostEncoder* consumer, uint64_t sequence
         consumer->cuda.transfer(consumer->pitch, consumer->height);
         consumer->encoder.encode(consumer->width, consumer->height, consumer->pitch,
                                  static_cast<uint32_t>(consumer->frames), timestamp, consumer->output,
-                                 consumer->cuda.fill_scene != nullptr);
+                                 consumer->cuda.scene.all_idr());
         current.restore();
         consumer->last_sequence = sequence;
         consumer->last_timestamp = timestamp;
         ++consumer->frames;
-        if (consumer->frames == 1 && consumer->cuda.fill_scene)
-            std::fprintf(stderr, "WB_GPU_PRIVACY filtered-720p-idr-v2\n");
+        if (consumer->frames == 1 && consumer->cuda.scene.name)
+            std::fprintf(stderr, "WB_GPU_PRIVACY %s\n", consumer->cuda.scene.name);
         return consumer->frame_limit && consumer->frames==consumer->frame_limit ? WB_HOST_ENCODER_COMPLETE : WB_HOST_ENCODER_OK;
     } catch (const std::exception& exception) {
         consumer->failed = true;

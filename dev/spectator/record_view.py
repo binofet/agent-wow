@@ -96,6 +96,8 @@ parser.add_argument("--observation-only", action="store_true",
                     help="private window with a public alias, filtered loopback port, exact GUID and session only")
 parser.add_argument("--select-observation", action="store_true",
                     help="enter the one filtered character once on a fresh private viewer")
+parser.add_argument("--full-game-ui", action="store_true",
+                    help="retain the native game UI on a muted, offscreen WarcraftBuddy PvP observation")
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
 parser.add_argument("--event-feed", action="store_true",
                     help="show the watched Buddy's whispers, system lines, loot rolls, loot and money in the viewer chat frame")
@@ -155,6 +157,9 @@ RECORD_WINDOW = args.record_desktop or PRIVATE and not FILTERED_GPU
 RECORDING = not DESKTOP or args.record_desktop
 if args.select_observation and not args.observation_only:
     parser.error("--select-observation requires --observation-only")
+if args.full_game_ui and (not FILTERED_GPU or NAME != "PvP" or args.audio != "none"
+                          or not re.fullmatch(r"spc1-[0-9a-f]{32}", SESSION)):
+    parser.error("--full-game-ui requires a muted offscreen PvP observer selection")
 if args.observation_only:
     if (not PRIVATE or args.party_chat or args.event_feed or args.listen_game_audio or args.ui_source is not None
             or args.observed_packets is not None or args.capture_viewer_wire is not None):
@@ -1318,7 +1323,7 @@ def record_gpu(env):
         prepare(env, video)
         gpu = GpuCapture(WORK, PACKAGE, NAME, FFMPEG, device, spool,
                          args.shared_prefix.resolve() if args.shared_prefix else None)
-        gpu.stage(PROTON, private_input=FILTERED_GPU)
+        gpu.stage(PROTON, private_input=FILTERED_GPU, full_game_ui=args.full_game_ui)
         renderer_env = gpu.renderer_environment(env, video)
 
         def wait_gpu(predicate, seconds, description, logfile=None):
