@@ -271,6 +271,8 @@ class LocalInput(InputFixture):
 
 
 class SupervisedInput(InputFixture):
+    supervised = True
+
     async def test_clear_detaches_before_pending_and_next_read_close(self):
         self.stalled = asyncio.Event()
         waiting, writer = await self.open_request(SNAPSHOT)

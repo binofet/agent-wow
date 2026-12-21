@@ -145,7 +145,12 @@ async def camera_once(watch, spec):
         watch.loss_fd = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
         stack.callback(os.close, watch.loss_fd)
         async with watch.camera_listener():
-            return await _camera_once(watch, spec, stack)
+            code, peer, sock = await _camera_once(watch, spec, stack)
+        # The viewer is gone. Close its listener and every held read before
+        # waiting for any CLI response. Only the identity handles are needed.
+        await detached(watch, peer, sock,
+                       lambda *args: roster_query(spec.wb, watch.target.parent, *args))
+        return code
 
 
 async def _camera_once(watch, spec, stack):
@@ -179,9 +184,7 @@ async def _camera_once(watch, spec, stack):
                 await child
     require(child.result() == 0 and not select.select([watch.loss_fd], [], [], 0)[0],
             "unacknowledged camera withdrawal")
-    await detached(watch, peer, sock,
-                   lambda *args: roster_query(spec.wb, watch.target.parent, *args))
-    return child.result()
+    return child.result(), peer, sock
 
 
 class Handoff:
