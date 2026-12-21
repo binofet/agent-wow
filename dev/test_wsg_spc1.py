@@ -37,7 +37,9 @@ STEP = record(4, MOVE.pack(0, 10, 5, 8, 2, 0))
 
 class SpectatorScene(unittest.TestCase):
     def test_split_snapshot_and_live_projection(self):
-        scene = Scene(42, 489)
+        roster = {42: "Alpha", 43: "Beta", 44: "Hidden"}
+        scene = Scene(42, 489, names=roster)
+        roster.clear()
         scene.apply(FIRST)
         with self.assertRaises(ValueError):
             scene.snapshot()
@@ -45,6 +47,9 @@ class SpectatorScene(unittest.TestCase):
         view = scene.snapshot()
         self.assertNotIn("987654321", json.dumps(view))
         self.assertEqual(view["self"]["guid"], "42")
+        self.assertEqual(view["self"]["characterName"], "Alpha")
+        self.assertEqual(view["nearbyPlayers"][0]["characterName"], "Beta")
+        self.assertNotIn("Hidden", json.dumps(view))
         self.assertEqual(view["self"]["raceId"], 1)
         self.assertEqual(view["self"]["classId"], 5)
         self.assertEqual(view["nearbyPlayers"][0]["appearance"]["gender"], 1)
@@ -56,11 +61,13 @@ class SpectatorScene(unittest.TestCase):
         self.assertEqual(view["self"]["health"], 0)
         self.assertEqual(view["self"]["appearance"]["visibleItems"][0]["entryId"], 0)
         self.assertFalse(view["nearbyPlayers"])
+        self.assertNotIn("Beta", json.dumps(view))
 
     def test_arathi_is_a_separate_binding(self):
-        scene = Scene(42, 529)
+        scene = Scene(42, 529, names={42: "Unknown", 43: "not a name"})
         scene.apply(batch(BEGIN, avatar(42), avatar(43), END, snapshot=True, map_id=529))
         self.assertEqual(scene.snapshot()["self"]["mapId"], 529)
+        self.assertNotIn("characterName", json.dumps(scene.snapshot()))
         with self.assertRaises(ValueError):
             scene.apply(batch(STEP))
 
