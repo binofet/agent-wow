@@ -733,6 +733,13 @@ def cleanup(env, *, canceled_before_encoder_output=False, desktop_eof=False):
         if encoder.poll() is None:
             outcomes["encoder"] = stop_child(encoder, signal.SIGTERM, 5)
 
+    # Full-UI WarcraftBuddy takes have a single watched world connection.
+    # Killing Wine first closes that connection and makes the observer exit
+    # with EOF (1) before we can reap it. GPU finalization has already run.
+    # Keep the exact first outcome, including an unexpected earlier exit.
+    if FILTERED_GPU and args.full_game_ui and NAME == "PvP" and "observer" in children:
+        outcomes["observer"] = stop_child(children["observer"], signal.SIGTERM, 5)
+
     prefix = WORK / ".proton/pfx"
     if "renderer" in children and prefix.is_dir():
         wine_env = env.copy()
@@ -750,7 +757,7 @@ def cleanup(env, *, canceled_before_encoder_output=False, desktop_eof=False):
             wine["error"] = str(error)
 
     for role, process in reversed(children.items()):
-        if role != "encoder":
+        if role != "encoder" and role not in outcomes:
             outcomes[role] = stop_child(process, signal.SIGTERM, 5)
             if role == "private_watch" and outcomes[role]["returncode"] not in (0, -signal.SIGTERM):
                 outcomes[role]["error"] = "private viewer monitor failed"

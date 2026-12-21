@@ -370,6 +370,48 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.addCleanup(recorder["observation_clock"].close)
         self.assertTrue(recorder["FILTERED_GPU"] and recorder["args"].full_game_ui)
 
+    def test_full_game_ui_pvp_reaps_observer_before_wine_closes_the_world(self):
+        from spectator.warcraft_handoff import _children_closed
+        for alias, prior in (("PvP", None), ("PvP", 1), ("World", None), ("West", None)):
+            with self.subTest(alias=alias, prior=prior):
+                session = "spc1-" + "a" * 32 if alias == "PvP" else "aw-12345"
+                recorder = self.launcher("--observation-only", "--select-observation",
+                                         "--full-game-ui", name=alias, session=session, observed=False)
+                cleanup = recorder["cleanup"]
+                (recorder["WORK"] / ".proton/pfx").mkdir(parents=True, exist_ok=True)
+                observer = Mock(poll=Mock(return_value=prior))
+                children = {"display": Mock(), "observer": observer, "renderer": Mock(),
+                            "private_watch": Mock()}
+                for role in ("display", "renderer", "private_watch"):
+                    children[role].poll.return_value = None
+                    children[role].wait.return_value = -signal.SIGTERM
+
+                def reap(timeout):
+                    observer.poll.return_value = -signal.SIGTERM
+                    return -signal.SIGTERM
+
+                def stop_wine(*args, **kwargs):
+                    if observer.poll() is None:
+                        # The watched observer sees a game socket EOF.
+                        observer.poll.return_value = 1
+                    return SimpleNamespace(returncode=0)
+
+                observer.wait.side_effect = reap
+                with patch.dict(cleanup.__globals__, {"children": children}), \
+                        patch.object(subprocess, "run", side_effect=stop_wine) as wine:
+                    receipt = cleanup({})
+                wine.assert_called_once()
+                children["renderer"].send_signal.assert_called_once_with(signal.SIGTERM)
+                if alias == "PvP" and prior is None:
+                    observer.send_signal.assert_called_once_with(signal.SIGTERM)
+                    observer.wait.assert_called_once_with(timeout=5)
+                    self.assertEqual(receipt["observer"], dict(action="SIGTERM", returncode=-signal.SIGTERM))
+                else:
+                    observer.send_signal.assert_not_called()
+                    self.assertEqual(receipt["observer"], dict(action="already_exited", returncode=1))
+                self.assertEqual(_children_closed(dict(receipt, gpu_finalize={}, final_media={})),
+                                 alias == "PvP" and prior is None)
+
     def test_full_game_ui_pve_requires_muted_filtered_selection_and_matching_session(self):
         args = ("--observation-only", "--select-observation", "--full-game-ui")
         for alias in ("World", "West"):
