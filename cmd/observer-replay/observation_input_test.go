@@ -130,6 +130,20 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 				if fault == "renamed" {
 					result = strings.Replace(result, "Éva", "Nora", 1)
 				}
+			case "equipped", "removed":
+				// Slot zero may be omitted by protobuf JSON. Keep distinct entries
+				// for self, owner and nearby player to expose any identity mix-up.
+				for i, entry := range []int{101, 202, 303} {
+					if fault == "removed" {
+						entry = 0
+					}
+					gear := fmt.Sprintf(`"playerFlags":3072,"visibleItems":[{"entryId":45},{"slot":4,"entryId":%d,"packedEnchantment":0},{"slot":14,"entryId":67},{"slot":18,"packedEnchantment":8}]`, entry)
+					if i == 0 {
+						result = strings.Replace(result, `"visibleItems":[{"slot":4,"entryId":123,"itemGuid":"PRIVATE"}]`, gear, 1)
+					} else {
+						result = strings.Replace(result, `"appearance":{"genderKnown":true}`, `"appearance":{"genderKnown":true,`+gear+`}`, 1)
+					}
+				}
 			case "flags":
 				result = strings.Replace(result, `"self":{`, `"self":{"unitFlagsKnown":true,"unitFlags":4294967295,"healthKnown":true,"dynamicFlags":123,"unitBytes1":11,"entry":123,`, 1)
 			case "duplicate":
@@ -635,5 +649,42 @@ func TestObservationInputPublicNames(t *testing.T) {
 	check(first, second, "Nora")
 	if err := w.replacePublicNames(second, sample("transfer")); err != nil || len(w.liveNames) != 0 {
 		t.Fatal("old map names")
+	}
+}
+
+func TestObservationInputVisibleGear(t *testing.T) {
+	f := newObservationFixture(t, "west", 11, 429)
+	for _, mode := range []string{"equipped", "removed"} {
+		f.fault.Store(mode)
+		frame, err := f.viewer.sample(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame = f.viewer.presentation.frame(frame)
+		check := func(body []byte, want uint32) {
+			t.Helper()
+			if mode == "removed" {
+				want = 0
+			}
+			fields := readViewTestFields(t, body)
+			for index, value := range map[int]uint32{0x96: 3072, 0x11b: 45, 0x123: want, 0x124: 0, 0x137: 67, 0x140: 8} {
+				if got, ok := fields[index]; !ok || got != value {
+					t.Fatalf("%s field %x got %d known %t want %d", mode, index, got, ok, value)
+				}
+			}
+			for _, index := range []int{0x11c, 0x125, 0x13f} {
+				if _, ok := fields[index]; ok {
+					t.Fatalf("unknown field %x populated", index)
+				}
+			}
+		}
+		c := frame.actor
+		check(liveSelfCreate(c, frame.pose, 0)[80:], 101)
+		check(liveSelfValues(c)[5+len(packedGUID(c.GUID)):], 101)
+		for guid, want := range map[uint64]uint32{3: 202, 4: 303} {
+			u := frame.scene[guid]
+			check(u.create(0)[8+len(packedGUID(guid))+30+36:], want)
+			check(u.values()[5+len(packedGUID(guid)):], want)
+		}
 	}
 }
