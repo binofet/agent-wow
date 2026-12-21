@@ -7,6 +7,7 @@ adopt a running recorder, clear a previous pin, or resume a failed take.
 import argparse
 import asyncio
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from hashlib import sha256
 from http.client import parse_headers
 from io import BytesIO
@@ -22,6 +23,7 @@ import sys
 from partyline import cli, pvp, terminal, warsong
 from .gpu_capture import DEVICE, verified_scene_ui
 from .private_preview import Changes, read, require
+from .world_views import View
 
 
 LANE = "PVP"
@@ -120,12 +122,26 @@ def _claim(state, session):
     return generation, directory
 
 
-def _record(package, shared, address, b, root):
+def _sound_kit(manifest):
+    # The packaged launcher checks the installed helper bytes. Additionally
+    # pin their interface to the very same reviewed source as this camera.
+    try:
+        from .gpu_audio import SceneAudio
+        sources = Path(__file__).parent
+        return (manifest["launcher"]["sha256"] == sha256((sources / "record_view.py").read_bytes()).hexdigest()
+                and all(manifest["launcherFiles"][name] == sha256((sources / name).read_bytes()).hexdigest()
+                        for name in ("gpu_audio.py", "audio_capture.py")))
+    except (ImportError, KeyError, TypeError, OSError):
+        return False
+
+
+def _record(package, shared, address, b, root, *, scene_audio=False):
     require(IPv4Address(address).is_loopback, "viewer must use loopback")
     terminal._directory(package)
     launcher = package / "record_view.py"
     manifest = read(package / "manifest.json")
-    require(sha256(launcher.read_bytes()).hexdigest() == manifest["launcher"]["sha256"],
+    code = launcher.read_bytes()
+    require(sha256(code).hexdigest() == manifest["launcher"]["sha256"],
             "changed recorder package")
     args = [sys.executable, "-B", launcher, ALIAS, str(b["port"]), b["characterGuid"],
             b["sessionId"], "offscreen", address, "--output-root", root,
@@ -133,6 +149,10 @@ def _record(package, shared, address, b, root):
             "--render-backend", "dxvk", "--render-device", DEVICE, "--viewport", "1280x720",
             "--render-fps", "30", "--background-fps", "30", "--record-fps", "30",
             "--shared-data", shared]
+    # Older, muted packages remain eligible. Never substitute --audio game,
+    # a default device or a mixed monitor for a missing renderer proof.
+    if scene_audio and b["mapId"] == 489 and _sound_kit(manifest):
+        args.append("--scene-audio")
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "PATH", "WB_VIEWER_TEMPLATE",
                                       "WB_PROTON", "WB_STEAM_ROOT", "WB_STEAM_RUNTIME", "WB_WINESERVER",
                                       "WB_XVFB", "WB_GPU_CAPTURE_BITRATE") if k in os.environ}
@@ -201,7 +221,8 @@ def _recorder(state, directory, spec, b):
         reservation.write(directory.parent.name.encode())
         reservation.flush()
         root = directory / "take"
-        child = _record(spec.package, spec.shared_data, spec.address, b, root)
+        options = {"scene_audio": True} if getattr(spec, "scene_audio", False) else {}
+        child = _record(spec.package, spec.shared_data, spec.address, b, root, **options)
         try:
             yield child
         finally:
@@ -314,6 +335,16 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
         _verify(b, pid, lost)
         check()
         require(terminal._clear([release]), "PVP already released")
+        # The bridge verifies active match, exact map, subscription and
+        # player on each filtered read. Extended maps keep their own
+        # existing neutral, silent path, never a Warsong panel.
+        view = sound = None
+        if b["mapId"] == 489:
+            if getattr(spec, "team_stats", False):
+                view = View(b["port"], b["characterGuid"], b["sessionId"])
+            if getattr(spec, "scene_audio", False) and "sceneAudio" in read(work / "recording-status.json"):
+                from .gpu_audio import SceneAudio
+                sound = SceneAudio()
 
         def attest(original, status):
             # The filtered viewer brackets every read with describe, validates
@@ -321,7 +352,10 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
             # only on success. Do not put blocking RPC in the delivery lock.
             check()
             require(original == evidence, "wrong camera evidence")
-            return _coverage(status, recorder.pid, generation, coverage)
+            sample = _coverage(status, recorder.pid, generation, coverage)
+            if view is not None or sound is not None:
+                return replace(sample, map_id=b["mapId"], view=view, bridge_pid=pid)
+            return sample
 
         confirmed = False
 
@@ -355,6 +389,8 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
         require(aliases[LANE] == ALIAS, "incompatible PVP alias")
         stack.enter_context(receiver)
         options = {} if source_fd is None else {"source_fd": source_fd}
+        if sound is not None:
+            options["sound"] = sound
         try:
             stage(directory, receivers, receiver.output, attest=attest, loss_fd=lost.events.fileno(),
                   offer=offer, withdraw=receiver.withdraw, report_gap=gap, **options)
@@ -375,6 +411,10 @@ if __name__ == "__main__":
     parser.add_argument("package", type=Path)
     parser.add_argument("shared_data", type=Path)
     parser.add_argument("address", help="isolated viewer loopback address")
+    parser.add_argument("--team-stats", action=argparse.BooleanOptionalAction, default=True,
+                        help="use verified nearby counts on Warsong, otherwise preserve the original picture")
+    parser.add_argument("--scene-audio", action="store_true",
+                        help="request isolated renderer evidence on a compatible Warsong recorder")
     parser.add_argument("--handoff-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)

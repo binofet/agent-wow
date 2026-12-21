@@ -94,7 +94,7 @@ def _source_event(source_fd, children):
 
 
 def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, report_gap,
-          source_fd=None):
+          source_fd=None, sound=None):
     """Follow a single explicit recording from its beginning, privately.
 
     attest(evidence, status) supplies an independent, nonblocking Coverage
@@ -110,6 +110,12 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
     not wait on offer. No callback is retried. A lapse ends this stage and
     leaves the recorder alone. A fresh stage needs new clearance and drops
     the entire initial prefix before creating a distinct take.
+
+    For statistics attest the exact filtered world_views.View and map_id
+    on every Coverage, including west_verified for Dire Maul West. Use the
+    same port, body and session as the selected recorder. For isolated PCM
+    pass a fresh gpu_audio.SceneAudio. Absence of either keeps the original
+    picture path. Source loss invalidates both, even during a blocked read.
     """
     import av
 
@@ -174,6 +180,7 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
         start_boundary = initial.get("discardThroughSequence", 0)
         revoked_fd = revoke_writer = invalidator = None
         failures = []
+        inputs = None
 
         def wait():
             readable, _, _ = select.select([cancel, progress.fd], [], [])
@@ -222,7 +229,11 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                 if active != take:
                     return
                 detached = detach_locked()
-            retire(detached, reason)
+            try:
+                if inputs is not None:
+                    inputs.invalidate()
+            finally:
+                retire(detached, reason)
 
         def finish(error=None):
             with guard:
@@ -233,11 +244,17 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                 detached = detach_locked()
                 end_locked(error)
             try:
+                if inputs is not None:
+                    inputs.invalidate(close=True)
+            except BaseException as exc:
+                failures.append(exc)
+            try:
                 retire(detached, "lost viewer or clearance")
             except BaseException as exc:
                 failures.append(exc)
 
         def sample_source():
+            nonlocal start_boundary
             with sampling:
                 require(not ended.is_set(), "recording withdrawn")
                 _source_event(source_fd, children)
@@ -260,7 +277,12 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                     require(not ended.is_set(), "recording withdrawn")
                     clock.advance(sample)
                     expired = None
-                    if current.get("discardThroughSequence", 0) > start_boundary:
+                    boundary = current.get("discardThroughSequence", 0)
+                    require(boundary >= start_boundary, "regressed discard")
+                    if boundary > start_boundary:
+                        start_boundary = boundary
+                        if inputs is not None:
+                            inputs.invalidate()
                         expired = detach_locked()
             if expired is not None:
                 retire(expired, "no new picture for a receiver block")
@@ -329,7 +351,7 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
             require(block.rows[0][0] > boundary, "retired block")
             if block.sequence == 0:
                 with guard:
-                    require(active is None and not ended.is_set(),
+                    require(active is None and not ended.is_set() and start_boundary == boundary,
                             "delivery already active or retired")
                     clock.remaining()
                     if revoked_fd is not None:
@@ -351,11 +373,14 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
 
             def check():
                 check_take()
-                s = observe().status
+                sample = observe()
+                s = sample.status
                 require(s.get("discardThroughSequence", 0) == boundary
                         and owner(target, True)[:2] == (os.fstat(folder_fd).st_dev, os.fstat(folder_fd).st_ino),
                         "changed delivery")
+                proof = None if inputs is None else inputs.check(block, sample)
                 check_take()
+                return proof
 
             check()
             stem = f"{block.sequence:06d}"
@@ -382,16 +407,25 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                 with guard:
                     registering = False
             check()
+            if inputs is not None:
+                inputs.release()
 
-        observe()
+        if getattr(first, "view", None) is not None or sound is not None:
+            from .scene_media import Inputs
+            if sound is not None:
+                from .gpu_audio import SceneAudio
+                require(type(sound) is SceneAudio, "unknown audio adapter")
+            inputs = Inputs(first, sound, finish)
         workers = []
         try:
+            observe()
             for watch_source in (watch_clock, monitor):
                 worker = threading.Thread(target=watch_source)
                 worker.start()
                 workers.append(worker)
             with av.open(media, "r", format="matroska", options={"protocol_whitelist": "pipe"}) as src:
-                extract(src, confirmed(), observe=observe, emit=commit, withdraw=revoke, report_gap=report_gap)
+                extract(src, confirmed(), observe=observe, emit=commit, withdraw=revoke, report_gap=report_gap,
+                        inputs=inputs)
         finally:
             finish()
             for worker in workers:

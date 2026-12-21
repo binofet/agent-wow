@@ -1,4 +1,6 @@
 """Synthetic encoder receipts and owner clearance only. No display or GPU."""
+from dataclasses import replace
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
@@ -85,6 +87,25 @@ class GameUITest(unittest.TestCase):
                     blocks._checked(sample)
             video["captureHealth"] = health | dict(gameUI=gpu.FULL_GAME_UI)
             self.assertEqual(blocks._checked(sample)[0], lane)
+            # Auxiliary observations may only follow this exact filtered
+            # selection. World map zero is distinct from a missing map.
+            pvp = lane == "PVP"
+            session = "spc1-" + "a"*32 if pvp else "aw-12"
+            view = blocks.View(1234, "3", session)
+            bound = replace(sample, view=view, map_id={"WORLD": 0, "INSTANCE": 429, "PVP": 489}[lane],
+                            west_verified=lane == "INSTANCE", bridge_pid=42 if pvp else None,
+                            generation=sha256(session.encode()).hexdigest() if pvp else "owner")
+            pin = blocks._checked(bound)
+            self.assertNotEqual(pin, blocks._checked(replace(bound, view=replace(view, port=1235))))
+            for wrong in (False, 489.0, 529, 429 if lane != "INSTANCE" else 0):
+                with self.assertRaises(ValueError):
+                    blocks._checked(replace(bound, map_id=wrong))
+            if lane == "INSTANCE":
+                with self.assertRaises(ValueError):
+                    blocks._checked(replace(bound, west_verified=False))
+            if pvp:
+                with self.assertRaises(ValueError):
+                    blocks._checked(replace(bound, generation="other"))
             rows = [(i, 0, 0, now - blocks.BLOCK_NS + i * blocks.NS // blocks.FPS)
                     for i in range(blocks.PICTURES)]
             seal = json.loads(blocks._block(sample, "fixture", 0, 8, rows, b"media").manifest)
@@ -92,6 +113,7 @@ class GameUITest(unittest.TestCase):
             self.assertEqual(seal["gameUI"], "full-ui-720p-idr-v1")
             self.assertFalse({"preEncodeMask", "generation", "mapId"} & seal.keys())
             self.assertEqual((seal["audioSource"], seal["panel"]), ("muted", "none"))
+            self.assertEqual(seal, json.loads(blocks._block(bound, "fixture", 0, 8, rows, b"media").manifest))
             with patch.dict(video["captureHealth"], preEncodeMask=gpu.SCENE_MASK):
                 with self.assertRaises(ValueError):
                     blocks._block(sample, "fixture", 0, 8, rows, b"media")
