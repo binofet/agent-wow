@@ -356,6 +356,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 	if b.observationOnly {
 		// Losing the renderer also ends this take, even if the source is healthy.
 		defer b.endObservation()
+		defer world.equipment.replace(liveFrame{})
 	}
 	visuals := b.openVisualEvents(ctx)
 	party := b.readPartyNames(ctx)
@@ -424,6 +425,9 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				}
 				log.Printf("Following %s into %s", b.character.Name, maps.MapName(next.pose.MapID))
 			} else {
+				if b.observationOnly {
+					world.equipment.replace(next)
+				}
 				if next.pose != previous.pose {
 					at := uint32(time.Since(sequence.started).Milliseconds())
 					op, body := livePoseUpdate(next.actor, previous.pose, next.pose, sequence.splineID, sequence.moveOrder, at)
@@ -502,6 +506,9 @@ func (b *liveBuddy) enter(world *worldWire, entry uint16, frame liveFrame, seque
 }
 
 func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *liveSequence) error {
+	if b.observationOnly {
+		world.equipment.replace(frame)
+	}
 	at := uint32(time.Since(sequence.started).Milliseconds())
 	body := liveSelfCreate(frame.actor, frame.pose, at)
 	if body == nil {
@@ -531,6 +538,9 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 }
 
 func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next *liveFrame, sequence *liveSequence, ticks <-chan time.Time) error {
+	if b.observationOnly {
+		world.equipment.replace(liveFrame{})
+	}
 	select {
 	case <-world.teleportAck:
 	default:
