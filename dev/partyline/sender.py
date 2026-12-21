@@ -136,7 +136,7 @@ class Window:
             return False
         return True
 
-    def charge(self, cost, *, current=None, sampled=None, intact=None):
+    def charge(self, cost, *, current=None, sampled=None, intact=None, queued_at=None):
         try:
             pin = self.until is None or current is not None
             version = self.snapshot() if pin and not self.ended else None
@@ -169,6 +169,7 @@ class Window:
                 # A slow closing scan must not extend a camera decision.
                 # Reject this cut and let the existing fallback take over.
                 if (not retained
+                        or (queued_at is not None and not 0 <= now - queued_at <= QUEUE_SECONDS)
                         or (sampled is not None and now >= sampled + self.tick)):
                     self._check_time()
                     return False
@@ -504,6 +505,7 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                             return valid
 
                         return window.charge(cost, current=ready, sampled=sampled,
+                                             queued_at=None if playing else selected.when,
                                              intact=lambda: feeds[selected.lane].intact(selected, prior))
 
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))

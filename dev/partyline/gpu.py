@@ -1,6 +1,8 @@
 """Parent side of the keyless program. Only the normal launcher owns output."""
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -20,15 +22,40 @@ RECORD = struct.Struct("!II32s")
 PROGRAM = "PROGRAM"
 
 
+class LaneSignal:
+    """One nonblocking revocation pipe per public lane, outside the media FIFO."""
+    def __init__(self, reader):
+        self.reader = reader
+        self.events = select.poll()
+        self.events.register(reader, select.POLLIN)
+        self.epoch = 0
+
+    def advance(self, epoch):
+        # Only the pump consumes bytes. Invalidate the old generation BEFORE
+        # draining its wakeup. Never consume a newer revocation on an old record.
+        previous = self.epoch
+        require(epoch >= previous)
+        if epoch != previous:
+            self.epoch = None
+            while previous < epoch:
+                batch = self.reader.read(min(epoch - previous, io.DEFAULT_BUFFER_SIZE))
+                require(batch and batch == b"x" * len(batch))
+                previous += len(batch)
+            self.epoch = epoch
+
+    def current(self, epoch):
+        # A write, writer death or error withdraws even a playing cut. Check
+        # the generation last in case the pump drained the pipe concurrently.
+        return not self.events.poll(0) and self.epoch == epoch
+
+
 @dataclass(frozen=True)
 class Coverage:
     """A gap or take change also revokes work already in the program queue."""
-    program: object
     epochs: tuple
 
     def current(self):
-        active = self.program.epochs
-        return all(active.get(k) == v for k, v in self.epochs)
+        return all(signal.current(epoch) for signal, epoch in self.epochs)
 
     intact = current
 
@@ -100,14 +127,14 @@ class ProgramFeed(sender.Feed):
             if (epoch != self.epoch or item.prepared < self.earliest
                     or any(p.sequence <= self.positions.get(p.stream, 0) for p in item.pins)):
                 return
-            for p in item.pins:
-                self.positions[p.stream] = p.sequence
             if isinstance(item.controls, Coverage):
-                if item.captured <= self.last_end:
+                if item.oldest < self.last_end:
                     return
                 self.last_end = item.captured
             else:
                 self.pending.clear()
+            for p in item.pins:
+                self.positions[p.stream] = p.sequence
             # The inherited FIFO is bounded at three two-second blocks.
             # Its clock starts at composition, never at camera preparation.
             self.pending.append((item.prepared, item, block))
@@ -128,7 +155,7 @@ class ProgramFeed(sender.Feed):
                     self.pending.popleft()
                     break
                 elif (isinstance(item.controls, Coverage)
-                      and self.wall() < item.captured + mux.PROGRAM_DELAY_SECONDS):
+                      and self.wall() < max(p.captured for p in item.pins) + mux.PROGRAM_DELAY_SECONDS):
                     self.reason = "delay_pending"
                     return None
                 else:
@@ -138,6 +165,7 @@ class ProgramFeed(sender.Feed):
                 return None
             self.reason = "selected"
             continuous = (prior is not None and prior.stream == item.stream
+                          and (not isinstance(item.controls, Coverage) or prior.captured == item.oldest)
                           and prior.muted == item.muted and prior.current(self.wall()) and all(
                               p.sequence == last.sequence + 1 for p, last in zip(item.pins, prior.pins)))
             self.primed = True
@@ -161,19 +189,30 @@ class Program:
         self.cutoffs = {}
         self.status = None
         self.depths = {}
-        self.epochs = {}
+        self.signals = {}
         self.gap = None
 
     def _start(self):
         with self.lock:
             require(not self.cancelled and self.child is None)
             env = {k: os.environ[k] for k in ("HOME", "PATH", "LD_LIBRARY_PATH") if k in os.environ}
-            self.child = subprocess.Popen(
-                [sys.executable, "-IB", str(Path(__file__).with_name("gpu_worker.py")),
-                 "dual" if self.dual else "single", "private" if self.private else "output",
-                 str(self.cadence.value), *self.lanes],
-                env=env, close_fds=True, start_new_session=True, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=None if self.private else subprocess.DEVNULL)
+            with ExitStack() as stack:
+                writers = []
+                self.signals = {}
+                if not self.private:
+                    for lane in self.lanes:
+                        r, w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+                        stack.callback(os.close, w)
+                        writers.append(w)
+                        self.signals[lane] = LaneSignal(os.fdopen(r, "rb", buffering=0))
+                    env["PARTYLINE_REVOKE_FDS"] = ",".join(map(str, writers))
+                self.child = subprocess.Popen(
+                    [sys.executable, "-IB", str(Path(__file__).with_name("gpu_worker.py")),
+                     "dual" if self.dual else "single", "private" if self.private else "output",
+                     str(self.cadence.value), *self.lanes],
+                    env=env, close_fds=True, pass_fds=writers, start_new_session=True,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=None if self.private else subprocess.DEVNULL)
 
     def _close(self, cancel=False):
         with self.lock:
@@ -271,7 +310,8 @@ class Program:
         epochs, depths = meta["epochs"], meta["buffers"]
         require(set(epochs) == set(depths) == set(self.lanes)
                 and all(type(n) is int and n >= 0 for n in epochs.values()))
-        self.epochs = epochs
+        for lane, epoch in epochs.items():
+            self.signals[lane].advance(epoch)
         for lane, (seconds, reason) in depths.items():
             require(type(seconds) is int and 0 <= seconds <= mux.MAX_CAMERA_AGE_SECONDS
                     and reason in ("ready", "buffered", "filling", "waiting", "withdrawn",
@@ -280,14 +320,14 @@ class Program:
                 self.event("buffer", lane, "prepared_s", seconds, reason)
                 self.depths[lane] = seconds, reason
         gap = meta.get("gap")
-        require(gap in (None, "verification_deadline", "verification_failed", "revoked"))
+        require(gap in (None, "verification_deadline", "verification_busy", "verification_failed", "revoked"))
         if self.gap != gap:
             self.gap = gap
             if gap:
                 self.event("program gap", gap)
         if rows:
             require(len(meta["seals"]) == len(rows))
-            return Coverage(self, tuple((row[0], epochs[row[0]]) for row in rows))
+            return Coverage(tuple((self.signals[row[0]], epochs[row[0]]) for row in rows))
 
     def _picture(self, check=None):
         from .cli import Camera, Problem
@@ -350,10 +390,13 @@ class Program:
                 start = origin + seq * pvp.SECONDS
                 seals = ()
                 if not self.private:
+                    end = meta["end"]
+                    require(type(end) is int and start < end <= start + pvp.SECONDS)
                     seals = tuple(tuple(v) for v in meta["seals"][len(pins)])
                     require(len(seals) == 4 and all(len(v) == 3 and
                             all(type(x) is int for x in v) for v in seals))
-                pin = camera.bound(pvp.Shot(seq, start + pvp.SECONDS, b"", start, until,
+                oldest = start if self.private else end - pvp.SECONDS
+                pin = camera.bound(pvp.Shot(seq, start + pvp.SECONDS, b"", oldest, until,
                                             cutoff, muted=muted), seals=seals)
                 now = time.time()
                 if not (pin.current(now) if self.private else pin.staging(now)):
@@ -363,7 +406,8 @@ class Program:
             lanes.append(lane)
             pins.append(pin)
         require(type(meta["prepared"]) in (float, int) and 0 < meta["prepared"] <= sender.boot())
-        return Picture(pins[0].sequence, max(p.captured for p in pins), raw,
+        captured = max(p.captured for p in pins) if self.private else meta["end"]
+        return Picture(pins[0].sequence, captured, raw,
                        min(p.oldest for p in pins), pins=tuple(pins), lanes=tuple(lanes),
                        prepared=meta["prepared"], muted=pins[0].muted, controls=controls)
 

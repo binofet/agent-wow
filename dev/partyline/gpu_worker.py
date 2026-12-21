@@ -1,6 +1,6 @@
 """Keyless, one-clock Party Line production. No network input or output."""
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as CheckTimeout
 from dataclasses import dataclass, replace
 from fractions import Fraction
 import hashlib
@@ -30,6 +30,27 @@ class Cut:
     first_ns: int | None = None
     registration: tuple | None = None
     revoked: object = None
+    preceding: tuple | None = None
+    end: int | None = None
+
+    def aligned(self, end):
+        """Present exactly [end-2, end), regardless of the camera's UTC phase."""
+        if self.pin.captured == end:
+            return replace(self, end=end, preceding=None)
+        require(self.pin.captured == end + 1)
+        # Both originals are already decoded and pinned together. Use the
+        # same half of each for picture (including panel) and stereo PCM.
+        frames, pcm, muted = self.preceding
+        half = len(self.frames) // 2
+        video = frames[-half:] + self.frames[:half]
+        audio = pcm[len(pcm)//2:] + self.pcm[:len(self.pcm)//2]
+        if muted or self.pin.muted:
+            audio = bytes(len(audio))
+        return replace(self, frames=video, pcm=audio, preceding=None, end=end)
+
+    @property
+    def muted(self):
+        return self.pin.muted or (self.end is not None and not any(self.pcm))
 
     def valid(self):
         if self.revoked is None:
@@ -39,7 +60,7 @@ class Cut:
     def row(self, lane):
         pin = self.pin
         return [lane, pin.version, pin.identity, pin.sequence,
-                self.first_ns, self.registration, pin.muted]
+                self.first_ns, self.registration, self.muted]
 
 
 def planes(frame):
@@ -57,23 +78,36 @@ class Playout:
     """
     CAPACITY = (mux.PROGRAM_DELAY_SECONDS + pvp.SECONDS - 1) // pvp.SECONDS + 1
 
-    def __init__(self, lane):
+    def __init__(self, lane, signal):
         self.lane = lane
+        self.signal = signal
         self.lock = threading.Lock()
         self.queue = deque(maxlen=self.CAPACITY)
-        self.binding = self.previous = None
+        self.binding = self.previous = self.decoded = None
         self.revoked = threading.Event()
         self.generation = 0
         self.reason = "unbound"
 
+    def invalidate(self):
+        # Signal the parent before changing generation or removing any cut.
+        # Never wait for a renderer, verification result or stdout consumer.
+        if not self.revoked.is_set():
+            if self.signal is not None:
+                try:
+                    os.write(self.signal, b"x")
+                except OSError:
+                    # Even a saturated pipe must fail closed through POLLHUP.
+                    os.close(self.signal)
+                    self.signal = None
+            self.revoked.set()
+            self.generation += 1
+
     def clear(self, reason):
         with self.lock:
             if self.binding is not None:
-                if not self.revoked.is_set():
-                    self.revoked.set()  # Includes work already being composed.
-                    self.generation += 1
+                self.invalidate()
                 self.revoked = threading.Event()
-            self.binding = self.previous = None
+            self.binding = self.previous = self.decoded = None
             self.queue.clear()
             self.reason = reason
         self.lane.codec.decoder = None
@@ -99,7 +133,14 @@ class Playout:
         previous = self.previous
         n = previous.item.sequence + 1 if previous else first
         start = origin + n * pvp.SECONDS
-        if start + pvp.SECONDS > now:
+        end = start + pvp.SECONDS
+        if not release.covers(until, end + mux.PROGRAM_DELAY_SECONDS + pvp.SECONDS):
+            # A later block that cannot fit does not withdraw earlier pairs.
+            # Keep checking the original binding, stop and last commit.
+            if previous:
+                previous.check_files(root, identity)
+            return False
+        if end > now:
             return False
         path = Path(root)
         try:
@@ -116,8 +157,7 @@ class Playout:
 
         def picture(raw, muted):
             frames, pcm = lane.codec.source(raw, muted)
-            if previous:
-                decoded.append((lane.pictures(frames), bytes(pcm)))
+            decoded.append((lane.pictures(frames), bytes(pcm), muted))
 
         block = pvp._convert(*camera.args, n, lane.lane, decode=picture, stage=True)
         block.check_files(root, identity)
@@ -126,17 +166,19 @@ class Playout:
             previous.check_files(root, identity)
             pair = previous, block
             seals = tuple(ver[:3] for b in pair for ver in (b.manifest[1], b.media_version))
-            frames, pcm = decoded[0]
-            shot = pvp.Shot(n, start+pvp.SECONDS, b"", start, until, cutoff,
+            frames, pcm, _ = decoded[0]
+            # The previous second may be used when phases differ. The
+            # complete newer block still governs minimum delay and stop.
+            shot = pvp.Shot(n, end, b"", start-1, until, cutoff,
                             muted=block.item.muted or not any(pcm))
             pin = camera.bound(shot, seals=seals)
-            cut = Cut(pin, pair, frames, pcm, revoked=self.revoked)
+            cut = Cut(pin, pair, frames, pcm, revoked=self.revoked, preceding=self.decoded)
             require(cut.valid())
             with self.lock:
                 require(not self.revoked.is_set())
                 self.queue.append(cut)
                 self.reason = "buffered"
-        self.previous = block
+        self.previous, self.decoded = block, decoded[0]
         return True
 
     def advance(self, edge):
@@ -155,21 +197,22 @@ class Playout:
         if not cut.valid():
             self.revoke(cut)
             return None, 0, "withdrawn"
-        return cut, depth, "ready"
+        # Origins are integer UTC seconds. The two possible newest sealed
+        # ends are floor(edge) and floor(edge)-1. Both cover the latter.
+        return cut.aligned(int(edge) - 1), depth, "ready"
 
     def revoke(self, cut):
         # The renderer may notice a failed pin before the decoder does.
         with self.lock:
             if cut.revoked is self.revoked and not self.revoked.is_set():
-                self.revoked.set()
-                self.generation += 1
+                self.invalidate()
                 self.queue.clear()
                 self.reason = "withdrawn"
 
 
 class Lane:
     """One decoder per active source, no per-camera encoder."""
-    def __init__(self, host, lane, av, registration, cadence, *, private):
+    def __init__(self, host, lane, av, registration, cadence, *, private, signal=None):
         self.private = private
         self.cadence = cadence
         self.host, self.lane, self.registration = host, lane, registration
@@ -180,7 +223,7 @@ class Lane:
         self.last = None
         self.sparse = None
         self.av = av
-        self.buffer = None if private else Playout(self)
+        self.buffer = None if private else Playout(self, signal)
         threading.Thread(target=self.run, daemon=True).start()
 
     def pictures(self, frames):
@@ -273,6 +316,12 @@ class Selector:
         self.current = None
         self.played = 0
         self.edge = self.last_end = 0
+        self.signals = {}
+        if not private:
+            fds = os.environ.pop("PARTYLINE_REVOKE_FDS").split(",")
+            self.signals = dict(zip(lanes, map(int, fds), strict=True))
+            for fd in self.signals.values():
+                os.set_inheritable(fd, False)
         self.refresh()
 
     def refresh(self):
@@ -286,7 +335,8 @@ class Selector:
                 del self.inputs[lane]
         for lane, registration in mapping.items():
             if lane not in self.inputs:
-                self.inputs[lane] = Lane(self.host, lane, self.av, registration, self.cadence, private=self.private)
+                self.inputs[lane] = Lane(self.host, lane, self.av, registration, self.cadence,
+                                         private=self.private, signal=self.signals.get(lane))
 
     def select(self, dual):
         self.refresh()
@@ -307,7 +357,7 @@ class Selector:
             else:
                 cut, depth, reason = source.buffer.advance(self.edge)
                 depths[lane] = (depth, reason)
-                if cut and cut.pin.captured <= self.last_end:
+                if cut and cut.end - pvp.SECONDS < self.last_end:
                     cut = None
                     depths[lane] = (depth, "passed")
             if cut and cut.pin.sequence > self.high.get(cut.pin.stream, 0):
@@ -327,7 +377,7 @@ class Selector:
         self.played = (self.played if self.current == primary else 0) + pvp.SECONDS
         self.current = primary
         if selected and not self.private:
-            self.last_end = max(c.pin.captured for c in selected.values())
+            self.last_end = selected[primary].end
         return selected, list(available), depths
 
 
@@ -482,7 +532,7 @@ class Sound:
 
     def submit(self, chosen):
         primary = next(iter(chosen.values()), None)
-        if primary is None or primary.pin.muted:
+        if primary is None or primary.muted:
             return None
         reply = Queue(maxsize=1)
         try:
@@ -550,6 +600,24 @@ def render(av, resident, dual, selector, pipe, pending, sound):
         pipe.close()
 
 
+def checked(group, future, failed):
+    """Bound head-of-line waiting by this composition's original first-tag age."""
+    require(not failed.is_set())
+    prepared = group[2]
+    if future is None:
+        result = None, "verification_busy"
+    else:
+        remaining = prepared + sender.QUEUE_SECONDS - sender.boot()
+        try:
+            result = future.result(timeout=max(0, remaining))
+        except CheckTimeout:
+            result = None, "verification_deadline"
+        if not 0 <= sender.boot() - prepared <= sender.QUEUE_SECONDS:
+            result = None, "verification_deadline"
+    require(not failed.is_set())
+    return result
+
+
 def completed(stream, pending, sound, verify):
     """Keep reading the one NVENC pipe during the previous independent decode."""
     def groups():
@@ -574,10 +642,15 @@ def completed(stream, pending, sound, verify):
     def drain():
         try:
             for group in groups():
-                slots.acquire()
                 if failed.is_set():
                     return
-                finished.put((group, checks.submit(verify, group)))
+                future = None
+                if slots.acquire(blocking=False):
+                    future = checks.submit(verify, group)
+                    # A timed-out decode can still be running. Retain its slot
+                    # until it actually finishes, but never reuse its result.
+                    future.add_done_callback(lambda _: slots.release())
+                finished.put((group, future))
         finally:
             failed.set()
             finished.put(None)
@@ -588,10 +661,7 @@ def completed(stream, pending, sound, verify):
             work = finished.get()
             require(work is not None)
             group, future = work
-            result = future.result()
-            require(not failed.is_set())
-            slots.release()
-            yield group, result
+            yield group, checked(group, future, failed)
     finally:
         failed.set()
         checks.shutdown(wait=False, cancel_futures=True)
@@ -628,7 +698,7 @@ def run(dual, lanes, private, cadence):
             return None, "revoked"
         if sound and sender.boot() - prepared > sender.QUEUE_SECONDS:
             return None, "verification_deadline"
-        muted = primary.pin.muted
+        muted = primary.muted
         try:
             if sound:
                 muted = audio is None
@@ -688,6 +758,7 @@ def run(dual, lanes, private, cadence):
             rows = [cut.row(lane) for lane, cut in chosen.items()]
             rows[0][-1] = state
             if not private:
+                meta["end"] = primary.end
                 meta["seals"] = [cut.pin.seals for cut in chosen.values()]
             send(dict(meta, pins=rows, prepared=prepared), flv)
     finally:
