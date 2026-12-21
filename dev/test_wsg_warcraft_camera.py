@@ -1,6 +1,7 @@
 """Hosted camera-owner checks. No real observer, game, encoder or sender."""
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -42,14 +44,14 @@ class WarcraftCameraTest(unittest.TestCase):
                        dict(sessionId="replaced")):
             with patch.object(camera, "_rpc", return_value=self.identity | change) as rpc:
                 with self.assertRaises(RuntimeError):
-                    camera._describe(self.row)
-                rpc.assert_called_once_with(self.row["port"], "session.describe")
+                    camera._describe(self.row, None)
+                rpc.assert_called_once_with(self.row["port"], "session.describe", None)
         for actor, identity in ((self.actor | {"mapId": 529}, self.identity),
                                 (self.actor | {"present": False}, self.identity),
                                 (self.actor, self.identity | {"pid": os.getpid() + 1})):
             with patch.object(camera, "_rpc", side_effect=[{"self": actor}, identity]):
                 with self.assertRaises(RuntimeError):
-                    camera._verify(self.row, os.getpid())
+                    camera._verify(self.row, os.getpid(), None)
 
     def test_exact_offscreen_recorder_and_entry(self):
         (self.root / "record_view.py").write_bytes(b"fixture")
@@ -145,7 +147,7 @@ class WarcraftCameraTest(unittest.TestCase):
 
         spec = SimpleNamespace(receivers=receivers)
         with patch.object(Path, "home", return_value=self.root), patch.object(camera, "_recorder", launch), \
-                patch.object(camera, "_rpc", side_effect=lambda port, method:
+                patch.object(camera, "_rpc", side_effect=lambda port, method, loss:
                              self.identity if method == "session.describe" else {"self": self.actor}):
             mock_stage = Mock(side_effect=stage)
             camera._serve(spec, aliases, lambda *args: args, mock_stage, factory)
@@ -153,6 +155,94 @@ class WarcraftCameraTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 camera._serve(spec, aliases, tuple, mock_stage, factory)
             mock_stage.assert_called_once()
+
+    def test_stop_cancels_stalled_post_entry_headers(self):
+        self._blocked_reply(replace=False)
+
+    def test_replaced_binding_cancels_partial_post_entry_body(self):
+        self._blocked_reply(replace=True)
+
+    def _blocked_reply(self, *, replace):
+        receivers = self.root / "receivers"
+        host = camera.cli.Host(self.root)
+        output = self.root / "PVP"
+        for path in (receivers, host.assets, host.state, output):
+            path.mkdir(mode=0o700, parents=True)
+        source = receivers / "PVP.json"
+        state = host.state.parent / "wb-spc1"
+        stage = Mock()
+        recorder = Mock(pid=os.getpid())
+        recorder.poll.return_value = None
+        receiver = MagicMock(host=host, output=output)
+        identity, actor = self.identity, self.actor
+        requests = []
+        stalled, release = threading.Event(), threading.Event()
+
+        class Observer(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                method = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["method"]
+                requests.append(method)
+                result = identity if method == "session.describe" else {"self": actor}
+                raw = json.dumps(dict(jsonrpc="2.0", id=1, result=result)).encode()
+                if not replace and len(requests) == 4:
+                    stalled.set()
+                    (state / "STOP").touch()
+                    release.wait()
+                    return
+                self.send_response_only(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                if replace and len(requests) == 5:
+                    self.wfile.write(raw[:1])
+                    stalled.set()
+                    source.rename(receivers / "old")
+                    release.wait()
+                    return
+                self.wfile.write(raw)
+
+        Observer.protocol_version = "HTTP/1.1"
+
+        def record(package, shared, address, b, root):
+            work = root / "view-pvp"
+            work.mkdir(mode=0o700)
+            status = work / "recording-status.json"
+            status.write_text('{"phase":"recording"}')
+            status.chmod(0o600)
+            (work / ".viewer-playback.log").write_text("Viewer attached live to PvP in Warsong Gulch\n")
+
+            def terminate():
+                self.assertTrue(stalled.is_set())
+                self.assertFalse(release.is_set())
+                cleanup = dict(final_media=dict(action="withdrawn"), gpu_finalize=dict(outputClosed=True))
+                status.write_text(json.dumps(dict(phase="stopped", launcherPid=recorder.pid, cleanup=cleanup)))
+
+            recorder.terminate.side_effect = terminate
+            return recorder
+
+        with HTTPServer(("127.0.0.1", 0), Observer) as server:
+            source.write_text(json.dumps(self.row | {"port": server.server_port}))
+            source.chmod(0o600)
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            spec = SimpleNamespace(receivers=receivers, package=None, shared_data=None, address=None)
+            try:
+                with patch.object(Path, "home", return_value=self.root), patch.object(camera, "_record", record):
+                    with self.assertRaises(RuntimeError):
+                        camera._serve(spec, {}, tuple, stage, Mock(return_value=receiver))
+                recorder.terminate.assert_called_once_with()
+                recorder.wait.assert_called_once_with()
+                self.assertFalse((state / "active").exists())
+                self.assertEqual(len(requests), 5 if replace else 4)
+                stage.assert_not_called()
+                receiver.offer.assert_not_called()
+            finally:
+                release.set()
+                server.shutdown()
+                worker.join()
 
 
 if __name__ == "__main__":

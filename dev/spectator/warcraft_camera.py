@@ -5,9 +5,11 @@ requires a new owner directory, a new session and a new invocation. Never
 adopt a running recorder, clear a previous pin, or resume a failed take.
 """
 import argparse
+import asyncio
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
-from http.client import HTTPConnection
+from http.client import parse_headers
+from io import BytesIO
 from ipaddress import IPv4Address
 import json
 import os
@@ -40,39 +42,64 @@ def binding(raw):
     return b
 
 
-def _rpc(port, method):
+async def _exchange(port, method, loss):
+    # Arm before connect and retain through the last body byte. In particular,
+    # a bridge waiting for its own upstream never owns our stop path.
+    loop = asyncio.get_running_loop()
+    writer = None
+    fd = loss.events.fileno()
+    loop.add_reader(fd, asyncio.current_task().cancel)
+    try:
+        loss.check()
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params={})).encode()
+        writer.write((f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                      "Connection: close\r\n\r\n").encode() + body)
+        await writer.drain()
+        head = BytesIO(await reader.readuntil(b"\r\n\r\n"))
+        require(head.readline() == b"HTTP/1.1 200 OK\r\n", "observer read failed")
+        headers = parse_headers(head)
+        require(not headers.defects and "Transfer-Encoding" not in headers
+                and headers.get_content_type() == "application/json"
+                and len(headers.get_all("Content-Length", [])) == 1, "invalid observer headers")
+        length = int(headers["Content-Length"])
+        require(0 < length <= 1 << 20, "bad observer response length")
+        raw = await reader.readexactly(length)
+        loss.check()
+        return raw
+    except asyncio.CancelledError:
+        raise RuntimeError("observer read withdrawn") from None
+    finally:
+        loop.remove_reader(fd)
+        if writer is not None:
+            writer.close()
+
+
+def _rpc(port, method, loss):
     # Match the viewer's loopback-only, no-redirect, empty-params contract
     # and its maxSnapshotBytes in cmd/observer-replay/live.go.
-    conn = HTTPConnection("127.0.0.1", port)
-    try:
-        body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params={}))
-        conn.request("POST", "/rpc", body, {"Content-Type": "application/json"})
-        with conn.getresponse() as response:
-            require(response.status == 200, "observer read failed")
-            raw = response.read((1 << 20) + 1)
-            require(len(raw) <= 1 << 20, "oversized observer response")
-            reply = json.loads(raw, object_pairs_hook=pvp.unique_fields)
-            require(reply["jsonrpc"] == "2.0" and type(reply["id"]) is int and reply["id"] == 1
-                    and "error" not in reply and type(reply["result"]) is dict, "bad observer response")
-            return reply["result"]
-    finally:
-        conn.close()
+    raw = asyncio.run(_exchange(port, method, loss))
+    reply = json.loads(raw, object_pairs_hook=pvp.unique_fields)
+    require(reply["jsonrpc"] == "2.0" and type(reply["id"]) is int and reply["id"] == 1
+            and "error" not in reply and type(reply["result"]) is dict, "bad observer response")
+    return reply["result"]
 
 
-def _describe(b):
-    desc = _rpc(b["port"], "session.describe")
+def _describe(b, loss):
+    desc = _rpc(b["port"], "session.describe", loss)
     require(desc["observationOnly"] is True and desc["sessionId"] == b["sessionId"]
             and desc["characterGuid"] == b["characterGuid"]
             and type(desc["pid"]) is int and desc["pid"] > 0, "wrong observer identity")
     return desc["pid"]
 
 
-def _verify(b, pid):
-    actor = _rpc(b["port"], "buddy-world.snapshot")["self"]
+def _verify(b, pid, loss):
+    actor = _rpc(b["port"], "buddy-world.snapshot", loss)["self"]
     require(actor["guid"] == b["characterGuid"] and actor["present"] is True
             and actor["positionKnown"] is True and actor["mapKnown"] is True
             and type(actor["mapId"]) is int and actor["mapId"] == b["mapId"]
-            and _describe(b) == pid, "changed observer scene")
+            and _describe(b, loss) == pid, "changed observer scene")
 
 
 def _fd(stack, fd):
@@ -238,6 +265,9 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
             terminal._directory(folder)
         require(terminal._clear([state / "active", release]), "previous camera unresolved")
         lost = _Loss(stack)
+        # The bridge owns this dedicated, immutable selection directory.
+        # Wake during RPC, startup and delivery, including blocked media I/O.
+        lost.events.register(changes.fd, select.EPOLLIN)
         stops = host.stops() + warsong._stops(receiver.output) + warsong._stops(root)
         stops += [state / "STOP", directory / "WITHDRAWN"]
         stop = stack.enter_context(warsong._termination())
@@ -251,9 +281,9 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
             lost.check()
 
         check()
-        pid = _describe(b)
+        pid = _describe(b, lost)
         lost.watch(stack, pid)
-        _verify(b, pid)
+        _verify(b, pid, lost)
         evidence = dict(alias=ALIAS, bindingInode=version[1], bindingUpdated=version[3])
         with (directory / "source.json").open("x") as stream:
             os.fchmod(stream.fileno(), 0o600)
@@ -262,14 +292,11 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
         require(terminal._clear([release]), "PVP already released")
         recorder = stack.enter_context(_recorder(state, directory, spec, b))
         lost.watch(stack, recorder.pid)
-        # During startup, also wake on a file withdrawal between two paints.
-        lost.events.register(changes.fd, select.EPOLLIN)
         work = _await_recording(root, lost.events.fileno(), check)
-        lost.events.unregister(changes.fd)
         _entry(work, b["mapId"])
         check()
-        require(_describe(b) == pid, "replaced observer")
-        _verify(b, pid)
+        require(_describe(b, lost) == pid, "replaced observer")
+        _verify(b, pid, lost)
         check()
         require(terminal._clear([release]), "PVP already released")
 
