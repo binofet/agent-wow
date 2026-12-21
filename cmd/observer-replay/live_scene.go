@@ -13,6 +13,7 @@ import (
 // liveObservedUnit is an allowlist of recipient-visible World fields. No model
 // is selected from an entry ID or substituted when appearance is unavailable.
 type liveObservedUnit struct {
+	CharacterName string `json:"characterName,omitempty"`
 	ViewPose
 	GUID              uint64          `json:"guid,string"`
 	Present           bool            `json:"present,omitempty"`
