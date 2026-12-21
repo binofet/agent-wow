@@ -6382,7 +6382,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if in_combat or party_fighting(obs) then return wait("waiting_for_combat_to_end") end
             local p=position(self,obs.mapId);local a=def.waitAnchor
             if not p then return wait("waiting_for_body_observation") end
-            if a and (flat(p,a)>(def.anchorYards or 8)-1 or math.abs(p.z-a.z)>(def.anchorFloorYards or 6)) then
+            if a and (flat(p,a)>(def.stageYards or (def.anchorYards or 8)-1) or math.abs(p.z-a.z)>(def.anchorFloorYards or 6)) then
                 if plan.walked then plan_end(plan,"wait_anchor_unreachable");return end
                 if not can_act then return wait("walking_to_wait_anchor") end
                 plan.walked=true

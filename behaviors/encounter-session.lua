@@ -2225,6 +2225,19 @@ local function decide_core(frame)
             spell_invocation and spell_invocation.pending()
         encounter_kite.decide(frame,current,state,out,intent,busy,classes,movement,damage_spell,proposal)
     end
+    -- Apply only to this tank's actual scripted approach step. Neither
+    -- advisory updates nor other actions inherit an exception.
+    local escort=prior_intent and prior_intent.scriptEscort
+    if escort and out.action and out.action.capability=="approach_target" and
+       out.action.targetGuid==prior_intent.explicitPullGuid and current and current.hostOwned and
+       out.movementPoints and out.movementPoints.creatureClearances then
+        local boss=out.action.targetGuid
+        local function controlled(id)
+            if state.controls[id] or (current.controlObserved or {})[id] and current.controlObserved[id].active then return true end
+            for _,aura in ipairs(current.protectedAuras or {}) do if aura.targetGuid==id then return true end end
+        end
+        if not controlled(escort) and not controlled(boss) then out.movementPoints.creatureClearances[escort]=nil end
+    end
     if shot_proposal and shot_proposal.action==out.action then state.pulseShot={key=shot_proposal.key,target=shot_proposal.target} end
     if commands and commands.ranged_finish then commands.ranged_finish(out.action) end
     if transient_tasks and task_view and task_view.action==out.action then

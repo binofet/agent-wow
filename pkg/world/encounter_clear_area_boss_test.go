@@ -97,11 +97,11 @@ func illyannaClear(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterObser
 	o.MapId = proto.Uint32(429)
 	for _, pl := range o.Players {
 		pl.MapId = proto.Uint32(429)
-		pl.X, pl.Y, pl.Z = 90, 500, 28.6
+		pl.X, pl.Y, pl.Z = 96, 520, 28.6
 	}
 	boss := o.Targets[fallbackGUID(fallbackNPC)]
 	boss.MapId, boss.Entry = proto.Uint32(429), 11488
-	boss.X, boss.Y, boss.Z = 80, 530, 28.6
+	boss.X, boss.Y, boss.Z = 66, 530, 28.6
 	p.decide(observeSparseEncounter(t, p, o)) // own stopped anchor witness
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0})
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
@@ -826,5 +826,42 @@ func TestClearAreaBodyPullKeepsItsStepWhenThePartyIsFighting(t *testing.T) {
 	}
 	if s, _ := plan["boss"].(map[string]any); s == nil || s["phase"] != "fighting_boss" {
 		t.Fatalf("want the step fighting: %+v", plan)
+	}
+}
+
+// The group may spread around the wait point. The leader needs to start
+// close enough to meet the patrol during its short eastward pass.
+func TestRavenoakStageDistance(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		x, y float32
+		walk bool
+	}{
+		{"previousFight", 99.6, 512.6, true}, {"edge", 99, 520, false}, {"outside", 99.01, 520, true}, {"center", 96, 520, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+			o.MapId = proto.Uint32(429)
+			for _, u := range o.Players {
+				u.MapId = o.MapId
+				u.X, u.Y, u.Z = tc.x, tc.y, 28.6
+			}
+			boss := o.Targets[fallbackGUID(fallbackNPC)]
+			boss.MapId, boss.Entry = o.MapId, 11488
+			boss.X, boss.Y, boss.Z = tc.x-30, tc.y+10, 28.6
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0})
+			out := p.decide(observeSparseEncounter(t, p, o)).Output
+			plan := planOf(t, out)
+			step, _ := plan["boss"].(map[string]any)
+			if step["kind"] != "boss_script" || (step["stage"] == "script_walk") != tc.walk {
+				t.Fatalf("stage %v task %v", step, out["task"])
+			}
+			if tc.walk {
+				if bs, _ := out["bossScript"].(map[string]any); bs["active"] == true {
+					t.Fatal("script armed before arrival")
+				}
+			}
+		})
 	}
 }
