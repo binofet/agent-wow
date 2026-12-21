@@ -10,15 +10,19 @@ import time
 from .music import SAMPLES
 from .mux import FRAME_MS
 
-# One input message is at most one picture of mono 48 kHz PCM16.
+# One input message is at most one 20 Hz picture of mono 48 kHz PCM16.
 SPAN = FRAME_MS * 48 * 2
-# Over 64 pictures / 150 AAC tags the guard can owe two previous
-# frames and one current frame on the same tick. Rounded audio_ms can
-# advance a tag by 16 samples (1024 / 48 has thirds of a millisecond).
-# Reserve one input span for callback phase. Keep the *control* check
-# independent of the sample FIFO. Release always discards the whole FIFO.
-LEAD = SAMPLES + 16
-CAPACITY = SPAN + 2 * (2 * SAMPLES + LEAD)
+# At 20 Hz the guard can owe two AAC frames. At 30 Hz groups30 holds
+# two starts and sometimes a third across a deferred picture, even
+# across a GOP join. The next AAC start is at or after the write's
+# picture timestamp. audio_ms rounds by at most 1/3 ms in either
+# direction. Budget the late bound here and the early one in LEAD.
+ROUNDING = 16  # mono samples at 48 kHz
+MAX_LAG = 3 * SAMPLES + ROUNDING
+LEAD = SAMPLES + ROUNDING
+# Match the maximum priming target, including one callback of phase.
+# The control freshness check and release flush remain independent.
+CAPACITY = SPAN + 2 * (MAX_LAG + LEAD)
 STAMP = struct.Struct("!Q")
 TICK_NS = FRAME_MS * 1_000_000
 
