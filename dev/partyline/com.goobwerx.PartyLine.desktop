@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Party Line Commentary
+Comment=Headset settings for Party Line push-to-talk
+Icon=audio-input-microphone
+Exec=/usr/bin/gnome-control-center sound
+NoDisplay=true
