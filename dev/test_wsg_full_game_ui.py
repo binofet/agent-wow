@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from spectator import gpu_capture as gpu, scene_blocks as blocks
+from spectator.scene_media import Inputs
 
 
 class GameUITest(unittest.TestCase):
@@ -66,6 +67,42 @@ class GameUITest(unittest.TestCase):
                 with self.subTest(lane=lane):
                     self.check_clearance(lane, alias)
 
+    def check_observation_binding(self, bound):
+        view = bound.view
+        identity = dict(sessionId=view.session, characterGuid=view.body, observationOnly=True)
+        if bound.bridge_pid is not None:
+            identity["pid"] = bound.bridge_pid
+        actor = dict(guid=view.body, mapKnown=True, mapId=bound.map_id, present=True)
+        for wrong in (dict(mapId=530), dict(guid="7")):
+            for closed in (False, True):
+                losses, calls = [], []
+                inputs = Inputs(bound, None, losses.append)
+                token = inputs.pending = object()
+
+                def reply(method):
+                    calls.append(method)
+                    if len(calls) == 1:
+                        return identity
+                    # Block assembly moved on during the snapshot. Do not
+                    # miss a real change or query the wrong source again.
+                    inputs.consume(bound, "take", 0, 8, ())
+                    if closed:
+                        inputs.invalidate(close=True)
+                    return {"self": actor | wrong}
+
+                with patch.object(blocks.View, "_read", side_effect=reply):
+                    self.assertIsNone(inputs._snapshot(token))
+                self.assertEqual(calls, ["session.describe", "buddy-world.snapshot"])
+                self.assertEqual(len(losses), 0 if closed else 1)
+
+        # Absence of optional facts alone does not end the camera.
+        losses = []
+        inputs = Inputs(bound, None, losses.append)
+        token = inputs.pending = object()
+        with patch.object(blocks.View, "_read", side_effect=[identity, {"self": actor}, identity]):
+            self.assertEqual(inputs._snapshot(token), {"self": actor})
+        self.assertFalse(losses)
+
     def check_clearance(self, lane, alias):
         now = 10 * blocks.NS
         bounds = [now - 5000, now - 1000]
@@ -96,6 +133,7 @@ class GameUITest(unittest.TestCase):
                             west_verified=lane == "INSTANCE", bridge_pid=42 if pvp else None,
                             generation=sha256(session.encode()).hexdigest() if pvp else "owner")
             pin = blocks._checked(bound)
+            self.check_observation_binding(bound)
             self.assertNotEqual(pin, blocks._checked(replace(bound, view=replace(view, port=1235))))
             for wrong in (False, 489.0, 529, 429 if lane != "INSTANCE" else 0):
                 with self.assertRaises(ValueError):

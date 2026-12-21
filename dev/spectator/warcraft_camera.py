@@ -140,8 +140,7 @@ def _record(package, shared, address, b, root, *, scene_audio=False):
     terminal._directory(package)
     launcher = package / "record_view.py"
     manifest = read(package / "manifest.json")
-    code = launcher.read_bytes()
-    require(sha256(code).hexdigest() == manifest["launcher"]["sha256"],
+    require(sha256(launcher.read_bytes()).hexdigest() == manifest["launcher"]["sha256"],
             "changed recorder package")
     args = [sys.executable, "-B", launcher, ALIAS, str(b["port"]), b["characterGuid"],
             b["sessionId"], "offscreen", address, "--output-root", root,
@@ -342,7 +341,8 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
         if b["mapId"] == 489:
             if getattr(spec, "team_stats", False):
                 view = View(b["port"], b["characterGuid"], b["sessionId"])
-            if getattr(spec, "scene_audio", False) and "sceneAudio" in read(work / "recording-status.json"):
+            if (getattr(spec, "scene_audio", False) and _sound_kit(read(spec.package / "manifest.json"))
+                    and "sceneAudio" in read(work / "recording-status.json")):
                 from .gpu_audio import SceneAudio
                 sound = SceneAudio()
 

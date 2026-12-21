@@ -271,6 +271,8 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                         "changed graph or recording")
                 sample = attest(original, current)
                 require(sample.status is current and _checked(sample) == identity, "changed clearance")
+                if inputs is not None:
+                    inputs.watch(sample)
                 watch.check()
                 require(not select.select(live, [], [], 0)[0], "lost viewer or owner")
                 with guard:

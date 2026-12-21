@@ -69,6 +69,8 @@ def _block(sample, take, index, origin, clock, raw, *, graphic=None, sound=None)
     # Only the compact receiver fields leave the owner. In particular, keep
     # the process identity, private generation and capture ledger out of JSON.
     _checked(sample)
+    require((graphic is None and sound is None) or sample.map_id is not None,
+            "missing confirmed map for media evidence")
     start = origin + index * 2
     end = start + 2
     require(sample.until == "owner-stop" or type(sample.until) is int and end <= sample.until,
@@ -437,7 +439,7 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap, inputs=None
                     raw = _remux(stream, pictures, MUTE, graphic)
                 candidate = _block(sample, take, index, origin, clock, raw, graphic=graphic, sound=sound)
                 if inputs is not None:
-                    inputs.issue(candidate, graphic, sound)
+                    inputs.issue(candidate, sample, graphic, sound)
                 emit(candidate)
                 check()
                 if presentation is None:

@@ -191,7 +191,7 @@ def _seal(block, until, directory, proof=None, binding=None):
     # check() returns the current stage's private, one-off receipt. Older
     # silent producers do not need a graphics or audio module installed.
     graphic = sound = None
-    if proof is not None:
+    if proof is not None and proof is not True:
         from spectator.scene_media import Evidence
         require(type(proof) is Evidence and proof.block is block and proof.active())
         graphic, sound = proof.graphic, proof.sound

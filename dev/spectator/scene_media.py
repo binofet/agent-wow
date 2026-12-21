@@ -13,6 +13,15 @@ import time
 from .scene_blocks import BLOCK_NS, MUTE, NS, _checked, require
 
 
+def _audio_epoch(sample):
+    evidence = sample.status.get("sceneAudio")
+    if type(evidence) is dict and evidence.get("state") == "isolated":
+        epoch = evidence.get("epoch")
+        if type(epoch) is str and len(epoch) == 32:
+            return epoch
+    return None
+
+
 def _cut(sample, take, sequence, origin):
     from partyline.team_stats import Cut
 
@@ -108,14 +117,24 @@ class Inputs:
         self.lock = threading.Lock()
         self.busy = self.closed = False
         self.pending = self.graphic = self.receipt = None
+        self.audio_epoch = None
 
     def invalidate(self, *, close=False):
         # No I/O or waits on a renderer, reader or the offer thread.
         with self.lock:
             self.closed |= close
             self.pending = self.graphic = self.receipt = None
+            self.audio_epoch = None
         if self.sound is not None:
             self.sound.invalidate()
+
+    def watch(self, sample):
+        # The independent status watcher must retire already queued sound
+        # on replacement, even when the next read or offer never returns.
+        # An unproven epoch cannot admit samples or veto a muted picture.
+        with self.lock:
+            epoch = self.audio_epoch
+        require(epoch is None or epoch == _audio_epoch(sample), "lost admitted renderer")
 
     def begin(self, take, sequence, origin):
         if self.first.view is None or self.first.map_id is None:
@@ -132,51 +151,74 @@ class Inputs:
             with self.lock:
                 self.busy = False
 
+    def _wanted(self, token):
+        with self.lock:
+            return not self.closed and self.pending is token
+
+    def _source_changed(self):
+        # This is a stage-specific finish closure. Even a late reply after
+        # discard concerns this same selected viewer, never its successor.
+        with self.lock:
+            if self.closed:
+                return
+        self.lost(ValueError("changed filtered source"))
+
+    def _snapshot(self, token):
+        """Validate each returned identity before another read or token check."""
+        view = self.first.view
+        expected = dict(sessionId=view.session, characterGuid=view.body, observationOnly=True)
+        if self.first.bridge_pid is not None:
+            expected["pid"] = self.first.bridge_pid
+
+        def same_source():
+            identity = view._read("session.describe")
+            return (identity == expected and identity["observationOnly"] is True
+                    and type(identity.get("pid")) is type(self.first.bridge_pid))
+
+        if not same_source():
+            self._source_changed()
+            return None
+        if not self._wanted(token):
+            return None
+        scene = view._read("buddy-world.snapshot")
+        actor = scene.get("self") if type(scene) is dict else None
+        if type(actor) is not dict:
+            return None
+        # Known map zero is omitted only by the filtered Go input.
+        map_id = actor.get("mapId", 0 if self.first.lane != "PVP" else None)
+        if (actor.get("guid") != view.body or actor.get("present") is not True
+                or actor.get("mapKnown") is not True or type(map_id) is not int
+                or map_id != self.first.map_id):
+            self._source_changed()
+            return None
+        if not self._wanted(token):
+            return None
+        if not same_source():
+            self._source_changed()
+            return None
+        if self._wanted(token) and not set(scene) - {"self", "nearbyPlayers", "nearbyCreatures"}:
+            return scene
+        return None
+
     def _prepare(self, token, take, sequence, origin):
         graphic = None
         try:
             from partyline import team_stats
 
-            def active():
-                with self.lock:
-                    return token is self.pending
-
             # Use only the owner's already selected observation-only port.
             # This read cannot consume an event on the withdrawal descriptors.
             cut = _cut(self.first, take, sequence, origin)
-            view = self.first.view
-            expected = dict(sessionId=view.session, characterGuid=view.body, observationOnly=True)
-            if self.first.bridge_pid is not None:
-                expected["pid"] = self.first.bridge_pid
             at = time.time_ns()
-            if not cut.covers(at) or not active():
+            if not cut.covers(at) or not self._wanted(token):
                 return
-            before = view._read("session.describe")
-            if not active():
-                return
-            if before != expected or before.get("observationOnly") is not True:
-                self.lost(ValueError("changed filtered identity"))
-                return
-            scene = view._read("buddy-world.snapshot")
-            if not active():
-                return
-            after = view._read("session.describe")
+            scene = self._snapshot(token)
             through = time.time_ns()
-            if not active():
-                return
-            actor = scene["self"]
-            map_id = actor.get("mapId", 0 if cut.source == "filtered_scene" else None)
-            if (after != expected or after.get("observationOnly") is not True
-                    or actor["guid"] != cut.guid or actor.get("present") is not True
-                    or actor.get("mapKnown") is not True or type(map_id) is not int or map_id != cut.map_id):
-                self.lost(ValueError("changed filtered scene"))
-                return
-            if not cut.covers(through) or through < at or set(scene) - {"self", "nearbyPlayers", "nearbyCreatures"}:
+            if scene is None or not cut.covers(through) or through < at:
                 return
             observation = team_stats.observe(cut, at, scene)
-            del scene, actor
+            del scene
             panel = team_stats.compose(cut, observation)
-            if panel is None or not active():
+            if panel is None or not self._wanted(token):
                 return
             # Only trusted constants and counts can reach the renderer. It
             # sees a blank frame, never the private input or an encoded take.
@@ -202,7 +244,8 @@ class Inputs:
                 self.busy = False
 
     def current(self, sound, sample, take, sequence, origin, rows):
-        return (sound is not None and type(sound.pcm) is bytes and len(sound.pcm) == len(MUTE)
+        return (_audio_epoch(sample) is not None and sound is not None
+                and type(sound.pcm) is bytes and len(sound.pcm) == len(MUTE)
                 and sound.pcm != MUTE and sha256(sound.pcm).hexdigest() == sound.digest
                 and self.sound.current(sound, sample, take, sequence, origin, rows) is True)
 
@@ -220,9 +263,13 @@ class Inputs:
                 sound = None
         return graphic, sound
 
-    def issue(self, block, graphic, sound):
+    def issue(self, block, sample, graphic, sound):
         with self.lock:
             require(not self.closed, "lost scene input")
+            if sound is not None:
+                epoch = _audio_epoch(sample)
+                require(epoch is not None and self.audio_epoch in (None, epoch), "changed renderer")
+                self.audio_epoch = epoch
             self.receipt = Evidence(self, block, self.first.map_id, graphic, sound)
 
     def release(self):
