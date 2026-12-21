@@ -278,15 +278,14 @@ class SceneReceiver:
     def __init__(self, lane, *, warcraftbuddy=None):
         # For the new spectator only, bind the owner's independently attested
         # generation before any offer. The owner checks player, match and map
-        # on every observation and signals loss on a switch. The live sender
-        # labels PVP "Warsong team" even when the recording has no panel.
-        self.generation = None
+        # on every observation and signals loss on a switch.
+        self.generation = self.map_id = None
         if lane == "PVP":
             require(type(warcraftbuddy) is tuple and len(warcraftbuddy) == 2)
             generation, map_id = warcraftbuddy
             require(type(generation) is str and generation.strip()
-                    and type(map_id) is int and map_id == 489)
-            self.generation = generation
+                    and type(map_id) is int and (map_id == 489 or map_id in cli.EXTENDED_PVP_MAPS))
+            self.generation, self.map_id = generation, map_id
         else:
             require(lane in ("WORLD", "INSTANCE") and warcraftbuddy is None)
         self.host = cli.Host(Path.home())
@@ -338,6 +337,10 @@ class SceneReceiver:
                     require(self.active is None or self.active.name in self.retired)
                 self._finish()
                 active = _Take(self.stack, self.host, block, folder, revoked_fd)
+                # Only Warsong may use the five-field PVP control. Older
+                # readers reject an extended binding before reading a frame.
+                if self.lane == "PVP" and self.map_id != 489:
+                    active.binding["mapId"] = self.map_id
                 require(callable(arm) and arm(active.control.invalidate) is True)
                 with self.lock:
                     require(block.take not in self.retired)
