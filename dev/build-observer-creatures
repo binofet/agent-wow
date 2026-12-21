@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Build English viewer replies from the public AzerothCore catalog revision.
+
+Usage: dev/build-observer-creatures DIRECTORY containing the three public base
+tables in data/sql/base/db_world at the commit below. No realm connection.
+"""
+from collections import defaultdict
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import struct
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMIT = "49bdb66ce2fe00771c9e27a9859afd344b7b1344"
+SOURCES = {
+    "creature_template": "0066e4fd35b809986dd325487515087f5a95f4ffe50ea03846c8d8bf5196870a",
+    "creature_template_model": "acef683affa08ccd91adda3e74ec8307c9c2af5804bb21a88981cb0b583e936a",
+    "creature_questitem": "b0f93e4fb1d1a5dcab6009c2180b18c699c7d3eb00dd135c54551c4a671c9f97",
+}
+
+
+def indexed(rows, key, field):
+    entries = defaultdict(dict)
+    for row in rows:
+        entry = entries[row[key]]
+        if row["idx"] in entry:
+            raise ValueError("Duplicate template index")
+        entry[row["idx"]] = row[field]
+    return {k: [values[i] for i in sorted(values)] for k, values in entries.items()}
+
+
+def slots(values, count):
+    return (values + [0] * count)[:count]
+
+
+def string(value):
+    data = (value or "").encode("utf-8")
+    if b"\0" in data:
+        raise ValueError("Embedded NUL in template")
+    return data + b"\0"
+
+
+def main(directory):
+    catalog = json.loads((ROOT / "pkg/gamecatalog/catalog.json").read_text())
+    if catalog["sourceCommit"] != COMMIT or catalog["build"] != 12340:
+        raise ValueError("Reconcile the public catalog revision first")
+    sql_rows = runpy.run_path(str(ROOT / "dev/build-game-catalog"))["sql_rows"]
+
+    def rows(table):
+        path = directory / (table + ".sql")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != SOURCES[table]:
+            raise ValueError("Unexpected source for " + table)
+        return sql_rows(path)
+
+    models = indexed(rows("creature_template_model"), "creatureid", "creaturedisplayid")
+    items = indexed(rows("creature_questitem"), "creatureentry", "itemid")
+    data = bytearray()
+    for row in rows("creature_template"):
+        entry = row["entry"]
+        if not (entry and row["name"] and 1 <= row["type"] <= 13 and models.get(entry)):
+            continue
+        # WorldSession::HandleCreatureQueryOpcode, default English locale.
+        body = bytearray(struct.pack("<I", entry))
+        body += string(row["name"]) + bytes(3)
+        body += string(row["subname"]) + string(row["iconname"])
+        body += struct.pack("<10IffB7I", row["type_flags"], row["type"], row["family"],
+                            row["rank"], row["killcredit1"], row["killcredit2"],
+                            *slots(models[entry], 4), row["healthmodifier"], row["manamodifier"],
+                            row["racialleader"], *slots(items.get(entry, []), 6), row["movementid"])
+        data += struct.pack("<I", len(body)) + body
+    output = ROOT / "cmd/observer-replay/visible_creatures.gz"
+    output.write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))
