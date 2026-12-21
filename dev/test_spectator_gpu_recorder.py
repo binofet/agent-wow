@@ -1,6 +1,6 @@
 """CPU-only source, path, timestamp and owned-lifecycle checks. No native launch."""
 
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from hashlib import sha256
 from io import StringIO
 import json
@@ -38,6 +38,235 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.package = self.root / "package"
         stage(self.observer, self.package)
         self.video = VideoSettings(960, 600, 30, 30, 30, None, False)
+
+    def test_scene_receiver_requires_explicit_warcraftbuddy_warsong_generation(self):
+        from partyline import scene_receiver as receiver
+
+        with patch.object(Path, "home", return_value=self.root):
+            for source in (None, ("", 489), ("new", 529), ("new", "489")):
+                with self.subTest(source=source), self.assertRaises(ValueError):
+                    receiver.SceneReceiver("PVP", warcraftbuddy=source)
+            for lane in ("INSTANCE", "WORLD"):
+                with self.assertRaises(ValueError):
+                    receiver.SceneReceiver(lane, warcraftbuddy=("new", 489))
+                self.assertEqual(receiver.SceneReceiver(lane).output.name, lane)
+            with receiver.SceneReceiver("PVP", warcraftbuddy=("new", 489)) as camera:
+                block = SimpleNamespace(lane="PVP", generation="previous", take="a"*32,
+                                        sequence=0, origin=100, manifest=b'{"until":200}')
+                folder = camera.output / block.take
+                arm = Mock(return_value=True)
+                revocation = (-1, arm)
+                with self.assertRaises(ValueError):
+                    camera.offer(block, folder, lambda: True, revocation)
+                block.generation = "new"
+                with self.assertRaises(ValueError):
+                    camera.offer(block, folder, lambda: True, revocation)
+                arm.assert_not_called()
+                with patch.object(receiver, "_Take") as take:
+                    block.manifest = b'{"until":"owner-stop"}'
+                    with self.assertRaises(ValueError):
+                        camera.offer(block, folder, lambda: True, -1)
+                    with self.assertRaises(ValueError):
+                        camera.offer(block, folder, lambda: True, (-1, lambda fn: False))
+                    take.return_value.offer.assert_not_called()
+                    camera.offer(block, folder, lambda: True, revocation)
+                    arm.assert_called_once_with(take.return_value.control.invalidate)
+                    take.return_value.offer.assert_called_once()
+                    block.generation = "next"
+                    with self.assertRaises(ValueError):
+                        camera.offer(block, folder, lambda: True, revocation)
+                    take.return_value.stop.set.assert_called_once()
+                    take.return_value.offer.assert_called_once()
+
+    def test_scene_preparation_needs_current_positive_pair_but_airtime_still_waits(self):
+        from partyline import scene_receiver as receiver
+
+        # No frames or live directories. Only exercise seal ordering, the
+        # grant callback and the independent playout clock.
+        for now, pair in ((106, (1, 2)), (125, (3, 4))):
+            with self.subTest(now=now), tempfile.TemporaryFile() as pin:
+                control = Mock(published=None)
+                control.lost.return_value = False
+                take = SimpleNamespace(generation="owner", name="take", origin=100,
+                                       sequence=0, seals={}, revoked=pin.fileno(), directory=1,
+                                       check=Mock(), until="owner-stop", binding={}, control=control,
+                                       cutoff=receiver.pvp.Cutoff("owner-stop"))
+
+                def grant(binding, allowed, stopped):
+                    self.assertTrue(allowed())
+                    self.assertFalse(stopped())
+                    control.published = True
+
+                control.grant.side_effect = grant
+                with (patch.object(receiver.time, "time", return_value=now),
+                      patch.object(receiver, "_seal", side_effect=lambda b, *_: b.sequence),
+                      patch.object(receiver.warsong, "_verify_files") as verify):
+                    for n in range(pair[1] + 1):
+                        control.grant.assert_not_called()
+                        block = SimpleNamespace(generation="owner", take="take", origin=100, sequence=n)
+                        receiver._Take.offer(take, block, lambda: True, pin.fileno())
+                    control.grant.assert_called_once()
+                    self.assertEqual([args.args[1] for args in verify.call_args_list], [0, *pair])
+        shot = receiver.pvp.Shot(2, 106, b"", 104, "owner-stop", muted=True)
+        self.assertFalse(shot.current(120.999))
+        self.assertTrue(shot.current(121))
+
+    @staticmethod
+    def _exit_during_grant(root, pipe, binding=None):
+        from partyline import scene_receiver as receiver
+
+        read, writer = os.pipe()
+        folder = os.open(root, os.O_DIRECTORY)
+        control = receiver._Control(folder, "INSTANCE", read, receiver.warsong._Stop())
+        chmod = os.fchmod
+
+        def interrupt(pin, mode):
+            if mode != 0o600:
+                raise AssertionError("unexpected operation before grant")
+            if binding is not None:
+                # Stop only our disposable guard and confirm it cannot
+                # perform even its first loss check before the reader.
+                pid = control.child.pid
+                pipe.send((control.name, pid))
+                pipe.recv()
+                os.kill(pid, signal.SIGSTOP)
+                if not os.WIFSTOPPED(os.waitpid(pid, os.WUNTRACED)[1]):
+                    raise AssertionError("guard did not stop")
+                try:
+                    control.invalidate()  # Producer detach, before EOF.
+                    os.close(writer)
+                    chmod(pin, mode)
+                    os._exit(0)  # No post-grant check or writer cleanup.
+                finally:
+                    os.kill(pid, signal.SIGCONT)
+            # The last stop check has passed. Revoke while still hidden and
+            # wait until the guard has observed loss under the writer's lock.
+            os.close(writer)
+            control.listener.join()
+            if control.child.stdout.read() != b"":
+                raise AssertionError("guard failed to signal loss")
+            pipe.send((control.name, control.child.pid))
+            pipe.recv()
+            chmod(pin, mode)
+            os._exit(0)  # No writer cleanup or post-grant check.
+
+        with patch.object(os, "fchmod", interrupt):
+            control.grant(binding or {}, lambda: True, control.lost)
+        raise AssertionError("grant never reached the final write")
+
+    def test_scene_reader_rejects_late_grant_before_guard_can_run(self):
+        import multiprocessing
+        import select
+        from partyline import cli
+
+        host = cli.Host(self.root)
+        cli.create(host.assets)
+        take = "a" * 32
+        target = cli.create(self.root / ".local/share/atlas-fleet/incoming/party-line-goo35"
+                           / "INSTANCE" / take)
+        info = target.stat()
+        binding = dict(take=take, device=info.st_dev, inode=info.st_ino,
+                       origin=100, until="owner-stop")
+        path = host.assets / cli.CONTROLS["INSTANCE"]
+        # Prove the same real reader accepts these fields and directory.
+        path.write_text(json.dumps(binding))
+        path.chmod(0o600)
+        self.assertEqual(cli.Camera(host, "INSTANCE").args[2], take)
+        path.unlink()
+
+        ctx = multiprocessing.get_context("spawn")
+        reader, writer = ctx.Pipe()
+        process = ctx.Process(target=self._exit_during_grant, args=(host.assets, writer, binding))
+        process.start()
+        writer.close()
+        guard = None
+        try:
+            name, pid = reader.recv()
+            guard = os.pidfd_open(pid)
+            self.addCleanup(os.close, guard)
+            self.assertEqual(path.name, name)
+            original = path.lstat()
+            self.assertEqual(stat.S_IMODE(original.st_mode), 0)
+            reader.send("pause guard and revoke")
+            process.join()
+            self.assertEqual(process.exitcode, 0)
+            self.assertFalse(select.select([guard], [], [], 0)[0])
+            current = path.lstat()
+            self.assertTrue(os.path.samestat(original, current))
+            self.assertEqual(stat.S_IMODE(current.st_mode), 0o600)
+            with self.assertRaisesRegex(cli.Problem, "Oversized control"):
+                cli.Camera(host, "INSTANCE")
+        finally:
+            reader.close()
+            if guard is not None:
+                try:
+                    signal.pidfd_send_signal(guard, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+            process.join()
+        select.select([guard], [], [])
+
+    def test_scene_guard_outlives_late_grant_and_never_disables_replacement(self):
+        import multiprocessing
+        import select
+
+        ctx = multiprocessing.get_context("spawn")
+        reader, writer = ctx.Pipe()
+        process = ctx.Process(target=self._exit_during_grant, args=(self.root, writer))
+        process.start()
+        writer.close()
+        try:
+            name, pid = reader.recv()
+            guard = os.pidfd_open(pid)
+            self.addCleanup(os.close, guard)
+            path = self.root / name
+            original = path.rename(self.root / "original")
+            self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0)
+            path.write_bytes(b"replacement")
+            path.chmod(0o600)
+            reader.send("resume")
+        finally:
+            reader.close()
+            process.join()
+        self.assertEqual(process.exitcode, 0)
+        select.select([guard], [], [])
+        self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(path.read_bytes(), b"replacement")
+
+    def test_scene_invalidation_retires_only_the_pinned_control(self):
+        from partyline import scene_receiver as receiver
+
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                read, writer = os.pipe()
+                folder = os.open(self.root, os.O_DIRECTORY)
+                stop = receiver.warsong._Stop()
+                control = receiver._Control(folder, "INSTANCE", read, stop)
+                path = self.root / control.name
+                try:
+                    control.grant({"take": "active"}, lambda: True, control.lost)
+                    receiver.cli.stamp(path)
+                    original = path
+                    if replace:
+                        original = path.rename(self.root / "retired")
+                        path.write_bytes(b"replacement")
+                        path.chmod(0o600)
+                    control.invalidate()
+                    with self.assertRaisesRegex(receiver.cli.Problem, "Oversized control"):
+                        receiver.cli.stamp(original)
+                finally:
+                    os.close(writer)
+                    try:
+                        control.close()
+                    finally:
+                        os.close(folder)
+                        os.close(read)
+                if replace:
+                    receiver.cli.stamp(path)
+                    self.assertEqual(path.read_bytes(), b"replacement")
+                else:
+                    self.assertFalse(path.exists())
 
     def runtime_wine_inf(self, runtime):
         wine_inf = runtime / "files/share/wine/wine.inf"
@@ -1120,6 +1349,209 @@ class GPUHandoffTest(unittest.TestCase):
                 self.assertEqual(window.charge(cost, current=lambda: True, sampled=now[0],
                                                intact=lambda: True, queued_at=queued), allowed)
                 self.assertEqual(window.attempted, cost if allowed else 0)
+
+
+class SceneDeliveryTest(unittest.TestCase):
+    """Exercise stage, its independent watches and real take pipes without a viewer."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.directory, self.bindings, self.output = root / "World", root / "inputs", root / "WORLD"
+        work = self.directory / "take" / "view-world"
+        for path in (self.directory, work.parent, work, self.bindings, self.output):
+            path.mkdir(mode=0o700)
+        binding = self.bindings / "WORLD.json"
+        media = work / "world-view-video.mkv"
+        for path in (binding, media, work / "gpu-readbacks.csv"):
+            path.touch(mode=0o600)
+        self.source = dict(alias="World", bindingInode=binding.stat().st_ino,
+                           bindingUpdated=binding.stat().st_mtime_ns)
+        self.status = dict(audio=dict(mode="none"), video=dict(captureHealth=dict(output=str(media))))
+        self.loss, self.signal = os.pipe()
+        self.addCleanup(os.close, self.loss)
+        self.addCleanup(os.close, self.signal)
+        self.readers = {}
+        self.events = []
+        self.locks = threading.Lock(), threading.Lock()
+        self.watching = threading.Event()
+        self.workers = []
+
+    def deliver(self, extract, offer, on_check=None):
+        from spectator import scene_delivery as delivery
+
+        def read(path):
+            return self.source if path.name == "source.json" else self.status.copy()
+
+        def attest(source, status):
+            if on_check and self.readers:
+                on_check()
+            return SimpleNamespace(status=status, lane="WORLD")
+
+        def receive(block, target, check, revocation):
+            self.assertIs(type(revocation), tuple)
+            fd, arm = revocation
+            if block.sequence == 0:
+                self.readers[block.take] = os.dup(fd)
+                self.addCleanup(os.close, self.readers[block.take])
+            reader = self.readers[block.take]
+            self.assertTrue(os.path.samestat(os.fstat(fd), os.fstat(reader)))
+            offer(block, reader, arm, check)
+
+        def withdraw(take, reason):
+            reader = self.readers[take]
+            self.assertTrue(select.select([reader], [], [], 0)[0])
+            self.assertEqual(os.read(reader, 1), b"")
+            self.events.append(("withdraw", take))
+
+        def worker(**kwargs):
+            thread = threading.Thread(**kwargs)
+            self.workers.append(thread)
+            return thread
+
+        # Drive coverage and extraction explicitly. The independent watcher
+        # waits for actual loss or cancellation, without a wall-clock race.
+        av = SimpleNamespace(open=lambda *args, **kwargs: nullcontext())
+        threads = SimpleNamespace(Thread=worker, Event=threading.Event, Lock=Mock(side_effect=self.locks))
+        with patch.dict(sys.modules, av=av), patch.object(delivery, "extract", extract), \
+                patch.object(delivery, "threading", threads), \
+                patch.object(delivery, "read", read), patch.object(delivery, "_checked", return_value=True), \
+                patch.object(delivery, "_children", return_value=[]), patch.object(delivery, "_CoverageClock") as clock:
+            clock.return_value.remaining.side_effect = self.watching.set
+            delivery.stage(self.directory, self.bindings, self.output, attest=attest, loss_fd=self.loss,
+                           offer=receive, withdraw=withdraw, report_gap=Mock())
+
+    @staticmethod
+    def block(take, sequence=0):
+        return SimpleNamespace(take=take, sequence=sequence, rows=((2,),), media=b"video", manifest=b"seal")
+
+    def invalidate(self, take):
+        self.events.append(("invalidate", take))
+        self.assertFalse(select.select([self.readers[take]], [], [], 0)[0])
+
+    def test_discard_invalidates_before_eof_and_old_take_cannot_touch_replacement(self):
+        arms = {}
+
+        def invalidate(take):
+            for lock in self.locks:
+                self.assertTrue(lock.acquire(blocking=False))
+                lock.release()
+            self.invalidate(take)
+
+        def offer(block, reader, arm, check):
+            take = block.take
+            if block.sequence:
+                self.assertIs(arm(Mock()), False)
+                return
+            for old in arms.values():
+                self.assertIs(old(Mock()), False)
+            arms[take] = arm
+            self.assertIs(arm(None), False)
+            self.assertIs(arm(lambda: invalidate(take)), True)
+            self.assertIs(arm(Mock()), False)
+
+        def extract(*args, emit, observe, withdraw, **kwargs):
+            self.watching.wait()  # The clock worker has taken its initial sample.
+            emit(self.block("first"))
+            emit(self.block("first", 1))
+            self.status["discardThroughSequence"] = 1
+            observe()
+            self.assertEqual(self.events, [("invalidate", "first"), ("withdraw", "first")])
+            emit(self.block("next"))
+            withdraw("first", "stale")
+            emit(self.block("next", 1))
+            withdraw("next", "retired")
+            withdraw("next", "duplicate")
+
+        self.deliver(extract, offer)
+        self.assertEqual(self.events, [("invalidate", "first"), ("withdraw", "first"),
+                                       ("invalidate", "next"), ("withdraw", "next")])
+
+    def test_unregistered_first_offer_cannot_be_armed_later(self):
+        saved = []
+
+        def offer(block, reader, arm, check):
+            if not block.sequence:
+                saved.append(arm)
+            else:
+                self.assertIs(saved[0](Mock()), False)
+                self.assertIs(arm(Mock()), False)
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("unarmed"))
+            emit(self.block("unarmed", 1))
+
+        self.deliver(extract, offer)
+        self.assertIs(saved[0](Mock()), False)
+        self.assertEqual(self.events, [("withdraw", "unarmed")])
+
+    def test_loss_before_registration_rejects_even_the_open_first_offer(self):
+        results = []
+
+        def offer(block, reader, arm, check):
+            os.write(self.signal, b"x")
+            self.assertEqual(os.read(reader, 1), b"")
+            results.append(arm(Mock()))
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("lost"))
+
+        with self.assertRaisesRegex(RuntimeError, "lost delivery guard"):
+            self.deliver(extract, offer)
+        self.assertEqual(results, [False])
+        self.assertEqual(self.events, [("withdraw", "lost")])
+
+    def test_failed_invalidation_still_closes_exact_writer_and_withdraws_once(self):
+        self.failed_invalidation(discard=False)
+
+    def test_failed_discard_invalidation_wakes_workers_and_withdraws_once(self):
+        self.failed_invalidation(discard=True)
+
+    def failed_invalidation(self, *, discard):
+        error = OSError("cannot invalidate")
+
+        def invalidate():
+            self.invalidate("original")
+            raise error
+
+        def offer(block, reader, arm, check):
+            self.assertIs(arm(invalidate), True)
+
+        def extract(*args, emit, observe, **kwargs):
+            emit(self.block("original"))
+            if discard:
+                self.status["discardThroughSequence"] = 1
+                observe()
+                self.events.append(("continued", "original"))
+
+        with self.assertRaisesRegex(RuntimeError, "lost delivery guard") as caught:
+            self.deliver(extract, offer)
+        self.assertIs(caught.exception.__cause__, error)
+        self.assertEqual(self.events, [("invalidate", "original"), ("withdraw", "original")])
+        self.assertEqual(len(self.workers), 2)
+        self.assertFalse(any(thread.is_alive() for thread in self.workers))
+        os.write(self.signal, b"x")
+        self.assertEqual(os.read(self.loss, 1), b"x")
+
+    def test_loss_invalidates_during_blocked_offer_and_owner_check(self):
+        def offer(block, reader, arm, check):
+            self.assertIs(arm(lambda: self.invalidate("held")), True)
+            check()
+
+        def on_check():
+            os.write(self.signal, b"x")
+            # Only the independent watcher can release this read. Both
+            # offer and the owner's sampling lock remain occupied.
+            self.assertEqual(os.read(self.readers["held"], 1), b"")
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("held"))
+
+        with self.assertRaisesRegex(RuntimeError, "lost delivery guard") as caught:
+            self.deliver(extract, offer, on_check)
+        self.assertEqual(str(caught.exception.__cause__), "lost viewer or owner")
+        self.assertEqual(self.events, [("invalidate", "held"), ("withdraw", "held")])
 
 
 if __name__ == "__main__":
