@@ -7,6 +7,24 @@
     - Do not change any of its internals (e.g. server configurations, database schemas or records, source code, etc).
     - You may refer to the source at https://github.com/azerothcore/azerothcore-wotlk to guide implementation of this client.
 
+## Managed builds and development tests
+
+These instructions apply to all current and future managed agents working on
+`agent-wow`. Leads must pass them on to active sessions and new owners.
+
+- Use the existing GitHub-hosted Ubuntu CI for pushed changes. Keep independent
+  review, required checks and automatic integration in place.
+- Use authorized Quasar access for Linux development builds and tests. This
+  includes compilation, rebuilds, packaging builds, review suites and ad hoc
+  test runs. Isolate each job's worktree, build outputs and caches.
+- Never compile or run development tests on Laniakea, even as a fallback. If a
+  route is unavailable, report the exact failure. Hand off unfinished work with
+  its revision, job status and any uncertain effects before retrying.
+- Keep source editing, live gameplay, streaming, GPU runtime and deployment of
+  approved artifacts running on their assigned hosts. Do not interrupt live
+  services or unrelated jobs to move development work.
+- Leave all independently managed projects and their builds on Laniakea untouched.
+
 ## Wrath character creation
 
 Use the ordinary client character-selection command for new characters, with
