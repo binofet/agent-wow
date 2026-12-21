@@ -264,8 +264,14 @@ class Camera:
         self.version = stamp(self.control)
         data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
         now = time.time()
+        fields = {"take", "device", "inode", "origin", "until"}
+        # Only Arathi needs an extended binding. A running Warsong-only
+        # compositor requires exactly the five original fields and rejects it.
+        if (lane == "PVP" and isinstance(data, dict) and data.get("until") == release.OWNER_STOP
+                and type(data.get("mapId")) is int and data["mapId"] == 529):
+            fields.add("mapId")
         if (stamp(self.control) != self.version or not isinstance(data, dict)
-                or set(data) != {"take", "device", "inode", "origin", "until"}
+                or set(data) != fields
                 or not isinstance(data["take"], str)
                 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", data["take"])
                 or any(type(data[k]) is not int or data[k] <= 0 for k in ("device", "inode", "origin"))

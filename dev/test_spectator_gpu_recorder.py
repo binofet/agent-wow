@@ -14,7 +14,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from spectator import gpu_capture
 from spectator.gpu_capture import (DEVICE, GPU_FILES, RUNTIME_FILES, GpuCapture, copy_game_data,
@@ -59,6 +59,55 @@ class OffscreenRecorderTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.launcher("--party-chat", observed=observed, session=session)
         self.assertFalse(list(self.package.glob("view-*")))
+
+    def test_battleground_strip_keeps_pve_titles_and_actual_view_status(self):
+        from partyline import gpu_worker
+
+        # Observe the text sent to the strip without a display, camera or encoder.
+        pil = Mock()
+        pil.Image.new.return_value.width = 1280
+        draw = pil.ImageDraw.Draw.return_value
+        draw.textlength.return_value = 100
+        muted = SimpleNamespace(pin=SimpleNamespace(muted=True), muted=True)
+        with patch.dict(sys.modules, {"PIL": pil}):
+            for selected, ready, status in (
+                    ({"PVP": muted}, (), "Main view  /  Muted"),
+                    ({"WORLD": muted, "PVP": muted}, (), "Second view  /  Muted"),
+                    ({"INSTANCE": muted}, ("PVP",), "Ready"),
+                    ({}, (), "Picture unavailable")):
+                with self.subTest(status=status):
+                    draw.text.reset_mock()
+                    gpu_worker.strip(MagicMock(), selected, ready)
+                    text = [call.args[1] for call in draw.text.call_args_list]
+                    self.assertCountEqual(text[::2], ["World PvE", "Dire Maul West", "Battlegrounds"])
+                    self.assertEqual(text[text.index("Battlegrounds") + 1], status)
+
+    def test_arathi_binding_is_specific_to_owner_stopped_pvp(self):
+        from partyline import cli
+
+        host = cli.Host(self.root)
+        host.assets.mkdir(parents=True, mode=0o700)
+        for lane, name in cli.CONTROLS.items():
+            folder = self.root / ".local/share/atlas-fleet/incoming/party-line-goo35" / lane / "fresh"
+            folder.mkdir(parents=True, mode=0o700)
+            control = host.assets / name
+            binding = dict(take=folder.name, device=folder.stat().st_dev, inode=folder.stat().st_ino,
+                           origin=100, until="owner-stop")
+            cli.write(control, json.dumps(binding).encode())
+            control.chmod(0o600)
+            original = cli.Camera(host, lane)
+            extended = dict(binding, mapId=529)
+            control.write_text(json.dumps(extended))
+            if lane == "PVP":
+                self.assertEqual(cli.Camera(host, lane).args, original.args)
+            else:
+                with self.assertRaises(cli.Problem):
+                    cli.Camera(host, lane)
+            for invalid in (dict(mapId=489), dict(mapId="529"), dict(mapId=529.0),
+                            dict(until=2**62), dict(title="custom")):
+                control.write_text(json.dumps(extended | invalid))
+                with self.subTest(lane=lane, invalid=invalid), self.assertRaises(cli.Problem):
+                    cli.Camera(host, lane)
 
     def test_stop_scan_starts_at_zero_then_reads_only_boundary_and_append(self):
         recorder = self.launcher()

@@ -179,7 +179,7 @@ class Selector:
 def strip(av, selected, ready):
     """Render trusted titles in a reserved strip. No producer text or cropped UI."""
     from PIL import Image, ImageDraw, ImageFont
-    names = {"WORLD": "World PvE", "INSTANCE": "Dire Maul West", "PVP": "Warsong team"}
+    names = {"WORLD": "World PvE", "INSTANCE": "Dire Maul West", "PVP": "Battlegrounds"}
     image = Image.new("RGB", (1280, 36), "#0b1728")
     draw = ImageDraw.Draw(image)
     font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 15)
