@@ -110,3 +110,22 @@ func TestVisibleEquipmentRequests(t *testing.T) {
 		t.Fatal("stale identity")
 	}
 }
+
+func TestPeerTemplatesBeforeLateCreate(t *testing.T) {
+	sink := &equipmentSink{}
+	w := &worldWire{Conn: sink}
+	c := ViewCharacter{GUID: 3, VisibleItems: [19]uint32{4: 85, 6: 85}}
+	w.equipment.replace(liveFrame{scene: map[uint64]liveSceneUnit{3: {player: true, character: c}}})
+	c.VisibleItems[7] = 2092 // absent from the visible frame
+	if err := w.sendPeerEquipment(c, ViewCharacter{}); err != nil {
+		t.Fatal(err)
+	}
+	b := sink.out.Bytes()
+	if len(b) < 8 || int(binary.BigEndian.Uint16(b))+2 != len(b) || binary.LittleEndian.Uint16(b[2:]) != opcode.SMSGItemQuerySingleResponse || binary.LittleEndian.Uint32(b[4:]) != 85 {
+		t.Fatal("expected only the current visible template once")
+	}
+	sink.out.Reset()
+	if err := w.sendPeerEquipment(c, c); err != nil || sink.out.Len() != 0 {
+		t.Fatal("unchanged equipment sent again")
+	}
+}

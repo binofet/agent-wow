@@ -101,3 +101,31 @@ func (w *worldWire) visibleItemQuery(body []byte) error {
 	}
 	return w.write(opcode.SMSGItemQuerySingleResponse, reply)
 }
+
+// Peer creation carries item entries, not the display templates needed to
+// dress the model. Put changed entries on the same ordered wire first.
+// The observation-only allowlist is refreshed before each scene update.
+func (w *worldWire) sendPeerEquipment(current, previous ViewCharacter) error {
+	w.equipment.mu.Lock()
+	defer w.equipment.mu.Unlock()
+	sent := make(map[uint32]bool)
+	for slot, id := range current.VisibleItems {
+		if id == 0 || id == previous.VisibleItems[slot] || sent[id] {
+			continue
+		}
+		if _, ok := w.equipment.entries[id]; !ok {
+			continue
+		}
+		templates, err := equipmentTemplates()
+		if err != nil {
+			return err
+		}
+		if reply := templates[id]; reply != nil {
+			if err := w.write(opcode.SMSGItemQuerySingleResponse, reply); err != nil {
+				return err
+			}
+			sent[id] = true
+		}
+	}
+	return nil
+}
