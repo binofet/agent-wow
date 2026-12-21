@@ -274,8 +274,8 @@ class OffscreenRecorderTest(unittest.TestCase):
         wine_inf.write_text("synthetic installed Wine initialization recipe")
         return wine_inf
 
-    def launcher(self, *options, session="aw-synthetic", observed=True, display="offscreen"):
-        argv = [str(self.package / "record_view.py"), "Nvenc", "20001", "10001", session,
+    def launcher(self, *options, session="aw-synthetic", observed=True, display="offscreen", name="Nvenc"):
+        argv = [str(self.package / "record_view.py"), name, "20001", "10001", session,
                 display, "127.0.0.52", *options]
         if observed:
             argv += ["--observed-packets", str(self.root / "synthetic-source.ndjson")]
@@ -291,6 +291,20 @@ class OffscreenRecorderTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.launcher("--party-chat", observed=observed, session=session)
         self.assertFalse(list(self.package.glob("view-*")))
+
+    def test_full_game_ui_only_for_exact_muted_pvp_selection(self):
+        args = ("--observation-only", "--select-observation", "--full-game-ui")
+        spec = dict(name="PvP", session="spc1-" + "a" * 32, observed=False)
+        for change in (dict(name="World"), dict(display="desktop"), dict(session="auto"),
+                       dict(session="another"), dict(observed=True)):
+            with self.subTest(change=change), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.launcher(*args, **(spec | change))
+        for extra in (("--audio", "game"), ("--party-chat",), ("--event-feed",), ("--ui-source", ".")):
+            with self.subTest(extra=extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.launcher(*args, *extra, **spec)
+        recorder = self.launcher(*args, **spec)
+        self.addCleanup(recorder["observation_clock"].close)
+        self.assertTrue(recorder["FILTERED_GPU"] and recorder["args"].full_game_ui)
 
     def filtered(self):
         recorder = self.launcher("--observation-only", "--select-observation", observed=False)
