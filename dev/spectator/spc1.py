@@ -4,6 +4,7 @@ SPC1 v1 (WarcraftBuddy src/spectator/spectator.h). The snapshot is split
 across batches with the *same* sequence as the first change. A discontinuity
 retires this object. Never patch a running camera from a second snapshot.
 """
+from collections import deque
 from dataclasses import dataclass
 import math
 from struct import Struct
@@ -17,9 +18,15 @@ PATH = Struct("<IIII")
 FIELD = Struct("<HI")
 COUNT = Struct("<I")
 VALUES = Struct("<HH")
+CAST = Struct("<BBHII")
+COMBAT = Struct("<B3xQIII")
+CASTS = "start", "go", "fail"
+HITS = "melee", "hit", "hit"  # melee, spell damage, heal
+# Recent combat for readers polling every 250 ms. Bounded by count and age.
+COMBAT_LIMIT, COMBAT_AGE_MS = 512, 3000
 # Wrath 12340, indices used by cmd/observer-replay/live_objects.go. Discard
-# inventory, quest state, targets, account-related fields and nonvisual data.
-VISUAL = {3, 0x17, 0x18, 0x20, 0x36, 0x37, 0x3B, 0x43, 0x44, 0x45, 0x4A,
+# inventory, quest state, selected targets, account-related fields and nonvisual data.
+VISUAL = {3, 0x14, 0x15, 0x16, 0x17, 0x18, 0x20, 0x36, 0x37, 0x3B, 0x43, 0x44, 0x45, 0x4A,
           0x96, 0x99, 0x9A, *range(0x19, 0x20), *range(0x21, 0x28), *range(0x11B, 0x141)}
 # Map -> live battleground type from WarcraftBuddy's observation-only bg read.
 BATTLEGROUNDS = {30: 1, 489: 2, 529: 3}
@@ -66,7 +73,9 @@ class Unit:
                     positionKnown=True, x=x, y=y, z=z, orientation=facing,
                     level=get(0x36, 0), healthKnown=bool(get(0x20)),
                     health=get(0x18, 0), maxHealth=get(0x20, 0),
-                    factionTemplate=get(0x37, 0), unitFlagsKnown=True, unitFlags=flags)
+                    factionTemplate=get(0x37, 0), unitFlagsKnown=True, unitFlags=flags,
+                    channelSpellKnown=True, channelSpellId=get(0x16, 0), channelObjectKnown=True,
+                    channelObjectGuid=str(get(0x14, 0) | get(0x15, 0) << 32))
         if self.kind == 3:
             if guid >> 48 != 0xF130 or not get(0x43):
                 return None
@@ -104,6 +113,8 @@ class Scene:
                       and name.lower() != "unknown"}
         self.units = {}
         self.seen = set()
+        self.combat = deque(maxlen=COMBAT_LIMIT)
+        self.combat_sequence = 0
         self.total = self.sequence = None
         self.ready = self.ended = False
 
@@ -125,7 +136,7 @@ class Scene:
         offset = BATCH.size
         data = memoryview(batch)
         while offset < len(data):
-            kind, reserved, size, _, actor = RECORD.unpack_from(data, offset)
+            kind, reserved, size, at, actor = RECORD.unpack_from(data, offset)
             end = offset + size
             require(not reserved and size >= RECORD.size and end <= len(data), "invalid record")
             body = data[offset+RECORD.size:end]
@@ -142,9 +153,9 @@ class Scene:
                 else:
                     require(kind == 3 and actor not in self.seen, "invalid snapshot entity")
                     self.seen.add(actor)
-                    self._update(kind, actor, body)
+                    self._update(kind, actor, body, at)
             else:
-                reason = self._update(kind, actor, body)
+                reason = self._update(kind, actor, body, at)
                 loss = loss or reason
             offset = end
         if loss:
@@ -153,7 +164,19 @@ class Scene:
             require(self._self() is not None, "missing observed player")
         self.ended = False
 
-    def _update(self, kind, guid, data):
+    def _event(self, at, source, target=None, **facts):
+        # Only units already in this scene. An unseen party stays unreported.
+        if source not in self.units or target is not None and target not in self.units:
+            return
+        self.combat_sequence += 1
+        event = dict(sequence=self.combat_sequence, atMs=at, source=str(source), **facts)
+        if target is not None:
+            event["target"] = str(target)
+        self.combat.append(event)
+        while self.combat[0]["atMs"] + COMBAT_AGE_MS < at:
+            self.combat.popleft()
+
+    def _update(self, kind, guid, data, at):
         # Clear is terminal even if the producer opened this batch before
         # updating the map. A self destroy also ends the original take.
         if kind == 3:
@@ -187,9 +210,18 @@ class Scene:
         elif kind == 6:
             count, pad = VALUES.unpack_from(data)
             require(not pad and len(data) == 4 + 24 * count, "invalid aura length")
+        elif kind == 7:
+            require(len(data) == CAST.size, "invalid cast")
+            cast, wire_id, _, spell, duration = CAST.unpack(data)
+            require(cast < len(CASTS), "invalid cast")
+            self._event(at, guid, kind=CASTS[cast], spell=spell, castId=wire_id, castTimeMs=duration)
+        elif kind == 8:
+            require(len(data) == COMBAT.size, "invalid combat")
+            hit, target, spell, amount, over = COMBAT.unpack(data)
+            require(hit < len(HITS), "invalid combat")
+            self._event(at, guid, target, kind=HITS[hit], spell=spell, amount=amount, over=over)
         else:
-            # Cast and combat events carry no scene fields. No event feed.
-            require((kind, len(data)) in ((7, 12), (8, 24)), "unknown record")
+            require(False, "unknown record")
 
     def _self(self):
         unit = self.units.get(self.guid)
@@ -212,4 +244,6 @@ class Scene:
             name = self.names.get(int(row["guid"]))
             if name is not None:
                 row["characterName"] = name
+        # Inside self because scene consumers reject unknown top-level keys.
+        player["combat"] = dict(nextSequence=self.combat_sequence, events=list(self.combat))
         return dict(self=player, nearbyPlayers=players, nearbyCreatures=creatures)
