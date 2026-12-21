@@ -81,7 +81,20 @@ def _children(stack, status):
     return handles
 
 
-def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, report_gap):
+class SourceWithdrawn(RuntimeError):
+    """The original observer explicitly retired this active generation."""
+
+
+def _source_event(source_fd, children):
+    if source_fd is not None:
+        ready, _, _ = select.select([source_fd, *children], [], [], 0)
+        if source_fd in ready:
+            require(ready == [source_fd], "recorder ended during source loss")
+            raise SourceWithdrawn("observer retired")
+
+
+def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, report_gap,
+          source_fd=None):
     """Follow a single explicit recording from its beginning, privately.
 
     attest(evidence, status) supplies an independent, nonblocking Coverage
@@ -144,7 +157,10 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
         first = attest(original, initial)
         identity = _checked(first)
         require(first.status is initial and first.lane == lane, "wrong viewer")
-        live = [loss_fd, *_children(stack, initial)]
+        children = _children(stack, initial)
+        live = [loss_fd, *children]
+        if source_fd is not None:
+            live.append(source_fd)
         cancel, signal = os.pipe2(os.O_CLOEXEC)
         stack.callback(os.close, cancel)
         stack.callback(os.close, signal)
@@ -212,6 +228,8 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
             with guard:
                 if ended.is_set() and active is None:
                     return
+                if isinstance(error, SourceWithdrawn) and active is None:
+                    error = RuntimeError("no active take to withdraw")
                 detached = detach_locked()
                 end_locked(error)
             try:
@@ -222,6 +240,7 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
         def sample_source():
             with sampling:
                 require(not ended.is_set(), "recording withdrawn")
+                _source_event(source_fd, children)
                 watch.check()
                 require(not any(os.path.lexists(path) for path in stops)
                         and owner(binding) == pin and read(evidence) == original
@@ -269,6 +288,8 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                     ready, _, _ = select.select([cancel, *live], [], [], remaining)
                     if cancel in ready:
                         return
+                    if source_fd in ready:
+                        _source_event(source_fd, children)
                     require(not ready, "lost viewer or owner")
             except BaseException as exc:
                 finish(exc)
@@ -379,5 +400,9 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                 os.close(folder_fd)
             if revoked_fd is not None:
                 os.close(revoked_fd)
+            # The cause is frozen by the first finish() under the guard.
+            # Never turn a later observer exit during cleanup into success.
+            if len(failures) == 1 and isinstance(failures[0], SourceWithdrawn):
+                raise failures[0]
             if failures:
                 raise RuntimeError("lost delivery guard") from failures[0]
