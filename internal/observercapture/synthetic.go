@@ -81,7 +81,7 @@ func SyntheticServerOpcode(op uint16) bool {
 	case opcode.SMSGLoginVerifyWorld, opcode.SMSGTransferPending, opcode.SMSGNewWorld,
 		opcode.SMSGUpdateObject, opcode.SMSGDestroyObject, opcode.SMSGMonsterMove, opcode.MSGMoveTeleportAck,
 		opcode.SMSGClientControlUpdate, opcode.SMSGTimeSyncReq, opcode.SMSGSpellStart, opcode.SMSGSpellGo,
-		opcode.SMSGEmote, opcode.MSGChannelStart, opcode.MSGChannelUpdate:
+		opcode.SMSGEmote, opcode.MSGChannelStart, opcode.MSGChannelUpdate, opcode.SMSGAuraUpdateAll:
 		return true
 	default:
 		return false
