@@ -142,6 +142,28 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 				result = strings.Replace(result, `"mapKnown":true`, `"mapKnown":false`, 1)
 			case "absent":
 				result = strings.Replace(result, `"present":true`, `"present":false`, 1)
+			case "anchor", "moved", "lost", "wrong-map", "wrong-body", "wrong-revision", "unmarked", "invalid-anchor", "no-revision":
+				ax, rev, base, estimated := 10, 2, 2, true
+				switch fault {
+				case "moved":
+					ax = 20
+				case "wrong-map":
+					mapID++
+				case "wrong-body":
+					body++
+				case "wrong-revision":
+					rev++
+				case "no-revision":
+					rev, base = 0, 0
+				case "unmarked":
+					estimated = false
+				case "invalid-anchor":
+					ax = 40001
+				}
+				result = strings.Replace(result, fmt.Sprintf(`"x":%d`, x), fmt.Sprintf(`"positionRevision":"%d","x":1`, base), 1)
+				if fault != "lost" {
+					result = fmt.Sprintf(`{"discoveryAnchor":{"selfGuid":"%d","mapId":%d,"serverPositionRevision":"%d","estimated":%t,"x":%d,"y":4,"z":5,"orientation":1,"sequence":"77","ageMs":"88","extra":"PRIVATE"},`, body, mapID, rev, estimated, ax) + result[1:]
+				}
 			case "invalid":
 				result = strings.Replace(result, `"y":2`, `"y":"PRIVATE"`, 1)
 			}
@@ -222,6 +244,53 @@ func TestObservationInputTwoLanes(t *testing.T) {
 		t.Fatal("served frame after Instance disconnected")
 	}
 	instance.assertEnded(t)
+}
+
+func TestObservationInputLeaderMovement(t *testing.T) {
+	for _, m := range []uint32{0, 429} {
+		f := newObservationFixture(t, "leader", 11, m)
+		for _, fault := range []string{"anchor", "moved", "lost", "anchor", "wrong-map", "wrong-body", "wrong-revision", "unmarked", "invalid-anchor", "no-revision"} {
+			f.fault.Store(fault)
+			var raw json.RawMessage
+			if err := f.viewer.read(t.Context(), "buddy-world.snapshot", &raw); err != nil {
+				t.Fatal(err)
+			}
+			var scene struct {
+				Self struct {
+					X                float32
+					PositionRevision string
+				}
+				DiscoveryAnchor map[string]any
+			}
+			if err := json.Unmarshal(raw, &scene); err != nil {
+				t.Fatal(err)
+			}
+			want := f.viewer.initial.pose
+			a := scene.DiscoveryAnchor
+			if fault == "anchor" || fault == "moved" {
+				want = ViewPose{MapID: m, X: 10, Y: 4, Z: 5, Orientation: 1}
+				if fault == "moved" {
+					want.X = 20
+				}
+				if scene.Self.PositionRevision != "2" || a["estimated"] != true || a["serverPositionRevision"] != "2" || a["selfGuid"] != "11" {
+					t.Fatal("lost estimate binding")
+				}
+				for k := range a {
+					switch k {
+					case "mapId", "x", "y", "z", "orientation", "estimated", "selfGuid", "serverPositionRevision":
+					default:
+						t.Errorf("unexpected anchor field %s", k)
+					}
+				}
+			} else if a != nil || scene.Self.PositionRevision != "" {
+				t.Errorf("%s retained movement evidence", fault)
+			}
+			frame, err := f.viewer.sample(t.Context())
+			if err != nil || frame.pose != want || scene.Self.X != 1 {
+				t.Fatalf("map %d %s: self %v pose %+v want %+v err %v", m, fault, scene.Self.X, frame.pose, want, err)
+			}
+		}
+	}
 }
 
 func TestObservationInputLoss(t *testing.T) {
