@@ -8,7 +8,7 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-from partyline import gpu, mux
+from partyline import gpu, mux, pvp, release
 from partyline_offline import ProgramReel
 
 SCOPE = ("wsg-demo-1", 489, "g1", "fixture")
@@ -18,10 +18,14 @@ CHOICE = dict(match=SCOPE[0], map_id=489, generation="g1", clock="utc_ns",
               camera="A", moment="return-7", event_ns=EVENT_NS, available=True)
 
 
+class FixturePin(pvp.Shot):
+    stream = "one"
+    version = 1
+
+
 def picture(signal, data=b"", *, start=20, phase=0):
     seq = start // 2
-    pin = Mock(stream="one", version=1, sequence=seq, oldest=start, captured=start + 2 + phase)
-    pin.staging.return_value = pin.current.return_value = True
+    pin = FixturePin(seq, start + 2 + phase, b"", start, release.OWNER_STOP, muted=True)
     return gpu.Picture(seq, start + 2, data, start, pins=(pin,), lanes=("PVP",),
                        prepared=1, controls=gpu.Coverage(((signal, 1),)), muted=True)
 
@@ -52,7 +56,6 @@ class ProgramJoin(unittest.TestCase):
         self.reel.replay.return_value = "REPLAY", 20000, b"label"
         self.assertEqual(self.bridge.cut(37000, choice=CHOICE), self.reel.replay.return_value)
         self.reel.replay.assert_called_once_with("return-7", 21000, 37000, {"A"})
-        self.reel.last = 20000
         self.bridge.put(picture(self.signal, start=22), 38000)
         self.assertEqual(list(self.bridge.guards), [22000])
         self.reel.live.return_value = "DELAYED LIVE", 22000, b"pixels"
@@ -87,10 +90,39 @@ class ProgramJoin(unittest.TestCase):
                 self.bridge.put(item, 25000)
         self.decode.assert_not_called()
         self.bridge.put(self.item, 25000)
-        self.reel.last = 20000
         with self.assertRaises(ValueError):
             self.bridge.put(picture(self.signal, start=24), 26000)
         self.assertFalse(self.bridge.guards)
+        self.reel.close.assert_called()
+
+    def test_age_evicts_only_old_media_before_next_put(self):
+        self.reel.capacity = 34
+        self.reel.blocks = {}
+        for start in range(20, 100, 2):
+            now = (start + 2) * 1000
+            self.assertTrue(self.bridge.put(picture(self.signal, start=start), now))
+            self.reel.blocks[start * 1000] = "A", b"pixels"
+            self.assertEqual(set(self.bridge.guards), set(self.reel.blocks))
+            self.assertLessEqual(len(self.reel.blocks), self.reel.capacity)
+        self.assertNotIn(20000, self.reel.blocks)
+        self.assertIsNone(self.bridge.cut(100000, choice=CHOICE))
+        self.reel.replay.assert_not_called()
+        self.reel.live.return_value = "DELAYED LIVE", 82000, b"fresh"
+        self.assertEqual(self.bridge.cut(100000), self.reel.live.return_value)
+        self.reel.close.assert_not_called()
+
+    def test_all_expired_does_not_erase_gap(self):
+        self.bridge.put(self.item, 25000)
+        self.assertIsNone(self.bridge.cut(90000))
+        self.assertFalse(self.bridge.guards)
+        with self.assertRaises(ValueError):
+            self.bridge.put(picture(self.signal, start=88), 90000)
+        self.reel.close.assert_called()
+
+    def test_withdrawal_at_expiry_still_retires_the_binding(self):
+        self.bridge.put(self.item, 25000)
+        self.signal.current.return_value = False
+        self.assertIsNone(self.bridge.cut(90000))
         self.reel.close.assert_called()
 
     def test_generation_change(self):
@@ -165,6 +197,19 @@ def standby_example(path):
 
     from partyline_offline import decode_program
     standby = decode_program(flv, mux.Cadence.STANDARD)
+    # Reproduce the 35th-block boundary on the actual Reel and Shot clocks.
+    # Share the single immutable decoded frame group across simulated cuts.
+    long_reel = Reel(*SCOPE, 0, 20, 34 * len(standby), 2)
+    long_bridge = ProgramReel(long_reel, "A", mux.Cadence.STANDARD, lambda _: (*SCOPE, "A"),
+                              fixture_epoch_ns=EPOCH_NS)
+    with patch("partyline_offline.decode_program", return_value=standby):
+        for second in range(20, 100, 2):
+            mux.require(long_bridge.put(picture(signal, flv, start=second), (second + 2) * 1000))
+            mux.require(long_bridge.guards.keys() == long_reel.blocks.keys())
+    mux.require(20000 not in long_reel.blocks and long_bridge.cut(100000, choice=choice) is None)
+    mux.require(long_bridge.cut(100000) == ("DELAYED LIVE", 82000, standby))
+    long_bridge.close()
+
     for p in range(0, len(standby), FRAME):
         mux.require(highlight[p + 36 * 1280 + 36] == 235 and highlight[p + 24 * 1280 + 24] == 16)
         mux.require(highlight[p + 90 * 1280:p + 720 * 1280] == standby[p + 90 * 1280:p + 720 * 1280])

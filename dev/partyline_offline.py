@@ -54,9 +54,11 @@ class ProgramReel:
         self.epoch_ns = fixture_epoch_ns or 0
         self.now = -1
         self.guards = {}
+        self.expected = None
 
     def close(self):
         self.guards.clear()
+        self.expected = None
         self.reel.close()
 
     def _current(self, picture, now_ms):
@@ -65,10 +67,22 @@ class ProgramReel:
                 and self.reel.identity == self.scope[:4])
 
     def _advance(self, now_ms):
-        if (self.reel.closed or type(now_ms) is not int or now_ms < max(self.now, self.reel.origin)
-                or not all(self._current(p, now_ms) for p in self.guards.values())):
+        if self.reel.closed or type(now_ms) is not int or now_ms < max(self.now, self.reel.origin):
             self.close()
             return False
+        # Shot.staging includes normal camera age. Drop that media before
+        # testing the still-eligible pins, without forgetting a withdrawal,
+        # the next expected block, the live cursor or the match ledger.
+        for start, picture in tuple(self.guards.items()):
+            if not picture.controls.current():
+                self.close()
+                return False
+            if now_ms - start >= mux.MAX_CAMERA_AGE_SECONDS * 1000:
+                del self.guards[start]
+                self.reel.blocks.pop(start)
+            elif not self._current(picture, now_ms):
+                self.close()
+                return False
         self.now = now_ms
         return True
 
@@ -87,13 +101,9 @@ class ProgramReel:
                         and (picture.captured - picture.oldest) * 1000 == mux.BLOCK_MS
                         and pin.captured in (picture.captured, picture.captured + 1)
                         and self._current(picture, now_ms))
-            if self.guards:
-                previous = self.guards[self.reel.last]
-                mux.require(previous.captured == picture.oldest
-                            and previous.sequence + 1 == picture.sequence
-                            and previous.stream == picture.stream
-                            and previous.controls == picture.controls
-                            and previous.pins[0].version == pin.version)
+            binding = picture.stream, picture.controls, pin.version
+            if self.expected is not None:
+                mux.require(self.expected == (picture.oldest, picture.sequence, binding))
             start = picture.oldest * 1000
             pixels = decode_program(picture.flv, self.cadence)
             mux.require(self._advance(now_ms) and self._current(picture, now_ms)
@@ -102,6 +112,7 @@ class ProgramReel:
             if len(self.guards) == self.reel.capacity:
                 self.guards.pop(next(iter(self.guards)))
             self.guards[start] = replace(picture, flv=b"")
+            self.expected = picture.captured, picture.sequence + 1, binding
             return True
         except Exception:
             self.close()
