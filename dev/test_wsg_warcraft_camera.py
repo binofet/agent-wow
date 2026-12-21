@@ -91,6 +91,7 @@ class WarcraftCameraTest(unittest.TestCase):
 
     def test_warsong_only_reader_refuses_extended_maps_before_claim(self):
         spec = SimpleNamespace(receivers=self.root)
+        camera.cli.Host(self.root).state.parent.mkdir(mode=0o700, parents=True)
         path = self.root / "PVP.json"
         with patch.object(Path, "home", return_value=self.root), \
                 patch.object(camera.cli, "EXTENDED_PVP_MAPS", (), create=True), \
