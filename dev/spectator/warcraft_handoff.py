@@ -5,7 +5,8 @@ camera owner supplies the same package, game data and isolated loopback, plus
 the absolute path of wb. Cycle the supplied maps in order at each handoff.
 Only enable maps the running sender can label.
 SIGUSR1 requests another player, SIGTERM or an owner hold ends the entire run.
-No timer, old session adoption, publisher operations or gameplay commands.
+Only recheck an empty roster automatically after a reconciled handoff.
+No timed camera changes, old session adoption, publisher or gameplay commands.
 """
 import argparse
 import asyncio
@@ -54,7 +55,9 @@ def choose(query, maps, previous=None):
         if status.get("state") != "in_world" or status.get("map") != row[4]:
             continue
         guid = int(status["guid"])
-        if guid == previous or int(status["health"].split("/")[0]) <= 0:
+        # The map is available before the self entity after a world clear.
+        # status_text omits health until then. Never select an unseen player.
+        if guid == previous or "health" not in status or int(status["health"].split("/")[0]) <= 0:
             continue
         if playing(query("ctl", name, "bg"), map_id):
             rank = -maps.index(map_id), status.get("attacking") == "yes", status.get("moving") == "yes"
@@ -234,15 +237,28 @@ class Handoff:
                 and set(maps) - {489} <= set(getattr(cli, "EXTENDED_PVP_MAPS", ())),
                 "unsupported camera map")
         previous = None
+        rescan = None
         while not self.stopped:
             self.cleared()
             self.next_player.clear()
             selected = await asyncio.to_thread(choose, self.query, maps, previous)
             self.cleared()
             if selected is None:
-                print("No other eligible match player. Awaiting owner selection.", flush=True)
-                await self.next_player.wait()
+                if previous is None:
+                    print("No other eligible match player. Awaiting owner selection.", flush=True)
+                    await self.next_player.wait()
+                    continue
+                # A world clear can empty the whole match before the next one
+                # admits players. Recheck status only, with no camera attached.
+                if rescan is None:
+                    print("No eligible successor yet. Waiting for match players.", flush=True)
+                    rescan = 2
+                try:
+                    await asyncio.wait_for(self.next_player.wait(), rescan)
+                except asyncio.TimeoutError:
+                    rescan = min(30, 2 * rescan)
                 continue
+            rescan = None
             name, guid, map_id = selected
             directory = self.runtime / ("khadgar-spc1-" + secrets.token_hex(12))
             watch = Watch(self.bus / (name + ".sock"), guid, map_id, directory)
