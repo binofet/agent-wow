@@ -66,6 +66,7 @@ class WarcraftCameraTest(unittest.TestCase):
             self.assertEqual(args[3:8], ["PvP", "13001", "9", self.row["sessionId"], "offscreen"])
             self.assertTrue({"--select-observation", "--observation-only", "1280x720", camera.DEVICE}
                             <= set(args))
+            self.assertIn("--full-game-ui", args)
             self.assertEqual(args[args.index("--audio")+1], "none")
             self.assertFalse({"--ui-source", "--party-chat", "--event-feed", "--observed-packets",
                               "--record-desktop", "--detach", "--capture-viewer-wire"} & set(args))
@@ -145,7 +146,7 @@ class WarcraftCameraTest(unittest.TestCase):
                       privateEntry=dict(login="character_list", selection="confirmed"),
                       video=dict(captureBackend="gpu", renderBackend="dxvk",
                                  renderDeviceFilter=camera.DEVICE, presentationSurface=False,
-                                 captureHealth=dict(preEncodeMask="filtered-720p-idr-v2")))
+                                 captureHealth=dict(gameUI="full-ui-720p-idr-v1")))
 
         @contextmanager
         def launch(state, directory, spec, b):
@@ -172,6 +173,9 @@ class WarcraftCameraTest(unittest.TestCase):
             self.assertEqual(attest(evidence, status), ("PVP", generation, 123, True, True, "owner-stop", status))
             for change in (dict(audio={"mode": "game"}), dict(launcherPid=-1), dict(privateEntry={}),
                            dict(video=status["video"] | {"captureHealth": {}}),
+                           dict(video=status["video"] | {"captureHealth": dict(preEncodeMask="filtered-720p-idr-v2")}),
+                           dict(video=status["video"] | {"captureHealth": dict(gameUI="full-ui-720p-idr-v1",
+                                                                               preEncodeMask=None)}),
                            dict(discardThroughSequence=1)):
                 with self.assertRaises(RuntimeError):
                     attest(evidence, status | change)
