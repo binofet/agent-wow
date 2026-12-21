@@ -12,19 +12,37 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import socket
 import stat
 from struct import Struct
 
-from .spc1 import BATTLEGROUNDS, Scene, require
+from .spc1 import BATTLEGROUNDS, Scene, SourceLoss, require
 
 
 BUS = Struct("<4sHHIQ")
 CRED = Struct("3i")
 DESCRIBE = "session.describe"
 SNAPSHOT = "buddy-world.snapshot"
+
+
+def subscribers(data):
+    """Parse the entire v1 spectator status, including the no-viewers case."""
+    require(re.fullmatch(rb"records=\d+\nbatches=\d+\nnext_seq=\d+\n"
+                         rb"(?:recording=[^\n]+\nrecorded_bytes=\d+\n)?"
+                         rb"(?:nobody is watching\n|(?:subscriber=[^\n]+ batches=\d+ lost=\d+\n)+)",
+                         data), "incomplete spectator status")
+    return [line for line in data.splitlines() if line.startswith(b"subscriber=")]
+
+
+def playing(data, map_id):
+    if not data.endswith("\n"):
+        return False
+    prefix = f"battleground type {BATTLEGROUNDS[map_id]}: in progress, map {map_id}, "
+    return any(re.fullmatch(prefix + r"(?:alliance|horde), \d+ s elapsed", line)
+               for line in data.splitlines())
 
 
 def unique(items):
@@ -77,10 +95,18 @@ class Watch:
         self.pending = self.pid = self.file = None
         self.serial = 0
         self.subscribed = False
+        self.loss = False
+        self.detach_sent = False
+        self.loss_fd = None
 
     def retire(self, reason):
         if self.done.is_set():
             return
+        self.loss = self.ready.is_set() and isinstance(reason, SourceLoss)
+        if self.loss and self.loss_fd is not None:
+            # A fresh per-camera event. Signal before unlink can reach the
+            # receiver. No camera fault, owner stop or unknown input sets it.
+            os.eventfd_write(self.loss_fd, 1)
         self.done.set()
         self.scene.ended = True
         if self.pending and not self.pending.done():
@@ -105,8 +131,9 @@ class Watch:
             pid = creds[0][0]
             if self.pid is None:
                 fd = os.pidfd_open(pid)
+                self.peer_fd = fd
                 self.stack.callback(os.close, fd)
-                self.loop.add_reader(fd, self.retire, "source exited")
+                self.loop.add_reader(fd, self.retire, SourceLoss("source exited"))
                 self.stack.callback(self.loop.remove_reader, fd)
                 self.pid = pid
             magic, kind, flags, serial, guid = BUS.unpack_from(data)
@@ -120,7 +147,7 @@ class Watch:
                 # Pin the next sequence at receipt, before a subsequent live datagram.
                 self.pending.set_result((data[BUS.size:], self.scene.sequence))
         except Exception as exc:
-            self.retire(type(exc).__name__ if not isinstance(exc, ValueError) else str(exc))
+            self.retire(exc if isinstance(exc, ValueError) else type(exc).__name__)
 
     def send(self, command):
         self.serial = (self.serial + 1) & 0xFFFFFFFF
@@ -139,17 +166,31 @@ class Watch:
         # No age guess for idle gameplay. Query the live peer and verify our
         # subscription's delivery count even when the last change was lost.
         status, _ = await self.query(b"status")
-        require({b"state=in_world", f"map={self.scene.map_id}".encode(),
-                 f"guid={self.scene.guid}".encode()} <= set(status.splitlines()), "player left")
+        # Character::status_text ends with these three counters and an
+        # optional error line. A digit at a datagram boundary may only be
+        # the first part of a map number. Never infer loss from a prefix.
+        require(re.search(rb"\nbus_messages=\d+\nretries=\d+\nrss_kb=\d+\n"
+                          rb"(?:last_error=[^\n]*\n)?\Z", status), "incomplete player status")
+        lines = [line.partition(b"=") for line in status.splitlines()]
+        keys = {k: [v for key, sep, v in lines if key == k and sep]
+                for k in (b"state", b"map", b"guid")}
+        require(keys[b"guid"] == [str(self.scene.guid).encode()] and
+                len(keys[b"state"]) == len(keys[b"map"]) == 1 and
+                keys[b"state"][0] in (b"in_world", b"logging_out") and
+                keys[b"map"][0].isdigit() and int(keys[b"map"][0]) < 1 << 32,
+                "incomplete or changed player")
+        if keys[b"state"] != [b"in_world"] or int(keys[b"map"][0]) != self.scene.map_id:
+            raise SourceLoss("player left")
         match, _ = await self.query(b"bg")
-        prefix = f"battleground type {BATTLEGROUNDS[self.scene.map_id]}: in progress, map {self.scene.map_id},"
-        require(any(line.startswith(prefix.encode()) for line in match.splitlines()), "match ended")
+        if match == b"not queued for any battleground\n":
+            raise SourceLoss("match ended")
+        require(playing(match.decode(), self.scene.map_id), "match unavailable")
         if self.subscribed:
             state, seq = await self.query(b"spectate")
             start = b"subscriber=" + bytes(self.address) + b" batches="
-            require(f"next_seq={seq}".encode() in state.splitlines()
-                    and any(line.startswith(start) and line.endswith(b" lost=0")
-                            for line in state.splitlines()), "subscription lost")
+            if not any(line.startswith(start) and line.endswith(b" lost=0") for line in subscribers(state)) or (
+                    f"next_seq={seq}".encode() not in state.splitlines()):
+                raise SourceLoss("subscription lost")
 
     async def watch_request(self, reader):
         # This is a single request/close connection, with the entire body
@@ -179,6 +220,8 @@ class Watch:
                              b"Cache-Control: no-store\r\nConnection: close\r\nContent-Length: "
                              + str(len(body)).encode() + b"\r\n\r\n" + body)
                 await writer.drain()
+        except SourceLoss as exc:
+            self.retire(exc)
         except Exception:
             self.retire("observation lost")
         finally:
@@ -191,6 +234,7 @@ class Watch:
             # Only our socket, only the original connected peer, once.
             with suppress(OSError):
                 self.send(b"spectate off " + bytes(self.address))
+                self.detach_sent = True
 
     async def run(self):
         self.source = private_socket(self.target)

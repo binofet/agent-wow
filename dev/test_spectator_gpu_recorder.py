@@ -16,7 +16,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from spectator import gpu_capture
 from spectator.gpu_capture import (DEVICE, GPU_FILES, RUNTIME_FILES, GpuCapture, copy_game_data,
@@ -24,7 +24,7 @@ from spectator.gpu_capture import (DEVICE, GPU_FILES, RUNTIME_FILES, GpuCapture,
                                    validate_video, verify_runtime)
 from spectator.package_recorder import stage
 from spectator.video_settings import VideoSettings
-from partyline import gpu, gpu_worker, mux, pvp, sender
+from partyline import cli, gpu, gpu_worker, mux, pvp, sender
 
 
 class OffscreenRecorderTest(unittest.TestCase):
@@ -39,44 +39,50 @@ class OffscreenRecorderTest(unittest.TestCase):
         stage(self.observer, self.package)
         self.video = VideoSettings(960, 600, 30, 30, 30, None, False)
 
-    def test_scene_receiver_requires_explicit_warcraftbuddy_warsong_generation(self):
+    def test_scene_receiver_requires_explicit_warcraftbuddy_battleground_generation(self):
         from partyline import scene_receiver as receiver
 
         with patch.object(Path, "home", return_value=self.root):
-            for source in (None, ("", 489), ("new", 529), ("new", "489")):
+            for source in (None, ("", 489), ("", 529), ("", 30), ("new", 530), ("new", "489"),
+                           ("new", "529"), ("new", 529.0), ("new", "30"), ("new", 30.0)):
                 with self.subTest(source=source), self.assertRaises(ValueError):
                     receiver.SceneReceiver("PVP", warcraftbuddy=source)
             for lane in ("INSTANCE", "WORLD"):
                 with self.assertRaises(ValueError):
                     receiver.SceneReceiver(lane, warcraftbuddy=("new", 489))
                 self.assertEqual(receiver.SceneReceiver(lane).output.name, lane)
-            with receiver.SceneReceiver("PVP", warcraftbuddy=("new", 489)) as camera:
-                block = SimpleNamespace(lane="PVP", generation="previous", take="a"*32,
-                                        sequence=0, origin=100, manifest=b'{"until":200}')
-                folder = camera.output / block.take
-                arm = Mock(return_value=True)
-                revocation = (-1, arm)
-                with self.assertRaises(ValueError):
-                    camera.offer(block, folder, lambda: True, revocation)
-                block.generation = "new"
-                with self.assertRaises(ValueError):
-                    camera.offer(block, folder, lambda: True, revocation)
-                arm.assert_not_called()
-                with patch.object(receiver, "_Take") as take:
-                    block.manifest = b'{"until":"owner-stop"}'
-                    with self.assertRaises(ValueError):
-                        camera.offer(block, folder, lambda: True, -1)
-                    with self.assertRaises(ValueError):
-                        camera.offer(block, folder, lambda: True, (-1, lambda fn: False))
-                    take.return_value.offer.assert_not_called()
-                    camera.offer(block, folder, lambda: True, revocation)
-                    arm.assert_called_once_with(take.return_value.control.invalidate)
-                    take.return_value.offer.assert_called_once()
-                    block.generation = "next"
+            for map_id, extra in ((489, {}), (529, {"mapId": 529}), (30, {"mapId": 30})):
+                with (self.subTest(map_id=map_id),
+                      receiver.SceneReceiver("PVP", warcraftbuddy=("new", map_id)) as camera):
+                    block = SimpleNamespace(lane="PVP", generation="previous", take="a"*32,
+                                            sequence=0, origin=100, manifest=b'{"until":200}')
+                    folder = camera.output / block.take
+                    arm = Mock(return_value=True)
+                    revocation = (-1, arm)
                     with self.assertRaises(ValueError):
                         camera.offer(block, folder, lambda: True, revocation)
-                    take.return_value.stop.set.assert_called_once()
-                    take.return_value.offer.assert_called_once()
+                    block.generation = "new"
+                    with self.assertRaises(ValueError):
+                        camera.offer(block, folder, lambda: True, revocation)
+                    arm.assert_not_called()
+                    with patch.object(receiver, "_Take") as take:
+                        block.manifest = b'{"until":"owner-stop"}'
+                        with self.assertRaises(ValueError):
+                            camera.offer(block, folder, lambda: True, -1)
+                        with self.assertRaises(ValueError):
+                            camera.offer(block, folder, lambda: True, (-1, lambda fn: False))
+                        take.return_value.offer.assert_not_called()
+                        take.return_value.binding = {}
+                        take.return_value.offer.side_effect = lambda *_: self.assertEqual(
+                            take.return_value.binding, extra)
+                        camera.offer(block, folder, lambda: True, revocation)
+                        arm.assert_called_once_with(take.return_value.control.invalidate)
+                        take.return_value.offer.assert_called_once()
+                        block.generation = "next"
+                        with self.assertRaises(ValueError):
+                            camera.offer(block, folder, lambda: True, revocation)
+                        take.return_value.stop.set.assert_called_once()
+                        take.return_value.offer.assert_called_once()
 
     def test_scene_preparation_needs_current_positive_pair_but_airtime_still_waits(self):
         from partyline import scene_receiver as receiver
@@ -291,6 +297,64 @@ class OffscreenRecorderTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.launcher("--party-chat", observed=observed, session=session)
         self.assertFalse(list(self.package.glob("view-*")))
+
+    def test_battleground_strip_keeps_pve_titles_and_actual_view_status(self):
+        # Observe the text sent to the strip without a display, camera or encoder.
+        pil = Mock()
+        pil.Image.new.return_value.width = 1280
+        draw = pil.ImageDraw.Draw.return_value
+        draw.textlength.return_value = 100
+        muted = gpu_worker.Cut(SimpleNamespace(muted=True), (), (), b"")
+        with patch.dict(sys.modules, {"PIL": pil}):
+            for selected, ready, status in (
+                    ({"PVP": muted}, (), "Main view  /  Muted"),
+                    ({"WORLD": muted, "PVP": muted}, (), "Second view  /  Muted"),
+                    ({"INSTANCE": muted}, ("PVP",), "Ready"),
+                    ({}, (), "Picture unavailable")):
+                with self.subTest(status=status):
+                    draw.text.reset_mock()
+                    gpu_worker.strip(MagicMock(), selected, ready)
+                    text = [call.args[1] for call in draw.text.call_args_list]
+                    self.assertCountEqual(text[::2], ["World PvE", "Dire Maul West", "Battlegrounds"])
+                    self.assertEqual(text[text.index("Battlegrounds") + 1], status)
+
+    def test_battleground_binding_rejects_other_lanes_and_revokes_on_loss(self):
+        host = cli.Host(self.root)
+        host.assets.mkdir(parents=True, mode=0o700)
+        for lane, name in cli.CONTROLS.items():
+            folder = self.root / ".local/share/atlas-fleet/incoming/party-line-goo35" / lane / "fresh"
+            folder.mkdir(parents=True, mode=0o700)
+            control = host.assets / name
+            binding = dict(take=folder.name, device=folder.stat().st_dev, inode=folder.stat().st_ino,
+                           origin=100, until="owner-stop")
+            cli.write(control, json.dumps(binding).encode())
+            control.chmod(0o600)
+            shot = pvp.Shot(2, 106, b"", 104, "owner-stop", muted=True)
+            original = cli.Camera(host, lane).bound(shot)
+            self.assertTrue(original.current(121))
+            for map_id in (529, 30):
+                with self.subTest(lane=lane, map_id=map_id):
+                    extended = dict(binding, mapId=map_id)
+                    replacement = control.with_suffix(".next")
+                    cli.write(replacement, json.dumps(extended).encode())
+                    replacement.chmod(0o600)
+                    replacement.replace(control)
+                    self.assertFalse(original.current(121))
+                    if lane != "PVP":
+                        with self.assertRaises(cli.Problem):
+                            cli.Camera(host, lane)
+                        continue
+                    current = cli.Camera(host, lane).bound(shot)
+                    self.assertTrue(current.current(121))
+                    control.chmod(0)
+                    self.assertFalse(current.current(121))
+                    control.chmod(0o600)
+                    self.assertFalse(current.current(121))
+                    for invalid in (dict(mapId=489), dict(mapId=530), dict(mapId=str(map_id)),
+                                    dict(mapId=float(map_id)), dict(until=2**62), dict(title="custom")):
+                        control.write_text(json.dumps(extended | invalid))
+                        with self.assertRaises(cli.Problem):
+                            cli.Camera(host, lane)
 
     def test_full_game_ui_only_for_exact_muted_pvp_selection(self):
         args = ("--observation-only", "--select-observation", "--full-game-ui")
@@ -1392,7 +1456,7 @@ class SceneDeliveryTest(unittest.TestCase):
         self.watching = threading.Event()
         self.workers = []
 
-    def deliver(self, extract, offer, on_check=None):
+    def deliver(self, extract, offer, on_check=None, source_fd=None):
         from spectator import scene_delivery as delivery
 
         def read(path):
@@ -1434,7 +1498,7 @@ class SceneDeliveryTest(unittest.TestCase):
                 patch.object(delivery, "_children", return_value=[]), patch.object(delivery, "_CoverageClock") as clock:
             clock.return_value.remaining.side_effect = self.watching.set
             delivery.stage(self.directory, self.bindings, self.output, attest=attest, loss_fd=self.loss,
-                           offer=receive, withdraw=withdraw, report_gap=Mock())
+                           offer=receive, withdraw=withdraw, report_gap=Mock(), source_fd=source_fd)
 
     @staticmethod
     def block(take, sequence=0):
@@ -1547,6 +1611,41 @@ class SceneDeliveryTest(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in self.workers))
         os.write(self.signal, b"x")
         self.assertEqual(os.read(self.loss, 1), b"x")
+
+    def test_only_first_terminal_event_can_authorize_a_handoff(self):
+        from spectator import scene_delivery as delivery
+        source = os.eventfd(0, os.EFD_NONBLOCK)
+        self.addCleanup(os.close, source)
+
+        def offer(block, reader, arm, check):
+            self.assertIs(arm(lambda: self.invalidate(block.take)), True)
+            os.eventfd_write(source, 1)
+            self.assertEqual(os.read(reader, 1), b"")
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("handoff"))
+
+        with self.assertRaises(delivery.SourceWithdrawn):
+            self.deliver(extract, offer, source_fd=source)
+        self.assertEqual(self.events, [("invalidate", "handoff"), ("withdraw", "handoff")])
+        self.assertEqual(os.eventfd_read(source), 1)
+
+    def test_late_source_event_cannot_override_a_fault(self):
+        source = os.eventfd(0, os.EFD_NONBLOCK)
+        self.addCleanup(os.close, source)
+
+        def offer(block, reader, arm, check):
+            self.assertIs(arm(lambda: os.eventfd_write(source, 1)), True)
+            os.write(self.signal, b"x")
+            self.assertEqual(os.read(reader, 1), b"")
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("failed"))
+
+        with self.assertRaisesRegex(RuntimeError, "lost delivery guard"):
+            self.deliver(extract, offer, source_fd=source)
+        self.assertEqual(self.events, [("withdraw", "failed")])
+        self.assertEqual(os.eventfd_read(source), 1)
 
     def test_loss_invalidates_during_blocked_offer_and_owner_check(self):
         def offer(block, reader, arm, check):

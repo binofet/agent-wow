@@ -26,8 +26,9 @@ from .private_preview import Changes, read, require
 
 LANE = "PVP"
 ALIAS = "PvP"
-# The installed program labels every PVP shot "Warsong team".
-MAPS = {489: "Warsong Gulch"}
+# Exact observer-replay entry labels from pkg/maps/labels_gen.go. A matching
+# name alone cannot qualify another map ID or a switch during a take.
+MAPS = {489: "Warsong Gulch", 529: "Arathi Basin", 30: "Alterac Valley"}
 
 
 def binding(raw):
@@ -243,7 +244,16 @@ def run(spec):
     _serve(spec, ALIASES, Coverage, stage, SceneReceiver)
 
 
+def _handoff_clear(stop, stops):
+    require(not stop.is_set() and terminal._clear(stops), "camera stopped")
+
+
 def _serve(spec, aliases, coverage, stage, receiver_type):
+    from .scene_delivery import SourceWithdrawn
+    source_fd = getattr(spec, "handoff_fd", None)
+    if source_fd is not None:
+        require(source_fd > 2 and not os.get_blocking(source_fd), "bad observer event")
+        os.set_inheritable(source_fd, False)
     state = Path.home() / ".local/state/wb-spc1"
     state.mkdir(mode=0o700, exist_ok=True)
     terminal._directory(state)
@@ -256,6 +266,11 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
         parent = warsong._pin(stack, receivers)
         raw, version = pvp._read(parent, source.name)
         b = binding(raw)
+        # A Warsong-only release has no extended control format. Refuse it
+        # before claiming a session. The sender owner separately confirms
+        # live adoption of the neutral strip before any extended selection.
+        require(b["mapId"] == 489 or b["mapId"] in getattr(cli, "EXTENDED_PVP_MAPS", ()),
+                "incompatible battleground reader")
         generation, directory = _claim(state, b["sessionId"])
         root = directory / "take"
         receiver = receiver_type(LANE, warcraftbuddy=(generation, b["mapId"]))
@@ -339,8 +354,19 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
             stack.callback(aliases.pop, LANE)
         require(aliases[LANE] == ALIAS, "incompatible PVP alias")
         stack.enter_context(receiver)
-        stage(directory, receivers, receiver.output, attest=attest, loss_fd=lost.events.fileno(),
-              offer=offer, withdraw=receiver.withdraw, report_gap=gap)
+        options = {} if source_fd is None else {"source_fd": source_fd}
+        try:
+            stage(directory, receivers, receiver.output, attest=attest, loss_fd=lost.events.fileno(),
+                  offer=offer, withdraw=receiver.withdraw, report_gap=gap, **options)
+        except SourceWithdrawn:
+            require(source_fd is not None and confirmed and recorder.poll() is None
+                    and os.eventfd_read(source_fd) == 1, "unconfirmed observer withdrawal")
+        else:
+            require(source_fd is None, "unexpected delivery end")
+    # stop.watch drains marker events even while the recorder is closing.
+    # A transient generation hold or a signal must end the entire handoff.
+    if source_fd is not None:
+        _handoff_clear(stop, stops)
 
 
 if __name__ == "__main__":
@@ -349,6 +375,7 @@ if __name__ == "__main__":
     parser.add_argument("package", type=Path)
     parser.add_argument("shared_data", type=Path)
     parser.add_argument("address", help="isolated viewer loopback address")
+    parser.add_argument("--handoff-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)
     try:
