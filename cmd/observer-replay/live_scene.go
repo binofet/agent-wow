@@ -41,6 +41,9 @@ type liveObservedUnit struct {
 	MountDisplayID    *uint32         `json:"mountDisplayId,omitempty"`
 	Scale             *float32        `json:"scale,omitempty"`
 	UnitBytes1        *uint32         `json:"unitBytes1,omitempty"`
+	ChannelSpellKnown bool            `json:"channelSpellKnown,omitempty"`
+	ChannelSpellID    uint32          `json:"channelSpellId,omitempty"`
+	ChannelObjectGUID uint64          `json:"channelObjectGuid,string,omitempty"`
 }
 
 type liveVisibleItem struct {
@@ -75,6 +78,9 @@ type liveSceneUnit struct {
 	flags, dynamic                        uint32
 	scale                                 float32
 	bytes1                                *uint32
+	channelKnown                          bool
+	channelSpell                          uint32
+	channelObject                         uint64
 }
 
 func (p liveObservedUnit) visibleOn(mapID uint32, self uint64, player bool) bool {
@@ -120,7 +126,7 @@ func (s liveSnapshot) scene(mapID uint32, self uint64) map[uint64]liveSceneUnit 
 		if p.Scale != nil && *p.Scale > 0 && !math.IsNaN(float64(*p.Scale)) && !math.IsInf(float64(*p.Scale), 0) {
 			scale = *p.Scale
 		}
-		result[p.GUID] = liveSceneUnit{pose: p.ViewPose, character: c, player: player, entry: p.Entry, healthKnown: p.HealthKnown, flagsKnown: p.UnitFlagsKnown, dynamicKnown: p.DynamicFlagsKnown, flags: p.UnitFlags, dynamic: p.DynamicFlags, scale: scale, bytes1: p.UnitBytes1}
+		result[p.GUID] = liveSceneUnit{pose: p.ViewPose, character: c, player: player, entry: p.Entry, healthKnown: p.HealthKnown, flagsKnown: p.UnitFlagsKnown, dynamicKnown: p.DynamicFlagsKnown, flags: p.UnitFlags, dynamic: p.DynamicFlags, scale: scale, bytes1: p.UnitBytes1, channelKnown: p.ChannelSpellKnown, channelSpell: p.ChannelSpellID, channelObject: p.ChannelObjectGUID}
 	}
 	add(s.Owner, true)
 	for _, p := range s.NearbyPlayers {
@@ -148,6 +154,9 @@ func (u liveSceneUnit) fields() []viewUpdateField {
 	}
 	if c.Faction != 0 {
 		fields = append(fields, viewUpdateField{0x37, c.Faction})
+	}
+	if u.channelKnown {
+		fields = append(fields, viewUpdateField{0x14, uint32(u.channelObject)}, viewUpdateField{0x15, uint32(u.channelObject >> 32)}, viewUpdateField{0x16, u.channelSpell})
 	}
 	if u.flagsKnown {
 		fields = append(fields, viewUpdateField{0x3b, u.flags})

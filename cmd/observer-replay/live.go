@@ -47,6 +47,7 @@ type liveFrame struct {
 	actor       ViewCharacter
 	visuals     LiveActionVisuals
 	scene       map[uint64]liveSceneUnit
+	combat      liveCombatFeed
 }
 
 type liveSequence struct {
@@ -106,6 +107,7 @@ type liveSnapshot struct {
 		liveSelfState
 		LiveActionVisuals
 		PositionRevision uint64 `json:"positionRevision,string"`
+		Combat           liveCombatFeed
 	}
 	DiscoveryAnchor *liveDiscoveryAnchor
 	SelfEquipment   []struct {
@@ -271,6 +273,7 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 	c = withObservedVisibleItems(c, p.Appearance)
 	frame := liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals, scene: snapshot.scene(p.MapID, p.GUID)}
 	if b.observationOnly {
+		frame.combat = p.Combat
 		frame.publicNames = frame.observedNames(p.CharacterName, snapshot.NearbyPlayers)
 		frame.creatures = frame.observedCreatures(snapshot.NearbyCreatures)
 		if self, ok := frame.publicNames[p.GUID]; ok {
@@ -397,6 +400,8 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 	if err := b.enter(world, opcode.SMSGLoginVerifyWorld, previous, &sequence); err != nil {
 		return err
 	}
+	combat := newLiveCombatPlayback(previous.combat)
+	defer combat.timer.Stop()
 	log.Printf("Viewer attached live to %s in %s", b.character.Name, maps.MapName(previous.pose.MapID))
 	if b.eventFeed {
 		feedCtx, stopFeed := context.WithCancel(ctx)
@@ -415,6 +420,11 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-combat.timer.C:
+			at := uint32(time.Since(sequence.started).Milliseconds())
+			if err := combat.play(world, previous, at, time.Now()); err != nil {
+				return err
+			}
 		case <-tick.C:
 			// Only advance the receiver's evidence to the start of a successful
 			// read. An in-flight read or a flush after loss cannot extend it.
@@ -460,6 +470,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				if err := b.transfer(ctx, world, &next, &sequence, tick.C); err != nil {
 					return err
 				}
+				combat.reset(next.combat)
 				log.Printf("Following %s into %s", b.character.Name, maps.MapName(next.pose.MapID))
 			} else {
 				if b.observationOnly {
@@ -493,6 +504,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				if err := sendLiveScene(world, previous.scene, next.scene, &sequence); err != nil {
 					return err
 				}
+				combat.add(next.combat, lastGood)
 			}
 			if len(chatSenders) != 0 && events.hasPartyChat() {
 				if transferred {

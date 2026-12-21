@@ -9,7 +9,7 @@ import struct
 import tempfile
 import unittest
 
-from spectator.spc1 import BATCH, BATTLEGROUNDS, COUNT, ENTITY, FIELD, MOVE, RECORD, VALUES, Scene
+from spectator.spc1 import BATCH, BATTLEGROUNDS, CAST, COMBAT, COMBAT_AGE_MS, COMBAT_LIMIT, COUNT, ENTITY, FIELD, MOVE, RECORD, VALUES, Scene
 from spectator.spc1_input import BUS, DESCRIBE, SNAPSHOT, Watch
 
 
@@ -62,6 +62,58 @@ class SpectatorScene(unittest.TestCase):
         self.assertEqual(view["self"]["appearance"]["visibleItems"][0]["entryId"], 0)
         self.assertFalse(view["nearbyPlayers"])
         self.assertNotIn("Beta", json.dumps(view))
+
+    def test_combat_keeps_identity_time_and_target_in_order(self):
+        def at(ms, kind, body, guid):
+            return RECORD.pack(kind, 0, RECORD.size + len(body), ms, guid) + body
+
+        scene = Scene(42, 489)
+        scene.apply(FIRST)
+        scene.apply(SECOND)
+        self.assertEqual(scene.snapshot()["self"]["combat"], dict(nextSequence=0, events=[]))
+        scene.apply(batch(at(2000, 7, CAST.pack(0, 9, 0, 133, 1500), 42),
+                          at(3500, 7, CAST.pack(1, 9, 0, 133, 0), 42),
+                          at(3500, 8, COMBAT.pack(1, 43, 133, 70, 5), 42),
+                          at(3600, 8, COMBAT.pack(0, 42, 0, 12, 0), 43),
+                          at(3700, 7, CAST.pack(2, 4, 0, 116, 0), 43),
+                          # Neither party of these is in the observed scene.
+                          at(3700, 7, CAST.pack(0, 1, 0, 5, 0), 99),
+                          at(3700, 8, COMBAT.pack(0, 99, 0, 12, 0), 43)))
+        feed = scene.snapshot()["self"]["combat"]
+        self.assertEqual(feed, dict(nextSequence=5, events=[
+            dict(sequence=1, atMs=2000, source="42", kind="start", spell=133, castId=9, castTimeMs=1500),
+            dict(sequence=2, atMs=3500, source="42", kind="go", spell=133, castId=9, castTimeMs=0),
+            dict(sequence=3, atMs=3500, source="42", target="43", kind="hit", spell=133, amount=70, over=5),
+            dict(sequence=4, atMs=3600, source="43", target="42", kind="melee", spell=0, amount=12, over=0),
+            dict(sequence=5, atMs=3700, source="43", kind="fail", spell=116, castId=4, castTimeMs=0)]))
+        # A second reader sees the same history. Scene keys stay unchanged.
+        self.assertEqual(scene.snapshot()["self"]["combat"], feed)
+        self.assertEqual(set(scene.snapshot()), {"self", "nearbyPlayers", "nearbyCreatures"})
+
+        late = 3700 + COMBAT_AGE_MS + 1
+        swing = at(late, 8, COMBAT.pack(0, 43, 0, 1, 0), 42)
+        scene.apply(batch(*[swing] * (COMBAT_LIMIT + 1), seq=18))
+        feed = scene.snapshot()["self"]["combat"]
+        self.assertEqual((len(feed["events"]), feed["nextSequence"]), (COMBAT_LIMIT, COMBAT_LIMIT + 6))
+        self.assertEqual(feed["events"][0]["sequence"], 7)
+
+    def test_channel_fields_are_visible_and_malformed_combat_is_terminal(self):
+        scene = Scene(42, 489)
+        scene.apply(FIRST)
+        scene.apply(SECOND)
+        channel = b"".join(FIELD.pack(*f) for f in ((0x14, 42), (0x15, 0), (0x16, 15407)))
+        scene.apply(batch(record(5, VALUES.pack(3, 0) + channel, 43)))
+        unit = scene.snapshot()["nearbyPlayers"][0]
+        self.assertEqual((unit["channelSpellId"], unit["channelObjectGuid"]), (15407, "42"))
+        for bad in (record(7, CAST.pack(3, 0, 0, 1, 0)), record(7, b"x" * 13),
+                    record(8, COMBAT.pack(3, 43, 0, 1, 0)), record(8)):
+            scene = Scene(42, 489)
+            scene.apply(FIRST)
+            scene.apply(SECOND)
+            with self.assertRaises(ValueError):
+                scene.apply(batch(bad))
+            with self.assertRaises(ValueError):
+                scene.snapshot()
 
     def test_arathi_is_a_separate_binding(self):
         scene = Scene(42, 529, names={42: "Unknown", 43: "not a name"})
