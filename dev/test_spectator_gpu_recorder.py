@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -22,6 +23,7 @@ from spectator.gpu_capture import (DEVICE, GPU_FILES, RUNTIME_FILES, GpuCapture,
                                    validate_video, verify_runtime)
 from spectator.package_recorder import stage
 from spectator.video_settings import VideoSettings
+from partyline import gpu, gpu_worker, mux, pvp, sender
 
 
 class OffscreenRecorderTest(unittest.TestCase):
@@ -786,6 +788,172 @@ class OffscreenRecorderTest(unittest.TestCase):
         with patch("subprocess.run", return_value=SimpleNamespace(stdout=json.dumps(metadata))):
             with self.assertRaisesRegex(RuntimeError, "native-sized"):
                 function({"video": {}}, gpu, None, {})
+
+
+class GPUHandoffTest(unittest.TestCase):
+    """Exercise ownership and clocks with counters only. No media or launcher."""
+
+    def setUp(self):
+        read, self.writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.addCleanup(os.close, self.writer)
+        self.signal = gpu.LaneSignal(os.fdopen(read, "rb", buffering=0))
+        self.addCleanup(self.signal.reader.close)
+        self.lane = Mock()
+        self.buffer = gpu_worker.Playout(self.lane, self.writer)
+        self.buffer.binding = "take"
+        self.feed = gpu.ProgramFeed(Mock(), lambda: 10, lambda: 120)
+
+    def picture(self, seq, end, epoch=0, lane="WORLD"):
+        pin = Mock(sequence=seq, captured=end, stream=lane, muted=False)
+        return gpu.Picture(seq, end, b"", end-2, pins=(pin,), lanes=(lane,), prepared=10,
+                           controls=gpu.Coverage(((self.signal, epoch),)))
+
+    def test_gap_reaches_pending_playing_and_held_audio_without_another_record(self):
+        a = self.picture(2, 100)
+        self.feed.offer(a, 0)
+        self.feed.offer(None, 0)
+        playing = self.feed.select()
+        self.assertTrue(self.feed.intact(playing))
+        self.feed.offer(self.picture(3, 102), 0)
+        self.buffer.clear("withdrawn")
+        self.assertFalse(self.feed.intact(playing))
+        self.assertIsNone(self.feed.select())
+        self.signal.advance(1)
+        b = self.picture(4, 104, 1)
+        self.feed.offer(b, 0)
+        new = self.feed.select()
+        self.assertTrue(self.feed.intact(new))
+        self.assertFalse(self.feed.intact(new, a))
+        self.assertFalse(new.continuous)
+
+    def test_old_record_cannot_consume_a_second_revocation(self):
+        self.buffer.invalidate()
+        self.buffer.revoked = threading.Event()
+        self.buffer.invalidate()
+        self.signal.advance(1)
+        self.assertFalse(self.signal.current(1))
+        self.signal.advance(2)
+        self.assertTrue(self.signal.current(2))
+        self.assertFalse(self.signal.current(1))
+
+    def test_staging_and_delivery_poll_independently_during_withdrawal(self):
+        from concurrent.futures import ThreadPoolExecutor
+        real_poll = gpu.select.poll
+        delivery = threading.current_thread()
+        observed = []
+
+        def watch():
+            events = real_poll()
+            active = False
+
+            def poll(wait):
+                nonlocal active
+                self.assertEqual(wait, 0)
+                self.assertFalse(active, "concurrent poll on the same object")
+                active = True
+                try:
+                    if threading.current_thread() is delivery:
+                        # Hold delivery inside poll while the pump stages B.
+                        if revoke:
+                            self.buffer.invalidate()
+                        observed.append(pump.submit(b.staged, 120).result())
+                    return events.poll(wait)
+                finally:
+                    active = False
+
+            return SimpleNamespace(register=events.register, poll=poll)
+
+        with patch.object(gpu.select, "poll", watch), ThreadPoolExecutor(max_workers=1) as pump:
+            self.signal = gpu.LaneSignal(self.signal.reader)
+            a, b = self.picture(2, 100), self.picture(3, 102)
+            for revoke in (False, True):
+                self.assertEqual(a.intact(120), not revoke)
+            self.assertEqual(observed, [True, False])
+            pump.submit(self.signal.advance, 1).result()
+            self.assertFalse(pump.submit(b.staged, 120).result())
+            self.assertTrue(pump.submit(self.signal.current, 1).result())
+
+    def test_primary_strip_tracks_mute_across_aligned_halves(self):
+        newer = gpu_worker.Cut(Mock(captured=102, muted=False), (), (1, 2), b"abcd",
+                               preceding=((3, 4), bytes(4), True))
+        joined, whole = newer.aligned(101), newer.aligned(102)
+        selected = {"WORLD": joined, "INSTANCE": whole}
+        self.assertFalse(joined.pin.muted)
+        self.assertEqual(joined.pcm, bytes(4))
+        self.assertTrue(joined.row("WORLD")[-1])
+        self.assertEqual(gpu_worker.view_status("WORLD", selected, ()), "Main view  /  Muted")
+        self.assertEqual(gpu_worker.view_status("INSTANCE", selected, ()), "Second view  /  Muted")
+        self.assertEqual(gpu_worker.view_status("INSTANCE", {"INSTANCE": whole}, ()), "Main view")
+
+    def test_opposite_camera_phases_share_picture_panel_and_audio_interval(self):
+        for rate in mux.Cadence:
+            for first in (99, 100):
+                seen = []
+                for edge in (100, 102, 104):
+                    for phase in (99, 100):
+                        end = phase + edge - 100
+                        # Each second carries its source timestamp as a marker.
+                        def marks(n, count):
+                            return (n-2,) * count + (n-1,) * count
+                        prior = marks(end-2, rate.value), bytes(marks(end-2, 4)), False
+                        cut = gpu_worker.Cut(Mock(captured=end, muted=False), (),
+                                             marks(end, rate.value), bytes(marks(end, 4)),
+                                             revoked=self.buffer.revoked, preceding=prior)
+                        self.buffer.queue.append(cut)
+                        chosen, _, _ = self.buffer.advance(edge + .2)
+                        self.assertEqual(chosen.frames, marks(edge-1, rate.value))
+                        self.assertEqual(chosen.pcm, bytes(marks(edge-1, 4)))
+                        if (phase == first) == (edge != 102):
+                            seen.extend(chosen.frames[::rate.value])
+                self.assertEqual(seen, list(range(97, 103)))
+
+    def test_parent_rejects_overlap_even_if_end_advanced(self):
+        self.feed.offer(self.picture(2, 100), 0)
+        self.feed.offer(self.picture(2, 101, lane="PVP"), 0)
+        self.feed.offer(self.picture(3, 102, lane="PVP"), 0)
+        self.assertEqual(self.feed.select().item.captured, 100)
+        self.assertEqual(self.feed.select().item.captured, 102)
+
+    def test_expired_check_does_not_hold_next_result_or_survive_failed_drain(self):
+        from concurrent.futures import Future
+        failed = threading.Event()
+        late, good = Future(), Future()
+        good.set_result(("B", False))
+        with patch.object(sender, "boot", return_value=15):
+            self.assertEqual(gpu_worker.checked((None, None, 10), late, failed),
+                             (None, "verification_deadline"))
+            self.assertEqual(gpu_worker.checked((None, None, 12), good, failed), ("B", False))
+            late.set_result(("A", False))
+            bad = Mock()
+            bad.result.side_effect = lambda timeout: failed.set()
+            with self.assertRaises(ValueError):
+                gpu_worker.checked((None, None, 12), bad, failed)
+
+    def test_future_beyond_finite_stop_preserves_playable_pin(self):
+        camera = Mock(args=("root", (1, 2), "take", 100, 160))
+        self.buffer.binding = camera.version, camera.args
+        self.buffer.previous = Mock(item=Mock(sequence=20))
+        pin = pvp.Shot(19, 140, b"", 138, 160)
+        self.buffer.queue.append(pin)
+        with patch.object(gpu_worker.cli, "Camera", return_value=camera), \
+                patch.object(gpu_worker.time, "time", return_value=155):
+            self.assertFalse(self.buffer.fill())  # Block 21 would need coverage until 161.
+        self.assertTrue(self.buffer.queue[0].current(155))
+        self.assertTrue(self.signal.current(0))
+
+    def test_final_scan_crossing_queue_limit_rejects_first_tag_and_continuation(self):
+        for rate in mux.Cadence:
+            for cost, queued, allowed in ((1, 10, False), (0, 10, False), (1, None, True)):
+                now = [14.999]
+                def closing_scan():
+                    now[0] += .003
+                    return False
+                window = sender.Window(None, None, lambda: True, youtube_ongoing=True,
+                                       stopped=closing_scan, clock=lambda: now[0])
+                window.tick = rate.tick
+                self.assertEqual(window.charge(cost, current=lambda: True, sampled=now[0],
+                                               intact=lambda: True, queued_at=queued), allowed)
+                self.assertEqual(window.attempted, cost if allowed else 0)
 
 
 if __name__ == "__main__":
