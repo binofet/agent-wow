@@ -18,6 +18,26 @@ def _unique(fields):
     return result
 
 
+def _bound_anchor(anchor, actor):
+    # Mirror liveDiscoveryAnchor.matches and validPose in observer-replay.
+    # ViewPose omits zero coordinates and map zero. Revisions are uint64 strings.
+    pose = ("x", "y", "z", "orientation")
+    if (type(anchor) is not dict
+            or anchor.keys() - {"selfGuid", "serverPositionRevision", "estimated", "mapId", *pose}):
+        return False
+    revision = actor.get("positionRevision")
+    map_id = actor.get("mapId", 0)
+    return (actor.get("present") is True and actor.get("positionKnown") is True
+            and actor.get("mapKnown") is True and type(map_id) is int and 0 <= map_id < 1 << 32
+            and anchor.get("estimated") is True and anchor.get("selfGuid") == actor["guid"]
+            and type(anchor.get("mapId", 0)) is int and anchor.get("mapId", 0) == map_id
+            and type(revision) is str and 0 < len(revision) <= 20 and revision.isascii()
+            and revision.isdecimal() and revision[0] != "0" and int(revision) < 1 << 64
+            and anchor.get("serverPositionRevision") == revision
+            and all(type(anchor[k]) in (int, float) and -40000 <= anchor[k] <= 40000
+                    for k in pose if k in anchor))
+
+
 @dataclass(frozen=True, repr=False)
 class View:
     port: int
@@ -58,13 +78,24 @@ class View:
                 or row["observationOnly"] is not True):
             raise ValueError("filtered identity lost")
 
+    def scene_fields(self, scene, *, pve):
+        """Keep the observed pose. Never pass a discovery estimate to statistics."""
+        actor = scene.get("self") if type(scene) is dict else None
+        if type(actor) is not dict or actor.get("guid") != self.body:
+            return None
+        extra = scene.keys() - {"self", "nearbyPlayers", "nearbyCreatures"}
+        if not extra:
+            return scene
+        if pve and extra == {"discoveryAnchor"} and _bound_anchor(scene["discoveryAnchor"], actor):
+            return {key: value for key, value in scene.items() if key != "discoveryAnchor"}
+        return None
+
     def scene(self):
         self.verify()
         scene = self._read("buddy-world.snapshot")
         self.verify()
-        if (set(scene) - {"self", "nearbyPlayers", "nearbyCreatures"}
-                or scene["self"]["guid"] != self.body
-                or scene["self"].get("positionKnown") is not True):
+        scene = self.scene_fields(scene, pve=True)
+        if scene is None or scene["self"].get("positionKnown") is not True:
             raise ValueError("unbound scene")
         return scene
 

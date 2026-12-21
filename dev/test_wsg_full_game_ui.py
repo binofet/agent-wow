@@ -36,6 +36,47 @@ class GameUITest(unittest.TestCase):
         self.assertEqual(env["WB_GPU_CAPTURE_PRIVACY"], gpu.FULL_GAME_UI if full else gpu.SCENE_MASK)
         return capture
 
+    def test_visible_party_count(self):
+        from partyline import team_stats as stats
+
+        for lane, map_id in (("WORLD", 1), ("INSTANCE", 429), ("PVP", 489)):
+            source = "WarcraftBuddy" if lane == "PVP" else "filtered_scene"
+            cut = stats.Cut(lane, map_id, "generation", "take", 0, 10, 20, source, "1")
+            actor = dict(guid="1", present=True, mapKnown=True, mapId=map_id, positionKnown=True)
+            rows = [dict(actor, guid=str(i)) for i in range(2, 5)]
+            scene = dict(self=actor, nearbyPlayers=rows, nearbyCreatures=[])
+            nearby = dict(nearbyPlayers=3, nearbyCreatures=0)
+            original = stats.compose(cut, stats.observe(cut, 10, scene))
+            self.assertEqual(original.facts, nearby)
+            actor["visiblePartyCount"] = 2
+            sample = stats.observe(cut, 10, scene)
+            panel = stats.compose(cut, sample)
+            facts = dict(nearby, visiblePartyCount=2)
+            if lane == "PVP":
+                self.assertEqual(panel, original)
+                self.assertIsNone(stats.reference(lane, facts))
+                continue
+            self.assertEqual(panel.facts, facts)
+            self.assertIn("Party in view", panel.vf)
+            self.assertIn("Nearby players", panel.vf)
+            self.assertEqual(panel.vf, stats.reference(lane, dict(reversed(facts.items()))))
+            self.assertIsNone(stats.compose(replace(cut, take="other"), sample))
+            self.assertIsNone(stats.observe(cut, 20, scene))
+            self.assertIsNone(stats.observe(cut, 10, dict(scene, self=dict(actor, guid="9"))))
+            for bad in (dict(actor), rows[1], dict(rows[0], mapId=530),
+                        dict(rows[0], positionKnown=False)):
+                self.assertIsNone(stats.observe(cut, 10, dict(scene, nearbyPlayers=[bad, *rows[1:]])))
+            for bad in (None, True, "2", 2.0, 0, 5, 41):
+                actor["visiblePartyCount"] = bad
+                self.assertEqual(stats.compose(cut, stats.observe(cut, 10, scene)), original)
+                self.assertIsNone(stats.reference(lane, dict(nearby, visiblePartyCount=bad)))
+            actor["visiblePartyCount"] = 1
+            solo = stats.observe(cut, 10, {"self": actor})
+            self.assertEqual(stats.compose(cut, solo).facts, {"visiblePartyCount": 1})
+            self.assertIsNone(stats.compose(cut, None))
+            self.assertIsNotNone(stats.reference(lane, dict(nearbyPlayers=39, visiblePartyCount=40)))
+            self.assertIsNone(stats.reference(lane, dict(nearbyPlayers=40, visiblePartyCount=41)))
+
     def test_positive_receipt_only_after_encoded_picture(self):
         for lane, alias in (("PVP", "PvP"), ("WORLD", "World"), ("INSTANCE", "West")):
             with self.subTest(lane=lane):

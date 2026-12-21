@@ -82,9 +82,10 @@ func newObservationInput(port int, session string, guid uint64) (*observationInp
 type observationScene struct {
 	Self struct {
 		liveSelfState
-		PositionRevision uint64 `json:"positionRevision,string,omitempty"`
-		UnitFlagsKnown   bool   `json:"unitFlagsKnown,omitempty"`
-		UnitFlags        uint32 `json:"unitFlags,omitempty"`
+		PositionRevision  uint64 `json:"positionRevision,string,omitempty"`
+		UnitFlagsKnown    bool   `json:"unitFlagsKnown,omitempty"`
+		UnitFlags         uint32 `json:"unitFlags,omitempty"`
+		VisiblePartyCount int    `json:"visiblePartyCount,omitempty"`
 	} `json:"self"`
 	DiscoveryAnchor *liveDiscoveryAnchor `json:"discoveryAnchor,omitempty"`
 	NearbyPlayers   []liveObservedUnit   `json:"nearbyPlayers,omitempty"`
@@ -162,7 +163,7 @@ func (in *observationInput) observe(ctx context.Context, method string) (any, er
 	for i := range snapshot.NearbyCreatures {
 		snapshot.NearbyCreatures[i].CharacterName = ""
 	}
-	snapshot.observationScene.filterNames(id.SessionID, party)
+	snapshot.observationScene.filterParty(id.SessionID, party)
 	return snapshot.observationScene, nil
 }
 
@@ -248,16 +249,22 @@ func (in *observationInput) reply(ctx context.Context, method string) ([]byte, s
 }
 
 // Only a current roster containing this exact body may supplement the scene.
-// Never forward membership, absent players or the party response itself.
-func (s *observationScene) filterNames(session string, party livePartyNames) {
+// Never forward individual memberships, absent players or the party response.
+func (s *observationScene) filterParty(session string, party livePartyNames) {
+	s.Self.VisiblePartyCount = 0 // Never accept a count from the world snapshot.
 	roster := map[uint64]string{}
 	group := party.Group
+	countable := false
 	if party.SessionID == session && group.Known && group.InGroup && len(group.Members) <= 40 {
 		for _, m := range group.Members {
 			_, duplicate := roster[m.GUID]
-			if duplicate || m.Self != (m.GUID == s.Self.GUID) {
+			if m.GUID == 0 || m.GUID>>48 != 0 || duplicate || m.Self != (m.GUID == s.Self.GUID) {
 				clear(roster)
+				countable = false
 				break
+			}
+			if m.Self && m.Online && group.LeaderGUID == s.Self.GUID {
+				countable = true
 			}
 			roster[m.GUID] = ""
 			if m.Online && validCharacterName(m.Name) {
@@ -287,5 +294,17 @@ func (s *observationScene) filterNames(session string, party livePartyNames) {
 		}
 		seen[p.GUID] = p
 		p.CharacterName = resolve(p.GUID, p.CharacterName)
+	}
+
+	// The caller has already filtered the view to positioned players on
+	// this map. Count the leader and the visible intersection once per read.
+	// Missing peers have no inferred status. Names are optional.
+	if countable && len(seen) == len(s.NearbyPlayers) {
+		s.Self.VisiblePartyCount = 1
+		for _, m := range group.Members {
+			if !m.Self && m.Online && seen[m.GUID] != nil {
+				s.Self.VisiblePartyCount++
+			}
+		}
 	}
 }

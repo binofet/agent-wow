@@ -58,7 +58,7 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 				body++
 			}
 			result = fmt.Sprintf(`{"sessionId":%q,"characterGuid":"%d","hostMethods":["PRIVATE"],"account":"PRIVATE"}`, id, body)
-			if fault == "roster" || fault == "foreign" {
+			if fault == "roster" || fault == "foreign" || strings.HasPrefix(fault, "party-") {
 				result = strings.Replace(result, `"hostMethods"`, `"methods":[{"name":"buddy-party.state"}],"hostMethods"`, 1)
 			}
 		case "buddy-party.state":
@@ -66,11 +66,23 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 			if fault == "foreign" {
 				id = "other"
 			}
-			result = fmt.Sprintf(`{"sessionId":%q,"group":{"known":true,"inGroup":true,"members":[
+			leader := guid
+			if fault == "party-following" {
+				leader = 3
+			}
+			result = fmt.Sprintf(`{"sessionId":%q,"group":{"known":true,"inGroup":true,"leaderGuid":"%d","members":[
  {"guid":"%d","self":true,"online":true,"name":"Ayla"},
  {"guid":"3","online":true,"name":"Orin"},
  {"guid":"4","name":"Offline"},
- {"guid":"5","online":true,"name":"Hidden"}]}}`, id, guid)
+ {"guid":"5","online":true,"name":"Hidden"}]}}`, id, leader, guid)
+			switch fault {
+			case "party-duplicate":
+				result = strings.Replace(result, `"guid":"5"`, `"guid":"3"`, 1)
+			case "party-no-names":
+				result = strings.ReplaceAll(result, `"name"`, `"missing"`)
+			case "party-bystander":
+				result = strings.Replace(result, `"guid":"3"`, `"guid":"7"`, 1)
+			}
 		case "buddy-world.snapshot":
 			x := f.frames.Add(1)
 			mapID := mapID
@@ -121,6 +133,10 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
     "inventoryBags":["PRIVATE"],"commands":["PRIVATE"]
    }`, body, mapID, x, mapID, mapID, mapID)
 			switch fault {
+			case "spoofed-count":
+				result = strings.Replace(result, `"self":{`, `"self":{"visiblePartyCount":39,`, 1)
+			case "party-separated":
+				result = strings.Replace(result, `"dynamicFlags":32,"present":true`, `"dynamicFlags":32,"present":false`, 1)
 			case "names", "renamed":
 				result = strings.Replace(result, `"self":{`, `"self":{"characterName":"Ayla",`, 1)
 				result = strings.Replace(result, `"guid":"4"`, `"guid":"4","characterName":"Éva"`, 1)
@@ -652,6 +668,44 @@ func TestObservationInputMapLoad(t *testing.T) {
 				t.Fatalf("stale scene after load: updates=%d moves=%d", updates, moves)
 			}
 		})
+	}
+}
+
+func TestObservationInputVisiblePartyCount(t *testing.T) {
+	for _, mapID := range []uint32{0, 429} {
+		f := newObservationFixture(t, "leader", 11, mapID)
+		for _, tc := range []struct {
+			mode string
+			want int
+		}{
+			{"roster", 2}, // leader + owner, one offline, one off-map
+			{"party-separated", 1},
+			{"party-bystander", 1},
+			{"party-no-names", 2},
+			{"party-following", 0},
+			{"foreign", 0},
+			{"party-duplicate", 0},
+			{"spoofed-count", 0},
+			{"roster", 2},
+		} {
+			f.fault.Store(tc.mode)
+			var raw json.RawMessage
+			if err := f.viewer.read(t.Context(), "buddy-world.snapshot", &raw); err != nil {
+				t.Fatal(err)
+			}
+			var scene observationScene
+			if err := json.Unmarshal(raw, &scene); err != nil {
+				t.Fatal(err)
+			}
+			if scene.Self.VisiblePartyCount != tc.want || bytes.Contains(raw, []byte(`"visiblePartyCount"`)) != (tc.want != 0) {
+				t.Fatalf("map %d, %s: got %d, want %d (zero means absent)", mapID, tc.mode, scene.Self.VisiblePartyCount, tc.want)
+			}
+			for _, private := range []string{"leaderGuid", "members", "Hidden", "Offline", "PRIVATE"} {
+				if bytes.Contains(raw, []byte(private)) {
+					t.Fatalf("%s: private field in filtered scene", tc.mode)
+				}
+			}
+		}
 	}
 }
 

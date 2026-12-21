@@ -56,6 +56,70 @@ class WarcraftCameraTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     camera._verify(self.row, os.getpid(), None)
 
+    def test_filtered_pve_discovery_anchor(self):
+        from spectator.scene_media import Inputs
+        from spectator.world_views import View
+
+        view = View(13001, "9", "aw-12")
+        identity = dict(sessionId=view.session, characterGuid=view.body, observationOnly=True)
+        # The filter omits zero-valued pose fields, including World map zero.
+        actor = dict(guid="9", present=True, positionKnown=True, mapKnown=True,
+                     x=2, positionRevision="17", visiblePartyCount=1)
+        anchor = dict(selfGuid="9", estimated=True, serverPositionRevision="17", x=5.5)
+        observed = {"self": actor}
+        scene = observed | {"discoveryAnchor": anchor}
+        losses = []
+
+        def snapshot(row, lane="WORLD", after=None):
+            source = self.identity if lane == "PVP" else identity
+            selected = View(view.port, view.body, source["sessionId"])
+            sample = Coverage(lane, "generation", 1, True, True, "owner-stop", {},
+                              map_id={"WORLD": 0, "INSTANCE": 429, "PVP": 489}[lane],
+                              west_verified=lane == "INSTANCE", view=selected, bridge_pid=source.get("pid"))
+            with patch("spectator.scene_media._checked"):
+                inputs = Inputs(sample, None, losses.append)
+            token = inputs.pending = object()
+            with patch.object(View, "_read", side_effect=[source, row, after or source]) as read:
+                result = inputs._snapshot(token)
+            self.assertEqual([c.args[0] for c in read.call_args_list],
+                             ["session.describe", "buddy-world.snapshot", "session.describe"])
+            return result
+
+        self.assertEqual(snapshot(scene), observed)
+        self.assertEqual(snapshot(observed), observed)
+        west = {"self": actor | dict(mapId=429, visiblePartyCount=3)}
+        self.assertEqual(snapshot(west | dict(discoveryAnchor=anchor | dict(mapId=429)), "INSTANCE"), west)
+        self.assertIsNone(snapshot(west | dict(discoveryAnchor=anchor), "INSTANCE"))
+        warsong = {"self": self.actor | dict(positionRevision="17")}
+        self.assertEqual(snapshot(warsong, "PVP"), warsong)
+        self.assertIsNone(snapshot(warsong | dict(discoveryAnchor=anchor | dict(mapId=489)), "PVP"))
+        for change in (dict(selfGuid="8"), dict(estimated=1), dict(mapId=False), dict(mapId=1),
+                       dict(serverPositionRevision="16"), dict(x=True), dict(z=40001),
+                       dict(y=float("nan")), dict(orientation="1"), dict(extra=1)):
+            self.assertIsNone(snapshot(observed | dict(discoveryAnchor=anchor | change)))
+        for revision in (None, 17, "0", "01", str(1 << 64)):
+            self.assertIsNone(snapshot({"self": actor | dict(positionRevision=revision),
+                                         "discoveryAnchor": anchor | dict(serverPositionRevision=revision)}))
+        self.assertIsNone(snapshot(scene | dict(extra=1)))
+        self.assertIsNone(snapshot(observed | dict(discoveryAnchor=None)))
+        self.assertFalse(losses)
+        self.assertIsNone(snapshot(scene, after=identity | dict(sessionId="aw-13")))
+        self.assertEqual(len(losses), 1)
+
+        def response(row, cache="no-store"):
+            reply = Mock(status=200)
+            reply.getheader.return_value = cache
+            reply.read.return_value = json.dumps(dict(jsonrpc="2.0", id=1, result=row)).encode()
+            return reply
+
+        with patch("spectator.world_views.http.client.HTTPConnection") as connect:
+            replies = connect.return_value.getresponse
+            replies.side_effect = [response(identity), response(scene), response(identity)]
+            self.assertEqual(view.scene(), observed)
+            replies.side_effect = [response(identity), response(scene, None)]
+            with self.assertRaisesRegex(ValueError, "unavailable filtered input"):
+                view.scene()
+
     def test_exact_offscreen_recorder(self):
         (self.root / "record_view.py").write_bytes(b"fixture")
         manifest = self.root / "manifest.json"
