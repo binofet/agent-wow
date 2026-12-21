@@ -151,13 +151,23 @@ class Watch:
                     and any(line.startswith(start) and line.endswith(b" lost=0")
                             for line in state.splitlines()), "subscription lost")
 
+    async def watch_request(self, reader):
+        # This is a single request/close connection, with the entire body
+        # already read. EOF or a reset while awaiting a bus reply must also
+        # remove the handoff. There may never be another event from the peer.
+        with suppress(ConnectionError):
+            await reader.read(1)
+        self.retire("observation interrupted")
+
     async def serve(self, reader, writer):
+        disconnect = None
         try:
             try:
                 method = await request(reader, self.host)
             except Exception:
                 writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
+            disconnect = asyncio.create_task(self.watch_request(reader))
             async with self.lock:
                 await self.verify()
                 require(os.path.samestat(self.file, self.binding.lstat()), "handoff withdrawn")
@@ -172,6 +182,8 @@ class Watch:
         except Exception:
             self.retire("observation lost")
         finally:
+            if disconnect is not None:
+                disconnect.cancel()
             writer.close()
 
     def detach(self):

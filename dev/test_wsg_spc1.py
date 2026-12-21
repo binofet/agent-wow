@@ -98,6 +98,7 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
         self.watch = Watch(root / "unit.sock", 42, 489, root / "take")
         self.commands = []
         self.lost = 0
+        self.stalled = None
         loop = asyncio.get_running_loop()
         loop.add_reader(self.peer, self.respond)
         self.addCleanup(loop.remove_reader, self.peer)
@@ -127,6 +128,9 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
                 self.peer.sendto(BUS.pack(b"WBB1", 48, 0, 0, 42) + part, addr)
             body = b"subscribed\n"
         elif command == b"status":
+            if self.stalled is not None:
+                self.stalled.set()
+                return
             body = b"state=in_world\nguid=42\nmap=489\n"
         elif command == b"bg":
             body = b"battleground type 2: in progress, map 489, alliance\n"
@@ -136,11 +140,15 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
             body = b"unexpected"
         self.peer.sendto(BUS.pack(b"WBB1", 2, 0, serial, 42) + body, addr)
 
-    async def rpc(self, method, params=None, extra=b""):
+    async def open_request(self, method, params=None, extra=b""):
         r, w = await asyncio.open_connection("127.0.0.1", self.row["port"])
         body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params or {})).encode()
         w.write(f"POST /rpc HTTP/1.1\r\nHost: {self.watch.host}\r\nContent-Type: application/json\r\n"
                 f"Content-Length: {len(body)}\r\n".encode() + extra + b"\r\n" + body)
+        return r, w
+
+    async def rpc(self, method, params=None, extra=b""):
+        r, w = await self.open_request(method, params, extra)
         result = await r.read()
         w.close()
         await w.wait_closed()
@@ -170,6 +178,18 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"200 OK", await self.rpc(SNAPSHOT))
         await self.run_task
         self.assertFalse(self.watch.binding.exists())
+
+    async def test_viewer_leaves_during_unanswered_peer_query(self):
+        self.stalled = asyncio.Event()
+        _, writer = await self.open_request(SNAPSHOT)
+        await self.stalled.wait()
+        self.assertTrue(self.watch.binding.exists())
+        writer.close()
+        await writer.wait_closed()
+        await self.run_task
+        self.assertFalse(self.watch.binding.exists())
+        self.assertFalse(self.watch.address.exists())
+        self.assertTrue(self.watch.scene.ended)
 
     async def test_clear_without_another_viewer_request(self):
         self.peer.sendto(BUS.pack(b"WBB1", 48, 0, 0, 42) + batch(record(10)), str(self.watch.address))
