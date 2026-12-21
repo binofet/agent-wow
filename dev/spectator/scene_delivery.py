@@ -88,10 +88,12 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
     for those exact inputs after checking filtered identity, visual clearance,
     owner and holds. The owner must signal loss_fd on *any* loss, including
     a stop that is later removed. It remains live throughout blocked I/O.
-    offer(block, folder, check, revoked_fd) receives only sealed files and
-    their mapping. The consumer must dup the read end for that take, check
-    before use and invalidate its queue on readability (including EOF on
-    writer death). withdraw(take, reason) targets that take only and must
+    offer(block, folder, check, (revoked_fd, arm)) receives only sealed files
+    and their mapping. During offer zero the consumer must dup the read end
+    and obtain True from arm(invalidate) before granting use. invalidate()
+    runs synchronously before EOF and must never wait on offer, check or
+    cleanup. Still check before use and invalidate on readability (including
+    writer death). withdraw(take, reason) runs outside the guard and must
     not wait on offer. No callback is retried. A lapse ends this stage and
     leaves the recorder alone. A fresh stage needs new clearance and drops
     the entire initial prefix before creating a distinct take.
@@ -146,15 +148,15 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
         cancel, signal = os.pipe2(os.O_CLOEXEC)
         stack.callback(os.close, cancel)
         stack.callback(os.close, signal)
-        # Never hold the delivery lock across input, attestation, file
-        # operations or owner callbacks. These may stall independently.
+        # Input, attestation, offer and withdrawal can stall independently.
+        # Only the receiver's pre-EOF invalidator runs under the guard.
         sampling = threading.Lock()
         guard = threading.Lock()
         clock = _CoverageClock(first)
         ended = threading.Event()
         active = None
         start_boundary = initial.get("discardThroughSequence", 0)
-        revoked_fd = revoke_writer = None
+        revoked_fd = revoke_writer = invalidator = None
         failures = []
 
         def wait():
@@ -165,13 +167,31 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
         media = _Input(stack, work / (alias.lower() + "-view-video.mkv"), wait)
         rows = _Input(stack, work / "gpu-readbacks.csv", wait)
 
+        def end_locked(error=None):
+            if error is not None:
+                failures.append(error)
+            if not ended.is_set():
+                ended.set()
+                os.write(signal, b"x")
+
         def detach_locked():
-            nonlocal active, revoke_writer
+            nonlocal active, revoke_writer, invalidator
             take, active = active, None
             if take is not None:
-                # EOF invalidates the consumer's duplicate before any callback.
                 writer, revoke_writer = revoke_writer, None
-                os.close(writer)
+                invalidate, invalidator = invalidator, None
+                # Consume both once. A suspended grant must be invalid before
+                # the receiver or its independent guard can observe EOF.
+                try:
+                    try:
+                        if invalidate is not None:
+                            invalidate()
+                    finally:
+                        os.close(writer)
+                except BaseException as exc:
+                    # Even a discard must now stop the stage. Wake blocked
+                    # readers and still withdraw the detached take below.
+                    end_locked(exc)
             return take
 
         def revoke(take, reason):
@@ -185,11 +205,8 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
             with guard:
                 if ended.is_set():
                     return
-                ended.set()
-                if error is not None:
-                    failures.append(error)
                 take = detach_locked()
-                os.write(signal, b"x")
+                end_locked(error)
             if take is not None:
                 try:
                     withdraw(take, "lost viewer or clearance")
@@ -222,6 +239,7 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                         expired = detach_locked()
             if expired is not None:
                 withdraw(expired, "no new picture for a receiver block")
+                require(not ended.is_set(), "recording withdrawn")
             return sample
 
         def observe():
@@ -317,7 +335,25 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
             _commit(folder_fd, stem + ".mkv", block.media, check)
             _commit(folder_fd, stem + ".json", block.manifest, check)
             check()
-            offer(block, target, check, revoked_fd)
+            registering = block.sequence == 0
+
+            def arm(invalidate):
+                nonlocal invalidator
+                with guard:
+                    if (not registering or active != take or ended.is_set()
+                            or invalidator is not None or not callable(invalidate)):
+                        return False
+                    clock.remaining()
+                    invalidator = invalidate
+                    return True
+
+            try:
+                offer(block, target, check, (revoked_fd, arm))
+            finally:
+                # An escaped offer-zero closure cannot arm a later block or
+                # a replacement take, even if the pipe number is reused.
+                with guard:
+                    registering = False
             check()
 
         observe()

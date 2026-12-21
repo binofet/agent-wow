@@ -1,12 +1,13 @@
 """CPU-only source, path, timestamp and owned-lifecycle checks. No native launch."""
 
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from hashlib import sha256
 from io import StringIO
 import json
 import os
 from pathlib import Path
 import runpy
+import select
 import signal
 import stat
 import subprocess
@@ -954,6 +955,180 @@ class GPUHandoffTest(unittest.TestCase):
                 self.assertEqual(window.charge(cost, current=lambda: True, sampled=now[0],
                                                intact=lambda: True, queued_at=queued), allowed)
                 self.assertEqual(window.attempted, cost if allowed else 0)
+
+
+class SceneDeliveryTest(unittest.TestCase):
+    """Exercise stage, its independent watches and real take pipes without a viewer."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.directory, self.bindings, self.output = root / "World", root / "inputs", root / "WORLD"
+        work = self.directory / "take" / "view-world"
+        for path in (self.directory, work.parent, work, self.bindings, self.output):
+            path.mkdir(mode=0o700)
+        binding = self.bindings / "WORLD.json"
+        media = work / "world-view-video.mkv"
+        for path in (binding, media, work / "gpu-readbacks.csv"):
+            path.touch(mode=0o600)
+        self.source = dict(alias="World", bindingInode=binding.stat().st_ino,
+                           bindingUpdated=binding.stat().st_mtime_ns)
+        self.status = dict(audio=dict(mode="none"), video=dict(captureHealth=dict(output=str(media))))
+        self.loss, self.signal = os.pipe()
+        self.addCleanup(os.close, self.loss)
+        self.addCleanup(os.close, self.signal)
+        self.readers = {}
+        self.events = []
+
+    def deliver(self, extract, offer, on_check=None):
+        from spectator import scene_delivery as delivery
+
+        def read(path):
+            return self.source if path.name == "source.json" else self.status.copy()
+
+        def attest(source, status):
+            if on_check and self.readers:
+                on_check()
+            return SimpleNamespace(status=status, lane="WORLD")
+
+        def receive(block, target, check, revocation):
+            self.assertIs(type(revocation), tuple)
+            fd, arm = revocation
+            if block.sequence == 0:
+                self.readers[block.take] = os.dup(fd)
+                self.addCleanup(os.close, self.readers[block.take])
+            reader = self.readers[block.take]
+            self.assertTrue(os.path.samestat(os.fstat(fd), os.fstat(reader)))
+            offer(block, reader, arm, check)
+
+        def withdraw(take, reason):
+            reader = self.readers[take]
+            self.assertTrue(select.select([reader], [], [], 0)[0])
+            self.assertEqual(os.read(reader, 1), b"")
+            self.events.append(("withdraw", take))
+
+        # Drive coverage and extraction explicitly. The independent watcher
+        # waits for actual loss or cancellation, without a wall-clock race.
+        av = SimpleNamespace(open=lambda *args, **kwargs: nullcontext())
+        with patch.dict(sys.modules, av=av), patch.object(delivery, "extract", extract), \
+                patch.object(delivery, "read", read), patch.object(delivery, "_checked", return_value=True), \
+                patch.object(delivery, "_children", return_value=[]), patch.object(delivery, "_CoverageClock") as clock:
+            clock.return_value.remaining.return_value = None
+            delivery.stage(self.directory, self.bindings, self.output, attest=attest, loss_fd=self.loss,
+                           offer=receive, withdraw=withdraw, report_gap=Mock())
+
+    @staticmethod
+    def block(take, sequence=0):
+        return SimpleNamespace(take=take, sequence=sequence, rows=((2,),), media=b"video", manifest=b"seal")
+
+    def invalidate(self, take):
+        self.events.append(("invalidate", take))
+        self.assertFalse(select.select([self.readers[take]], [], [], 0)[0])
+
+    def test_discard_invalidates_before_eof_and_old_take_cannot_touch_replacement(self):
+        arms = {}
+
+        def offer(block, reader, arm, check):
+            take = block.take
+            if block.sequence:
+                self.assertIs(arm(Mock()), False)
+                return
+            for old in arms.values():
+                self.assertIs(old(Mock()), False)
+            arms[take] = arm
+            self.assertIs(arm(None), False)
+            self.assertIs(arm(lambda: self.invalidate(take)), True)
+            self.assertIs(arm(Mock()), False)
+
+        def extract(*args, emit, observe, withdraw, **kwargs):
+            emit(self.block("first"))
+            emit(self.block("first", 1))
+            self.status["discardThroughSequence"] = 1
+            observe()
+            self.assertEqual(self.events, [("invalidate", "first"), ("withdraw", "first")])
+            emit(self.block("next"))
+            withdraw("first", "stale")
+            emit(self.block("next", 1))
+            withdraw("next", "retired")
+            withdraw("next", "duplicate")
+
+        self.deliver(extract, offer)
+        self.assertEqual(self.events, [("invalidate", "first"), ("withdraw", "first"),
+                                       ("invalidate", "next"), ("withdraw", "next")])
+
+    def test_unregistered_first_offer_cannot_be_armed_later(self):
+        saved = []
+
+        def offer(block, reader, arm, check):
+            if not block.sequence:
+                saved.append(arm)
+            else:
+                self.assertIs(saved[0](Mock()), False)
+                self.assertIs(arm(Mock()), False)
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("unarmed"))
+            emit(self.block("unarmed", 1))
+
+        self.deliver(extract, offer)
+        self.assertIs(saved[0](Mock()), False)
+        self.assertEqual(self.events, [("withdraw", "unarmed")])
+
+    def test_loss_before_registration_rejects_even_the_open_first_offer(self):
+        results = []
+
+        def offer(block, reader, arm, check):
+            os.write(self.signal, b"x")
+            self.assertEqual(os.read(reader, 1), b"")
+            results.append(arm(Mock()))
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("lost"))
+
+        with self.assertRaisesRegex(RuntimeError, "lost delivery guard"):
+            self.deliver(extract, offer)
+        self.assertEqual(results, [False])
+        self.assertEqual(self.events, [("withdraw", "lost")])
+
+    def test_failed_invalidation_still_closes_exact_writer_and_withdraws_once(self):
+        error = OSError("cannot invalidate")
+
+        def invalidate():
+            self.invalidate("original")
+            raise error
+
+        def offer(block, reader, arm, check):
+            self.assertIs(arm(invalidate), True)
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("original"))
+
+        with self.assertRaisesRegex(RuntimeError, "lost delivery guard") as caught:
+            self.deliver(extract, offer)
+        self.assertIs(caught.exception.__cause__, error)
+        self.assertEqual(self.events, [("invalidate", "original"), ("withdraw", "original")])
+        os.write(self.signal, b"x")
+        self.assertEqual(os.read(self.loss, 1), b"x")
+
+    def test_loss_invalidates_during_blocked_offer_and_owner_check(self):
+        def offer(block, reader, arm, check):
+            self.assertIs(arm(lambda: self.invalidate("held")), True)
+            check()
+
+        def on_check():
+            os.write(self.signal, b"x")
+            # Only the independent watcher can release this read. Both
+            # offer and the owner's sampling lock remain occupied.
+            self.assertEqual(os.read(self.readers["held"], 1), b"")
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("held"))
+
+        with self.assertRaisesRegex(RuntimeError, "lost delivery guard") as caught:
+            self.deliver(extract, offer, on_check)
+        self.assertEqual(str(caught.exception.__cause__), "lost viewer or owner")
+        self.assertEqual(self.events, [("invalidate", "held"), ("withdraw", "held")])
 
 
 if __name__ == "__main__":
