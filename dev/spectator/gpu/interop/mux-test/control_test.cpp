@@ -45,6 +45,24 @@ void modes() {
     refuses([&]{capture_frame_limit(info);},"API oversized bounded limit was accepted");
 }
 
+void scene_profiles() {
+    WbHostEncoderInfo info{};
+    info.width=1280; info.height=720; info.pitch=1280*4;
+    info.output_format=WB_HOST_ENCODER_MATROSKA;
+    const auto ordinary=scene_profile(nullptr,info);
+    const auto full=scene_profile("full-ui-720p-idr-v1",info);
+    const auto masked=scene_profile("filtered-720p-idr-v2",info);
+    require(!ordinary.all_idr() && !ordinary.masked,"ordinary encoder settings changed");
+    require(full.all_idr() && !full.masked && std::strcmp(full.name,"full-ui-720p-idr-v1")==0,
+            "full UI must keep IDRs without CUDA fills");
+    require(masked.all_idr() && masked.masked,"masked scene settings changed");
+    refuses([&]{scene_profile("unknown",info);},"unknown profile accepted");
+    info.pitch-=4;
+    refuses([&]{scene_profile(full.name,info);},"wrong pitch accepted for full UI");
+    info.pitch=1280*4; info.output_format=WB_HOST_ENCODER_RAW_H264;
+    refuses([&]{scene_profile(full.name,info);},"raw output accepted for full UI");
+}
+
 void frame_indices() {
     validate_frame_request(0,0,0,0,1,0);
     validate_frame_request(108001,0,108001,9,108002,10);
@@ -135,7 +153,7 @@ void stop_files() {
 
 int main() {
     try {
-        modes();frame_indices();stop_files();
+        modes();scene_profiles();frame_indices();stop_files();
         require(!cleanup_failed,"private control-test cleanup failed");
         std::puts("Capture controls PASS: modes, stop-file custody, sequence and NVENC index limits");
         return 0;

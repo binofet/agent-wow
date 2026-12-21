@@ -20,7 +20,7 @@ import subprocess
 import sys
 
 from partyline import cli, pvp, terminal, warsong
-from .gpu_capture import DEVICE
+from .gpu_capture import DEVICE, verified_scene_ui
 from .private_preview import Changes, read, require
 
 
@@ -128,7 +128,7 @@ def _record(package, shared, address, b, root):
             "changed recorder package")
     args = [sys.executable, "-B", launcher, ALIAS, str(b["port"]), b["characterGuid"],
             b["sessionId"], "offscreen", address, "--output-root", root,
-            "--observation-only", "--select-observation", "--audio", "none",
+            "--observation-only", "--select-observation", "--full-game-ui", "--audio", "none",
             "--render-backend", "dxvk", "--render-device", DEVICE, "--viewport", "1280x720",
             "--render-fps", "30", "--background-fps", "30", "--record-fps", "30",
             "--shared-data", shared]
@@ -181,12 +181,12 @@ def _coverage(status, pid, generation, coverage):
     require(status["launcherPid"] == pid and status["audio"] == {"mode": "none"}
             and status["observationOnly"] is True and status["source"] == "filtered_scene"
             and status["privateEntry"] == {"login": "character_list", "selection": "confirmed"}
-            and video["captureHealth"].get("preEncodeMask") == "filtered-720p-idr-v2"
+            and verified_scene_ui(LANE, video["captureHealth"])
             and video["captureBackend"] == "gpu" and video["renderBackend"] == "dxvk"
             and video["renderDeviceFilter"] == DEVICE and video["presentationSurface"] is False
             and status["character"] == ALIAS and status.get("discardThroughSequence", 0) == 0,
             "lost original filtered GPU recorder")
-    # scene_delivery checks the full post-entry receipt, focus, CUDA mask,
+    # scene_delivery checks the full post-entry receipt, focus, game UI,
     # sequence continuity and timestamps before consuming this attestation.
     return coverage(LANE, generation, status["sceneThroughUtcNs"], True, True, "owner-stop", status)
 

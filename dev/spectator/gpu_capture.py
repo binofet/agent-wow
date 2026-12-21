@@ -20,6 +20,7 @@ RUNTIME_FILES = ("proton", "files/bin/wine", "files/bin/wineserver",
                  "files/lib/wine/x86_64-unix/winevulkan.so", "files/lib/wine/dxvk/i386-windows/d3d9.dll")
 DEVICE = "NVIDIA GeForce RTX 4090"
 SCENE_MASK = "filtered-720p-idr-v2"
+FULL_GAME_UI = "full-ui-720p-idr-v1"
 # ALSA can write its recovery prefix, optional PCM label and diagnostic
 # text separately. Only these exact prefixes may share a frame line.
 FRAME = re.compile(r"(?:ALSA lib pcm\.c:[0-9]+:\(snd_pcm_recover\) (?:\[error\.pcm\] )?)?"
@@ -326,6 +327,14 @@ def copied_profile_is_private(work):
             raise ValueError("copied addon path reaches the legacy Windows limit; choose a shorter --output-root")
 
 
+def verified_scene_ui(lane, health):
+    if "error" in health:
+        return False
+    if lane == "PVP":
+        return health.get("gameUI") == FULL_GAME_UI and "preEncodeMask" not in health
+    return health.get("preEncodeMask") == SCENE_MASK and "gameUI" not in health
+
+
 class GpuCapture:
     def __init__(self, work, package, name, ffmpeg, device=DEVICE, spool=None, shared_prefix=None):
         self.work, self.package, self.ffmpeg, self.device = work, package, ffmpeg, device
@@ -336,15 +345,19 @@ class GpuCapture:
         self.stop_file = work / ".gpu-stop"
         self.offset, self.partial = 0, ""
         self.origin, self.closed, self.error = None, None, None
-        self.filtered_scene = self.mask_active = False
+        self.scene_profile = None
+        self.profile_confirmed = False
         self.count, self.first_pts, self.last_pts = 0, None, None
         self.copy_sum, self.copy_max = 0.0, 0.0
         self.recent = deque(maxlen=240)
 
-    def stage(self, proton, *, private_input=False):
+    def stage(self, proton, *, private_input=False, full_game_ui=False):
         # The launcher sets private_input only for a filtered, observation-only
         # selection. Packet recorders must never inherit the scene layout.
-        self.filtered_scene = private_input
+        if full_game_ui and not private_input:
+            raise ValueError("full UI requires a selected observation")
+        if private_input:
+            self.scene_profile = FULL_GAME_UI if full_game_ui else SCENE_MASK
         layer = self.work / ".gpu"
         layer.mkdir()
         for name in GPU_FILES:
@@ -367,10 +380,10 @@ class GpuCapture:
                       WB_OFFSCREEN_WIDTH=str(video.width), WB_OFFSCREEN_HEIGHT=str(video.height))
         result.pop("WB_GPU_CAPTURE_FRAME_LIMIT", None)
         result.pop("WB_GPU_CAPTURE_PRIVACY", None)
-        if self.filtered_scene:
+        if self.scene_profile:
             if (video.width, video.height) != (1280, 720):
                 raise ValueError("filtered GPU privacy requires the native 1280x720 viewer layout")
-            result["WB_GPU_CAPTURE_PRIVACY"] = SCENE_MASK
+            result["WB_GPU_CAPTURE_PRIVACY"] = self.scene_profile
         # The caller's environment is filtered; pass the optional encoder
         # bitrate (bits per second) through to the capture layer.
         if os.environ.get("WB_GPU_CAPTURE_BITRATE"):
@@ -396,16 +409,16 @@ class GpuCapture:
                                    "originWallBeforeUs": before, "originWallAfterUs": after}
                 # A stale layer or a lost environment setting must fail before
                 # any picture can satisfy input readiness or scene coverage.
-                if self.filtered_scene and line.startswith("WB_GPU_PRIVACY "):
-                    if (self.mask_active or self.count or self.origin is None
-                            or line != "WB_GPU_PRIVACY " + SCENE_MASK
+                if self.scene_profile and "WB_GPU_PRIVACY" in line:
+                    if (self.profile_confirmed or self.count or self.origin is None
+                            or line != "WB_GPU_PRIVACY " + self.scene_profile
                             or (self.origin["width"], self.origin["height"]) != (1280, 720)):
-                        self.error = "invalid or replaced GPU mask receipt"
+                        self.error = "invalid or replaced GPU scene profile"
                     else:
-                        self.mask_active = True
+                        self.profile_confirmed = True
                 if match := FRAME.fullmatch(line):
-                    if self.filtered_scene and (self.error or not self.mask_active):
-                        self.error = self.error or "missing filtered GPU mask receipt"
+                    if self.scene_profile and (self.error or not self.profile_confirmed):
+                        self.error = self.error or "missing GPU scene profile"
                         continue
                     try:
                         sequence, pts, latency = int(match[1]), int(match[2]), float(match[3])
@@ -431,8 +444,9 @@ class GpuCapture:
     def health(self):
         result = {"frames": self.count, "output": str(self.output), "unlimited": True,
                   "rawCpuPixelTransfer": False, "presentationSurface": False}
-        if self.mask_active and self.count and not self.error:
-            result["preEncodeMask"] = SCENE_MASK
+        if self.profile_confirmed and self.count and not self.error:
+            field = "gameUI" if self.scene_profile == FULL_GAME_UI else "preEncodeMask"
+            result[field] = self.scene_profile
         if self.count > 1:
             elapsed = (self.last_pts - self.first_pts) / 1_000_000
             result.update(elapsedFrameSeconds=elapsed, effectiveFps=(self.count - 1) / elapsed,
