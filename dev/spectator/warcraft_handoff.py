@@ -73,6 +73,28 @@ def roster_query(binary, bus, *args):
     return result.stdout
 
 
+def _children_closed(cleanup):
+    # stop_child can record an already dead process without an error key.
+    # A clean private monitor exit is expected on viewer withdrawal. The
+    # display, renderer and observer must instead survive until teardown.
+    if set(cleanup) != {"gpu_finalize", "final_media", "wineserver", "private_watch",
+                        "display", "renderer", "observer"}:
+        return False
+    for role in ("display", "renderer", "observer", "private_watch", "wineserver"):
+        result = cleanup[role]
+        action, code = result.get("action"), result.get("returncode")
+        if type(code) is not int:
+            return False
+        if role == "wineserver":
+            if (action, code) != ("stop_owned_prefix", 0):
+                return False
+        elif role == "private_watch" and (action, code) == ("already_exited", 0):
+            continue
+        elif action != "SIGTERM" or code not in (0, -signal.SIGTERM):
+            return False
+    return True
+
+
 def reconciled(watch, code, state):
     # The supervised camera exits cleanly only after consuming its own
     # source event and draining the recorder and all generation holds.
@@ -94,7 +116,7 @@ def reconciled(watch, code, state):
               and final.get("child") == "private_watch" and final.get("returncode") == 0
               and exits == {"private_watch": 0})
     require((normal or viewer or closed) and "marker" not in final and "watchCloseFailed" not in final
-            and "recordingError" not in final["video"]
+            and _children_closed(cleanup) and "recordingError" not in final["video"]
             and all("error" not in outcome for outcome in final["video"].get("recordingCleanup", {}).values())
             and cleanup["final_media"]["action"] == "withdrawn"
             and cleanup["gpu_finalize"]["outputClosed"] is True

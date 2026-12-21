@@ -31,7 +31,7 @@ def query(*args):
     if method == "status":
         active = "no" if guid == 1 else "yes"
         return (f"guid={guid}\nstate=in_world\nmap={zone}\nhealth={int(guid != 5)}/9\n"
-                f"attacking={active}\nmoving={active}\n")
+                f"attacking={active}\nmoving={active}\nbus_messages=9\nretries=0\nrss_kb=10\n")
     if method == "bg":
         return f"battleground type {handoff.BATTLEGROUNDS[zone]}: in progress, map {zone}, horde, 8 s elapsed\n"
     if method == "spectate":
@@ -80,14 +80,20 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         for path in (self.owner.state, self.owner.bus, self.owner.host.assets, self.owner.output):
             path.mkdir(mode=0o700, parents=True)
 
-    def final(self, watch, closed=True, **updates):
+    def final(self, watch, closed=True, children=None, **updates):
         folder = self.owner.state / sha256(watch.identity["sessionId"].encode()).hexdigest()
         work = folder / "PvP/take/view-pvp"
         work.mkdir(parents=True)
         receipt = work / "recording-status.json"
+        cleanup = dict(final_media=dict(action="withdrawn"), gpu_finalize=dict(outputClosed=closed),
+                       wineserver=dict(action="stop_owned_prefix", returncode=0),
+                       private_watch=dict(action="already_exited", returncode=0),
+                       renderer=dict(action="SIGTERM", returncode=-15),
+                       observer=dict(action="SIGTERM", returncode=-15),
+                       display=dict(action="SIGTERM", returncode=0))
+        cleanup.update(children or {})
         receipt.write_text(json.dumps(dict(phase="stopped", reason="signal", signal="SIGTERM",
-            signum=15, video={}, cleanup=dict(final_media=dict(action="withdrawn"),
-                                              gpu_finalize=dict(outputClosed=closed))) | updates))
+                                           signum=15, video={}, cleanup=cleanup) | updates))
         receipt.chmod(0o600)
 
     def peer(self, watch):
@@ -103,7 +109,8 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         watch.subscribed = True
         status = query("ctl", "beta", "status").encode()
         bg = query("ctl", "beta", "bg").encode()
-        for replies in [[b"guid=2\n"], [b"guid=2\nstate=unknown\nmap=489\n"],
+        for replies in [[b"guid=2\n"], [status.replace(b"in_world", b"unknown")],
+                        [b"guid=2\nstate=in_world\nmap=48"], [b"guid=2\nstate=in_world\nmap=48\n"],
                         [status, b""], [status, bg[:-5]], [status, bg, b"unavailable"],
                         [status, bg, b"records=5\nbatches=2\nnext_seq=41\n"]]:
             watch.query = AsyncMock(side_effect=[(r, 41) for r in replies])
@@ -113,6 +120,19 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         watch.query = AsyncMock(side_effect=[(status, 41), (b"not queued for any battleground\n", 41)])
         with self.assertRaisesRegex(SourceLoss, "match ended"):
             await watch.verify()
+
+    async def test_truncated_map_never_signals_a_ready_camera(self):
+        watch = handoff.Watch(self.owner.bus / "beta.sock", 2, 489, self.root / "receiver")
+        watch.ready.set()
+        watch.loss_fd = os.eventfd(0, os.EFD_NONBLOCK)
+        self.addCleanup(os.close, watch.loss_fd)
+        watch.query = AsyncMock(return_value=(b"guid=2\nstate=in_world\nmap=48", 41))
+        with self.assertRaisesRegex(ValueError, "incomplete player status") as err:
+            await watch.verify()
+        watch.retire(err.exception)
+        self.assertFalse(watch.loss)
+        with self.assertRaises(BlockingIOError):
+            os.eventfd_read(watch.loss_fd)
 
     async def test_exit_or_detach_on_the_original_socket(self):
         watch = handoff.Watch(self.owner.bus / "beta.sock", 2, 489, self.root / "receiver")
@@ -231,6 +251,20 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "unreconciled"):
                 await self.owner.run()
             start.assert_awaited_once()
+
+    async def test_late_child_crash_without_top_level_error_is_terminal(self):
+        async def take(watch, spec):
+            self.final(watch, children={"display": dict(action="already_exited", returncode=-11)})
+            watch.ready.set()
+            watch.retire(SourceLoss("world cleared"))
+            return 0
+
+        with patch.object(handoff, "camera_once", AsyncMock(side_effect=take)) as start:
+            with self.assertRaisesRegex(RuntimeError, "unreconciled"):
+                await self.owner.run()
+            start.assert_awaited_once()
+        self.assertFalse(handoff._children_closed({"gpu_finalize": {"outputClosed": True},
+                                                   "final_media": {"action": "withdrawn"}}))
 
     async def test_coincident_recorder_exit_is_not_source_withdrawal(self):
         source = os.eventfd(1, os.EFD_NONBLOCK)

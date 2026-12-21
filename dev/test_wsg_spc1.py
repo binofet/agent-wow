@@ -152,7 +152,7 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
             if self.stalled is not None:
                 self.stalled.set()
                 return
-            body = b"state=in_world\nguid=42\nmap=489\n"
+            body = b"state=in_world\nguid=42\nmap=489\nbus_messages=9\nretries=0\nrss_kb=10\n"
         elif command == b"bg":
             body = b"battleground type 2: in progress, map 489, alliance, 8 s elapsed\n"
         elif command == b"spectate":

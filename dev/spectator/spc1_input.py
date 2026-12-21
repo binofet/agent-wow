@@ -38,6 +38,8 @@ def subscribers(data):
 
 
 def playing(data, map_id):
+    if not data.endswith("\n"):
+        return False
     prefix = f"battleground type {BATTLEGROUNDS[map_id]}: in progress, map {map_id}, "
     return any(re.fullmatch(prefix + r"(?:alliance|horde), \d+ s elapsed", line)
                for line in data.splitlines())
@@ -164,6 +166,11 @@ class Watch:
         # No age guess for idle gameplay. Query the live peer and verify our
         # subscription's delivery count even when the last change was lost.
         status, _ = await self.query(b"status")
+        # Character::status_text ends with these three counters and an
+        # optional error line. A digit at a datagram boundary may only be
+        # the first part of a map number. Never infer loss from a prefix.
+        require(re.search(rb"\nbus_messages=\d+\nretries=\d+\nrss_kb=\d+\n"
+                          rb"(?:last_error=[^\n]*\n)?\Z", status), "incomplete player status")
         lines = [line.partition(b"=") for line in status.splitlines()]
         keys = {k: [v for key, sep, v in lines if key == k and sep]
                 for k in (b"state", b"map", b"guid")}
