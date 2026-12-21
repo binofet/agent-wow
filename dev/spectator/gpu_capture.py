@@ -328,11 +328,9 @@ def copied_profile_is_private(work):
 
 
 def verified_scene_ui(lane, health):
-    if "error" in health:
-        return False
-    if lane == "PVP":
-        return health.get("gameUI") == FULL_GAME_UI and "preEncodeMask" not in health
-    return health.get("preEncodeMask") == SCENE_MASK and "gameUI" not in health
+    # Masked recordings remain private, even if a previous take was cleared.
+    return (lane in ("WORLD", "INSTANCE", "PVP") and "error" not in health
+            and health.get("gameUI") == FULL_GAME_UI and "preEncodeMask" not in health)
 
 
 class GpuCapture:
