@@ -266,6 +266,14 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(handoff._children_closed({"gpu_finalize": {"outputClosed": True},
                                                    "final_media": {"action": "withdrawn"}}))
 
+    async def test_early_observer_exit_is_still_terminal_after_clear(self):
+        watch = handoff.Watch(self.owner.bus / "beta.sock", 2, 489, self.root / "receiver")
+        watch.ready.set()
+        watch.retire(SourceLoss("world cleared"))
+        self.final(watch, children={"observer": dict(action="already_exited", returncode=1)})
+        with self.assertRaisesRegex(RuntimeError, "unreconciled"):
+            handoff.reconciled(watch, 0, self.owner.state)
+
     async def test_coincident_recorder_exit_is_not_source_withdrawal(self):
         source = os.eventfd(1, os.EFD_NONBLOCK)
         self.addCleanup(os.close, source)
@@ -303,26 +311,65 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         watch = handoff.Watch(self.owner.bus / "beta.sock", 2, 489, self.root / "receiver")
         self.peer(watch)
         release, detached = asyncio.Event(), asyncio.Event()
+        checking, complete = asyncio.Event(), asyncio.Event()
+        accepted = asyncio.Queue()
+        serve, verify = watch.serve, handoff.detached
+        reads = []
+
+        async def tracked(reader, writer):
+            accepted.put_nowait(writer)
+            await serve(reader, writer)
+
+        async def connect():
+            reader, writer = await asyncio.open_connection(*address)
+            self.addCleanup(writer.close)
+            reads.append((reader, await accepted.get()))
+
+        async def stalled_verify(*args):
+            checking.set()
+            await complete.wait()
+            await verify(*args)
 
         async def source():
+            nonlocal address
+            address = watch.camera_server.sockets[0].getsockname()
+            watch.host = "%s:%s" % address
+            await watch.camera_server.start_serving()
             watch.ready.set()
             await watch.done.wait()
             watch.detach_sent = True
             detached.set()
 
         async def child():
+            await connect()
             watch.retire(SourceLoss("world cleared"))
             self.assertEqual(os.eventfd_read(watch.loss_fd), 1)
             await release.wait()
             return 0
 
-        watch.run = source
+        address = None
+        watch.run, watch.serve = source, tracked
         with patch.object(asyncio, "create_subprocess_exec", return_value=SimpleNamespace(wait=child)) as start, \
+                patch.object(handoff, "detached", side_effect=stalled_verify), \
                 patch.object(handoff, "roster_query", side_effect=lambda wb, bus, *args: query(*args)):
             job = asyncio.create_task(handoff.camera_once(watch, self.spec))
             await detached.wait()
+            await connect()
             self.assertFalse(job.done())
+            self.assertTrue(all(not writer.is_closing() for _, writer in reads))
             release.set()
+            await checking.wait()
+            try:
+                self.assertFalse(job.done())
+                self.assertIsNone(watch.camera_server)
+                self.assertFalse(watch.connections)
+                for reader, writer in reads:
+                    self.assertTrue(writer.is_closing())
+                    self.assertEqual(await reader.read(), b"")
+                with self.assertRaises(ConnectionRefusedError):
+                    await asyncio.open_connection(*address)
+            finally:
+                complete.set()
             self.assertEqual(await job, 0)
             self.assertEqual(start.await_args.kwargs["pass_fds"], (watch.loss_fd,))
             self.assertIn("spectator.warcraft_camera", start.await_args.args)
