@@ -17,8 +17,12 @@ def _audio_epoch(sample):
     evidence = sample.status.get("sceneAudio")
     if type(evidence) is dict and evidence.get("state") == "isolated":
         epoch = evidence.get("epoch")
-        if type(epoch) is str and len(epoch) == 32:
-            return epoch
+        helper = evidence.get("helperPid")
+        # The producer checks the peer while cutting. Keep the native
+        # helper pinned after release too, while the next read can stall.
+        if (type(epoch) is str and len(epoch) == 32
+                and ("helperPid" not in evidence or type(helper) is int and helper > 1)):
+            return epoch, helper
     return None
 
 

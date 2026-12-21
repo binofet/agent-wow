@@ -118,7 +118,7 @@ class GameUITest(unittest.TestCase):
                                                      | {"frames": 62}})
         sample = replace(bound, status=status, team_stats=bound.lane == "PVP" and bound.map_id != 489)
         args = sample, "a"*32, 0, 7, rows
-        epoch = dict(state="isolated", epoch="e"*32)
+        epoch = dict(state="isolated", epoch="e"*32, helperPid=6)
         status["sceneAudio"] = epoch
 
         def attach():
@@ -178,8 +178,10 @@ class GameUITest(unittest.TestCase):
         self.assertIs(inputs.check(block, sample).sound, sound)
         inputs.release()
         inputs.watch(sample)
-        with patch.dict(status, sceneAudio=epoch | {"epoch": "f"*32}), self.assertRaises(ValueError):
-            inputs.watch(sample)
+        for changed in (epoch | {"epoch": "f"*32}, epoch | {"helperPid": 7},
+                        epoch | {"helperPid": 6.0}, dict(state="isolated", epoch="e"*32)):
+            with patch.dict(status, sceneAudio=changed), self.assertRaises(ValueError):
+                inputs.watch(sample)
         self.check_queued_loss(sample, block.take, inputs, lost, notify)
         inputs.invalidate(close=True)
         adapter.invalidate.assert_called_once_with()

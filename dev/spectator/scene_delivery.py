@@ -48,6 +48,23 @@ def _sound_kit(package, manifest):
     return None
 
 
+def _recorder_pair():
+    # record_view requires an inherited descriptor outside stdio. Arm
+    # sender identification before it can write the first graph packet.
+    with ExitStack() as cleanup:
+        try:
+            camera, recorder = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            cleanup.callback(camera.close)
+            cleanup.callback(recorder.close)
+            if recorder.fileno() < 3:
+                return None
+            camera.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        except OSError:
+            return None
+        cleanup.pop_all()
+        return camera, recorder
+
+
 def launch_recorder(package, args, *, env, scene_audio=False):
     """Launch one owner-selected World, West or PvP full-UI recorder.
 
@@ -69,31 +86,28 @@ def launch_recorder(package, args, *, env, scene_audio=False):
     options = dict(start_new_session=True, env=env, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     adapter = _sound_kit(package, manifest) if scene_audio else None
-    if adapter is not None:
-        try:
-            camera, recorder = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        except OSError:
-            pass  # No launch attempted. A muted picture remains eligible.
-        else:
-            # Only the launcher end crosses exec. Never retry Popen,
-            # including when the launcher might already own the take.
-            try:
-                with recorder:
-                    fd = recorder.fileno()
-                    child = subprocess.Popen([*command, "--scene-audio", "--scene-audio-fd", str(fd)],
-                                             pass_fds=(fd,), **options)
-            except BaseException:
-                camera.close()
-                raise
-            try:
-                sound = adapter.from_recorder(camera, child.pid)
-                if type(sound) is adapter:
-                    return child, sound
-            except Exception:
-                pass  # Failed optional attachment must not relaunch or drop video.
-            camera.close()
-            return child, None
-    return subprocess.Popen(command, **options), None
+    pair = _recorder_pair() if adapter is not None else None
+    if pair is None:
+        return subprocess.Popen(command, **options), None
+    camera, recorder = pair
+    fd = recorder.fileno()
+    # Only the launcher end crosses exec. Never retry Popen, including
+    # when the launcher might already own the take.
+    try:
+        with recorder:
+            child = subprocess.Popen([*command, "--scene-audio", "--scene-audio-fd", str(fd)],
+                                     pass_fds=(fd,), **options)
+    except BaseException:
+        camera.close()
+        raise
+    try:
+        sound = adapter.from_recorder(camera, child.pid)
+        if type(sound) is adapter:
+            return child, sound
+    except Exception:
+        pass  # Failed optional attachment must not relaunch or drop video.
+    camera.close()
+    return child, None
 
 
 class _CoverageClock:

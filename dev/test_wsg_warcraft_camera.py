@@ -130,6 +130,7 @@ class WarcraftCameraTest(unittest.TestCase):
                         self.assertEqual(sound.pid, child.pid)
                         self.assertEqual(sound.sock.family, socket.AF_UNIX)
                         self.assertEqual(sound.sock.type, socket.SOCK_SEQPACKET)
+                        self.assertTrue(sound.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED))
                         self.assertFalse(sound.sock.get_inheritable())
                     else:
                         self.assertIsNone(sound)
