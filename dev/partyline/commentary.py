@@ -11,7 +11,7 @@ ZERO = bytes(BYTES)
 
 
 def encode(av, pcm):
-    """One AAC overlap frame plus one or two new frames. No persistent lookahead."""
+    """One AAC overlap frame plus the new frames in this worker write."""
     codec = av.CodecContext.create("aac", "w")
     codec.sample_rate = 48000
     codec.layout = "mono"
@@ -63,7 +63,8 @@ class Commentary(music.Mixer):
         # Reuse the one private controls reader and the existing picture clock.
         # Keep camera AAC untouched in the splicer, including all held tails.
         self.silence = silence
-        self.end = music.index((position + 1) * mux.BLOCK_MS)
+        self.boundary = position * mux.BLOCK_MS
+        self.end = music.index(self.boundary + mux.BLOCK_MS)
         old = self.levels
         stamp = position * mux.BLOCK_MS if position else None
         self.levels = self.work(stamp, {"controls": (self.controls, None)})["controls"]
@@ -99,12 +100,13 @@ class Commentary(music.Mixer):
             pcm.append(bytes(mono.planes[0])[:BYTES])
         return b"".join(pcm)
 
-    def speech(self, stamps, source, lag):
+    def speech(self, stamps, lag):
         if not self.reserved:
             return self.gate.take(len(stamps) * BYTES, lag)
-        # AudioGuard.mute and a refused GOP join both replace the unsent
-        # tags individually, in order. A new press cannot fill an old slot.
-        mux.require(source is None and len(stamps) == 1 and stamps[0] == next(iter(self.reserved)))
+        # Refused audio is replaced one tag at a time, in order. At 30 Hz
+        # the final tag of a refused join may be between two new pictures.
+        # A new press cannot fill an old slot.
+        mux.require(len(stamps) == 1 and stamps[0] == next(iter(self.reserved)))
         press, frame = self.reserved.pop(stamps[0])
         if press is not None and self.gate.current(press):
             return press, frame
@@ -113,23 +115,37 @@ class Commentary(music.Mixer):
 
     def render(self, raw, selected, prior, due_ms):
         """Propose a write with separate release and zero-byte refusal paths."""
-        # A continuous join contains two tags from the *prior* block and
-        # only the picture from the new block. Each has its own AAC context.
-        source = prior if prior is not None else (selected.item if selected else None)
         parts = packets(raw)
-        tags, picture = (parts, b"") if len(parts) == 1 else (parts[:2], parts[2])
+        tags = [tag for tag in parts if tag[0] == mux.AUDIO]
+        if not tags:
+            return raw, None, None, None
         stamps = [(tag[7] << 24) + int.from_bytes(tag[4:7], "big") for tag in tags]
+        # At 30 Hz the worker can carry AAVAV or VAV. Never split the
+        # guarded write or move a deferred picture across an AAC tag.
+        current = selected.item if selected else None
+        previous = sum(ms < self.boundary for ms in stamps) if prior is not None else 0
+        source = prior if previous else current
 
         def replace(bodies):
-            return b"".join(mux.packet(mux.AUDIO, ms, body)
-                            for ms, body in zip(stamps, bodies, strict=True)) + picture
+            mux.require(len(bodies) == len(tags))
+            audio = iter(mux.packet(mux.AUDIO, ms, body)
+                         for ms, body in zip(stamps, bodies, strict=True))
+            return b"".join(next(audio) if tag[0] == mux.AUDIO else tag for tag in parts)
 
         safe = replace([self.silence] * len(tags))
         try:
             first = (stamps[0] * 48 + music.SAMPLES // 2) // music.SAMPLES
             bed = music.loop(self.pcm, first * music.SAMPLES, len(tags) * music.SAMPLES)
-            game = self.game(source, tags)
-            press, voice = self.speech(stamps, source, due_ms * 48 - first * music.SAMPLES)
+            if previous:
+                game = self.game(prior, tags[:previous])
+                # The first AAC tag of the next GOP can share this write.
+                # Decode it with its own context, never the prior camera's.
+                self.decoder = None
+                if previous < len(tags):
+                    game += self.game(current, tags[previous:])
+            else:
+                game = self.game(current, tags)
+            press, voice = self.speech(stamps, due_ms * 48 - first * music.SAMPLES)
             # The music may cross camera cuts. Game may cross a mic release,
             # but a prior press must never supply even the encoder overlap.
             clean = self.clean if self.source is source else self.bed_only
@@ -152,11 +168,11 @@ class Commentary(music.Mixer):
                 self.gate.restored()
                 self.report("commentary", "music and game mixer restored", "mic muted")
                 self.failed = False
-            self.source, self.press = source, press
+            self.source, self.press = current, press
             self.overlap, self.bed_only = mix[-BYTES:], bed_only[-BYTES:]
             self.clean = without_voice[-BYTES:]
             self.no_game = independent[-BYTES:]
-            if prior is not None:
+            if previous == len(tags):
                 self.source = self.decoder = None
                 self.overlap, self.clean = self.no_game, self.bed_only
 
@@ -189,7 +205,7 @@ class Commentary(music.Mixer):
                                                  self.voice_db, self.duck_db)[-BYTES:]
                 regular = self.envelope.mix(bed, game, None, self.levels, self.voice_db, self.duck_db)
                 self.no_game = self.bed_only
-                self.clean = self.overlap = self.bed_only if prior is not None else regular[-BYTES:]
+                self.clean = self.overlap = self.bed_only if previous == len(tags) else regular[-BYTES:]
                 try:
                     result = replace(encode(self.av, clean + regular))
                     if len(result) <= 1 << 20:

@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"reflect"
 	"sync/atomic"
 	"time"
 
@@ -52,6 +53,7 @@ type followCapture struct {
 	pose      ViewPose
 	startedAt time.Time
 	session   string
+	selection *observercapture.SyntheticSelection
 	bootstrap []capturePacket
 	sequence  uint64
 	lastUS    int64
@@ -81,7 +83,7 @@ func openFollowCapture(ctx context.Context, path string, expected ViewCharacter,
 	}
 	feed := &followCapture{path: path, file: file, reader: bufio.NewReader(file)}
 	if err := feed.readBootstrap(ctx, expected, expectedSession); err != nil {
-		_ = file.Close()
+		_ = feed.close() // Bootstrap may already have moved to a continuation.
 		return nil, err
 	}
 	return feed, nil
@@ -146,7 +148,8 @@ func (f *followCapture) continueSegment(ctx context.Context, segment int) error 
 	offset := header.StartedAt.Sub(f.startedAt).Microseconds()
 	if header.Format != observercapture.LiveFormat || header.Source != observercapture.LiveSource ||
 		header.Character.GUID != f.character.GUID || header.Character.Name != f.character.Name ||
-		header.SessionID != f.session || header.Segment != segment || header.StartedAt.IsZero() || offset < f.globalUS {
+		header.SessionID != f.session || !reflect.DeepEqual(header.Selection, f.selection) ||
+		header.Segment != segment || header.StartedAt.IsZero() || offset < f.globalUS {
 		return errObservedSegment
 	}
 	f.segment, f.offsetUS, f.lastUS = segment, offset, 0
@@ -180,20 +183,32 @@ func (f *followCapture) readBootstrap(ctx context.Context, expected ViewCharacte
 	}
 	f.startedAt, f.session = header.StartedAt, header.SessionID
 	f.character = expected
+	f.selection = header.Selection
 	if selection := header.Selection; selection != nil {
 		c := capture{GUID: expected.GUID, Name: expected.Name, Selection: selection}
 		f.character, _ = c.selectionCharacter()
 	}
+	visit := followGroundGait{character: f.character}
 	for {
 		packet, err := f.next(ctx)
 		if err != nil {
 			return fmt.Errorf("observed capture has no complete character bootstrap: %w", err)
 		}
 		f.bootstrap = append(f.bootstrap, packet)
-		if packet.Opcode == opcode.SMSGLoginVerifyWorld {
-			f.pose = followWorldPose(packet.Payload)
+		if packet.Direction != "server" {
+			continue
 		}
-		if observedSelfCreate(expected.GUID, packet) {
+		switch packet.Opcode {
+		case opcode.SMSGLoginVerifyWorld, opcode.SMSGNewWorld, opcode.SMSGTransferPending:
+			visit.resetVisit(packet)
+			if visit.inVisit {
+				f.pose = followWorldPose(packet.Payload)
+			}
+		case opcode.SMSGUpdateObject, opcode.SMSGCompressedUpdateObject:
+			// Match stream readiness after the entire batch, including removals.
+			if !visit.observeObjects(packet) {
+				continue
+			}
 			if liveCharacterList(f.character, f.pose) == nil {
 				return errors.New("observed capture has no valid character selection metadata")
 			}
@@ -313,22 +328,6 @@ func followWorldPose(body []byte) ViewPose {
 		Z: math.Float32frombits(binary.LittleEndian.Uint32(body[12:])), Orientation: math.Float32frombits(binary.LittleEndian.Uint32(body[16:]))}
 }
 
-func observedSelfCreate(guid uint64, packet capturePacket) bool {
-	if packet.Direction != "server" || packet.Opcode != opcode.SMSGUpdateObject && packet.Opcode != opcode.SMSGCompressedUpdateObject {
-		return false
-	}
-	blocks, err := movementinfo.ObjectUpdateBlocks(packet.Payload, packet.Opcode == opcode.SMSGCompressedUpdateObject)
-	if err != nil {
-		return false
-	}
-	for _, block := range blocks {
-		if block.GUID == guid && ownLivingCreate(block) {
-			return true
-		}
-	}
-	return false
-}
-
 func (f *followCapture) characterGUID() uint64 { return f.character.GUID }
 
 func (f *followCapture) characterList() []byte { return liveCharacterList(f.character, f.pose) }
@@ -396,7 +395,7 @@ func serveFollowCapture(ctx context.Context, feed *followCapture, realmName, lis
 		terminal <- err
 		cancel()
 	}
-	if err := serveObserver(viewCtx, feed, realmName, listenIP, authPort, worldPort, trace, keepOpen); err != nil {
+	if err := serveObserver(viewCtx, feed, realmName, listenIP, authPort, worldPort, trace, keepOpen, -1); err != nil {
 		return err
 	}
 	select {

@@ -120,6 +120,39 @@ NV_ENC_BUFFER_FORMAT input_format(VkFormat format) {
     }
 }
 
+// Fixed default viewer layout, in native pixels. Cover the portrait and target,
+// map, chat, and action bar on the encoder's copy only. Never scale this layout.
+struct MaskRegion { size_t x, y, width, height; };
+constexpr MaskRegion SceneMasks[] = {
+    {0, 0, 458, 152}, {1096, 0, 184, 194}, {0, 468, 448, 252}, {144, 650, 1000, 70}
+};
+static_assert([] {
+    for (auto box : SceneMasks)
+        if (!box.width || !box.height || box.x + box.width > 1280 || box.y + box.height > 720)
+            return false;
+    return true;
+}());
+
+// Both observation profiles need independently decodable pictures, including
+// the first one after entry. Only the masked profile changes any pixels.
+struct SceneProfile {
+    const char* name{};
+    bool masked{};
+    bool all_idr() const { return name != nullptr; }
+};
+
+SceneProfile scene_profile(const char* name, const WbHostEncoderInfo& info) {
+    if (!name) return {};
+    constexpr const char* masked = "filtered-720p-idr-v2";
+    constexpr const char* full = "full-ui-720p-idr-v1";
+    if (info.width != 1280 || info.height != 720 || info.pitch != 1280 * 4 ||
+        info.output_format != WB_HOST_ENCODER_MATROSKA)
+        throw std::runtime_error("unsupported filtered GPU layout");
+    if (std::strcmp(name, masked) == 0) return {masked, true};
+    if (std::strcmp(name, full) == 0) return {full, false};
+    throw std::runtime_error("unknown GPU scene profile");
+}
+
 struct Cuda {
     Library driver{"libcuda.so.1"};
     tcuGetErrorName* error_name = driver.load<tcuGetErrorName>("cuGetErrorName");
@@ -135,6 +168,10 @@ struct Cuda {
     tcuWaitExternalSemaphoresAsync* wait = driver.load<tcuWaitExternalSemaphoresAsync>("cuWaitExternalSemaphoresAsync");
     tcuSignalExternalSemaphoresAsync* signal = driver.load<tcuSignalExternalSemaphoresAsync>("cuSignalExternalSemaphoresAsync");
     tcuMemcpyDtoDAsync_v2* copy = driver.load<tcuMemcpyDtoDAsync_v2>("cuMemcpyDtoDAsync_v2");
+    // cuMemsetD2D32Async is not declared in the vendored subset of the driver API.
+    typedef CUresult CUDAAPI Fill32(CUdeviceptr, size_t, unsigned int, size_t, size_t, CUstream);
+    Fill32* fill_scene{};
+    SceneProfile scene{};
     CUcontext context{};
     CUstream stream{};
     CUexternalMemory external{};
@@ -205,12 +242,24 @@ struct Cuda {
         check(driver.load<tcuMemAlloc_v2>("cuMemAlloc_v2")(&input, frame_bytes), "allocate documented NVENC CUDA input");
     }
 
-    void transfer(size_t frame_bytes) const {
+    void configure_privacy(const WbHostEncoderInfo& info) {
+        scene = scene_profile(std::getenv("WB_GPU_CAPTURE_PRIVACY"), info);
+        if (scene.masked) fill_scene = driver.load<Fill32>("cuMemsetD2D32Async");
+    }
+
+    void transfer(size_t pitch, size_t height) const {
         CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait_info{};
         check(wait(&ready, &wait_info, 1, stream), "wait for producer's Vulkan ready signal");
-        check(copy(input, imported, frame_bytes, stream), "copy RGBA/BGRA between device pointers");
+        check(copy(input, imported, pitch * height, stream), "copy RGBA/BGRA between device pointers");
         CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal_info{};
         check(signal(&returned, &signal_info, 1, stream), "signal producer that its buffer can be reacquired");
+        if (fill_scene) {
+            // Pitch and offsets are bytes. Width counts 32-bit pixels. Opaque black
+            // is the same word for both accepted little-endian formats.
+            for (auto box : SceneMasks)
+                check(fill_scene(input + box.y * pitch + box.x * 4, pitch, 0xff000000u,
+                                 box.width, box.height, stream), "mask private viewer region");
+        }
         check(sync_stream(stream), "synchronize device copy before NVENC consumes its input");
     }
 
@@ -437,13 +486,15 @@ struct Encoder {
         check(api.nvEncGetEncodePresetConfigEx(encoder, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID, tuning, &preset),
             "obtain synchronous no-reorder H.264 preset");
         auto& config = preset.presetCfg;
-        config.frameIntervalP = 1;
-        config.gopLength = info.fps;
+        // Only the filtered viewer is paced from individual compressed pictures.
+        // No picture may reference entry UI or a skipped presentation slot.
+        config.frameIntervalP = cuda.scene.all_idr() ? 0 : 1;
+        config.gopLength = cuda.scene.all_idr() ? 1 : info.fps;
         config.rcParams.enableLookahead = 0;
         config.rcParams.zeroReorderDelay = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         config.rcParams.averageBitRate = capture_bitrate();
-        config.encodeCodecConfig.h264Config.idrPeriod = info.fps;
+        config.encodeCodecConfig.h264Config.idrPeriod = config.gopLength;
         config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
         NV_ENC_INITIALIZE_PARAMS init{};
         init.version = NV_ENC_INITIALIZE_PARAMS_VER;
@@ -488,7 +539,7 @@ struct Encoder {
     }
 
     void encode(uint32_t width, uint32_t height, uint32_t pitch, uint32_t index, uint64_t timestamp,
-                EncodedOutput& sink) {
+                EncodedOutput& sink, bool independent) {
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map.registeredResource = registration;
@@ -505,6 +556,8 @@ struct Encoder {
         picture.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         picture.frameIdx = index;
         picture.inputTimeStamp = timestamp;
+        if (independent)
+            picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         check(api.nvEncEncodePicture(encoder, &picture), "encode device frame");
         NV_ENC_LOCK_BITSTREAM bitstream{};
         bitstream.version = NV_ENC_LOCK_BITSTREAM_VER;
@@ -513,6 +566,8 @@ struct Encoder {
         locked = true;
         if (!bitstream.bitstreamSizeInBytes || bitstream.outputTimeStamp != timestamp)
             throw std::runtime_error("NVENC produced no packet for the requested frame timestamp");
+        if (independent && bitstream.pictureType != NV_ENC_PIC_TYPE_IDR)
+            throw std::runtime_error("filtered GPU picture was not independently decodable");
         sink.write({static_cast<const uint8_t*>(bitstream.bitstreamBufferPtr), bitstream.bitstreamSizeInBytes},
                    timestamp, bitstream.pictureType == NV_ENC_PIC_TYPE_IDR);
         check(api.nvEncUnlockBitstream(encoder, output), "unlock compressed output");
@@ -569,6 +624,7 @@ struct WbHostEncoder {
         height = info.height;
         pitch = info.pitch;
         frame_limit = limit;
+        cuda.configure_privacy(info);
         cuda.create_context(info);
         CurrentContext current(cuda);
         cuda.import(info, fds, size_t(pitch) * height);
@@ -615,13 +671,16 @@ extern "C" int wb_host_encoder_encode(WbHostEncoder* consumer, uint64_t sequence
         validate_frame_request(consumer->frames,consumer->frame_limit,consumer->last_sequence,
                                consumer->last_timestamp,sequence,timestamp);
         CurrentContext current(consumer->cuda);
-        consumer->cuda.transfer(size_t(consumer->pitch) * consumer->height);
+        consumer->cuda.transfer(consumer->pitch, consumer->height);
         consumer->encoder.encode(consumer->width, consumer->height, consumer->pitch,
-                                 static_cast<uint32_t>(consumer->frames), timestamp, consumer->output);
+                                 static_cast<uint32_t>(consumer->frames), timestamp, consumer->output,
+                                 consumer->cuda.scene.all_idr());
         current.restore();
         consumer->last_sequence = sequence;
         consumer->last_timestamp = timestamp;
         ++consumer->frames;
+        if (consumer->frames == 1 && consumer->cuda.scene.name)
+            std::fprintf(stderr, "WB_GPU_PRIVACY %s\n", consumer->cuda.scene.name);
         return consumer->frame_limit && consumer->frames==consumer->frame_limit ? WB_HOST_ENCODER_COMPLETE : WB_HOST_ENCODER_OK;
     } catch (const std::exception& exception) {
         consumer->failed = true;

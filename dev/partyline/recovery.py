@@ -137,7 +137,8 @@ class Handoff:
                     and cli.owned(current) and record(self.pointer) == current.name.encode())
         end = receipt(self.run)
         require(end.get("stopClear") is True and end["senderStarted"] is True
-                and end.get("programMode") in ("standard", "gpu", "gpu-commentary")
+                and end.get("programMode") in ("standard", "gpu", "gpu30", "gpu-commentary",
+                                               "gpu30-commentary")
                 and end["endReason"] == "sender_failure"
                 and type(end["attemptedBytes"]) is int and end["attemptedBytes"] > 0
                 and type(end["began"]) is float and type(end["ended"]) is float
@@ -150,7 +151,7 @@ class Handoff:
         # Resolve the original private mix before committing the one-use claim.
         # The same stamped receipt is rechecked at claim and launch.
         end = self.reconcile()
-        if end["programMode"] != "gpu-commentary":
+        if end["programMode"] not in ("gpu-commentary", "gpu30-commentary"):
             return None
         settings = end.get("commentary")
         require(isinstance(settings, dict)

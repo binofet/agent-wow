@@ -7,6 +7,55 @@
     - Do not change any of its internals (e.g. server configurations, database schemas or records, source code, etc).
     - You may refer to the source at https://github.com/azerothcore/azerothcore-wotlk to guide implementation of this client.
 
+## Companion development moved to WarcraftBuddy
+
+Joel redirected all managed companion development on 20 December 2026.
+Follow [GOO-286](https://paperclip.joelmax.com/GOO/issues/GOO-286) and
+[the current team guidance](https://paperclip.joelmax.com/GOO/issues/GOO-286#document-team-guidance).
+This direction takes precedence over older development instructions below.
+
+- Stop new agent-wow engine work, including World, Instance and PvP. Keep
+  source, research, usable checkpoints, existing PRs, jobs and running services
+  with their current owners. Keep the media infrastructure available.
+- Develop in separate clones of published
+  [WarcraftBuddy](https://github.com/binofet/WarcraftBuddy) main. Do not change
+  Claude’s checkout, clients, matches, processes or independent workflow.
+- Advance World and Instance Lua alongside neural training on the same native
+  observations, actions and later outcomes. Lua stays in control until a model
+  demonstrably replaces the behavior. Preserve distinct presses and unknown
+  results. Never replay uncertain actions or stopped missions.
+- Design virtual guilds, rivalries and stories driven by witnessed play.
+  Wagering and market integration are outside scope.
+- Keep Grommash paused and agent-wow PvP stopped. Continue
+  [the WarcraftBuddy spectator handoff](https://paperclip.joelmax.com/GOO/issues/GOO-283)
+  and eligible PvE feeds. Coda alone publishes Party Line. Preserve game-only
+  capture, source withdrawals and audio isolation. No new gameplay, account
+  changes, runtime handoff or deployment follows from this transition.
+- Use the live Paperclip hierarchy. Leads must pass the change to active
+  sessions and future owners. Retain each writer’s sole owner, existing
+  decisions, holds and unresolved results in
+  [LIFE-44](https://joelmax.atlassian.net/browse/LIFE-44).
+
+## Managed builds and development tests
+
+These instructions apply to all current and future managed agents working on
+`agent-wow`. Leads must pass them on to active sessions and new owners.
+
+- Use the existing GitHub-hosted Ubuntu CI for pushed changes. Keep independent
+  review, required checks and automatic integration in place.
+- Coordinate additional Linux development work through Khadgar with the
+  authorized Quasar or Spacegoo owner at the exact revision. Use Pulsar for
+  compatible jobs. Isolate each job's worktree, build outputs and caches.
+  This applies to compilation, packaging, rebuilds, benchmarks, review
+  suites and one-off checks.
+- Never compile or run development tests on Laniakea, even as a fallback. If a
+  route is unavailable, report the exact failure. Hand off unfinished work with
+  its revision, job status and any uncertain effects before retrying.
+- Keep source editing, live gameplay, streaming, GPU runtime and deployment of
+  approved artifacts running on their assigned hosts. Do not interrupt live
+  services or unrelated jobs to move development work.
+- Leave all independently managed projects and their builds on Laniakea untouched.
+
 ## Wrath character creation
 
 Use the ordinary client character-selection command for new characters, with

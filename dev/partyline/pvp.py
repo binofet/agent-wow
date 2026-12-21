@@ -56,6 +56,13 @@ class Shot(sender.Verified):
     until: int | str = 0
     cutoff: Cutoff | None = field(default=None, compare=False)
 
+    def staging(self, now):
+        """Decode a sealed interval early. This never authorizes playout."""
+        return (self.oldest is not None
+                and 0 <= now - self.captured <= now - self.oldest < mux.MAX_CAMERA_AGE_SECONDS
+                and (self.cutoff is None or self.cutoff.allows(now))
+                and release.covers(self.until, max(now, self.captured + mux.PROGRAM_DELAY_SECONDS) + SECONDS))
+
     def current(self, now):
         # A whole cut must fit before the source stop, even after queuing.
         return ((self.cutoff is None or self.cutoff.allows(now))
@@ -339,9 +346,9 @@ class _LiveCodec(threading.local):
                     dst.mux(packet)
         return target.getvalue()
 
-    def verify(self, flv, muted):
+    def verify(self, flv, muted, cadence=mux.Cadence.STANDARD):
         self.stage("PL-check")
-        _, _, audio = mux.parse(flv, 1)
+        _, _, audio = mux.parse(flv, 1, cadence)
         pictures, sound = 0, bytearray()
         # Decode the actual muxed bytes independently, never source frames
         # or codec references from a previous block. Parent still pins headers.
@@ -362,7 +369,7 @@ class _LiveCodec(threading.local):
                         sound.extend(bytes(part.planes[0])[:part.samples * 2])
             for part in to_pcm.resample(None):
                 sound.extend(bytes(part.planes[0])[:part.samples * 2])
-        require(pictures == mux.FRAMES and len(sound) == len(audio) * 1024 * 2 and any(sound) != muted)
+        require(pictures == cadence.frames and len(sound) == len(audio) * 1024 * 2 and any(sound) != muted)
 
     def convert(self, raw, muted):
         frames, pcm = self.source(raw, muted)
@@ -399,6 +406,11 @@ class _Prepared:
     media_version: tuple
 
     def checked(self, root, identity):
+        self.check_files(root, identity)
+        require(self.item.current(time.time()))
+        return self.item
+
+    def check_files(self, root, identity):
         # Work may have completed out of order. Reopen the exact directory
         # and verify the original seals at the head of the delivery queue.
         root = Path(root)
@@ -411,13 +423,11 @@ class _Prepared:
             require(_version(media) == self.media_version)
             require(_read(directory, stem + ".json") == self.manifest)
             _directory(root.lstat(), identity)
-            require(self.item.current(time.time()))
-            return self.item
         finally:
             os.close(directory)
 
 
-def _convert(root, identity, take, origin, until, n, lane, jobs=None, codec=None, *, decode=None):
+def _convert(root, identity, take, origin, until, n, lane, jobs=None, codec=None, *, decode=None, stage=False):
     """Only the source owner's final JSON commits a closed two-second pair."""
     # Only the original fixed Warsong adapter has no lane argument. Every
     # rotating input, including Warsong, needs the producer's panel/audio seal.
@@ -429,7 +439,13 @@ def _convert(root, identity, take, origin, until, n, lane, jobs=None, codec=None
     end = start + SECONDS
     require(type(n) is int and n > 0 and type(origin) is int and root.resolve() == root
             and root.name == take and root.parent.name == slot)
-    require(Shot(n, end, b"", start, until).current(time.time()))
+    timing = Shot(n, end, b"", start, until)
+    if stage:
+        # Only the sealed, decode-only GPU path can prepare before the
+        # playout boundary. No early FLV or legacy reader admission.
+        require(decode is not None and timing.staging(time.time()))
+    else:
+        require(timing.current(time.time()))
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         _directory(os.fstat(directory), identity)

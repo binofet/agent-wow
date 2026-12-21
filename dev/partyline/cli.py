@@ -2,7 +2,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 from functools import cached_property
 import hashlib
@@ -154,6 +154,12 @@ def unique_fields(pairs):
     return fields
 
 
+class _PinWatch:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.failed = False
+
+
 @dataclass(frozen=True, kw_only=True)
 class BoundShot(sender.Verified):
     revocable = True
@@ -163,6 +169,8 @@ class BoundShot(sender.Verified):
     directory: Path
     identity: tuple
     original: sender.Verified
+    seals: tuple = ()
+    _watch: _PinWatch = field(default_factory=_PinWatch, init=False, compare=False, repr=False)
 
     @property
     def stream(self):
@@ -184,6 +192,17 @@ class BoundShot(sender.Verified):
         for path, mask in ((self.control, common | written), (self.directory, common)):
             if libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
                 raise Problem("Cannot pin camera release")
+        # Public GPU cuts also pin both original manifests and media.
+        # Install watches before checking stamps to close the receive race.
+        if self.seals:
+            if len(self.seals) != 4 or self.sequence < 2:
+                raise Problem("Incomplete pair")
+            for i, expected in enumerate(self.seals):
+                suffix = ("json", "mkv")[i % 2]
+                path = self.directory / f"{self.sequence - 1 + i//2:06d}.{suffix}"
+                if (libc.inotify_add_watch(fd, os.fsencode(path), common | written) < 0
+                        or file_stamp(path, path.lstat()) != expected):
+                    raise Problem("Camera seal changed")
         events = select.poll()
         events.register(fd, select.POLLIN)
         header = struct.Struct("iIII")  # struct inotify_event
@@ -212,16 +231,35 @@ class BoundShot(sender.Verified):
 
         return changed
 
-    def intact(self, now):
-        try:
-            return (release.covers(self.until, now + mux.BLOCK_MS / 1000)
-                    and self.original.current(now) and not self.invalidated())
-        except (OSError, Problem, AttributeError):
+    def intact(self, now, *, wait=False):
+        return self._intact(now, wait, staging=False)
+
+    def _intact(self, now, wait, *, staging):
+        # The lane, audio and compositor may share a pin. Serialize even the
+        # first cached-property lookup, and latch a failed watch forever.
+        # The final transport guard must never wait for a concurrent check.
+        watch = self._watch
+        if not watch.lock.acquire(blocking=wait):
             return False
+        try:
+            return (not watch.failed and release.covers(self.until, now + mux.BLOCK_MS / 1000)
+                    and (self.original.staging(now) if staging else self.original.current(now))
+                    and not self.invalidated())
+        except (OSError, Problem, AttributeError, RuntimeError, ValueError, struct.error):
+            watch.failed = True
+            return False
+        finally:
+            watch.lock.release()
+
+    def staging(self, now):
+        return self._current(now, staging=True)
 
     def current(self, now):
+        return self._current(now, staging=False)
+
+    def _current(self, now, *, staging):
         try:
-            if not self.intact(now):
+            if not self._intact(now, True, staging=staging):
                 return False
             info = self.directory.lstat()
             return (self.oldest is not None
@@ -236,6 +274,8 @@ class BoundShot(sender.Verified):
 # the incoming tree or accept a path or a display label from a descriptor.
 CAMERA_SCAN = .25  # Original input discovery cadence.
 CONTROLS = {"WORLD": "source-WORLD.json", "INSTANCE": "source-INSTANCE.json", "PVP": "source.json"}
+# Arathi Basin and Alterac Valley need a reader with the neutral strip.
+EXTENDED_PVP_MAPS = (529, 30)
 
 
 class Camera:
@@ -249,8 +289,14 @@ class Camera:
         self.version = stamp(self.control)
         data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
         now = time.time()
+        fields = {"take", "device", "inode", "origin", "until"}
+        # The running Warsong-only compositor requires exactly five fields.
+        # An extended binding must never be accepted by that older reader.
+        if (lane == "PVP" and isinstance(data, dict) and data.get("until") == release.OWNER_STOP
+                and type(data.get("mapId")) is int and data["mapId"] in EXTENDED_PVP_MAPS):
+            fields.add("mapId")
         if (stamp(self.control) != self.version or not isinstance(data, dict)
-                or set(data) != {"take", "device", "inode", "origin", "until"}
+                or set(data) != fields
                 or not isinstance(data["take"], str)
                 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", data["take"])
                 or any(type(data[k]) is not int or data[k] <= 0 for k in ("device", "inode", "origin"))
@@ -286,10 +332,10 @@ class Camera:
         write(adapter, code)
         self.reader = self.pvp.Reader(adapter, digest, until=self.args[-1])
 
-    def bound(self, item):
+    def bound(self, item, *, seals=()):
         return BoundShot(item.sequence, item.captured, item.flv, item.oldest, muted=item.muted,
                          control=self.control, version=self.version, until=self.args[-1],
-                         directory=Path(self.args[0]), identity=self.args[1], original=item)
+                         directory=Path(self.args[0]), identity=self.args[1], original=item, seals=seals)
 
     def active(self):
         try:
@@ -507,7 +553,7 @@ def commentary_mix(host, *, use_mix, key, voice_db, duck_db):
     return mix
 
 
-def start(host, slate, mix=None, *, lanes=None, dual=False):
+def start(host, slate, mix=None, *, lanes=None, dual=False, cadence=mux.Cadence.STANDARD):
     runs = create(host.state / "runs")
     run = runs / ("run-" + uuid.uuid4().hex)
     run.mkdir(mode=0o700)
@@ -516,12 +562,12 @@ def start(host, slate, mix=None, *, lanes=None, dual=False):
     fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_sender(host, runs, run, slate, mix, lanes=lanes, dual=dual)
+        run_sender(host, runs, run, slate, mix, lanes=lanes, dual=dual, cadence=cadence)
     finally:
         os.close(fd)
 
 
-def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
+def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False, cadence=mux.Cadence.STANDARD):
     write(run / "status.log", b"")
     pointer = run / "pointer"
     write(pointer, run.name.encode())
@@ -529,9 +575,11 @@ def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
     lock = threading.Lock()
     receipt = dict(began=time.time(), attemptedBytes=None)
     if mix is None and not dual and (lanes is None or tuple(lanes) == tuple(CONTROLS)):
-        receipt["programMode"] = "standard" if lanes is None else "gpu"
+        receipt["programMode"] = ("standard" if lanes is None else
+                                  "gpu30" if cadence is mux.Cadence.HD30 else "gpu")
     elif not dual and lanes == tuple(CONTROLS) and hasattr(mix, "settings"):
-        receipt.update(programMode="gpu-commentary", commentary=mix.settings)
+        mode = "gpu30-commentary" if cadence is mux.Cadence.HD30 else "gpu-commentary"
+        receipt.update(programMode=mode, commentary=mix.settings)
 
     def report_attempted(total):
         receipt["attemptedBytes"] = total
@@ -558,7 +606,7 @@ def run_sender(host, runs, run, slate, mix=None, *, lanes=None, dual=False):
             feed = {lane: Input(host, folder, lane, event) for lane in CONTROLS}
         else:
             from partyline.gpu import Program
-            program = feed = Program(host, lanes, dual, event)
+            program = feed = Program(host, lanes, dual, event, cadence=cadence)
         identity = host.state.stat()
 
         def permitted():
@@ -611,6 +659,8 @@ def main():
     parser.add_argument("--gpu", action="store_true", help=(
         "Use one persistent CUDA compositor and NVENC video encoder. Verify the resident "
         "fallback before accessing the saved key. Cleared game feeds can join later."))
+    parser.add_argument("--fps30", action="store_true", help=(
+        "Opt into the public --gpu 720p30 profile at 8 Mb/s CBR. Requires a new launch."))
     parser.add_argument("--camera", action="append", default=[], metavar="SLOT",
                         help="Enable another explicitly assigned source slot with --gpu.")
     parser.add_argument("--dual", action="store_true",
@@ -626,6 +676,8 @@ def main():
         duck_db = -12 if args.duck_db is None else args.duck_db
     elif any(value is not None for value in (args.talk_key, args.voice_db, args.duck_db)):
         parser.error("talk settings require --commentary")
+    if args.fps30 and (not args.gpu or args.command or args.recover_from):
+        parser.error("--fps30 requires a normal public --gpu launch")
     if args.recover_from and (args.command or args.mix or args.gpu or args.camera
                               or args.dual or args.slot or args.directory):
         parser.error("recovery uses only the original public sender configuration")
@@ -651,7 +703,9 @@ def main():
                 slate = guarded.check()
                 mix = guarded.recovery.restore_mix(guarded)
                 mode = guarded.recovery.claim()
-                return start(guarded, slate, mix, lanes=None if mode == "standard" else tuple(CONTROLS))
+                return start(guarded, slate, mix, lanes=None if mode == "standard" else tuple(CONTROLS),
+                             cadence=(mux.Cadence.HD30 if mode in ("gpu30", "gpu30-commentary")
+                                      else mux.Cadence.STANDARD))
         except recovery.Refused:
             raise Problem("Could not confirm the failed sender, live event and exclusive custody.") from None
     if args.command in ("status", "stop"):
@@ -670,7 +724,8 @@ def main():
             mix = program_mix(host) if args.mix else None
         if args.command is None:
             lanes = (*CONTROLS, *args.camera) if args.gpu else None
-            return start(host, slate, mix, lanes=lanes, dual=args.dual)
+            return start(host, slate, mix, lanes=lanes, dual=args.dual,
+                         cadence=mux.Cadence.HD30 if args.fps30 else mux.Cadence.STANDARD)
         if mix:
             try:
                 silence = mux.Splicer(slate).silence
