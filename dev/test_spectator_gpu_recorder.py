@@ -1378,7 +1378,7 @@ class SceneDeliveryTest(unittest.TestCase):
         self.watching = threading.Event()
         self.workers = []
 
-    def deliver(self, extract, offer, on_check=None):
+    def deliver(self, extract, offer, on_check=None, source_fd=None):
         from spectator import scene_delivery as delivery
 
         def read(path):
@@ -1420,7 +1420,7 @@ class SceneDeliveryTest(unittest.TestCase):
                 patch.object(delivery, "_children", return_value=[]), patch.object(delivery, "_CoverageClock") as clock:
             clock.return_value.remaining.side_effect = self.watching.set
             delivery.stage(self.directory, self.bindings, self.output, attest=attest, loss_fd=self.loss,
-                           offer=receive, withdraw=withdraw, report_gap=Mock())
+                           offer=receive, withdraw=withdraw, report_gap=Mock(), source_fd=source_fd)
 
     @staticmethod
     def block(take, sequence=0):
@@ -1533,6 +1533,41 @@ class SceneDeliveryTest(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in self.workers))
         os.write(self.signal, b"x")
         self.assertEqual(os.read(self.loss, 1), b"x")
+
+    def test_only_first_terminal_event_can_authorize_a_handoff(self):
+        from spectator import scene_delivery as delivery
+        source = os.eventfd(0, os.EFD_NONBLOCK)
+        self.addCleanup(os.close, source)
+
+        def offer(block, reader, arm, check):
+            self.assertIs(arm(lambda: self.invalidate(block.take)), True)
+            os.eventfd_write(source, 1)
+            self.assertEqual(os.read(reader, 1), b"")
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("handoff"))
+
+        with self.assertRaises(delivery.SourceWithdrawn):
+            self.deliver(extract, offer, source_fd=source)
+        self.assertEqual(self.events, [("invalidate", "handoff"), ("withdraw", "handoff")])
+        self.assertEqual(os.eventfd_read(source), 1)
+
+    def test_late_source_event_cannot_override_a_fault(self):
+        source = os.eventfd(0, os.EFD_NONBLOCK)
+        self.addCleanup(os.close, source)
+
+        def offer(block, reader, arm, check):
+            self.assertIs(arm(lambda: os.eventfd_write(source, 1)), True)
+            os.write(self.signal, b"x")
+            self.assertEqual(os.read(reader, 1), b"")
+
+        def extract(*args, emit, **kwargs):
+            emit(self.block("failed"))
+
+        with self.assertRaisesRegex(RuntimeError, "lost delivery guard"):
+            self.deliver(extract, offer, source_fd=source)
+        self.assertEqual(self.events, [("withdraw", "failed")])
+        self.assertEqual(os.eventfd_read(source), 1)
 
     def test_loss_invalidates_during_blocked_offer_and_owner_check(self):
         def offer(block, reader, arm, check):

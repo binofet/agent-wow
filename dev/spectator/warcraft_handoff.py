@@ -2,7 +2,8 @@
 
 Run from the same deployed dev directory as spectator.warcraft_camera. The
 camera owner supplies the same package, game data and isolated loopback, plus
-the absolute path of wb. Only enable maps the running sender can label.
+the absolute path of wb. Cycle the supplied maps in order at each handoff.
+Only enable maps the running sender can label.
 SIGUSR1 requests another player, SIGTERM or an owner hold ends the entire run.
 No timer, old session adoption, publisher operations or gameplay commands.
 """
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import signal
 import subprocess
 import sys
@@ -24,7 +26,7 @@ from partyline import cli, terminal, warsong
 from . import warcraft_camera as camera
 from .private_preview import read, require
 from .spc1 import BATTLEGROUNDS, SourceLoss
-from .spc1_input import Watch
+from .spc1_input import Watch, private_socket, subscribers
 
 
 def choose(query, maps, previous=None):
@@ -43,8 +45,8 @@ def choose(query, maps, previous=None):
         if previous is None:
             # Reconcile even a stale subscriber whose local socket disappeared
             # with an earlier service. Never issue a detach for another watch.
-            subs = query("ctl", name, "spectate")
-            require("next_seq=" in subs and "khadgar-spc1-" not in subs, "unresolved subscriber")
+            subs = subscribers(query("ctl", name, "spectate").encode())
+            require(not any(b"khadgar-spc1-" in s for s in subs), "unresolved subscriber")
         if len(row) < 5 or row[1] != "in_world" or row[4] not in eligible:
             continue
         map_id = eligible[row[4]]
@@ -56,7 +58,7 @@ def choose(query, maps, previous=None):
             continue
         prefix = f"battleground type {BATTLEGROUNDS[map_id]}: in progress, map {map_id},"
         if any(s.startswith(prefix) for s in query("ctl", name, "bg").splitlines()):
-            rank = status.get("attacking") == "yes", status.get("moving") == "yes"
+            rank = -maps.index(map_id), status.get("attacking") == "yes", status.get("moving") == "yes"
             candidates.append((rank, name.lower(), guid, map_id))
     if candidates:
         return max(candidates, key=lambda item: item[0])[1:]
@@ -73,16 +75,28 @@ def roster_query(binary, bus, *args):
 
 
 def reconciled(watch, code, state):
-    # The one-shot camera normally exits 1 on binding loss. The exit status
-    # alone can never authorize another start. Require its original receipt.
-    require(watch.loss and code in (0, 1), "camera ended without a source loss")
+    # The supervised camera exits cleanly only after consuming its own
+    # source event and draining the recorder and all generation holds.
+    require(watch.loss and code == 0, "camera ended without a source loss")
     generation = sha256(watch.identity["sessionId"].encode()).hexdigest()
     folder = state / generation / camera.ALIAS
     root = folder / "take"
     final = read(root / ("view-" + camera.ALIAS.lower()) / "recording-status.json")
     cleanup = final["cleanup"]
-    require(final["phase"] in ("failed", "stopped") and "marker" not in final
-            and final["reason"] != "stop_marker"
+    # record_view can notice the private observer disappearing before the
+    # camera's teardown signal. No unrelated recorder exit is eligible.
+    exits = final.get("exitedChildren", {})
+    signal_stop = final.get("signal") == "SIGTERM" and final.get("signum") == signal.SIGTERM
+    normal = (final["phase"] == "stopped" and final["reason"] == "signal" and signal_stop
+              and not exits)
+    viewer = (final["phase"] == "failed" and final["reason"] == "private_viewer_disconnected"
+              and not exits and "signal" not in final and "signum" not in final)
+    closed = (final["phase"] == "failed" and final["reason"] == "child_exit" and signal_stop
+              and final.get("child") == "private_watch" and final.get("returncode") == 0
+              and exits == {"private_watch": 0})
+    require((normal or viewer or closed) and "marker" not in final and "watchCloseFailed" not in final
+            and "recordingError" not in final["video"]
+            and all("error" not in outcome for outcome in final["video"].get("recordingCleanup", {}).values())
             and cleanup["final_media"]["action"] == "withdrawn"
             and cleanup["gpu_finalize"]["outputClosed"] is True
             and all("error" not in outcome for outcome in cleanup.values())
@@ -91,7 +105,28 @@ def reconciled(watch, code, state):
             "unreconciled camera")
 
 
+async def detached(watch, peer, sock, query):
+    # Keep both identity handles beyond Watch.run(). A path disappearing
+    # while the process is alive cannot establish that the detach succeeded.
+    if select.select([peer], [], [], 0)[0]:
+        return
+    require(watch.detach_sent, "detach not sent")
+    original = os.fstat(sock)
+    require(os.path.samestat(original, private_socket(watch.target)), "peer replaced")
+    reply = await asyncio.to_thread(query, "ctl", watch.target.stem, "spectate")
+    rows = subscribers(reply.encode())
+    require(os.path.samestat(original, private_socket(watch.target))
+            and not any(bytes(watch.address) in row for row in rows), "unverified detach")
+
+
 async def camera_once(watch, spec):
+    with ExitStack() as stack:
+        watch.loss_fd = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+        stack.callback(os.close, watch.loss_fd)
+        return await _camera_once(watch, spec, stack)
+
+
+async def _camera_once(watch, spec, stack):
     # Watch owns the loopback listener and the *only* spectator subscription.
     # The child observes this process by pidfd and withdrawal by binding loss.
     source = asyncio.create_task(watch.run())
@@ -100,10 +135,15 @@ async def camera_once(watch, spec):
     try:
         await asyncio.wait((source, ready), return_when=asyncio.FIRST_COMPLETED)
         require(watch.ready.is_set() and not watch.done.is_set(), "no fresh snapshot")
+        peer = os.dup(watch.peer_fd)
+        stack.callback(os.close, peer)
+        sock = os.open(watch.target, os.O_PATH | os.O_NOFOLLOW)
+        stack.callback(os.close, sock)
+        require(os.path.samestat(watch.source, os.fstat(sock)), "changed observer socket")
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-B", "-s", "-u", "-m", "spectator.warcraft_camera",
             watch.directory, spec.package, spec.shared_data, spec.address,
-            stdin=subprocess.DEVNULL)
+            "--handoff-fd", str(watch.loss_fd), pass_fds=(watch.loss_fd,), stdin=subprocess.DEVNULL)
         child = asyncio.create_task(proc.wait())
         ended, _ = await asyncio.wait((source, child), return_when=asyncio.FIRST_COMPLETED)
         require(watch.loss and source in ended, "camera or operator stopped")
@@ -115,6 +155,10 @@ async def camera_once(watch, spec):
         finally:
             if child is not None:
                 await child
+    require(child.result() == 0 and not select.select([watch.loss_fd], [], [], 0)[0],
+            "unacknowledged camera withdrawal")
+    await detached(watch, peer, sock,
+                   lambda *args: roster_query(spec.wb, watch.target.parent, *args))
     return child.result()
 
 
@@ -161,7 +205,7 @@ class Handoff:
 
     async def rotate(self):
         maps = self.spec.maps
-        require(maps and set(maps) <= camera.MAPS.keys()
+        require(maps and len(maps) == len(set(maps)) and set(maps) <= camera.MAPS.keys()
                 and set(maps) - {489} <= set(getattr(cli, "EXTENDED_PVP_MAPS", ())),
                 "unsupported camera map")
         previous = None
@@ -184,12 +228,10 @@ class Handoff:
                 self.current = None
             self.cleared()
             reconciled(watch, code, self.state)
-            if os.path.lexists(watch.target):
-                status = await asyncio.to_thread(self.query, "ctl", name, "spectate")
-                require(any(s.startswith("next_seq=") for s in status.splitlines())
-                        and str(watch.address) not in status, "observer still attached")
             previous = guid
-            print("Prior camera withdrawn and observer detached. Selecting again.", flush=True)
+            index = maps.index(map_id) + 1
+            maps = maps[index:] + maps[:index]
+            print("Camera withdrawn and observer detached on map", map_id, flush=True)
 
     async def run(self):
         loop = asyncio.get_running_loop()
