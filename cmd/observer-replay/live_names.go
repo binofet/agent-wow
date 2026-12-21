@@ -115,6 +115,7 @@ func (world *worldWire) replacePublicNames(previous, current liveFrame) error {
 	world.namesMu.Lock()
 	defer world.namesMu.Unlock()
 	world.liveNames = current.publicNames
+	world.creatures = current.creatures
 	for guid, c := range current.publicNames {
 		if (guid == previous.actor.GUID || previous.scene[guid].player) && previous.publicNames[guid].Name != c.Name {
 			if err := world.write(opcode.SMSGNameQueryResponse, viewerNameResponse(c)); err != nil {
