@@ -77,7 +77,7 @@ func newObservationInput(port int, session string, guid uint64) (*observationInp
 }
 
 // Deliberately independent of liveSnapshot: no legacy private equipment,
-// movement history, events, names, inventory or pass-through JSON. The usual
+// movement history, events, inventory or pass-through JSON. The usual
 // viewer accepts public visible items and ordinary snapshot movement alone.
 type observationScene struct {
 	Self struct {
@@ -104,6 +104,7 @@ func (in *observationInput) identity(ctx context.Context) (buddySession, error) 
 func (in *observationInput) observe(ctx context.Context, method string) (any, error) {
 	id, err := in.identity(ctx)
 	if err != nil || method == "session.describe" {
+		id.Methods = nil
 		return id, err
 	}
 	// World has no session ID. Check the actual body and bracket each
@@ -122,6 +123,13 @@ func (in *observationInput) observe(ctx context.Context, method string) (any, er
 	if !p.Present || !p.MapKnown || !p.PositionKnown || liveWorldPosition(p.ViewPose) == nil ||
 		p.RaceID == 0 || p.RaceID > 255 || p.ClassID == 0 || p.ClassID > 255 {
 		return nil, errMissingPose
+	}
+	var party livePartyNames
+	for _, m := range id.Methods {
+		if m.Name == "buddy-party.state" {
+			party = in.source.readPartyNames(ctx)
+			break
+		}
 	}
 	if _, err := in.identity(ctx); err != nil {
 		return nil, err
@@ -144,6 +152,10 @@ func (in *observationInput) observe(ctx context.Context, method string) (any, er
 	snapshot.NearbyCreatures = slices.DeleteFunc(snapshot.NearbyCreatures, func(u liveObservedUnit) bool {
 		return !u.visibleOn(p.MapID, p.GUID, false)
 	})
+	for i := range snapshot.NearbyCreatures {
+		snapshot.NearbyCreatures[i].CharacterName = ""
+	}
+	snapshot.observationScene.filterNames(id.SessionID, party)
 	return snapshot.observationScene, nil
 }
 
@@ -226,4 +238,47 @@ func (in *observationInput) reply(ctx context.Context, method string) ([]byte, s
 		return nil, "encoding or size"
 	}
 	return reply, ""
+}
+
+// Only a current roster containing this exact body may supplement the scene.
+// Never forward membership, absent players or the party response itself.
+func (s *observationScene) filterNames(session string, party livePartyNames) {
+	roster := map[uint64]string{}
+	group := party.Group
+	if party.SessionID == session && group.Known && group.InGroup && len(group.Members) <= 40 {
+		for _, m := range group.Members {
+			_, duplicate := roster[m.GUID]
+			if duplicate || m.Self != (m.GUID == s.Self.GUID) {
+				clear(roster)
+				break
+			}
+			roster[m.GUID] = ""
+			if m.Online && validCharacterName(m.Name) {
+				roster[m.GUID] = m.Name
+			}
+		}
+	}
+	if roster[s.Self.GUID] == "" {
+		clear(roster)
+	}
+	resolve := func(guid uint64, name string) string {
+		if name == "" {
+			return roster[guid]
+		}
+		if !validCharacterName(name) || (roster[guid] != "" && roster[guid] != name) {
+			return ""
+		}
+		return name
+	}
+	s.Self.CharacterName = resolve(s.Self.GUID, s.Self.CharacterName)
+	seen := map[uint64]*liveObservedUnit{}
+	for i := range s.NearbyPlayers {
+		p := &s.NearbyPlayers[i]
+		if old := seen[p.GUID]; old != nil {
+			old.CharacterName, p.CharacterName = "", ""
+			continue
+		}
+		seen[p.GUID] = p
+		p.CharacterName = resolve(p.GUID, p.CharacterName)
+	}
 }
