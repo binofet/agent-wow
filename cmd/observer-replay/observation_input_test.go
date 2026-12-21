@@ -767,3 +767,67 @@ func TestObservationInputPublicNames(t *testing.T) {
 		t.Fatal("old map names")
 	}
 }
+
+func TestObservationSelfAuraBeforePeers(t *testing.T) {
+	const self = 0x120034
+	for _, filtered := range []bool{true, false} {
+		t.Run(fmt.Sprintf("filtered=%t", filtered), func(t *testing.T) {
+			f := newObservationFixture(t, "scene", self, 0)
+			b := f.viewer
+			b.observationOnly = filtered
+			server, client := net.Pipe()
+			defer client.Close()
+			w := &worldWire{Conn: server, teleportAck: make(chan struct{}, 1)}
+			done := make(chan error, 1)
+			go func() {
+				defer server.Close()
+				seq := new(liveSequence)
+				err := b.enter(w, opcode.SMSGLoginVerifyWorld, b.initial, seq)
+				if err == nil && filtered {
+					f.fault.Store("loaded")
+					next := liveFrame{pose: ViewPose{MapID: 429}}
+					err = b.transfer(t.Context(), w, &next, seq, nil)
+				}
+				done <- err
+			}()
+			viewer := worldconn.New(client)
+			read := func(want uint16) []byte {
+				t.Helper()
+				op, body, err := viewer.ReadPacket()
+				if err != nil || op != want {
+					t.Fatalf("got opcode %#x, want %#x: %v", op, want, err)
+				}
+				return body
+			}
+			scene := func() {
+				t.Helper()
+				if !bytes.HasPrefix(read(opcode.SMSGUpdateObject), []byte{1, 0, 0, 0, 3, 5, 0x34, 0x12, 4, 0x31, 0}) {
+					t.Fatal("missing self create")
+				}
+				if filtered && !bytes.Equal(read(opcode.SMSGAuraUpdateAll), []byte{5, 0x34, 0x12}) {
+					t.Fatal("expected only packed self GUID")
+				}
+				read(opcode.SMSGClientControlUpdate)
+				read(opcode.SMSGTimeSyncReq)
+				read(opcode.SMSGMonsterMove)
+				for range 3 {
+					read(opcode.SMSGUpdateObject)
+				}
+			}
+			read(opcode.SMSGLoginVerifyWorld)
+			scene()
+			if filtered {
+				read(opcode.SMSGTransferPending)
+				read(opcode.SMSGNewWorld)
+				w.teleportAck <- struct{}{}
+				scene()
+			}
+			if op, _, err := viewer.ReadPacket(); err == nil {
+				t.Fatalf("unexpected trailing opcode %#x", op)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
