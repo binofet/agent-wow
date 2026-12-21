@@ -27,6 +27,7 @@ type worldWire struct {
 	writeMu     sync.Mutex
 	namesMu     sync.RWMutex
 	liveNames   map[uint64]ViewCharacter
+	creatures   map[uint64]visibleCreature
 	followNames *followRosterNames
 	recorded    recordedQueryCache
 	equipment   visibleEquipment
@@ -365,6 +366,8 @@ func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error)
 		return false, world.write(reply, payload)
 	}
 	switch op {
+	case opcode.CMSGCreatureQuery:
+		return false, world.visibleCreatureQuery(body)
 	case opcode.CMSGItemQuerySingle:
 		return false, world.visibleItemQuery(body)
 	case opcode.MSGMoveWorldportAck:

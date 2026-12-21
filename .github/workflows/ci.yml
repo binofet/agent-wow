@@ -53,6 +53,8 @@ jobs:
                 cmd/observer-replay/observation_input.go|cmd/observer-replay/observation_input_test.go) ;;
                 cmd/observer-replay/world.go|cmd/observer-replay/visible_items.go|cmd/observer-replay/visible_items_test.go) ;;
                 cmd/observer-replay/visible_items.gz|dev/build-observer-items) ;;
+                cmd/observer-replay/visible_creatures.go|cmd/observer-replay/visible_creatures_test.go) ;;
+                cmd/observer-replay/visible_creatures.gz|dev/build-observer-creatures) ;;
                 dev/test_spectator_gpu_audio.py|dev/test_spectator_gpu_recorder.py) ;;
                 dev/test_wsg_full_game_ui.py|dev/test_wsg_spc1.py|dev/test_wsg_warcraft_handoff.py|dev/test_wsg_warcraft_camera.py) ;;
                 *) media=false ;;
@@ -96,9 +98,7 @@ jobs:
         run: |
           bash -n connect
           python3 -B -c 'from pathlib import Path; [compile(p.read_bytes(), str(p), "exec") for d in ("dev/partyline", "dev/spectator") for p in Path(d).glob("*.py")]'
-          if [[ -f dev/build-observer-items ]]; then
-            python3 -B -c 'from pathlib import Path; p = Path("dev/build-observer-items"); compile(p.read_bytes(), str(p), "exec")'
-          fi
+          python3 -B -c 'from pathlib import Path; [compile(p.read_bytes(), str(p), "exec") for p in (Path("dev/build-observer-items"), Path("dev/build-observer-creatures")) if p.exists()]'
           cd dev
           python3 -B -m unittest -v \
             test_wsg_spc1.SpectatorScene \
