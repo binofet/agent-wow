@@ -262,6 +262,7 @@ class _RendererBuffer:
         self.lock = Lock()
         self.pending = self.last = None
         self._next = 0
+        self._offsets = None
         self.consumer = None
 
     @property
@@ -285,11 +286,13 @@ class _RendererBuffer:
                     and type(binding[-1]) is int and binding == self.binding
                     and type(sequence) is int and sequence >= 0):
                 start = (binding[-1] + 2 * sequence) * 48_000
-                pcm = scene_pcm(packets, stream, start)
-                if pcm is not None:
+                cut = scene_pcm(packets, stream, start, self._offsets)
+                if cut is not None:
+                    pcm, offsets = cut
                     block = _Buffered(sequence, pcm, sha256(pcm).hexdigest())
                     with self.lock:
                         if not self._lost.is_set() and self.pending is None and sequence == self._next:
+                            self._offsets = offsets
                             self.pending = block
                             self._next += 1
                             return True

@@ -1,5 +1,6 @@
 """A recorder-owned PipeWire graph, with no physical source or sink."""
 
+from dataclasses import dataclass
 import json
 import os
 import shutil
@@ -203,27 +204,60 @@ def _scene_writer(objects, renderer):
     return renderer.poll() is None
 
 
-def scene_pcm(packets, source, start):
-    """Slice trusted renderer packets on the UTC 48 kHz grid, or return mute.
+@dataclass(frozen=True, repr=False)
+class WriterQuantum:
+    """Private pre-padding measurements for one 48 kHz stereo quantum.
 
-    Each packet carries a pinned stream identity, first pair index, exclusive
-    end index and raw interleaved s16le. Both endpoints must be measured on
-    that grid. Never infer a missing endpoint from byte count or arrival time.
-    This checks continuity, not provenance. GameAudio.monitor is a sink mix
-    without timestamps and must never be used as the packet provider.
+    The producer pins a fresh stream object per peer, route and take.
+    Writer indices count actual pairs consumed from that peer. Graph
+    indices count requested pairs. UTC bounds bracket the presentation
+    of each endpoint, never the time a record callback ran.
+    """
+    stream: object
+    writer: tuple
+    graph: tuple
+    start_ns: tuple
+    end_ns: tuple
+    pcm: bytes
+
+
+def _pair(bounds):
+    # Exactly one grid point must be possible. Integer arithmetic avoids
+    # rounding epoch nanoseconds or inventing a fractional sample offset.
+    low, high = bounds
+    if type(low) is not int or type(high) is not int or not 0 < low <= high:
+        return None
+    first = (low * 48_000 + 999_999_999) // 1_000_000_000
+    return first if first == high * 48_000 // 1_000_000_000 else None
+
+
+def scene_pcm(packets, source, start, offsets=None):
+    """Return an exact cut and its retained writer/graph offsets or mute.
+
+    Only an authenticated producer may supply quanta. Pulse record indices
+    cannot substitute for writer counters, even on a targeted monitor.
     """
     end = start + 96_000
     cursor = start
     data = bytearray()
-    for identity, left, right, raw in packets:
-        if (identity is not source or source is None or type(left) is not int or type(right) is not int
-                or type(raw) is not bytes or len(raw) != 4 * (right - left)
-                or not left <= cursor < right or (cursor != start and left != cursor)):
+    for packet in packets:
+        if (type(packet) is not WriterQuantum or packet.stream is not source or source is None
+                or type(packet.pcm) is not bytes or any(type(pair) is not tuple or len(pair) != 2
+                    for pair in (packet.writer, packet.graph, packet.start_ns, packet.end_ns))):
             return None
-        data.extend(raw[4 * (cursor - left):4 * (min(right, end) - left)])
+        left, right = _pair(packet.start_ns), _pair(packet.end_ns)
+        if (left is None or right is None or not left <= cursor < right
+                or (cursor != start and left != cursor) or len(packet.pcm) != 4 * (right - left)):
+            return None
+        if any(type(a) is not int or type(b) is not int or a < 0 or b - a != right - left
+               for a, b in (packet.writer, packet.graph)):
+            return None
+        measured = packet.writer[0] - left, packet.graph[0] - left
+        if offsets is not None and offsets != measured:
+            return None
+        offsets = measured
+        data.extend(packet.pcm[4 * (cursor - left):4 * (min(right, end) - left)])
         cursor = min(right, end)
         if cursor == end:
-            break
-    if cursor == end and any(data):
-        return bytes(data)
+            return (bytes(data), offsets) if any(data) else None
     return None

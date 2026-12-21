@@ -1,3 +1,4 @@
+from dataclasses import replace
 from fractions import Fraction
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from spectator.audio_capture import GameAudio
+from spectator.audio_capture import GameAudio, WriterQuantum
 from spectator.gpu_audio import TimestampedGameAudio, capture_argv, mux_plan, parse_audio_probe
 
 
@@ -19,19 +20,30 @@ def probe(pts=(1700000000000, 1700000000021, 1700000000045)):
             "packets": [{"pts": str(value)} for value in pts]}
 
 
+def quantum(stream, left, right, raw):
+    def bounds(pair):
+        ns = pair * 1_000_000_000
+        return ns // 48_000, (ns + 47_999) // 48_000
+    return WriterQuantum(stream, (left + 5, right + 5), (left + 7, right + 7),
+                         bounds(left), bounds(right), raw)
+
+
 class SceneAudioTest(unittest.TestCase):
     def test_renderer_packets(self):
         from spectator.audio_capture import scene_pcm
 
         stream = object()
-        first = (stream, 8, 11, b"x" * 8 + b"0123")
-        last = (stream, 11, 96012, b"a" * 384004)
-        self.assertEqual(scene_pcm([first, last], stream, 10), b"0123" + b"a" * 383996)
-        for bad in ((object(), *last[1:]), (stream, 12, 96013, last[3]),
-                    (stream, 10, 96011, last[3]), (stream, 11, 96012, b"a")):
+        first = quantum(stream, 8, 11, b"x" * 8 + b"0123")
+        last = quantum(stream, 11, 96012, b"a" * 384004)
+        self.assertEqual(scene_pcm([first, last], stream, 10), (b"0123" + b"a" * 383996, (5, 7)))
+        for bad in (replace(last, stream=object()), quantum(stream, 12, 96013, last.pcm),
+                    quantum(stream, 10, 96011, last.pcm), replace(last, pcm=b"a"),
+                    replace(last, writer=(16, 96016)), replace(last, graph=(19, 96020)),
+                    replace(last, start_ns=(1, 1_000_000)), replace(last, end_ns=(1, 1)),
+                    (stream, 11, 96012, last.pcm)):
             self.assertIsNone(scene_pcm([first, bad], stream, 10))
         self.assertIsNone(scene_pcm([first], stream, 10))
-        self.assertIsNone(scene_pcm([(stream, 10, 96010, bytes(384000))], stream, 10))
+        self.assertIsNone(scene_pcm([quantum(stream, 10, 96010, bytes(384000))], stream, 10))
 
     @patch("spectator.scene_blocks._checked", return_value=("WORLD", "generation"))
     def test_cut(self, checked):
@@ -50,7 +62,7 @@ class SceneAudioTest(unittest.TestCase):
         self.assertIsNone(empty.cut(*args))  # Status alone cannot qualify.
         stream = object()  # No resolve or packet-read methods on the consumer path.
         data = b"p"*384000
-        packets = [(stream, 480000, 576000, data)]
+        packets = [quantum(stream, 480000, 576000, data)]
 
         def prepared():
             binding = _binding(sample, args[1], 10)
@@ -111,9 +123,18 @@ class SceneAudioTest(unittest.TestCase):
 
         sound, buf = prepared()
         result = sound.cut(*args)
-        self.assertTrue(buf.publish(stream, buf.binding, 1, [(stream, 576000, 672000, data)]))
+        self.assertTrue(buf.publish(stream, buf.binding, 1, [quantum(stream, 576000, 672000, data)]))
         sound.invalidate()
         self.assertIsNone(buf.pending)
+        self.assertFalse(sound.current(result, *args))
+
+        sound, buf = prepared()
+        result = sound.cut(*args)
+
+        # Correct byte count and UTC interval, but a one-pair writer skip.
+        skipped = replace(quantum(stream, 576000, 672000, data), writer=(576006, 672006))
+        self.assertFalse(buf.publish(stream, buf.binding, 1, [skipped]))
+        self.assertTrue(sound.revoked)
         self.assertFalse(sound.current(result, *args))
 
         sound, buf = prepared()
@@ -122,7 +143,7 @@ class SceneAudioTest(unittest.TestCase):
         def interrupted():
             self.assertTrue(sound.current(result, *args))
             sound.invalidate()
-            yield stream, 576000, 672000, data
+            yield quantum(stream, 576000, 672000, data)
 
         self.assertFalse(buf.publish(stream, buf.binding, 1, interrupted()))
         self.assertTrue(sound.revoked)
