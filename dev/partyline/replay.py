@@ -72,6 +72,7 @@ class Reel:
         self.origin = origin_ms
         self.size = Cadence(fps).frames * FRAME
         self.capacity = byte_budget // self.size
+        self.byte_budget = byte_budget
         self.limit = moment_budget
         self.seen = set() if seen is None else seen
         if (type(self.seen) is not set or len(self.seen) > self.limit
@@ -86,12 +87,14 @@ class Reel:
         self.closed = True
         self.blocks.clear()
 
-    def put(self, start_ms, angle, data):
+    def put(self, start_ms, angle, data, capture_end_ms=None):
         if self.closed:
             return False
         if not (_time(start_ms) and start_ms >= self.origin and (self.last < 0 or start_ms == self.last + BLOCK_MS)
                 and (start_ms - self.origin) % BLOCK_MS == 0 and _token(angle)
-                and type(data) is bytes and len(data) == self.size):
+                and type(data) is bytes and len(data) == self.size
+                and (capture_end_ms is None or
+                     (_time(capture_end_ms) and start_ms < capture_end_ms <= start_ms + BLOCK_MS))):
             self.close()
             return False
         self.last = start_ms
@@ -99,15 +102,25 @@ class Reel:
             return False
         if len(self.blocks) == self.capacity:
             self.blocks.popitem(last=False)
-        self.blocks[start_ms] = angle, data
+        self.blocks[start_ms] = angle, data, capture_end_ms or start_ms + BLOCK_MS
         return True
+
+    def discard(self, start_ms):
+        """Remove one expired block without resetting match or playout state."""
+        self.blocks.pop(start_ms, None)
+
+    @property
+    def retained_bytes(self):
+        """Conservative charge for payload and retained per-block metadata."""
+        return sum(len(data) + 104 + len(str(start)) + len(angle)
+                   for start, (angle, data, _) in self.blocks.items())
 
     def _edge(self, now, available):
         if self.closed:
             return None
         if not (_time(now) and now >= max(self.origin, self.now)
                 and type(available) is set and available and all(map(_token, available))
-                and all(angle in available for angle, _ in self.blocks.values())):
+                and all(angle in available for angle, _, _ in self.blocks.values())):
             self.close()
             return None
         self.now = now
@@ -120,7 +133,8 @@ class Reel:
         if edge is None or not _token(moment) or not _time(event_ms) or event_ms > now_ms:
             return None
         start = self.origin + (event_ms - self.origin) // BLOCK_MS * BLOCK_MS
-        if (start > edge or start not in self.blocks or moment in self.seen
+        if (start > edge or start not in self.blocks or
+                self.blocks[start][2] > now_ms - DELAY or moment in self.seen
                 or len(self.seen) >= self.limit):
             return None
         data = _label(self.blocks[start][1])
@@ -136,5 +150,7 @@ class Reel:
         self.cursor = edge
         if edge in self.blocks:
             self.busy_until = now_ms + BLOCK_MS
-            return "DELAYED LIVE", edge, self.blocks[edge][1]
+        if edge not in self.blocks:
+            return None
+        return "DELAYED LIVE", edge, self.blocks[edge][1]
         return None
