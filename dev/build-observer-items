@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Regenerate filtered viewer templates: dev/build-observer-items item_template.sql DBC_DIR"""
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import struct
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+ITEM_SHA = "d455bc30b59bc368b2a972a913864dd092d50695140b9513582100dc56ed777d"
+
+
+def verify(path, digest):
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError(f"Unexpected build 12340 source: {path}")
+
+
+def dbc(path, digest, fields):
+    verify(path, digest)
+    data = path.read_bytes()
+    magic, count, width, size, strings = struct.unpack_from("<4s4I", data)
+    if (magic, width, size, len(data)) != (b"WDBC", fields, fields*4, 20+count*size+strings):
+        raise ValueError(f"Invalid DBC: {path}")
+    return struct.iter_unpack(f"<{fields}I", memoryview(data)[20:20+count*size])
+
+
+def words(*values):
+    return struct.pack(f"<{len(values)}I", *(v & 0xffffffff for v in values))
+
+
+def template(r, item, spells):
+    # Pinned AzerothCore ObjectMgr::LoadItemTemplates and
+    # WorldSession::HandleItemQuerySingleOpcode (default English strings).
+    entry, cls, sub, sound, material, display, inventory, sheath = item
+    out = bytearray(words(entry, cls, sub, sound))
+    out += r["name"].encode() + bytes(4)
+    out += words(display, r["quality"], r["flags"], r["flagsextra"],
+                 r["buyprice"], r["sellprice"], inventory)
+    def fields(names):
+        return words(*(r[key] for key in names.split()))
+
+    out += fields("allowableclass allowablerace itemlevel requiredlevel requiredskill "
+                  "requiredskillrank requiredspell requiredhonorrank requiredcityrank "
+                  "requiredreputationfaction requiredreputationrank maxcount stackable containerslots")
+    stats = [(r[f"stat_type{i}"], r[f"stat_value{i}"]) for i in range(1, 11) if r[f"stat_value{i}"]]
+    out += words(len(stats))
+    for stat in stats:
+        out += words(*stat)
+    out += fields("scalingstatdistribution scalingstatvalue")
+    for i in (1, 2):
+        out += struct.pack("<ffI", r[f"dmg_min{i}"], r[f"dmg_max{i}"], r[f"dmg_type{i}"])
+    out += fields("armor holy_res fire_res nature_res frost_res shadow_res arcane_res delay ammo_type")
+    out += struct.pack("<f", r["rangedmodrange"])
+    for i in range(1, 6):
+        spell = r[f"spellid_{i}"]
+        if spell not in spells or not spell:
+            out += words(0, 0, 0, -1, 0, -1)
+            continue
+        out += words(spell, r[f"spelltrigger_{i}"], r[f"spellcharges_{i}"])
+        cd = r[f"spellcooldown_{i}"], r[f"spellcategory_{i}"], r[f"spellcategorycooldown_{i}"]
+        out += words(*(spells[spell] if cd[0] < 0 and cd[2] < 0 else cd))
+    out += words(r["bonding"]) + r["description"].encode() + bytes(1)
+    out += fields("pagetext languageid pagematerial startquest lockid")
+    out += words(material, sheath)
+    out += fields("randomproperty randomsuffix block itemset maxdurability area map bagfamily "
+                  "totemcategory socketcolor_1 socketcontent_1 socketcolor_2 socketcontent_2 "
+                  "socketcolor_3 socketcontent_3 socketbonus gemproperties requireddisenchantskill")
+    out += struct.pack("<f", r["armordamagemodifier"])
+    out += fields("duration itemlimitcategory holidayid")
+    return out
+
+
+def main(sql, directory):
+    catalog = json.loads((ROOT / "pkg/gamecatalog/catalog.json").read_text())
+    verify(sql, catalog["sources"]["item_template"]["sha256"])
+    items = {row[0]: row for row in dbc(directory/"Item.dbc", ITEM_SHA, 8)}
+    spells = {row[0]: (row[29], row[1], row[30])
+              for row in dbc(directory/"Spell.dbc", catalog["spellSHA256"], 234)}
+    rows = runpy.run_path(str(ROOT / "dev/build-game-catalog"))["sql_rows"]
+    data = bytearray()
+    for row in rows(sql):
+        item = items.get(row["entry"])
+        if item and item[6]:  # only equipment with a client inventory type
+            body = template(row, item, spells)
+            data += words(len(body)) + body
+    output = ROOT / "cmd/observer-replay/visible_items.gz"
+    output.write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
+
+
+if __name__ == "__main__":
+    main(*map(Path, sys.argv[1:]))

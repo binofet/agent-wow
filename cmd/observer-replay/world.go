@@ -29,6 +29,7 @@ type worldWire struct {
 	liveNames   map[uint64]ViewCharacter
 	followNames *followRosterNames
 	recorded    recordedQueryCache
+	equipment   visibleEquipment
 	trace       bool
 	keepOpen    bool
 	teleportAck chan struct{}
@@ -364,6 +365,8 @@ func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error)
 		return false, world.write(reply, payload)
 	}
 	switch op {
+	case opcode.CMSGItemQuerySingle:
+		return false, world.visibleItemQuery(body)
 	case opcode.MSGMoveWorldportAck:
 		if len(body) == 0 {
 			select {
