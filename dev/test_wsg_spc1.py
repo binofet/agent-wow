@@ -232,6 +232,8 @@ class InputFixture(unittest.IsolatedAsyncioTestCase):
             body = b"state=in_world\nguid=42\nmap=489\nbus_messages=9\nretries=0\nrss_kb=10\n"
         elif command == b"bg":
             body = b"battleground type 2: in progress, map 489, alliance, 8 s elapsed\n"
+        elif command == b"bg states":
+            body = b"3 world states\n  1581 = 2\n  1601 = 3\n"
         elif command == b"spectate":
             body = (f"records=2\nbatches=2\nnext_seq=17\n"
                     f"subscriber={addr} batches=2 lost={self.lost}\n").encode()
@@ -268,6 +270,7 @@ class LocalInput(InputFixture):
                 self.assertEqual(reply["sessionId"], self.row["sessionId"])
             else:
                 self.assertEqual(reply["self"]["guid"], self.row["characterGuid"])
+                self.assertEqual(reply["self"]["worldStates"], {"1581": 2, "1601": 3})
         commands = list(self.commands)
         for raw in (await self.rpc("other"), await self.rpc(DESCRIBE, {"name": "x"}),
                     await self.rpc(SNAPSHOT, extra=b"Origin: null\r\n")):
@@ -292,7 +295,8 @@ class LocalInput(InputFixture):
             pid = await asyncio.to_thread(camera._describe, binding, loss)
             self.assertEqual(pid, os.getpid())
             await asyncio.to_thread(camera._verify, binding, pid, loss)
-            self.assertEqual(self.commands[start:], [b"status", b"bg", b"spectate"] * 3)
+            checks = [b"status", b"bg", b"spectate"]
+            self.assertEqual(self.commands[start:], checks * 2 + [b"bg states"] + checks)
 
             self.stalled = asyncio.Event()
             read = asyncio.create_task(asyncio.to_thread(camera._verify, binding, pid, loss))

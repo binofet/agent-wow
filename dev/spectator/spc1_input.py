@@ -45,6 +45,25 @@ def playing(data, map_id):
                for line in data.splitlines())
 
 
+def world_states(raw):
+    """WarcraftBuddy bg states lists only nonzero entries. A missing value clears it."""
+    lines = raw.splitlines()
+    if not lines or not re.fullmatch(rb"[0-9]+ world states", lines[0]):
+        return None
+    states = {}
+    for line in lines[1:]:
+        m = re.fullmatch(rb"  ([0-9]+) = (-?[0-9]+)", line)
+        if not m:
+            return None
+        key, value = map(int, m.groups())
+        if not 0 < key < 2**32 or not -(2**31) <= value < 2**31 or key in states:
+            return None
+        states[key] = value
+    if len(states) > int(lines[0].split()[0]):
+        return None
+    return states
+
+
 def complete_status(data):
     # Character::status_text ends with these counters and an optional
     # error line. Never use a datagram prefix as proof of an identity.
@@ -242,7 +261,15 @@ class Watch:
             async with self.lock:
                 await self.verify()
                 require(os.path.samestat(self.file, self.binding.lstat()), "handoff withdrawn")
-                value = self.identity if method == DESCRIBE else self.scene.snapshot()
+                if method == DESCRIBE:
+                    value = self.identity
+                else:
+                    # Same bound peer and request lock as match verification. No subprocess.
+                    raw, _ = await self.query(b"bg states")
+                    value = self.scene.snapshot()
+                    states = world_states(raw)
+                    if states is not None:
+                        value["self"]["worldStates"] = states
                 body = json.dumps(dict(jsonrpc="2.0", id=1, result=value),
                                   allow_nan=False, separators=(",", ":")).encode()
                 require(len(body) <= 1 << 20, "observer reply too large")
