@@ -245,8 +245,19 @@ def stop(signum, _frame):
 
 
 def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=False, pass_fds=()):
-    with (WORK / logname).open("wb") as file:
-        if role == "observer" and observation_clock is None:
+    filtered = role == "observer" and observation_clock is not None
+    with (WORK / logname).open("xb" if filtered else "wb") as file:
+        if filtered:
+            observation_clock.started_ns = time.time_ns()
+            # Read the observer's file offset without moving it.
+            # An unrelated append cannot supply a verification sample.
+            observation_clock.writer = os.dup(file.fileno())
+            if observation_clock.selected:
+                observation_clock.watch = select.epoll()
+                fd = observation_clock.watch.fileno()
+                args = [*args, "--viewer-watch-fd", fd]
+                pass_fds = (*pass_fds, fd)
+        if role == "observer":
             # Pin the empty file before the first child write can race a rename.
             playback_log.previous = os.fstat(file.fileno())
             if playback_log.previous.st_size:
@@ -297,6 +308,58 @@ def exited_children():
     return {role: code for role, process in children.items() if (code := process.poll()) is not None}
 
 
+class PlaybackLogError(ValueError):
+    """Fixed check names only. Keep the private log out of the stop receipt."""
+
+
+class ViewerEntry:
+    """Consume ordered, complete records for the one selected viewer."""
+
+    trace = re.compile(r"(?:viewer → replay|replay → viewer) [A-Z0-9_]+ \(0x[0-9a-f]+\)")
+
+    def __init__(self):
+        self.stage = "starting"
+        self.focus = None
+        self.synced = False
+
+    def advance(self, expected, stage):
+        if self.stage != expected:
+            raise PlaybackLogError("ambiguous_viewer_entry")
+        self.stage = stage
+
+    def consume(self, line):
+        if line.startswith("Loopback login "):
+            if line != f"Loopback login {ADDRESS}:3724, playback {ADDRESS}:18085":
+                raise PlaybackLogError("invalid_viewer_binding")
+            self.advance("starting", "bound")
+        elif line.startswith("Account OBSERVER"):
+            match = re.fullmatch(r"Account OBSERVER, one-run password ([0-9A-F]{16})", line)
+            if not match:
+                raise PlaybackLogError("invalid_viewer_bootstrap")
+            self.advance("bound", "ready")
+            self.focus = match[1].lower().encode("ascii")
+        elif line == "replay → viewer SMSG_AUTH_CHALLENGE (0x1ec)":
+            self.advance("login", "challenge")
+        elif line == "replay → viewer SMSG_CHAR_ENUM (0x3b)":
+            self.advance("challenge", "listed")
+        elif line == "viewer → replay CMSG_PLAYER_LOGIN (0x3d)":
+            self.advance("selection", "selected")
+        elif "Viewer attached live to " in line:
+            if not re.fullmatch(rf"Viewer attached live to {re.escape(NAME)} in \S.*", line):
+                raise PlaybackLogError("invalid_viewer_identity")
+            self.advance("selected", "attached")
+        elif line == "viewer → replay CMSG_TIME_SYNC_RESP (0x391)":
+            if self.stage not in ("selected", "attached"):
+                raise PlaybackLogError("ambiguous_viewer_entry")
+            self.synced = True
+        elif any(marker in line for marker in ("SMSG_AUTH_CHALLENGE", "SMSG_CHAR_ENUM",
+                                               "CMSG_PLAYER_LOGIN", "CMSG_TIME_SYNC_RESP")):
+            raise PlaybackLogError("invalid_viewer_entry")
+        elif (self.stage in ("starting", "bound", "ready", "login")
+              or not self.trace.fullmatch(line) and line != "replay → viewer SMSG_CLIENT_CONTROL_UPDATE (local input off)"):
+            raise PlaybackLogError("invalid_viewer_record")
+
+
 class ObservationClock:
     """Intersect completed window writes with successful viewer samples.
 
@@ -306,22 +369,74 @@ class ObservationClock:
     def __init__(self):
         self.offset = 0
         self.viewer = None
-        self.connection = None
+        self.selected = ViewerEntry() if args.select_observation else None
+        self.started_ns = 0
+        self.writer = None
+        self.complete = False
+        self.watch = None
+        self.connected = False
         self.slots = None
         self.verified_ns = 0
         self.last_pts = -1
         self.last_elapsed_ns = -1
         self.fields = {"firstUncoveredFrame": 0}
 
+    def close(self):
+        if self.watch is not None:
+            self.watch.close()
+        if self.writer is not None:
+            os.close(self.writer)
+            self.writer = None
+
+    def verify_connection(self):
+        # viewer_watch_linux.go registers the accepted socket, the listener
+        # and a lifetime event in our private epoll set. Nothing is consumed
+        # or cached. Even an unchanged log requires fresh kernel evidence.
+        if self.watch is None:
+            raise PlaybackLogError("missing_viewer_watch")
+        events = self.watch.poll(0)
+        if not events and not self.connected and self.selected.stage in ("starting", "bound", "ready", "login"):
+            return
+        if any(tag == 2 for tag, _ in events):
+            raise PlaybackLogError("private_viewer_replaced")
+        if events != [(1, select.EPOLLIN)]:
+            raise PlaybackLogError("private_viewer_disconnected")
+        if self.selected.stage in ("starting", "bound", "ready"):
+            raise PlaybackLogError("unsolicited_viewer")
+        self.connected = True
+
     def update(self, log, path):
-        marker = "Observation verified "
-        _, found, tail = log.rpartition(marker)
-        if found and "\n" in tail:
-            sample = int(tail.split("\n", 1)[0])
-            if sample < self.verified_ns:
-                raise RuntimeError("Viewer clock moved backwards")
-            self.verified_ns = sample
-        if not path.exists() and not self.offset:
+        verified = self.verified_ns
+        now = time.time_ns()
+        if verified > now:
+            raise PlaybackLogError("invalid_observation_clock")
+        self.complete = not playback_log.partial and not playback_log.decoder.getstate()[0]
+        # Only LF completes a Go log record. Inspect every sample in order,
+        # so a later good sample cannot hide a regression or an invalid one.
+        for raw in log.split("\n")[:-1]:
+            line = re.sub(r"^[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} ", "", raw)
+            if "Observation verified" in line:
+                match = re.fullmatch(r"Observation verified ([1-9][0-9]{0,18})", line)
+                if not match or self.selected and self.selected.stage != "attached":
+                    raise PlaybackLogError("invalid_observation")
+                sample = int(match[1])
+                if not self.started_ns <= sample <= now or sample <= verified:
+                    raise PlaybackLogError("invalid_observation_clock")
+                verified = sample
+            elif self.selected:
+                self.selected.consume(line)
+        if self.writer is not None:
+            written = os.lseek(self.writer, 0, os.SEEK_CUR)
+            size = os.fstat(self.writer).st_size
+            if written < playback_log.previous.st_size or size < written:
+                raise PlaybackLogError("writer_position_changed")
+            # A concurrent append might be a withdrawal. Read its records
+            # on the next check before issuing input or confirming frames.
+            self.complete &= size == playback_log.previous.st_size
+        if self.selected:
+            self.verify_connection()
+        self.verified_ns = verified
+        if FILTERED_GPU or not path.exists() and not self.offset:
             return
         with path.open("rb") as rows:
             if os.fstat(rows.fileno()).st_size < self.offset:
@@ -347,10 +462,6 @@ class ObservationClock:
 
 
 observation_clock = ObservationClock() if args.observation_only else None
-
-
-class PlaybackLogError(ValueError):
-    """Fixed check names only. Keep the private log out of the stop receipt."""
 
 
 class PlaybackLog:
@@ -441,7 +552,12 @@ class PlaybackLog:
         self.boundary = (self.boundary + added)[-current.st_blksize:]
         if not text and not final:
             return ""
-        log = self.partial + text.replace("\r\n", "\n").replace("\r", "\n")
+        if observation_clock is not None:
+            log = (self.partial + text).replace("\r\n", "\n")
+            if "\r" in log[:-1] or "\x00" in log:
+                raise PlaybackLogError("invalid_record")
+        else:
+            log = self.partial + text.replace("\r\n", "\n").replace("\r", "\n")
         complete = log.rfind("\n") + 1
         # A live partial "observed source session ended" can still grow into
         # either packet failure. An observer exit settles even an unchanged
@@ -451,7 +567,11 @@ class PlaybackLog:
             if match:
                 self.terminal = match[1]
         self.partial = log[complete:]
+        if observation_clock is not None and final and self.partial:
+            raise PlaybackLogError("incomplete_record")
         if len(self.partial) > current.st_blksize:
+            if observation_clock is not None:
+                raise PlaybackLogError("incomplete_record")
             # A long unfinished line must not become a second growing log.
             # Collapse only the optional date/time at the true line start.
             line = re.sub(r"^[0-9/]+", "0", self.partial)
@@ -473,39 +593,29 @@ def check_stop(logfile=None):
     if PRIVATE and "display" in exited:
         raise RecordingEnded("display_exit", child="display", returncode=exited["display"], **request)
     detail = None
-    if observation_clock is not None and logfile is not None and not logfile.is_file():
-        raise RecordingEnded("feed_ended", detail="missing observation evidence", **request)
     if logfile is not None:
-        if observation_clock is not None:
-            # Private viewer verification needs the complete ordered history
-            # up to the first loss, including the last verified frame clock.
-            log = logfile.read_text()
-        else:
-            try:
-                log = playback_log.read(logfile, final="observer" in exited)
-            except (OSError, ValueError) as error:
-                if isinstance(error, PlaybackLogError):
-                    request["observerLogCheck"] = str(error)
-                elif isinstance(error, UnicodeDecodeError):
-                    request["observerLogCheck"] = "invalid_utf8"
-                else:
-                    request["observerLogCheck"] = "io_error"
-                raise RecordingEnded("feed_ended", detail="unverifiable observer log", **request) from None
         failures = ("live buddy feed stopped", "buddy session changed")
         if observation_clock is not None:
             failures += ("Observation map transition",)
             if args.select_observation:
                 failures += ("viewer connection:",)
-                if observation_clock.connection is not None and playback_connection(log) != observation_clock.connection:
-                    raise RecordingEnded("private_viewer_replaced", **request)
-                if observation_clock.viewer is not None and not operator_request():
+                if observation_clock.viewer is not None and not request:
                     observation_clock.viewer.verify()
-                if log.count("CMSG_PLAYER_LOGIN") > 1 or log.count("SMSG_CHAR_ENUM") > 1:
-                    raise RecordingEnded("ambiguous_viewer_entry", **request)
-            log_before_loss = log
-            for failure in failures:
-                log_before_loss = log_before_loss.partition(failure)[0]
-            observation_clock.update(log_before_loss, WORK / "frame-clock.csv")
+        try:
+            log = playback_log.read(logfile, final="observer" in exited)
+            if observation_clock is not None:
+                log_before_loss = log
+                for failure in failures:
+                    log_before_loss = log_before_loss.partition(failure)[0]
+                observation_clock.update(log_before_loss, WORK / "frame-clock.csv")
+        except (OSError, ValueError) as error:
+            if isinstance(error, PlaybackLogError):
+                request["observerLogCheck"] = str(error)
+            elif isinstance(error, UnicodeDecodeError):
+                request["observerLogCheck"] = "invalid_utf8"
+            else:
+                request["observerLogCheck"] = "io_error"
+            raise RecordingEnded("feed_ended", detail="unverifiable observer log", **request) from None
         if args.observed_packets is not None:
             failures += (
                 "observed source session ended with an incomplete packet prefix",
@@ -605,6 +715,8 @@ def flush_encoder(encoder, *, canceled_before_encoder_output=False, desktop_eof=
 
 def cleanup(env, *, canceled_before_encoder_output=False, desktop_eof=False):
     outcomes = {}
+    if observation_clock is not None:
+        observation_clock.close()
     if "encoder" in children:
         encoder = children["encoder"]
         outcomes["encoder_flush"] = flush_encoder(encoder, canceled_before_encoder_output=canceled_before_encoder_output,
@@ -984,6 +1096,12 @@ def observer_command():
     return command
 
 
+def observer_ready(logfile):
+    if args.select_observation:
+        return observation_clock.complete and observation_clock.selected.stage == "ready"
+    return "Loopback login " in logfile.read_text()
+
+
 def viewer_in_world(log):
     if "CMSG_TIME_SYNC_RESP" not in log:
         return False
@@ -1151,6 +1269,19 @@ class SceneFrames:
                               lastCoveredSlot=slot)
 
 
+def filtered_gpu_updates(gpu, frames, logfile, active):
+    while True:
+        check_stop(logfile)
+        health = gpu.poll(frames.receive)
+        if "error" in health or gpu.closed:
+            raise RuntimeError("filtered GPU capture ended")
+        check_stop(logfile)
+        if observation_clock.complete:
+            frames.confirm(observation_clock.verified_ns, active)
+            yield health
+        time.sleep(.25)  # same cadence as wait_for and focus checks
+
+
 def record_gpu(env):
     global DISPLAY
     from gpu_capture import GpuCapture, render_device, synthetic_input, validate_video
@@ -1219,7 +1350,7 @@ def record_gpu(env):
         spawn("observer", observer_command(), ".viewer-playback.log", env)
         logfile = WORK / ".viewer-playback.log"
         status("awaiting_world_bootstrap", **active)
-        wait_gpu(lambda: "Loopback login " in logfile.read_text(), 15,
+        wait_gpu(lambda: observer_ready(logfile), 15,
                  "observed source did not provide a world bootstrap", logfile)
         active["parentClockSamples"]["beforeRenderer"] = gpu_clock_sample()
         spawn("renderer", [PROTON, "runinprefix", WORK / "Wow.exe"], "proton.log", renderer_env)
@@ -1252,20 +1383,13 @@ def record_gpu(env):
             # timestamps and let the owner match covered frames to the MKV.
             active["camera"]["checkpointSource"] = "filtered post-framing NVENC receipts"
             frames = SceneFrames(gpu, checkpoint_after)
-            while True:
-                check_stop(logfile)
-                health = gpu.poll(frames.receive)
-                if "error" in health or gpu.closed:
-                    raise RuntimeError("filtered GPU capture ended")
-                check_stop(logfile)
-                frames.confirm(observation_clock.verified_ns, active)
+            for health in filtered_gpu_updates(gpu, frames, logfile, active):
                 if frames.count:
                     frames.check_delivery(observation_clock.verified_ns, active)
                     active["sceneThroughUtcNs"] = observation_clock.verified_ns
                     active["video"].update(captureHealth=health, trackReady=True)
                     active.setdefault("recordingStartedAt", time.time())
                     status("recording", **active)
-                time.sleep(.25)  # same cadence as wait_for and focus checks
         wait_gpu(framed, 15, "GPU stream did not yield a decoded world/camera checkpoint", logfile)
         active["recordingStartedAt"] = time.time()
         status("recording", **active)
@@ -1406,7 +1530,7 @@ def record(env):
         if args.observed_packets is not None:
             status("awaiting_world_bootstrap", **active)
             startup_error = "observed packets did not contain a world bootstrap before the startup deadline"
-        wait_for(lambda: "Loopback login " in logfile.read_text(), 15, startup_error, logfile)
+        wait_for(lambda: observer_ready(logfile), 15, startup_error, logfile)
         spawn("renderer", [RUNTIME, PROTON, "run", WORK / "Wow.exe"], "proton.log", renderer_env)
         if args.observation_only:
             active.update(observerPid=children["observer"].pid, rendererPid=children["renderer"].pid)
@@ -1646,34 +1770,6 @@ def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_
     spawn("encoder", command, "encoder.log", env, stdin=input_pipe, pass_fds=pass_fds)
 
 
-def playback_connection(log):
-    """Identify just the accepted local world socket of our observer child.
-
-    acceptLocal suppresses EOF and keeps listening. The listener and the
-    observer PID therefore cannot attest that this viewer is still there.
-    """
-    match = re.search(r"(?m)^Loopback login \S+, playback ([0-9.]+):([0-9]+)$", log)
-    if not match or match[1] != ADDRESS:
-        raise RuntimeError("private observer playback binding unavailable")
-    address = int.from_bytes(IPv4Address(ADDRESS).packed, sys.byteorder)
-    local = f"{address:08X}:{int(match[2]):04X}"
-    proc = Path("/proc") / str(children["observer"].pid)
-    with (proc / "net/tcp").open() as table:
-        rows = (line.split() for line in table)
-        # TCP_ESTABLISHED only. A listening or half-closed socket cannot
-        # establish that the viewer which received this list is present.
-        sockets = [row[9] for row in rows if row[1] == local and row[3] == "01"]
-    if len(sockets) != 1:
-        raise RecordingEnded("private_viewer_disconnected")
-    for fd in (proc / "fd").iterdir():
-        try:
-            if os.readlink(fd) == f"socket:[{sockets[0]}]":
-                return sockets[0]
-        except FileNotFoundError:
-            continue  # Other short-lived descriptors can close during inspection.
-    raise RecordingEnded("private_viewer_disconnected")
-
-
 class PrivateWatch:
     """The launcher owns stop and cleanup. Only the child has an X connection."""
 
@@ -1725,6 +1821,7 @@ def select_observation(logfile, env, active, video, *, gpu=None):
     status("waiting_for_private_window", **active)
     window = None
     receipts = active["privateEntry"] = {}
+    entry = observation_clock.selected
 
     def progress():
         check_stop(logfile)
@@ -1736,16 +1833,7 @@ def select_observation(logfile, env, active, video, *, gpu=None):
         if bind_viewer_session() != SESSION:
             raise RuntimeError("filtered viewer target changed")
         check_stop(logfile)
-        events = logfile.read_text()
-        if observation_clock.connection is None and ("SMSG_AUTH_CHALLENGE" in events or "SMSG_CHAR_ENUM" in events):
-            observation_clock.connection = playback_connection(events)
-        if ("SMSG_AUTH_CHALLENGE" in events and "login" not in receipts
-                or "SMSG_CHAR_ENUM" in events and "login" not in receipts
-                or "CMSG_PLAYER_LOGIN" in events and "selection" not in receipts
-                or "selection" in receipts and events.count("SMSG_CHAR_ENUM") != 1
-                or events.count("SMSG_AUTH_CHALLENGE") > 1):
-            raise RecordingEnded("ambiguous_viewer_entry")
-        return events
+        return entry.stage if observation_clock.complete else None
 
     def locate():
         nonlocal window
@@ -1789,40 +1877,31 @@ def select_observation(logfile, env, active, video, *, gpu=None):
                     break
         # The source may disappear during typing or the status write. Bind
         # again immediately before each Return and reject unsolicited entry.
-        events = progress()
-        if (action == "login" and ("SMSG_AUTH_CHALLENGE" in events or "SMSG_CHAR_ENUM" in events)
-                or action == "selection" and (observation_clock.connection is None
-                                               or events.count("SMSG_CHAR_ENUM") != 1)
-                or "CMSG_PLAYER_LOGIN" in events or "Viewer attached live to " in events):
+        expected = "ready" if action == "login" else "listed"
+        if progress() != expected:
             raise RecordingEnded("ambiguous_viewer_entry")
-        check_stop(logfile)
+        entry.advance(expected, action)
         viewer.ask(action.encode("ascii"))
         check_stop(logfile)
 
     # Same initial paint requirement as gpu_capture.synthetic_input.
     wait_paints(30)
-    match = re.search(r"Account OBSERVER, one-run password ([0-9A-F]{16})", progress())
-    if not match:
+    if progress() != "ready" or entry.focus is None:
         raise RuntimeError("local synthetic login unavailable")
     check_stop(logfile)
-    viewer.ask(b"focus:" + match[1].lower().encode("ascii"))
-    del match
+    viewer.ask(b"focus:" + entry.focus)
+    entry.focus = None
     send("login")
-    wait_for(lambda: "SMSG_CHAR_ENUM" in progress(), 20,
+    wait_for(lambda: progress() == "listed", 20,
              "synthetic character selection did not load", logfile)
     receipts["login"] = "character_list"
     wait_paints(1)
     send("selection")
 
     def attached():
-        events = progress()
-        if "Viewer attached live to " in events and (
-                events.count("CMSG_PLAYER_LOGIN") != 1 or f"Viewer attached live to {NAME} in " not in events):
-            raise RecordingEnded("ambiguous_viewer_entry")
-        return viewer_in_world(events) and "Observation verified " in events
+        return progress() == "attached" and entry.synced and observation_clock.verified_ns > 0
 
-    # serveWorld's existing read deadline reports an ignored Return through
-    # "viewer connection:". An earlier clean EOF loses the pinned socket.
+    # An ignored Return or clean EOF ends the one watched world connection.
     wait_for(attached, None, "spectator did not enter the world", logfile)
     wait_paints(1)
     if not attached():
