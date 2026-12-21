@@ -6,15 +6,94 @@ candidate directory is never itself permission to use its contents.
 """
 from contextlib import ExitStack
 import fcntl
+from hashlib import sha256
 import os
 from pathlib import Path
 import select
+import socket
+import stat
+import subprocess
+import sys
 import threading
 import time
 
+from partyline import terminal
 from partyline.world import _commit
 from .private_preview import Changes, graph_identity, owner, read
 from .scene_blocks import ALIASES, NS, _checked, _withdraw_at, extract, require
+
+
+def _sound_kit(package, manifest):
+    # --audio none bypasses the archive recorder's helper checks. Pin
+    # both copies and the staged native reader before passing a socket.
+    try:
+        from .gpu_audio import SceneAudio
+        if not all(hasattr(SceneAudio, name) for name in
+                   ("from_recorder", "attach", "cut", "current", "wait_revoked", "revoked", "invalidate")):
+            return None
+        sources = Path(__file__).parent
+        for name in ("record_view.py", "gpu_audio.py", "audio_capture.py"):
+            expected = (manifest["launcher"]["sha256"] if name == "record_view.py"
+                        else manifest["launcherFiles"][name])
+            if not (expected == sha256((sources / name).read_bytes()).hexdigest()
+                    == sha256((package / name).read_bytes()).hexdigest()):
+                return None
+        reader = package / "scene-audio"
+        info = reader.lstat()
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and os.access(reader, os.X_OK)
+                and sha256(reader.read_bytes()).hexdigest() == manifest["launcherFiles"]["scene-audio"]):
+            return SceneAudio
+    except (ImportError, KeyError, TypeError, OSError):
+        pass
+    return None
+
+
+def launch_recorder(package, args, *, env, scene_audio=False):
+    """Launch one owner-selected World, West or PvP full-UI recorder.
+
+    args starts at the alias, after record_view.py. The caller retains
+    the child, passes sound to stage and invalidates it on every exit,
+    including loss during entry. No lookup or adoption of a prior source.
+    """
+    terminal._directory(package)
+    launcher = package / "record_view.py"
+    manifest = read(package / "manifest.json")
+    require(sha256(launcher.read_bytes()).hexdigest() == manifest["launcher"]["sha256"],
+            "changed recorder package")
+    require(args[0] in ("World", "West", "PvP") and args[4] == "offscreen"
+            and {"--observation-only", "--select-observation", "--full-game-ui"} <= set(args)
+            and args.count("--audio") == 1 and args[args.index("--audio")+1] == "none"
+            and not any(str(a).startswith(("--scene-audio", "--audio=", "--listen-game-audio")) for a in args),
+            "expected a filtered, muted recorder")
+    command = [sys.executable, "-B", launcher, *args]
+    options = dict(start_new_session=True, env=env, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    adapter = _sound_kit(package, manifest) if scene_audio else None
+    if adapter is not None:
+        try:
+            camera, recorder = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except OSError:
+            pass  # No launch attempted. A muted picture remains eligible.
+        else:
+            # Only the launcher end crosses exec. Never retry Popen,
+            # including when the launcher might already own the take.
+            try:
+                with recorder:
+                    fd = recorder.fileno()
+                    child = subprocess.Popen([*command, "--scene-audio", "--scene-audio-fd", str(fd)],
+                                             pass_fds=(fd,), **options)
+            except BaseException:
+                camera.close()
+                raise
+            try:
+                sound = adapter.from_recorder(camera, child.pid)
+                if type(sound) is adapter:
+                    return child, sound
+            except Exception:
+                pass  # Failed optional attachment must not relaunch or drop video.
+            camera.close()
+            return child, None
+    return subprocess.Popen(command, **options), None
 
 
 class _CoverageClock:
@@ -114,8 +193,8 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
     For statistics attest the exact filtered world_views.View and map_id
     on every Coverage, including west_verified for Dire Maul West. Use the
     same port, body and session as the selected recorder. For isolated PCM
-    pass a fresh gpu_audio.SceneAudio and keep the same map and View even
-    when team_stats is False. Renderer loss must also signal via recorder
+    pass the sound returned by launch_recorder and keep the same map and
+    View even when team_stats is False. Renderer loss must also signal via recorder
     status. Missing optional evidence keeps the original picture eligible.
     """
     import av

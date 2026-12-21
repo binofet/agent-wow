@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import re
 import select
-import subprocess
 import sys
 
 from partyline import cli, pvp, terminal, warsong
@@ -122,47 +121,20 @@ def _claim(state, session):
     return generation, directory
 
 
-def _sound_kit(package, manifest):
-    # --audio none bypasses the archive recorder's audio-helper checks.
-    # Require both installed and outer copies, including the loss API.
-    try:
-        from .gpu_audio import SceneAudio
-        sources = Path(__file__).parent
-        if not all(hasattr(SceneAudio, name) for name in ("attach", "wait_revoked", "revoked")):
-            return False
-        for name in ("record_view.py", "gpu_audio.py", "audio_capture.py"):
-            expected = (manifest["launcher"]["sha256"] if name == "record_view.py"
-                        else manifest["launcherFiles"][name])
-            if not (expected == sha256((sources / name).read_bytes()).hexdigest()
-                    == sha256((package / name).read_bytes()).hexdigest()):
-                return False
-        return True
-    except (ImportError, KeyError, TypeError, OSError):
-        return False
-
-
 def _record(package, shared, address, b, root, *, scene_audio=False):
+    from .scene_delivery import launch_recorder
     require(IPv4Address(address).is_loopback, "viewer must use loopback")
-    terminal._directory(package)
-    launcher = package / "record_view.py"
-    manifest = read(package / "manifest.json")
-    require(sha256(launcher.read_bytes()).hexdigest() == manifest["launcher"]["sha256"],
-            "changed recorder package")
-    args = [sys.executable, "-B", launcher, ALIAS, str(b["port"]), b["characterGuid"],
+    args = [ALIAS, str(b["port"]), b["characterGuid"],
             b["sessionId"], "offscreen", address, "--output-root", root,
             "--observation-only", "--select-observation", "--full-game-ui", "--audio", "none",
             "--render-backend", "dxvk", "--render-device", DEVICE, "--viewport", "1280x720",
             "--render-fps", "30", "--background-fps", "30", "--record-fps", "30",
             "--shared-data", shared]
-    # Older, muted packages remain eligible. Never substitute --audio game,
-    # a default device or a mixed monitor for a missing renderer proof.
-    if scene_audio and type(b["mapId"]) is int and b["mapId"] in MAPS and _sound_kit(package, manifest):
-        args.append("--scene-audio")
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "PATH", "WB_VIEWER_TEMPLATE",
                                       "WB_PROTON", "WB_STEAM_ROOT", "WB_STEAM_RUNTIME", "WB_WINESERVER",
                                       "WB_XVFB", "WB_GPU_CAPTURE_BITRATE") if k in os.environ}
-    return subprocess.Popen(args, start_new_session=True, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return launch_recorder(package, args, env=env,
+                           scene_audio=scene_audio and type(b["mapId"]) is int and b["mapId"] in MAPS)
 
 
 def _entry(work, map_id):
@@ -227,9 +199,13 @@ def _recorder(state, directory, spec, b):
         reservation.flush()
         root = directory / "take"
         options = {"scene_audio": True} if getattr(spec, "scene_audio", False) else {}
-        child = _record(spec.package, spec.shared_data, spec.address, b, root, **options)
+        child, sound = _record(spec.package, spec.shared_data, spec.address, b, root, **options)
         try:
-            yield child
+            try:
+                yield child, sound
+            finally:
+                if sound is not None:
+                    sound.invalidate()
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -331,7 +307,7 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
             json.dump(evidence, stream)
         check()
         require(terminal._clear([release]), "PVP already released")
-        recorder = stack.enter_context(_recorder(state, directory, spec, b))
+        recorder, sound = stack.enter_context(_recorder(state, directory, spec, b))
         lost.watch(stack, recorder.pid)
         work = _await_recording(root, lost.events.fileno(), check)
         _entry(work, b["mapId"])
@@ -344,11 +320,6 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
         # player on each filtered read. Keep the same pin for sound even
         # with no statistics, including the two neutral-label maps.
         stats = b["mapId"] == 489 and getattr(spec, "team_stats", False)
-        sound = None
-        if (getattr(spec, "scene_audio", False)
-                and _sound_kit(spec.package, read(spec.package / "manifest.json"))):
-            from .gpu_audio import SceneAudio
-            sound = SceneAudio()
         view = View(b["port"], b["characterGuid"], b["sessionId"]) if stats or sound is not None else None
 
         def attest(original, status):
