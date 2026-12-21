@@ -122,15 +122,21 @@ def _claim(state, session):
     return generation, directory
 
 
-def _sound_kit(manifest):
-    # The packaged launcher checks the installed helper bytes. Additionally
-    # pin their interface to the very same reviewed source as this camera.
+def _sound_kit(package, manifest):
+    # --audio none bypasses the archive recorder's audio-helper checks.
+    # Require both installed and outer copies, including the loss API.
     try:
         from .gpu_audio import SceneAudio
         sources = Path(__file__).parent
-        return (manifest["launcher"]["sha256"] == sha256((sources / "record_view.py").read_bytes()).hexdigest()
-                and all(manifest["launcherFiles"][name] == sha256((sources / name).read_bytes()).hexdigest()
-                        for name in ("gpu_audio.py", "audio_capture.py")))
+        if not all(hasattr(SceneAudio, name) for name in ("attach", "wait_revoked", "revoked")):
+            return False
+        for name in ("record_view.py", "gpu_audio.py", "audio_capture.py"):
+            expected = (manifest["launcher"]["sha256"] if name == "record_view.py"
+                        else manifest["launcherFiles"][name])
+            if not (expected == sha256((sources / name).read_bytes()).hexdigest()
+                    == sha256((package / name).read_bytes()).hexdigest()):
+                return False
+        return True
     except (ImportError, KeyError, TypeError, OSError):
         return False
 
@@ -150,7 +156,7 @@ def _record(package, shared, address, b, root, *, scene_audio=False):
             "--shared-data", shared]
     # Older, muted packages remain eligible. Never substitute --audio game,
     # a default device or a mixed monitor for a missing renderer proof.
-    if scene_audio and b["mapId"] == 489 and _sound_kit(manifest):
+    if scene_audio and type(b["mapId"]) is int and b["mapId"] in MAPS and _sound_kit(package, manifest):
         args.append("--scene-audio")
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "PATH", "WB_VIEWER_TEMPLATE",
                                       "WB_PROTON", "WB_STEAM_ROOT", "WB_STEAM_RUNTIME", "WB_WINESERVER",
@@ -335,16 +341,15 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
         check()
         require(terminal._clear([release]), "PVP already released")
         # The bridge verifies active match, exact map, subscription and
-        # player on each filtered read. Extended maps keep their own
-        # existing neutral, silent path, never a Warsong panel.
-        view = sound = None
-        if b["mapId"] == 489:
-            if getattr(spec, "team_stats", False):
-                view = View(b["port"], b["characterGuid"], b["sessionId"])
-            if (getattr(spec, "scene_audio", False) and _sound_kit(read(spec.package / "manifest.json"))
-                    and "sceneAudio" in read(work / "recording-status.json")):
-                from .gpu_audio import SceneAudio
-                sound = SceneAudio()
+        # player on each filtered read. Keep the same pin for sound even
+        # with no statistics, including the two neutral-label maps.
+        stats = b["mapId"] == 489 and getattr(spec, "team_stats", False)
+        sound = None
+        if (getattr(spec, "scene_audio", False)
+                and _sound_kit(spec.package, read(spec.package / "manifest.json"))):
+            from .gpu_audio import SceneAudio
+            sound = SceneAudio()
+        view = View(b["port"], b["characterGuid"], b["sessionId"]) if stats or sound is not None else None
 
         def attest(original, status):
             # The filtered viewer brackets every read with describe, validates
@@ -353,8 +358,8 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
             check()
             require(original == evidence, "wrong camera evidence")
             sample = _coverage(status, recorder.pid, generation, coverage)
-            if view is not None or sound is not None:
-                return replace(sample, map_id=b["mapId"], view=view, bridge_pid=pid)
+            if view is not None:
+                return replace(sample, map_id=b["mapId"], view=view, bridge_pid=pid, team_stats=stats)
             return sample
 
         confirmed = False
@@ -414,7 +419,7 @@ if __name__ == "__main__":
     parser.add_argument("--team-stats", action=argparse.BooleanOptionalAction, default=True,
                         help="use verified nearby counts on Warsong, otherwise preserve the original picture")
     parser.add_argument("--scene-audio", action="store_true",
-                        help="request isolated renderer evidence on a compatible Warsong recorder")
+                        help="request isolated renderer evidence on a compatible battleground recorder")
     parser.add_argument("--handoff-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)

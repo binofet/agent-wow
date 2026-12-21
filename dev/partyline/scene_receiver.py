@@ -197,8 +197,15 @@ def _seal(block, until, directory, proof=None, binding=None):
         graphic, sound = proof.graphic, proof.sound
         if graphic is not None or sound is not None:
             require(type(proof.map_id) is int)
-            if block.lane == "PVP":
-                require(proof.map_id == (binding or {}).get("mapId", 489) == 489)
+        if block.lane == "PVP" and proof.map_id is not None:
+            # A five-field control is Warsong. Extended controls carry
+            # their explicit map and may have game PCM, never a Warsong panel.
+            require(type(binding) is dict and type(proof.map_id) is int)
+            if "mapId" in binding:
+                require(type(binding["mapId"]) is int and binding["mapId"] in cli.EXTENDED_PVP_MAPS
+                        and binding["mapId"] == proof.map_id and graphic is None)
+            else:
+                require(proof.map_id == 489)
     muted = pvp.scene_muted(row, block.lane, until)
     require(row["source"] == block.lane and row["take"] == block.take
             and type(row["sequence"]) is int and row["sequence"] == n

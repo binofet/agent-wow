@@ -117,14 +117,18 @@ class Inputs:
         self.lock = threading.Lock()
         self.busy = self.closed = False
         self.pending = self.graphic = self.receipt = None
-        self.audio_epoch = None
+        self.audio_attempted = False
+        self.audio_take = self.audio_epoch = None
 
     def invalidate(self, *, close=False):
         # No I/O or waits on a renderer, reader or the offer thread.
         with self.lock:
             self.closed |= close
             self.pending = self.graphic = self.receipt = None
-            self.audio_epoch = None
+            # Disarm before waking the adapter's waiter. This adapter is
+            # single-use, including when the next picture starts a new take.
+            self.audio_attempted = True
+            self.audio_take = self.audio_epoch = None
         if self.sound is not None:
             self.sound.invalidate()
 
@@ -133,11 +137,55 @@ class Inputs:
         # on replacement, even when the next read or offer never returns.
         # An unproven epoch cannot admit samples or veto a muted picture.
         with self.lock:
-            epoch = self.audio_epoch
-        require(epoch is None or epoch == _audio_epoch(sample), "lost admitted renderer")
+            if self.audio_epoch is not None:
+                require(self.audio_take is not None and self.sound.revoked is False
+                        and self.audio_epoch == _audio_epoch(sample),
+                        "lost admitted renderer")
 
-    def begin(self, take, sequence, origin):
-        if self.first.view is None or self.first.map_id is None:
+    def _watch_audio(self, adapter, take):
+        # Only this dedicated thread waits. The adapter latches loss even
+        # if it occurs before the thread starts. A failed wait also ends
+        # qualification, never the independently cleared muted picture.
+        try:
+            adapter.wait_revoked()
+        except Exception:
+            pass  # Lose qualification without exposing private provider errors.
+        with self.lock:
+            if self.closed or self.sound is not adapter or self.audio_take != take:
+                return
+            self.audio_take = None
+            admitted = self.audio_epoch is not None
+        if admitted:
+            self.lost(ValueError("lost admitted renderer"), audio_take=take)
+
+    def _attach_audio(self, sample, take, origin):
+        with self.lock:
+            if self.closed or self.audio_attempted:
+                return
+            self.audio_attempted = True
+            adapter = self.sound
+        if (adapter is None or sample.view is None or sample.map_id is None
+                or not callable(getattr(adapter, "wait_revoked", None))):
+            return
+        try:
+            if adapter.attach(sample, take, origin) is not True:
+                return
+            with self.lock:
+                if self.closed or adapter.revoked is not False:
+                    return
+                self.audio_take = take
+            threading.Thread(target=self._watch_audio, args=(adapter, take),
+                             name="filtered renderer loss", daemon=True).start()
+        except Exception:
+            # No trusted attachment or no waiter. Never retry this source.
+            with self.lock:
+                self.audio_take = None
+            adapter.invalidate()
+
+    def begin(self, sample, take, sequence, origin):
+        if sequence == 0:
+            self._attach_audio(sample, take, origin)
+        if not self.first.allows_panel():
             return
         with self.lock:
             if self.busy or self.closed:
@@ -243,8 +291,13 @@ class Inputs:
                     self.graphic = graphic
                 self.busy = False
 
+    def _can_cut(self, sample, take):
+        with self.lock:
+            return (self.audio_take is not None and self.audio_take == take and self.sound.revoked is False
+                    and sample.map_id is not None and sample.view is not None and _audio_epoch(sample) is not None)
+
     def current(self, sound, sample, take, sequence, origin, rows):
-        return (_audio_epoch(sample) is not None and sound is not None
+        return (self._can_cut(sample, take) and sound is not None
                 and type(sound.pcm) is bytes and len(sound.pcm) == len(MUTE)
                 and sound.pcm != MUTE and sha256(sound.pcm).hexdigest() == sound.digest
                 and self.sound.current(sound, sample, take, sequence, origin, rows) is True)
@@ -257,20 +310,26 @@ class Inputs:
         if graphic is not None and not graphic.covers(*args):
             graphic = None
         sound = None
-        if self.sound is not None and sample.map_id is not None:
+        if self._can_cut(sample, take):
             sound = self.sound.cut(*args)
             if sound is not None and not self.current(sound, *args):
                 sound = None
         return graphic, sound
 
     def issue(self, block, sample, graphic, sound):
+        if sound is not None and not self.current(
+                sound, sample, block.take, block.sequence, block.origin, block.rows):
+            return False
         with self.lock:
             require(not self.closed, "lost scene input")
             if sound is not None:
+                if self.audio_take != block.take or self.sound.revoked is not False:
+                    return False
                 epoch = _audio_epoch(sample)
                 require(epoch is not None and self.audio_epoch in (None, epoch), "changed renderer")
                 self.audio_epoch = epoch
             self.receipt = Evidence(self, block, self.first.map_id, graphic, sound)
+            return True
 
     def release(self):
         with self.lock:

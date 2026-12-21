@@ -114,8 +114,9 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
     For statistics attest the exact filtered world_views.View and map_id
     on every Coverage, including west_verified for Dire Maul West. Use the
     same port, body and session as the selected recorder. For isolated PCM
-    pass a fresh gpu_audio.SceneAudio. Absence of either keeps the original
-    picture path. Source loss invalidates both, even during a blocked read.
+    pass a fresh gpu_audio.SceneAudio and keep the same map and View even
+    when team_stats is False. Renderer loss must also signal via recorder
+    status. Missing optional evidence keeps the original picture eligible.
     """
     import av
 
@@ -235,8 +236,12 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
             finally:
                 retire(detached, reason)
 
-        def finish(error=None):
+        def finish(error=None, *, audio_take=None):
             with guard:
+                # A renderer notification may race a discard. Do not let
+                # a previous adapter detach a subsequent muted take.
+                if audio_take is not None and active != audio_take:
+                    return
                 if ended.is_set() and active is None:
                     return
                 if isinstance(error, SourceWithdrawn) and active is None:

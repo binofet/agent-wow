@@ -14,7 +14,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-from spectator import warcraft_camera as camera
+from spectator import gpu_audio, warcraft_camera as camera
+from spectator.scene_blocks import Coverage
 
 
 class WarcraftCameraTest(unittest.TestCase):
@@ -73,13 +74,15 @@ class WarcraftCameraTest(unittest.TestCase):
                               "--record-desktop", "--detach", "--capture-viewer-wire"} & set(args))
             # An optional request cannot turn on a shared device, force a
             # new flag into an older kit or label another map as Warsong.
-            for map_id, compatible in ((489, False), (489, True), (529, True), (30, True)):
+            for map_id, compatible in ((489, False), (489, True), (529, True), (30, True),
+                                       (529, False), (30, False), (429, True), (529.0, True)):
                 with patch.object(camera, "_sound_kit", return_value=compatible):
                     camera._record(self.root, self.root / "data", "127.0.0.77", self.row | {"mapId": map_id},
                                    self.root / "take", scene_audio=True)
                 args = start.call_args.args[0]
                 self.assertEqual(args[args.index("--audio")+1], "none")
-                self.assertEqual("--scene-audio" in args, compatible and map_id == 489)
+                self.assertEqual("--scene-audio" in args, compatible and type(map_id) is int
+                                 and map_id in (489, 529, 30))
 
     def test_entry_and_snapshot_must_both_match_the_selected_map(self):
         maps = {489: "Warsong Gulch", 529: "Arathi Basin", 30: "Alterac Valley"}
@@ -134,9 +137,9 @@ class WarcraftCameraTest(unittest.TestCase):
             for index, (selected, name) in enumerate(((489, "Warsong Gulch"), (529, "Arathi Basin"),
                                                       (30, "Alterac Valley"), (489, "Warsong Gulch"))):
                 with self.subTest(selected=selected, index=index):
-                    self._stage_take(selected, name, f"spc1-{index:032x}")
+                    self._stage_take(selected, name, f"spc1-{index:032x}", audio=index != 0)
 
-    def _stage_take(self, selected, name, session):
+    def _stage_take(self, selected, name, session, *, audio):
         receivers = self.root / session
         host = camera.cli.Host(self.root)
         output = self.root / "PVP"
@@ -168,7 +171,7 @@ class WarcraftCameraTest(unittest.TestCase):
             (work / ".viewer-playback.log").write_text(f"Viewer attached live to PvP in {name}\n")
             yield recorder
 
-        def stage(directory, inputs, target, *, attest, loss_fd, offer, withdraw, report_gap):
+        def stage(directory, inputs, target, *, attest, loss_fd, offer, withdraw, report_gap, sound=None):
             self.assertEqual((inputs, target, aliases["PVP"]), (receivers, output, "PvP"))
             self.assertEqual(withdraw, receiver.withdraw)
             target = output / "new"
@@ -180,7 +183,15 @@ class WarcraftCameraTest(unittest.TestCase):
             evidence = camera.read(directory / "source.json")
             generation, map_id = factory.call_args.kwargs["warcraftbuddy"]
             self.assertEqual((generation, map_id), (sha256(session.encode()).hexdigest(), selected))
-            self.assertEqual(attest(evidence, status), ("PVP", generation, 123, True, True, "owner-stop", status))
+            sample = attest(evidence, status)
+            if audio:
+                self.assertIs(sound, adapter.return_value)
+                self.assertEqual((sample.map_id, sample.bridge_pid), (selected, identity["pid"]))
+                self.assertEqual(sample.view, camera.View(self.row["port"], self.row["characterGuid"], session))
+                self.assertFalse(sample.allows_panel())
+            else:
+                self.assertIsNone(sound)
+                self.assertEqual(sample, Coverage("PVP", generation, 123, True, True, "owner-stop", status))
             for change in (dict(audio={"mode": "game"}), dict(launcherPid=-1), dict(privateEntry={}),
                            dict(video=status["video"] | {"captureHealth": {}}),
                            dict(video=status["video"] | {"captureHealth": dict(preEncodeMask="filtered-720p-idr-v2")}),
@@ -197,12 +208,17 @@ class WarcraftCameraTest(unittest.TestCase):
             report_gap("delivery withdrawn", 1, 1)
             self.assertTrue(select.select([loss_fd], [], [], 0)[0])
 
-        spec = SimpleNamespace(receivers=receivers)
+        (receivers / "manifest.json").write_text("{}")
+        (receivers / "manifest.json").chmod(0o600)
+        spec = SimpleNamespace(receivers=receivers, package=receivers, scene_audio=audio,
+                               team_stats=selected != 489)
         with patch.object(Path, "home", return_value=self.root), patch.object(camera, "_recorder", launch), \
+                patch.object(camera, "_sound_kit", return_value=True), \
+                patch.object(gpu_audio, "SceneAudio", create=True) as adapter, \
                 patch.object(camera, "_rpc", side_effect=lambda port, method, loss:
                              identity if method == "session.describe" else {"self": actor}):
             mock_stage = Mock(side_effect=stage)
-            camera._serve(spec, aliases, lambda *args: args, mock_stage, factory)
+            camera._serve(spec, aliases, Coverage, mock_stage, factory)
             self.assertEqual(aliases, {"WORLD": "World", "INSTANCE": "West"})
             with self.assertRaises(FileExistsError):
                 camera._serve(spec, aliases, tuple, mock_stage, factory)

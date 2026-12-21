@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from spectator import gpu_capture as gpu, scene_blocks as blocks
 from spectator.scene_media import Inputs
@@ -103,6 +103,68 @@ class GameUITest(unittest.TestCase):
             self.assertEqual(inputs._snapshot(token), {"self": actor})
         self.assertFalse(losses)
 
+    def check_audio_without_panel(self, bound, alias):
+        # Only a confirmed identity and isolated renderer can qualify.
+        # A selected view alone must not start a statistics read.
+        start = 7 * blocks.NS
+        rows = tuple((i+2, i*33000, start+i*33000000-4000, start+i*33000000, i) for i in range(60))
+        status = dict(bound.status, firstFrameUtcBoundsNs=rows[0][2:4],
+                      lastCoveredSequence=62, coveredFrames=61, lastCoveredSlot=90,
+                      video=bound.status["video"] | {"captureHealth": bound.status["video"]["captureHealth"]
+                                                     | {"frames": 62}})
+        sample = replace(bound, status=status, team_stats=bound.lane == "PVP" and bound.map_id != 489)
+        adapter, lost = Mock(revoked=False), Mock()
+        adapter.attach.return_value = True
+        adapter.wait_revoked.return_value = True
+        inputs = Inputs(sample, adapter, lost)
+        args = sample, "a"*32, 0, 7, rows
+        epoch = dict(state="isolated", epoch="e"*32)
+        status["sceneAudio"] = epoch
+        with patch("spectator.scene_media.threading.Thread") as worker:
+            inputs.begin(*args[:4])
+            inputs.begin(sample, args[1], 1, 7)
+            worker.return_value.start.assert_called_once_with()
+        adapter.attach.assert_called_once_with(sample, args[1], 7)
+        self.assertIsNone(inputs.pending)
+        with patch.dict(status, sceneAudio={"state": "muted"}):
+            self.assertEqual(inputs.consume(*args), (None, None))
+        adapter.cut.assert_not_called()
+        pcm = b"x" * 384000
+        sound = SimpleNamespace(pcm=pcm, digest=sha256(pcm).hexdigest())
+        adapter.cut.return_value = sound
+        adapter.current.return_value = False
+        self.assertEqual(inputs.consume(*args), (None, None))
+        adapter.current.return_value = True
+        self.assertEqual(inputs.consume(*args), (None, sound))
+        block = blocks._block(*args, b"media", sound=sound)
+        seal = json.loads(block.manifest)
+        self.assertEqual((seal["panel"], seal["content"]), ("none", alias + " camera"))
+        self.assertEqual((seal["audioSource"], seal["gameAudio"]), (sample.lane, True))
+        self.assertNotIn("statistics", seal)
+        with self.assertRaises(ValueError):
+            blocks._block(*args, b"media", graphic=SimpleNamespace(facts={"nearbyPlayers": 2}))
+        with patch.object(adapter, "revoked", True):
+            self.assertFalse(inputs.issue(block, sample, None, sound))
+            self.assertIsNone(inputs.receipt)
+        self.assertTrue(inputs.issue(block, sample, None, sound))
+        self.assertIs(inputs.check(block, sample).sound, sound)
+        inputs.release()
+        inputs.watch(sample)
+        with patch.dict(status, sceneAudio=epoch | {"epoch": "f"*32}), self.assertRaises(ValueError):
+            inputs.watch(sample)
+        adapter.revoked = True
+        with self.assertRaises(ValueError):
+            inputs.watch(sample)
+        # Deliver the latched notification after release with no status read.
+        waiter = worker.call_args.kwargs
+        waiter["target"](*waiter["args"])
+        lost.assert_called_once()
+        self.assertEqual(lost.call_args.kwargs, {"audio_take": args[1]})
+        inputs.invalidate(close=True)
+        adapter.invalidate.assert_called_once_with()
+        waiter["target"](*waiter["args"])
+        lost.assert_called_once()
+
     def check_clearance(self, lane, alias):
         now = 10 * blocks.NS
         bounds = [now - 5000, now - 1000]
@@ -135,9 +197,15 @@ class GameUITest(unittest.TestCase):
             pin = blocks._checked(bound)
             self.check_observation_binding(bound)
             self.assertNotEqual(pin, blocks._checked(replace(bound, view=replace(view, port=1235))))
-            for wrong in (False, 489.0, 529, 429 if lane != "INSTANCE" else 0):
+            for wrong in (False, 489.0, 529.0, 2597, 429 if lane != "INSTANCE" else 0):
                 with self.assertRaises(ValueError):
                     blocks._checked(replace(bound, map_id=wrong))
+            for map_id in ((489, 529, 30) if pvp else (bound.map_id,)):
+                candidate = replace(bound, map_id=map_id)
+                with self.subTest(map_id=map_id):
+                    self.assertEqual(candidate.allows_panel(), not pvp or map_id == 489)
+                    self.assertEqual(blocks._checked(candidate) == pin, map_id == bound.map_id)
+                    self.check_audio_without_panel(candidate, alias)
             if lane == "INSTANCE":
                 with self.assertRaises(ValueError):
                     blocks._checked(replace(bound, west_verified=False))
