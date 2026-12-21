@@ -1,13 +1,17 @@
 """Synthetic encoder receipts and owner clearance only. No display or GPU."""
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from partyline import cli, scene_receiver, warsong
 from spectator import gpu_capture as gpu, scene_blocks as blocks
 from spectator.scene_media import Inputs
 
@@ -103,6 +107,143 @@ class GameUITest(unittest.TestCase):
             self.assertEqual(inputs._snapshot(token), {"self": actor})
         self.assertFalse(losses)
 
+    def check_audio_without_panel(self, bound, alias):
+        # Only a confirmed identity and isolated renderer can qualify.
+        # A selected view alone must not start a statistics read.
+        start = 7 * blocks.NS
+        rows = tuple((i+2, i*33000, start+i*33000000-4000, start+i*33000000, i) for i in range(60))
+        status = dict(bound.status, firstFrameUtcBoundsNs=rows[0][2:4],
+                      lastCoveredSequence=62, coveredFrames=61, lastCoveredSlot=90,
+                      video=bound.status["video"] | {"captureHealth": bound.status["video"]["captureHealth"]
+                                                     | {"frames": 62}})
+        sample = replace(bound, status=status, team_stats=bound.lane == "PVP" and bound.map_id != 489)
+        args = sample, "a"*32, 0, 7, rows
+        epoch = dict(state="isolated", epoch="e"*32, helperPid=6)
+        status["sceneAudio"] = epoch
+
+        def attach():
+            adapter, lost = Mock(revoked=False), Mock()
+            adapter.attach.return_value = adapter.current.return_value = True
+            adapter.wait_revoked.return_value = True
+            inputs = Inputs(sample, adapter, lost)
+            with patch("spectator.scene_media.threading.Thread") as worker:
+                inputs.begin(*args[:4])
+                inputs.begin(sample, args[1], 1, 7)
+                worker.return_value.start.assert_called_once_with()
+            adapter.attach.assert_called_once_with(sample, args[1], 7)
+            self.assertIsNone(inputs.pending)
+            waiter = worker.call_args.kwargs
+
+            def notify():
+                adapter.revoked = True
+                waiter["target"](*waiter["args"])
+
+            return inputs, adapter, lost, notify
+
+        inputs, adapter, lost, notify = attach()
+        with patch.dict(status, sceneAudio={"state": "muted"}):
+            self.assertEqual(inputs.consume(*args), (None, None))
+        adapter.cut.assert_not_called()
+        pcm = b"x" * 384000
+        sound = SimpleNamespace(pcm=pcm, digest=sha256(pcm).hexdigest())
+        adapter.cut.return_value = sound
+        adapter.current.return_value = False
+        self.assertEqual(inputs.consume(*args), (None, None))
+        adapter.current.return_value = True
+        self.assertEqual(inputs.consume(*args), (None, sound))
+        block = blocks._block(*args, b"media", sound=sound)
+        seal = json.loads(block.manifest)
+        self.assertEqual((seal["panel"], seal["content"]), ("none", alias + " camera"))
+        self.assertEqual((seal["audioSource"], seal["gameAudio"]), (sample.lane, True))
+        self.assertNotIn("statistics", seal)
+        with self.assertRaises(ValueError):
+            blocks._block(*args, b"media", graphic=SimpleNamespace(facts={"nearbyPlayers": 2}))
+        # A loss during the final lookup is terminal, even when the
+        # lookup itself returns success. Admit only the remuxed mute.
+        def lose_before_admission(*_):
+            notify()
+            return True
+
+        adapter.current.side_effect = lose_before_admission
+        self.assertFalse(inputs.issue(block, sample, None, sound))
+        self.assertIsNone(inputs.receipt)
+        muted = blocks._block(*args, b"muted")
+        self.assertTrue(inputs.issue(muted, sample, None, None))
+        self.assertIsNone(inputs.check(muted, sample).sound)
+        lost.assert_not_called()
+        inputs.invalidate(close=True)
+
+        inputs, adapter, lost, notify = attach()
+        self.assertTrue(inputs.issue(block, sample, None, sound))
+        self.assertIs(inputs.check(block, sample).sound, sound)
+        inputs.release()
+        inputs.watch(sample)
+        for changed in (epoch | {"epoch": "f"*32}, epoch | {"helperPid": 7},
+                        epoch | {"helperPid": 6.0}, dict(state="isolated", epoch="e"*32)):
+            with patch.dict(status, sceneAudio=changed), self.assertRaises(ValueError):
+                inputs.watch(sample)
+        self.check_queued_loss(sample, block.take, inputs, lost, notify)
+        inputs.invalidate(close=True)
+        adapter.invalidate.assert_called_once_with()
+
+        # Discard disarms a sleeping waiter. It cannot undo the next
+        # muted receipt even when the old adapter wakes during that take.
+        inputs, adapter, lost, notify = attach()
+        self.assertTrue(inputs.issue(block, sample, None, sound))
+        inputs.release()
+        inputs.invalidate()
+        successor = blocks._block(sample, "b"*32, 0, 7, rows, b"muted")
+        inputs.begin(sample, successor.take, 0, 7)
+        self.assertTrue(inputs.issue(successor, sample, None, None))
+        notify()
+        lost.assert_not_called()
+        adapter.attach.assert_called_once()
+        self.assertTrue(inputs.check(successor, sample).active())
+
+    def check_queued_loss(self, sample, take, inputs, lost, notify):
+        # Model the armed file only. No grant, helper process or sender.
+        binding = (sample.generation, sample.map_id) if sample.lane == "PVP" else None
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            folder = os.open(root, os.O_DIRECTORY)
+            stack.callback(os.close, folder)
+            rd, wr = os.pipe()
+            stack.callback(os.close, rd)
+            stack.callback(os.close, wr)
+            stop = threading.Event()
+            receiver = scene_receiver.SceneReceiver(sample.lane, warcraftbuddy=binding)
+            control = scene_receiver._Control(folder, sample.lane, rd, stop)
+            path = root / control.name
+            pin = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            stack.callback(os.close, pin)
+            control._armed = pin, warsong._stamp(os.fstat(pin), permissions=0)
+            receiver.active = SimpleNamespace(name=take, control=control, stop=stop)
+            shots = [cli.BoundShot(i, 0, b"", control=path, version=(), until=sample.until,
+                                   directory=root, identity=(), original=Mock(current=lambda now: True))
+                     for i in (2, 3)]
+            self.assertEqual([shot.intact(10) for shot in shots], [True, True])
+            lost.side_effect = lambda error, *, audio_take: receiver.withdraw(audio_take, "loss")
+
+            def stalled_read(*_):
+                # Deliver loss before this read can return, with no
+                # subsequent status sample and no outstanding receipt.
+                self.assertIsNone(inputs.receipt)
+                notify()
+                self.assertTrue(stop.is_set())
+                self.assertEqual([shot.intact(10) for shot in shots], [False, False])
+                return None
+
+            with patch.object(inputs.sound, "cut", side_effect=stalled_read):
+                self.assertEqual(inputs.consume(sample, take, 1, 7, ()), (None, None))
+            lost.assert_called_once()
+            self.assertEqual(lost.call_args.kwargs, {"audio_take": take})
+            with self.assertRaises(ValueError):
+                inputs.watch(sample)
+            receiver.active = SimpleNamespace(name="b"*32, control=Mock(), stop=threading.Event())
+            receiver.withdraw(take, "delayed withdrawal")
+            self.assertFalse(receiver.active.stop.is_set())
+            receiver.active.control.invalidate.assert_not_called()
+
     def check_clearance(self, lane, alias):
         now = 10 * blocks.NS
         bounds = [now - 5000, now - 1000]
@@ -135,9 +276,15 @@ class GameUITest(unittest.TestCase):
             pin = blocks._checked(bound)
             self.check_observation_binding(bound)
             self.assertNotEqual(pin, blocks._checked(replace(bound, view=replace(view, port=1235))))
-            for wrong in (False, 489.0, 529, 429 if lane != "INSTANCE" else 0):
+            for wrong in (False, 489.0, 529.0, 2597, 429 if lane != "INSTANCE" else 0):
                 with self.assertRaises(ValueError):
                     blocks._checked(replace(bound, map_id=wrong))
+            for map_id in ((489, 529, 30) if pvp else (bound.map_id,)):
+                candidate = replace(bound, map_id=map_id)
+                with self.subTest(map_id=map_id):
+                    self.assertEqual(candidate.allows_panel(), not pvp or map_id == 489)
+                    self.assertEqual(blocks._checked(candidate) == pin, map_id == bound.map_id)
+                    self.check_audio_without_panel(candidate, alias)
             if lane == "INSTANCE":
                 with self.assertRaises(ValueError):
                     blocks._checked(replace(bound, west_verified=False))

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-from spectator import warcraft_camera as camera
+from spectator import gpu_audio, scene_delivery, warcraft_camera as camera
+from spectator.scene_blocks import Coverage
 
 
 class WarcraftCameraTest(unittest.TestCase):
@@ -59,7 +61,8 @@ class WarcraftCameraTest(unittest.TestCase):
         manifest = self.root / "manifest.json"
         manifest.write_text(json.dumps({"launcher": {"sha256": sha256(b"fixture").hexdigest()}}))
         manifest.chmod(0o600)
-        with patch.object(camera.subprocess, "Popen") as start:
+        with patch.object(scene_delivery.subprocess, "Popen") as start:
+            start.return_value.pid = 1234
             camera._record(self.root, self.root / "data", "127.0.0.77", self.row, self.root / "take")
             start.assert_called_once()
             args = start.call_args.args[0]
@@ -73,13 +76,104 @@ class WarcraftCameraTest(unittest.TestCase):
                               "--record-desktop", "--detach", "--capture-viewer-wire"} & set(args))
             # An optional request cannot turn on a shared device, force a
             # new flag into an older kit or label another map as Warsong.
-            for map_id, compatible in ((489, False), (489, True), (529, True), (30, True)):
-                with patch.object(camera, "_sound_kit", return_value=compatible):
-                    camera._record(self.root, self.root / "data", "127.0.0.77", self.row | {"mapId": map_id},
-                                   self.root / "take", scene_audio=True)
-                args = start.call_args.args[0]
-                self.assertEqual(args[args.index("--audio")+1], "none")
-                self.assertEqual("--scene-audio" in args, compatible and map_id == 489)
+            outer = self.root / "outer"
+            outer.mkdir()
+            files = {"record_view.py": b"fixture", "gpu_audio.py": b"adapter", "audio_capture.py": b"helper"}
+            for name, data in files.items():
+                (outer / name).write_bytes(data)
+                (self.root / name).write_bytes(data)
+            native = self.root / "scene-audio"
+            native.write_bytes(b"fixture reader")
+            native.chmod(0o700)
+            helpers = {n: sha256(data).hexdigest() for n, data in files.items() if n != "record_view.py"}
+            helpers[native.name] = sha256(native.read_bytes()).hexdigest()
+            manifest.write_text(json.dumps({
+                "launcher": {"sha256": sha256(files["record_view.py"]).hexdigest()},
+                "launcherFiles": helpers
+            }))
+
+            class Adapter:
+                revoked = False
+                attach = cut = current = wait_revoked = Mock()
+
+                @classmethod
+                def from_recorder(cls, sock, pid):
+                    obj = cls()
+                    obj.sock, obj.pid = sock, pid
+                    return obj
+
+                def invalidate(self):
+                    self.sock.close()
+
+            with patch.object(scene_delivery, "__file__", str(outer / "scene_delivery.py")), \
+                    patch.object(gpu_audio, "SceneAudio", Adapter, create=True):
+                def expect(map_id, enabled, *, attached=True):
+                    start.reset_mock()
+                    child, sound = camera._record(self.root, self.root / "data", "127.0.0.77",
+                                                  self.row | {"mapId": map_id}, self.root / "take",
+                                                  scene_audio=True)
+                    start.assert_called_once()
+                    self.assertIs(child, start.return_value)
+                    args = start.call_args.args[0]
+                    self.assertEqual(args[args.index("--audio")+1], "none")
+                    self.assertEqual("--scene-audio" in args, enabled)
+                    self.assertEqual("--scene-audio-fd" in args, enabled)
+                    if enabled:
+                        fd = int(args[args.index("--scene-audio-fd")+1])
+                        self.assertEqual(start.call_args.kwargs["pass_fds"], (fd,))
+                        with self.assertRaises(OSError):
+                            os.fstat(fd)
+                    else:
+                        self.assertNotIn("pass_fds", start.call_args.kwargs)
+                    if enabled and attached:
+                        self.addCleanup(sound.invalidate)
+                        self.assertEqual(sound.pid, child.pid)
+                        self.assertEqual(sound.sock.family, socket.AF_UNIX)
+                        self.assertEqual(sound.sock.type, socket.SOCK_SEQPACKET)
+                        self.assertTrue(sound.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED))
+                        self.assertFalse(sound.sock.get_inheritable())
+                    else:
+                        self.assertIsNone(sound)
+
+                for map_id in (489, 529, 30, 429, 529.0):
+                    expect(map_id, type(map_id) is int and map_id in (489, 529, 30))
+                for alias in ("World", "West"):
+                    filtered = [alias, "13001", "9", "aw-12", "offscreen", "127.0.0.77", *args[9:]]
+                    child, sound = scene_delivery.launch_recorder(self.root, filtered, env={}, scene_audio=True)
+                    self.addCleanup(sound.invalidate)
+                    self.assertEqual(sound.pid, child.pid)
+                    self.assertEqual(start.call_args.args[0][3], alias)
+                with patch.object(socket, "socketpair", side_effect=OSError):
+                    expect(489, False)
+                with patch.object(Adapter, "from_recorder", side_effect=OSError):
+                    expect(30, True, attached=False)
+                start.side_effect = OSError
+                with self.assertRaises(OSError):
+                    expect(489, True)
+                start.assert_called_once()
+                start.side_effect = None
+                native.write_bytes(b"stale")
+                expect(489, False)
+                native.write_bytes(b"fixture reader")
+                for location in (self.root, outer):
+                    for name in ("gpu_audio.py", "audio_capture.py"):
+                        with self.subTest(copy=location.name, helper=name):
+                            (location / name).write_bytes(b"stale")
+                            expect(529, False)
+                            (location / name).write_bytes(files[name])
+                (outer / "record_view.py").write_bytes(b"stale")
+                expect(30, False)
+
+        # Entry can fail before stage owns the adapter. Preserve the
+        # reservation on an unknown cleanup but still revoke sound.
+        sound, child = Mock(), Mock(pid=1234)
+        spec = SimpleNamespace(package=self.root, shared_data=self.root, address="127.0.0.77", scene_audio=True)
+        with patch.object(camera, "_record", return_value=(child, sound)), self.assertRaises(FileNotFoundError):
+            with camera._recorder(self.root, self.root, spec, self.row):
+                pass
+        sound.invalidate.assert_called_once_with()
+        child.wait.assert_called_once_with()
+        self.assertTrue((self.root / "active").exists())
 
     def test_entry_and_snapshot_must_both_match_the_selected_map(self):
         maps = {489: "Warsong Gulch", 529: "Arathi Basin", 30: "Alterac Valley"}
@@ -134,9 +228,9 @@ class WarcraftCameraTest(unittest.TestCase):
             for index, (selected, name) in enumerate(((489, "Warsong Gulch"), (529, "Arathi Basin"),
                                                       (30, "Alterac Valley"), (489, "Warsong Gulch"))):
                 with self.subTest(selected=selected, index=index):
-                    self._stage_take(selected, name, f"spc1-{index:032x}")
+                    self._stage_take(selected, name, f"spc1-{index:032x}", audio=index != 0)
 
-    def _stage_take(self, selected, name, session):
+    def _stage_take(self, selected, name, session, *, audio):
         receivers = self.root / session
         host = camera.cli.Host(self.root)
         output = self.root / "PVP"
@@ -151,6 +245,7 @@ class WarcraftCameraTest(unittest.TestCase):
         receiver = MagicMock(host=host, output=output)
         factory = Mock(return_value=receiver)
         recorder = SimpleNamespace(pid=os.getpid())
+        adapter = Mock() if audio else None
         status = dict(character="PvP", launcherPid=recorder.pid, sceneThroughUtcNs=123,
                       observationOnly=True, source="filtered_scene", audio={"mode": "none"},
                       privateEntry=dict(login="character_list", selection="confirmed"),
@@ -166,9 +261,9 @@ class WarcraftCameraTest(unittest.TestCase):
             path.write_text('{"phase":"recording"}')
             path.chmod(0o600)
             (work / ".viewer-playback.log").write_text(f"Viewer attached live to PvP in {name}\n")
-            yield recorder
+            yield recorder, adapter
 
-        def stage(directory, inputs, target, *, attest, loss_fd, offer, withdraw, report_gap):
+        def stage(directory, inputs, target, *, attest, loss_fd, offer, withdraw, report_gap, sound=None):
             self.assertEqual((inputs, target, aliases["PVP"]), (receivers, output, "PvP"))
             self.assertEqual(withdraw, receiver.withdraw)
             target = output / "new"
@@ -180,7 +275,15 @@ class WarcraftCameraTest(unittest.TestCase):
             evidence = camera.read(directory / "source.json")
             generation, map_id = factory.call_args.kwargs["warcraftbuddy"]
             self.assertEqual((generation, map_id), (sha256(session.encode()).hexdigest(), selected))
-            self.assertEqual(attest(evidence, status), ("PVP", generation, 123, True, True, "owner-stop", status))
+            sample = attest(evidence, status)
+            if audio:
+                self.assertIs(sound, adapter)
+                self.assertEqual((sample.map_id, sample.bridge_pid), (selected, identity["pid"]))
+                self.assertEqual(sample.view, camera.View(self.row["port"], self.row["characterGuid"], session))
+                self.assertFalse(sample.allows_panel())
+            else:
+                self.assertIsNone(sound)
+                self.assertEqual(sample, Coverage("PVP", generation, 123, True, True, "owner-stop", status))
             for change in (dict(audio={"mode": "game"}), dict(launcherPid=-1), dict(privateEntry={}),
                            dict(video=status["video"] | {"captureHealth": {}}),
                            dict(video=status["video"] | {"captureHealth": dict(preEncodeMask="filtered-720p-idr-v2")}),
@@ -197,12 +300,15 @@ class WarcraftCameraTest(unittest.TestCase):
             report_gap("delivery withdrawn", 1, 1)
             self.assertTrue(select.select([loss_fd], [], [], 0)[0])
 
-        spec = SimpleNamespace(receivers=receivers)
+        (receivers / "manifest.json").write_text("{}")
+        (receivers / "manifest.json").chmod(0o600)
+        spec = SimpleNamespace(receivers=receivers, package=receivers, scene_audio=audio,
+                               team_stats=selected != 489)
         with patch.object(Path, "home", return_value=self.root), patch.object(camera, "_recorder", launch), \
                 patch.object(camera, "_rpc", side_effect=lambda port, method, loss:
                              identity if method == "session.describe" else {"self": actor}):
             mock_stage = Mock(side_effect=stage)
-            camera._serve(spec, aliases, lambda *args: args, mock_stage, factory)
+            camera._serve(spec, aliases, Coverage, mock_stage, factory)
             self.assertEqual(aliases, {"WORLD": "World", "INSTANCE": "West"})
             with self.assertRaises(FileExistsError):
                 camera._serve(spec, aliases, tuple, mock_stage, factory)
@@ -273,7 +379,7 @@ class WarcraftCameraTest(unittest.TestCase):
                 status.write_text(json.dumps(dict(phase="stopped", launcherPid=recorder.pid, cleanup=cleanup)))
 
             recorder.terminate.side_effect = terminate
-            return recorder
+            return recorder, None
 
         with HTTPServer(("127.0.0.1", 0), Observer) as server:
             source.write_text(json.dumps(self.row | {"port": server.server_port}))
