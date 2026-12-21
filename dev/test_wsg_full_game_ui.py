@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from partyline import cli, scene_receiver, warsong
+from partyline import cli, mux, scene_receiver, warsong
 from spectator import gpu_capture as gpu, scene_blocks as blocks
 from spectator.scene_media import Inputs
 
@@ -176,7 +176,7 @@ class GameUITest(unittest.TestCase):
         def finish_read(index):
             job = worker.call_args.kwargs
             self.assertEqual(job["args"][1:], (take, index, origin))
-            others = [dict(actor, guid=str(10+i)) for i in range(index+1)]
+            others = [dict(actor, guid=str(10+i)) for i in range(index % 3 + 1)]
             scene = {"self": dict(actor, visiblePartyCount=len(others)+1), "nearbyPlayers": others}
             with patch.object(blocks.View, "_read", side_effect=[identity, scene, identity]):
                 job["target"](*job["args"])
@@ -225,12 +225,55 @@ class GameUITest(unittest.TestCase):
             finish_read(5)
             tick(6)
             self.assertEqual(set(inputs.graphics), {5})
-            inputs.invalidate(discard=1)
+
+            # Leave 5 queued and stall 6 inside the renderer. Keep the
+            # worker until it returns, even after both panels are too old.
+            age_slots = mux.MAX_CAMERA_AGE_SECONDS * blocks.FPS
+            observed = []
+
+            def stalled_render(*args, **kwargs):
+                for index, slot in ((5, age_slots-1), (5, age_slots), (6, age_slots)):
+                    tick(index, slot)
+                    observed.append((set(inputs.graphics), inputs.pending is not None, inputs.busy))
+                return render.return_value
+
+            render.side_effect = stalled_render
             finish_read(6)
-            self.assertFalse(inputs.graphics)
-            inputs.begin(tick(7), take, 0, origin)
-            self.assertIsNone(inputs.timeline)
+            self.assertEqual(observed, [({5}, True, True), (set(), True, True), (set(), False, True)])
             self.assertEqual(worker.call_count, 7)
+            self.assertFalse(inputs.graphics)
+            self.assertFalse(inputs.busy)
+
+            render.side_effect = None
+            fresh = 6 + age_slots // blocks.PICTURES
+            tick(fresh)
+            finish_read(fresh)
+            row = consume(fresh, tick(fresh+1))
+            self.assertEqual(row["statistics"]["nearbyPlayers"], fresh % 3 + 1)
+
+            # If the render returns before another status update, it
+            # must still check age before inserting its finished plate.
+            def late_render(*args, **kwargs):
+                clock.return_value += mux.MAX_CAMERA_AGE_SECONDS * blocks.NS
+                return render.return_value
+
+            render.side_effect = late_render
+            before = clock.return_value
+            finish_read(fresh+1)
+            self.assertEqual(clock.return_value - before, mux.MAX_CAMERA_AGE_SECONDS * blocks.NS)
+            self.assertFalse(inputs.graphics)
+            render.side_effect = None
+            current = fresh + 1 + age_slots // blocks.PICTURES
+            tick(current)
+            finish_read(current)
+            tick(current+1)
+            self.assertEqual(set(inputs.graphics), {current})
+            inputs.invalidate(discard=1)
+            finish_read(current+1)
+            self.assertFalse(inputs.graphics)
+            inputs.begin(tick(current+2), take, 0, origin)
+            self.assertIsNone(inputs.timeline)
+            self.assertEqual(worker.call_count, 11)
 
     def check_audio_without_panel(self, bound, alias):
         # Only a confirmed identity and isolated renderer can qualify.
