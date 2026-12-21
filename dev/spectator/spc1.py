@@ -1,0 +1,188 @@
+"""One WarcraftBuddy spectator generation, projected onto observer-replay's scene.
+
+SPC1 v1 (WarcraftBuddy src/spectator/spectator.h). The snapshot is split
+across batches with the *same* sequence as the first change. A discontinuity
+retires this object. Never patch a running camera from a second snapshot.
+"""
+from dataclasses import dataclass
+import math
+from struct import Struct
+
+
+BATCH = Struct("<4sHHIIQQQ")
+RECORD = Struct("<HHIQQ")
+ENTITY = Struct("<BBHHHI6fIIB3x")
+MOVE = Struct("<I4fB3x")
+PATH = Struct("<IIII")
+FIELD = Struct("<HI")
+COUNT = Struct("<I")
+VALUES = Struct("<HH")
+# Wrath 12340, indices used by cmd/observer-replay/live_objects.go. Discard
+# inventory, quest state, targets, account-related fields and nonvisual data.
+VISUAL = {3, 0x17, 0x18, 0x20, 0x36, 0x37, 0x3B, 0x43, 0x44, 0x45, 0x4A,
+          0x96, 0x99, 0x9A, *range(0x19, 0x20), *range(0x21, 0x28), *range(0x11B, 0x141)}
+BATTLEGROUNDS = {489: 2, 529: 3}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def after_path(data, offset, present):
+    require(present in (0, 1), "invalid path flag")
+    if present:
+        _, duration, elapsed, points = PATH.unpack_from(data, offset)
+        require(elapsed <= duration, "invalid path time")
+        offset += PATH.size + 12 * points
+    return offset
+
+
+def fields(data, offset, count):
+    require(offset + FIELD.size * count == len(data), "invalid field extent")
+    return {k: v for k, v in FIELD.iter_unpack(data[offset:]) if k in VISUAL}
+
+
+@dataclass
+class Unit:
+    kind: int
+    pose: tuple | None
+    run: float
+    walk: float
+    words: dict
+
+    def public(self, guid, map_id):
+        if not self.pose or not all(map(math.isfinite, self.pose)):
+            return None
+        x, y, z, facing = self.pose
+        get = self.words.get
+        flags = get(0x3B, 0) & 0x80400  # viewerVisualUnitFlags
+        unit = dict(guid=str(guid), present=True, mapKnown=True, mapId=map_id,
+                    positionKnown=True, x=x, y=y, z=z, orientation=facing,
+                    level=get(0x36, 0), healthKnown=bool(get(0x20)),
+                    health=get(0x18, 0), maxHealth=get(0x20, 0),
+                    factionTemplate=get(0x37, 0), unitFlagsKnown=True, unitFlags=flags)
+        if self.kind == 3:
+            if guid >> 48 != 0xF130 or not get(0x43):
+                return None
+            return dict(unit, entry=get(3, 0), displayId=get(0x43),
+                        nativeDisplayId=get(0x44, 0), mountDisplayId=get(0x45, 0),
+                        unitBytes1=get(0x4A, 0))
+        race, cls, gender, power = get(0x17, 0).to_bytes(4, "little")
+        if guid >> 48 or not race or not cls or gender > 1:
+            return None
+        skin, face, style, color = get(0x99, 0).to_bytes(4, "little")
+        items = [dict(slot=i, entryId=get(k, 0), packedEnchantment=get(k+1, 0))
+                 for i, k in enumerate(range(0x11B, 0x141, 2))]
+        appearance = dict(genderKnown=True, gender=gender, customizationKnown=True,
+                          skin=skin, face=face, hairStyle=style, hairColor=color,
+                          facialHair=get(0x9A, 0) & 255, playerFlags=get(0x96, 0),
+                          displayId=get(0x43, 0), nativeDisplayId=get(0x44, 0),
+                          mountDisplayKnown=True, mountDisplayId=get(0x45, 0),
+                          visibleItems=items)
+        if power <= 6:
+            unit.update(powerType=power, power=get(0x19+power, 0),
+                        maxPower=get(0x21+power, 0), powerKnown=True)
+        return dict(unit, raceId=race, classId=cls, appearance=appearance,
+                    runSpeed=self.run, walkSpeed=self.walk)
+
+
+class Scene:
+    def __init__(self, guid, map_id):
+        require(0 < guid < 1 << 48 and map_id in BATTLEGROUNDS, "invalid selection")
+        self.guid, self.map_id = guid, map_id
+        self.units = {}
+        self.seen = set()
+        self.total = self.sequence = None
+        self.ready = self.ended = False
+
+    def apply(self, batch):
+        require(not self.ended, "retired scene")
+        # Keep the scene unavailable on *any* failure, including truncation.
+        self.ended = True
+        magic, version, flags, seq, map_id, guid, _, _ = BATCH.unpack_from(batch)
+        require((magic, version, map_id, guid) == (b"SPC1", 1, self.map_id, self.guid),
+                "spectator binding changed")
+        require(flags == int(not self.ready) and len(batch) > BATCH.size, "snapshot boundary")
+        if self.sequence is None:
+            self.sequence = seq
+        require(seq == self.sequence, "spectator gap")
+        if not flags:
+            self.sequence = (seq + 1) & 0xFFFFFFFF
+        offset = BATCH.size
+        data = memoryview(batch)
+        while offset < len(data):
+            kind, reserved, size, _, actor = RECORD.unpack_from(data, offset)
+            end = offset + size
+            require(not reserved and size >= RECORD.size and end <= len(data), "invalid record")
+            body = data[offset+RECORD.size:end]
+            if flags:
+                if self.total is None:
+                    require(kind == 1 and actor == guid, "missing snapshot start")
+                    self.total, = COUNT.unpack(body)
+                elif kind == 2:
+                    count, = COUNT.unpack(body)
+                    require(actor == guid and end == len(data) and
+                            count == self.total == len(self.seen), "partial snapshot")
+                    self.seen.clear()
+                    self.ready = True
+                else:
+                    require(kind == 3 and actor not in self.seen, "invalid snapshot entity")
+                    self.seen.add(actor)
+                    self._update(kind, actor, body)
+            else:
+                self._update(kind, actor, body)
+            offset = end
+        if self.ready:
+            require(self._self() is not None, "missing observed player")
+        self.ended = False
+
+    def _update(self, kind, guid, data):
+        # Clear is terminal even if the producer opened this batch before
+        # updating the map. A self destroy also ends the original take.
+        if kind == 3:
+            obj, bits, auras, count, pad, _, x, y, z, o, run, walk, *_ = ENTITY.unpack_from(data)
+            require(guid and obj <= 7 and bits <= 3 and not pad, "invalid entity")
+            start = after_path(data, ENTITY.size, bits >> 1) + 24 * auras
+            words = fields(data, start, count)
+            if obj in (3, 4):
+                self.units[guid] = Unit(obj, (x, y, z, o) if bits & 1 else None, run, walk, words)
+            else:
+                self.units.pop(guid, None)
+        elif kind == 4:
+            _, x, y, z, o, path = MOVE.unpack_from(data)
+            require(after_path(data, MOVE.size, path) == len(data), "invalid move")
+            if guid in self.units:
+                self.units[guid].pose = x, y, z, o
+        elif kind == 5:
+            count, pad = VALUES.unpack_from(data)
+            require(not pad, "invalid update")
+            changes = fields(data, VALUES.size, count)
+            if guid in self.units:
+                self.units[guid].words.update(changes)
+        elif kind == 9:
+            require(not data and guid != self.guid, "player lost")
+            self.units.pop(guid, None)
+        elif kind == 6:
+            count, pad = VALUES.unpack_from(data)
+            require(not pad and len(data) == 4 + 24 * count, "invalid aura length")
+        else:
+            # Cast and combat events carry no scene fields. No event feed.
+            require((kind, len(data)) in ((7, 12), (8, 24)), "clear or unknown record")
+
+    def _self(self):
+        unit = self.units.get(self.guid)
+        if unit and unit.kind == 4:
+            return unit.public(self.guid, self.map_id)
+
+    def snapshot(self):
+        require(self.ready and not self.ended, "no complete scene")
+        player = self._self()
+        require(player is not None, "no player pose")
+        players, creatures = [], []
+        for guid, unit in self.units.items():
+            if guid != self.guid:
+                obj = unit.public(guid, self.map_id)
+                if obj:
+                    (players if unit.kind == 4 else creatures).append(obj)
+        return dict(self=player, nearbyPlayers=players, nearbyCreatures=creatures)

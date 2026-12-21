@@ -1,0 +1,237 @@
+"""Serve one selected WarcraftBuddy battleground to the local filtered viewer.
+
+Run python3 -B -m spectator.spc1_input from dev with a live socket path,
+expected decimal GUID, map number and NEW local handoff directory. End the
+old take before changing selection. No recording or gameplay interface.
+"""
+import argparse
+import asyncio
+from contextlib import ExitStack, suppress
+from http.client import parse_headers
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import stat
+from struct import Struct
+
+from .spc1 import BATTLEGROUNDS, Scene, require
+
+
+BUS = Struct("<4sHHIQ")
+CRED = Struct("3i")
+DESCRIBE = "session.describe"
+SNAPSHOT = "buddy-world.snapshot"
+
+
+def unique(items):
+    fields = dict(items)
+    require(len(fields) == len(items), "duplicate key")
+    return fields
+
+
+async def request(reader, host):
+    # Same request envelope as cmd/observer-replay/observation_input.go.
+    header = BytesIO(await reader.readuntil(b"\r\n\r\n"))
+    require(header.readline() in (b"POST /rpc HTTP/1.1\r\n", b"POST /rpc HTTP/1.0\r\n"), "route")
+    headers = parse_headers(header)
+    require(not headers.defects and headers.get_all("Host") == [host]
+            and "Origin" not in headers and "Sec-Fetch-Site" not in headers
+            and "Transfer-Encoding" not in headers and "Expect" not in headers
+            and len(headers.get_all("Content-Type", [])) == 1
+            and headers.get_content_type() == "application/json"
+            and len(headers.get_all("Content-Length", [])) == 1, "headers")
+    size = int(headers["Content-Length"])
+    require(0 < size <= 64 << 10, "request length")
+    msg = json.loads(await reader.readexactly(size), object_pairs_hook=unique)
+    require(isinstance(msg, dict) and type(msg.get("id")) is int
+            and msg.get("method") in (DESCRIBE, SNAPSHOT)
+            and msg == dict(jsonrpc="2.0", id=1, method=msg["method"], params={}), "request")
+    return msg["method"]
+
+
+def private_socket(path):
+    root = path.parent.lstat()
+    info = path.lstat()
+    require(stat.S_ISDIR(root.st_mode) and not root.st_mode & 0o077
+            and stat.S_ISSOCK(info.st_mode) and root.st_uid == info.st_uid == os.getuid(),
+            "expected local character socket")
+    return info
+
+
+class Watch:
+    def __init__(self, target, guid, map_id, directory):
+        self.target, self.directory = target, directory
+        self.address = directory / "viewer.sock"
+        self.binding = directory / "PVP.json"
+        self.scene = Scene(guid, map_id)
+        self.identity = dict(observationOnly=True, sessionId="spc1-" + secrets.token_hex(16),
+                             characterGuid=str(guid))
+        self.loop = asyncio.get_running_loop()
+        self.lock = asyncio.Lock()
+        self.done = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.pending = self.pid = self.file = None
+        self.serial = 0
+        self.subscribed = False
+
+    def retire(self, reason):
+        if self.done.is_set():
+            return
+        self.done.set()
+        self.scene.ended = True
+        if self.pending and not self.pending.done():
+            self.pending.set_exception(ValueError("source ended"))
+        if self.file:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(self.file, self.binding.lstat()):
+                    self.binding.unlink()
+        print("SPC1 retired:", reason, flush=True)
+
+    def check_socket(self):
+        require(not self.done.is_set() and os.path.samestat(self.source, private_socket(self.target)),
+                "source lost")
+
+    def receive(self):
+        try:
+            data, ancillary, flags, _ = self.sock.recvmsg(60000, socket.CMSG_SPACE(CRED.size))
+            require(not flags, "truncated bus message")
+            creds = [CRED.unpack(raw) for level, kind, raw in ancillary
+                     if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)]
+            require(len(creds) == 1 and creds[0][1] == os.getuid(), "wrong source")
+            pid = creds[0][0]
+            if self.pid is None:
+                fd = os.pidfd_open(pid)
+                self.stack.callback(os.close, fd)
+                self.loop.add_reader(fd, self.retire, "source exited")
+                self.stack.callback(self.loop.remove_reader, fd)
+                self.pid = pid
+            magic, kind, flags, serial, guid = BUS.unpack_from(data)
+            require((magic, flags, pid, guid) == (b"WBB1", 0, self.pid, self.scene.guid),
+                    "source changed")
+            if kind == 48:
+                self.scene.apply(data[BUS.size:])
+            else:
+                require(kind == 2 and self.pending and not self.pending.done()
+                        and serial == self.serial, "unexpected bus reply")
+                # Pin the next sequence at receipt, before a subsequent live datagram.
+                self.pending.set_result((data[BUS.size:], self.scene.sequence))
+        except Exception as exc:
+            self.retire(type(exc).__name__ if not isinstance(exc, ValueError) else str(exc))
+
+    def send(self, command):
+        self.serial = (self.serial + 1) & 0xFFFFFFFF
+        data = BUS.pack(b"WBB1", 1, 0, self.serial, 0) + command
+        require(self.sock.send(data) == len(data), "local observer write failed")
+
+    async def query(self, command):
+        self.check_socket()
+        self.pending = self.loop.create_future()
+        self.send(command)
+        result = await self.pending
+        self.check_socket()
+        return result
+
+    async def verify(self):
+        # No age guess for idle gameplay. Query the live peer and verify our
+        # subscription's delivery count even when the last change was lost.
+        status, _ = await self.query(b"status")
+        require({b"state=in_world", f"map={self.scene.map_id}".encode(),
+                 f"guid={self.scene.guid}".encode()} <= set(status.splitlines()), "player left")
+        match, _ = await self.query(b"bg")
+        prefix = f"battleground type {BATTLEGROUNDS[self.scene.map_id]}: in progress, map {self.scene.map_id},"
+        require(any(line.startswith(prefix.encode()) for line in match.splitlines()), "match ended")
+        if self.subscribed:
+            state, seq = await self.query(b"spectate")
+            start = b"subscriber=" + bytes(self.address) + b" batches="
+            require(f"next_seq={seq}".encode() in state.splitlines()
+                    and any(line.startswith(start) and line.endswith(b" lost=0")
+                            for line in state.splitlines()), "subscription lost")
+
+    async def serve(self, reader, writer):
+        try:
+            try:
+                method = await request(reader, self.host)
+            except Exception:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            async with self.lock:
+                await self.verify()
+                require(os.path.samestat(self.file, self.binding.lstat()), "handoff withdrawn")
+                value = self.identity if method == DESCRIBE else self.scene.snapshot()
+                body = json.dumps(dict(jsonrpc="2.0", id=1, result=value),
+                                  allow_nan=False, separators=(",", ":")).encode()
+                require(len(body) <= 1 << 20, "observer reply too large")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             b"Cache-Control: no-store\r\nConnection: close\r\nContent-Length: "
+                             + str(len(body)).encode() + b"\r\n\r\n" + body)
+                await writer.drain()
+        except Exception:
+            self.retire("observation lost")
+        finally:
+            writer.close()
+
+    def detach(self):
+        if self.subscribed:
+            # Only our socket, only the original connected peer, once.
+            with suppress(OSError):
+                self.send(b"spectate off " + bytes(self.address))
+
+    async def run(self):
+        self.source = private_socket(self.target)
+        self.directory.mkdir(mode=0o700)
+        require(self.address.is_absolute() and not any(chr(b).isspace() for b in bytes(self.address)),
+                "use an absolute path without spaces")
+        with ExitStack() as self.stack:
+            self.sock = self.stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            self.sock.setblocking(False)
+            self.sock.bind(str(self.address))
+            self.stack.callback(self.address.unlink, missing_ok=True)
+            self.sock.connect(str(self.target))
+            self.loop.add_reader(self.sock, self.receive)
+            self.stack.callback(self.loop.remove_reader, self.sock)
+            self.stack.callback(self.detach)
+            self.stack.callback(self.retire, "stopped")
+            await self.verify()
+            self.subscribed = True
+            ack, _ = await self.query(b"spectate on " + bytes(self.address))
+            require(ack == b"subscribed\n" and self.scene.ready, "missing complete snapshot")
+            async with await asyncio.start_server(self.serve, "127.0.0.1", 0, start_serving=False) as server:
+                port = server.sockets[0].getsockname()[1]
+                self.host = f"127.0.0.1:{port}"
+                await self.verify()
+                self.scene.snapshot()
+                row = dict(source="WarcraftBuddy", port=port, mapId=self.scene.map_id,
+                           sessionId=self.identity["sessionId"], characterGuid=self.identity["characterGuid"])
+                tmp = self.directory / "binding.new"
+                with tmp.open("x") as out:
+                    os.fchmod(out.fileno(), 0o600)
+                    json.dump(row, out)
+                    self.file = os.fstat(out.fileno())
+                await server.start_serving()
+                self.check_socket()
+                os.link(tmp, self.binding)
+                tmp.unlink()
+                self.ready.set()
+                print("SPC1 observation ready, map", self.scene.map_id, flush=True)
+                await self.done.wait()
+
+
+async def main(args):
+    watch = Watch(args.socket, args.guid, args.map, args.directory)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        watch.loop.add_signal_handler(sig, watch.retire, "owner stop")
+    await watch.run()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("socket", type=Path)
+    parser.add_argument("guid", type=int)
+    parser.add_argument("map", type=int, choices=BATTLEGROUNDS)
+    parser.add_argument("directory", type=Path)
+    asyncio.run(main(parser.parse_args()))
