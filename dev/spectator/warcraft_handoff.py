@@ -98,8 +98,8 @@ def _children_closed(cleanup):
     # stop_child can record an already dead process without an error key.
     # A clean private monitor exit is expected on viewer withdrawal. The
     # display, renderer and observer must instead survive until teardown.
-    if set(cleanup) != {"gpu_finalize", "final_media", "wineserver", "private_watch",
-                        "display", "renderer", "observer"}:
+    if not {"gpu_finalize", "final_media", "wineserver", "private_watch",
+            "display", "renderer", "observer"}.issubset(cleanup):
         return False
     for role in ("display", "renderer", "observer", "private_watch", "wineserver"):
         result = cleanup[role]
