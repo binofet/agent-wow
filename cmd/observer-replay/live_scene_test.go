@@ -32,7 +32,11 @@ func TestLiveSceneObservedModelsAndCreateWire(t *testing.T) {
 	for guid, u := range scene {
 		body := u.create(44)
 		n := len(packedGUID(guid))
-		if body[4] != 2 || !bytes.Equal(body[5:5+n], packedGUID(guid)) || binary.LittleEndian.Uint16(body[6+n:]) != 0x20 {
+		wantCreate, wantFlags := byte(2), uint16(0x20)
+		if u.player {
+			wantCreate, wantFlags = 3, 0x60
+		}
+		if body[4] != wantCreate || !bytes.Equal(body[5:5+n], packedGUID(guid)) || binary.LittleEndian.Uint16(body[6+n:]) != wantFlags {
 			t.Fatalf("not other living unit: %x", body)
 		}
 		mask := 8 + n + 30 + 36
@@ -158,6 +162,30 @@ func TestLiveScenePreservesFinitePositiveModelScale(t *testing.T) {
 		u := s.scene(429, 1)[p.GUID]
 		if u.scale != v {
 			t.Fatalf("scale changed %v => %v", v, u.scale)
+		}
+	}
+}
+
+func TestLiveSceneCasterPublicAppearance(t *testing.T) {
+	u := sceneFixture(t)[3]
+	c := &u.character
+	c.Class = 5
+	c.CustomizationKnown = true
+	c.Skin, c.Face, c.HairStyle, c.HairColor, c.FacialHair = 1, 2, 3, 4, 5
+	c.VisibleItems[2], c.VisibleItems[4], c.VisibleItems[15] = 101, 102, 103
+	c.VisibleEnchantmentsKnown[15], c.VisibleEnchantments[15] = true, 0x12340056
+	n := len(packedGUID(c.GUID))
+	create := u.create(0)
+	values := u.values()
+	if create[4] != 3 || create[5+n] != 4 || binary.LittleEndian.Uint16(create[6+n:]) != 0x60 || values[4] != 0 {
+		t.Fatal("expected other player CREATE_OBJECT2 and VALUES")
+	}
+	for _, payload := range [][]byte{create[8+n+30+36:], values[5+n:]} {
+		fields := readViewTestFields(t, payload)
+		for k, want := range map[int]uint32{2: 0x19, 0x17: 0x10501, 0x43: 50, 0x44: 50, 0x99: 0x04030201, 0x9a: 5, 0x11f: 101, 0x123: 102, 0x139: 103, 0x13a: 0x12340056} {
+			if fields[k] != want {
+				t.Fatalf("field %#x got %#x want %#x", k, fields[k], want)
+			}
 		}
 	}
 }

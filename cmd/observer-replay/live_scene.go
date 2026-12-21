@@ -185,13 +185,16 @@ func (u liveSceneUnit) create(at uint32) []byte {
 		return nil
 	}
 	body := binary.LittleEndian.AppendUint32(nil, 1)
-	body = append(body, 2) // CREATE_OBJECT: other units never get the SELF bit.
-	body = append(body, packedGUID(u.character.GUID)...)
-	typ := byte(3)
+	create, typ, flags := byte(2), byte(3), uint16(0x20)
 	if u.player {
-		typ = 4
+		// AzerothCore BuildCreateUpdateBlockForPlayer uses CREATE_OBJECT2
+		// for players with LIVING | STATIONARY_POSITION. LIVING supplies
+		// the position once, and only the viewing player gets SELF.
+		create, typ, flags = 3, 4, 0x60
 	}
-	body = binary.LittleEndian.AppendUint16(append(body, typ), 0x20) // LIVING only
+	body = append(body, create)
+	body = append(body, packedGUID(u.character.GUID)...)
+	body = binary.LittleEndian.AppendUint16(append(body, typ), flags)
 	position := liveWorldPosition(u.pose)
 	body = append(body, liveMovementInfo(position[4:], at)...)
 	for _, speed := range []float32{2.5, 7, 4.5, 4.72, 2.5, 7, 4.5, math.Pi, math.Pi} {
