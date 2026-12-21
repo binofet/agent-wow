@@ -93,7 +93,7 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
     and obtain True from arm(invalidate) before granting use. invalidate()
     runs synchronously before EOF and must never wait on offer, check or
     cleanup. Still check before use and invalidate on readability (including
-    writer death). withdraw(take, reason) runs outside the guard and must
+    writer death). withdraw(take, reason) runs after EOF and must
     not wait on offer. No callback is retried. A lapse ends this stage and
     leaves the recorder alone. A fresh stage needs new clearance and drops
     the entire initial prefix before creating a distinct take.
@@ -148,8 +148,8 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
         cancel, signal = os.pipe2(os.O_CLOEXEC)
         stack.callback(os.close, cancel)
         stack.callback(os.close, signal)
-        # Input, attestation, offer and withdrawal can stall independently.
-        # Only the receiver's pre-EOF invalidator runs under the guard.
+        # Keep guard independent of input, attestation and delivery. Neither
+        # stage lock may be held when calling the receiver on detachment.
         sampling = threading.Lock()
         guard = threading.Lock()
         clock = _CoverageClock(first)
@@ -176,42 +176,48 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
 
         def detach_locked():
             nonlocal active, revoke_writer, invalidator
-            take, active = active, None
-            if take is not None:
-                writer, revoke_writer = revoke_writer, None
-                invalidate, invalidator = invalidator, None
-                # Consume both once. A suspended grant must be invalid before
-                # the receiver or its independent guard can observe EOF.
+            if active is None:
+                return None
+            detached = active, invalidator, revoke_writer
+            active = invalidator = revoke_writer = None
+            return detached
+
+        def retire(detached, reason):
+            # Called outside both locks. Use only the detached writer, even
+            # if another take starts while the receiver is invalidating.
+            if detached is None:
+                return
+            take, invalidate, writer = detached
+            try:
                 try:
-                    try:
-                        if invalidate is not None:
-                            invalidate()
-                    finally:
-                        os.close(writer)
-                except BaseException as exc:
-                    # Even a discard must now stop the stage. Wake blocked
-                    # readers and still withdraw the detached take below.
+                    if invalidate is not None:
+                        invalidate()
+                finally:
+                    os.close(writer)
+            except BaseException as exc:
+                # Even a discard must now stop the stage. Wake blocked
+                # readers before calling out to withdrawal. Never retry.
+                with guard:
                     end_locked(exc)
-            return take
+            withdraw(take, reason)
 
         def revoke(take, reason):
             with guard:
                 if active != take:
                     return
-                detach_locked()
-            withdraw(take, reason)
+                detached = detach_locked()
+            retire(detached, reason)
 
         def finish(error=None):
             with guard:
-                if ended.is_set():
+                if ended.is_set() and active is None:
                     return
-                take = detach_locked()
+                detached = detach_locked()
                 end_locked(error)
-            if take is not None:
-                try:
-                    withdraw(take, "lost viewer or clearance")
-                except BaseException as exc:
-                    failures.append(exc)
+            try:
+                retire(detached, "lost viewer or clearance")
+            except BaseException as exc:
+                failures.append(exc)
 
         def sample_source():
             with sampling:
@@ -238,7 +244,7 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                     if current.get("discardThroughSequence", 0) > start_boundary:
                         expired = detach_locked()
             if expired is not None:
-                withdraw(expired, "no new picture for a receiver block")
+                retire(expired, "no new picture for a receiver block")
                 require(not ended.is_set(), "recording withdrawn")
             return sample
 

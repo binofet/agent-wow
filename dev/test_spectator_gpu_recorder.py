@@ -1374,6 +1374,9 @@ class SceneDeliveryTest(unittest.TestCase):
         self.addCleanup(os.close, self.signal)
         self.readers = {}
         self.events = []
+        self.locks = threading.Lock(), threading.Lock()
+        self.watching = threading.Event()
+        self.workers = []
 
     def deliver(self, extract, offer, on_check=None):
         from spectator import scene_delivery as delivery
@@ -1402,13 +1405,20 @@ class SceneDeliveryTest(unittest.TestCase):
             self.assertEqual(os.read(reader, 1), b"")
             self.events.append(("withdraw", take))
 
+        def worker(**kwargs):
+            thread = threading.Thread(**kwargs)
+            self.workers.append(thread)
+            return thread
+
         # Drive coverage and extraction explicitly. The independent watcher
         # waits for actual loss or cancellation, without a wall-clock race.
         av = SimpleNamespace(open=lambda *args, **kwargs: nullcontext())
+        threads = SimpleNamespace(Thread=worker, Event=threading.Event, Lock=Mock(side_effect=self.locks))
         with patch.dict(sys.modules, av=av), patch.object(delivery, "extract", extract), \
+                patch.object(delivery, "threading", threads), \
                 patch.object(delivery, "read", read), patch.object(delivery, "_checked", return_value=True), \
                 patch.object(delivery, "_children", return_value=[]), patch.object(delivery, "_CoverageClock") as clock:
-            clock.return_value.remaining.return_value = None
+            clock.return_value.remaining.side_effect = self.watching.set
             delivery.stage(self.directory, self.bindings, self.output, attest=attest, loss_fd=self.loss,
                            offer=receive, withdraw=withdraw, report_gap=Mock())
 
@@ -1423,6 +1433,12 @@ class SceneDeliveryTest(unittest.TestCase):
     def test_discard_invalidates_before_eof_and_old_take_cannot_touch_replacement(self):
         arms = {}
 
+        def invalidate(take):
+            for lock in self.locks:
+                self.assertTrue(lock.acquire(blocking=False))
+                lock.release()
+            self.invalidate(take)
+
         def offer(block, reader, arm, check):
             take = block.take
             if block.sequence:
@@ -1432,10 +1448,11 @@ class SceneDeliveryTest(unittest.TestCase):
                 self.assertIs(old(Mock()), False)
             arms[take] = arm
             self.assertIs(arm(None), False)
-            self.assertIs(arm(lambda: self.invalidate(take)), True)
+            self.assertIs(arm(lambda: invalidate(take)), True)
             self.assertIs(arm(Mock()), False)
 
         def extract(*args, emit, observe, withdraw, **kwargs):
+            self.watching.wait()  # The clock worker has taken its initial sample.
             emit(self.block("first"))
             emit(self.block("first", 1))
             self.status["discardThroughSequence"] = 1
@@ -1486,6 +1503,12 @@ class SceneDeliveryTest(unittest.TestCase):
         self.assertEqual(self.events, [("withdraw", "lost")])
 
     def test_failed_invalidation_still_closes_exact_writer_and_withdraws_once(self):
+        self.failed_invalidation(discard=False)
+
+    def test_failed_discard_invalidation_wakes_workers_and_withdraws_once(self):
+        self.failed_invalidation(discard=True)
+
+    def failed_invalidation(self, *, discard):
         error = OSError("cannot invalidate")
 
         def invalidate():
@@ -1495,13 +1518,19 @@ class SceneDeliveryTest(unittest.TestCase):
         def offer(block, reader, arm, check):
             self.assertIs(arm(invalidate), True)
 
-        def extract(*args, emit, **kwargs):
+        def extract(*args, emit, observe, **kwargs):
             emit(self.block("original"))
+            if discard:
+                self.status["discardThroughSequence"] = 1
+                observe()
+                self.events.append(("continued", "original"))
 
         with self.assertRaisesRegex(RuntimeError, "lost delivery guard") as caught:
             self.deliver(extract, offer)
         self.assertIs(caught.exception.__cause__, error)
         self.assertEqual(self.events, [("invalidate", "original"), ("withdraw", "original")])
+        self.assertEqual(len(self.workers), 2)
+        self.assertFalse(any(thread.is_alive() for thread in self.workers))
         os.write(self.signal, b"x")
         self.assertEqual(os.read(self.loss, 1), b"x")
 
