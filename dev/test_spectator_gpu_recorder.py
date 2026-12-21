@@ -42,15 +42,15 @@ class OffscreenRecorderTest(unittest.TestCase):
         from partyline import scene_receiver as receiver
 
         with patch.object(Path, "home", return_value=self.root):
-            for source in (None, ("", 489), ("", 529), ("new", 530), ("new", "489"),
-                           ("new", "529"), ("new", 529.0)):
+            for source in (None, ("", 489), ("", 529), ("", 30), ("new", 530), ("new", "489"),
+                           ("new", "529"), ("new", 529.0), ("new", "30"), ("new", 30.0)):
                 with self.subTest(source=source), self.assertRaises(ValueError):
                     receiver.SceneReceiver("PVP", warcraftbuddy=source)
             for lane in ("INSTANCE", "WORLD"):
                 with self.assertRaises(ValueError):
                     receiver.SceneReceiver(lane, warcraftbuddy=("new", 489))
                 self.assertEqual(receiver.SceneReceiver(lane).output.name, lane)
-            for map_id, extra in ((489, {}), (529, {"mapId": 529})):
+            for map_id, extra in ((489, {}), (529, {"mapId": 529}), (30, {"mapId": 30})):
                 with (self.subTest(map_id=map_id),
                       receiver.SceneReceiver("PVP", warcraftbuddy=("new", map_id)) as camera):
                     block = SimpleNamespace(lane="PVP", generation="previous", take="a"*32,
@@ -64,8 +64,9 @@ class OffscreenRecorderTest(unittest.TestCase):
                     with patch.object(receiver, "_Take") as take:
                         block.manifest = b'{"until":"owner-stop"}'
                         take.return_value.binding = {}
+                        take.return_value.offer.side_effect = lambda *_: self.assertEqual(
+                            take.return_value.binding, extra)
                         camera.offer(block, folder, lambda: True, -1)
-                        self.assertEqual(take.return_value.binding, extra)
                         block.generation = "next"
                         with self.assertRaises(ValueError):
                             camera.offer(block, folder, lambda: True, -1)
