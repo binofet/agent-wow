@@ -41,6 +41,7 @@ type liveBuddy struct {
 }
 
 type liveFrame struct {
+	states      map[uint32]int32
 	publicNames map[uint64]ViewCharacter
 	creatures   map[uint64]visibleCreature
 	pose        ViewPose
@@ -106,7 +107,8 @@ type liveSnapshot struct {
 	Self            struct {
 		liveSelfState
 		LiveActionVisuals
-		PositionRevision uint64 `json:"positionRevision,string"`
+		PositionRevision uint64           `json:"positionRevision,string"`
+		WorldStates      map[uint32]int32 `json:"worldStates"`
 		Combat           liveCombatFeed
 	}
 	DiscoveryAnchor *liveDiscoveryAnchor
@@ -274,6 +276,7 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 	frame := liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals, scene: snapshot.scene(p.MapID, p.GUID)}
 	if b.observationOnly {
 		frame.combat = p.Combat
+		frame.states = p.WorldStates
 		frame.publicNames = frame.observedNames(p.CharacterName, snapshot.NearbyPlayers)
 		frame.creatures = frame.observedCreatures(snapshot.NearbyCreatures)
 		if self, ok := frame.publicNames[p.GUID]; ok {
@@ -501,6 +504,12 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				if err := next.visuals.sendChanges(world, next.actor.GUID, previous.visuals); err != nil {
 					return err
 				}
+				if next.states == nil {
+					next.states = previous.states
+				}
+				if err := sendMatchStates(world, previous.states, next); err != nil {
+					return err
+				}
 				if err := sendLiveScene(world, previous.scene, next.scene, &sequence); err != nil {
 					return err
 				}
@@ -581,6 +590,9 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 	}
 	sequence.splineID++
 	if err := frame.visuals.sendChanges(world, frame.actor.GUID, LiveActionVisuals{}); err != nil {
+		return err
+	}
+	if err := sendMatchStates(world, nil, frame); err != nil {
 		return err
 	}
 	return sendLiveScene(world, nil, frame.scene, sequence)
