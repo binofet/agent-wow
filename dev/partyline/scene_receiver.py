@@ -1,8 +1,9 @@
 """Accept only the explicit, revocable offers of one filtered scene writer.
 
 The source owner supplies one SceneReceiver to one scene_delivery.stage call.
-Offer and context exit run on its commit thread. A stop callback may run on
-any thread, including recursively from the owner's clearance check.
+Offer and context exit run on its commit thread. The fourth offer argument
+is (revocation read end, arm). The stage calls the armed invalidator before
+closing the writer. Withdrawal can re-enter from the owner's clearance check.
 """
 from contextlib import ExitStack
 import fcntl
@@ -22,6 +23,11 @@ from . import cli, mux, pvp, release, terminal, warsong
 from .mux import require
 
 
+# cli.stamp rejects any control larger than 4096 bytes, even at mode 0600.
+# Nothing writes the control contents again after the hidden rename.
+_RETIRED_SIZE = 4096 + 1
+
+
 class _Control(warsong._Handoff):
     """Arm revocation while the ordinary single-writer pin is still hidden."""
     def __init__(self, folder, lane, revoked, stop):
@@ -31,9 +37,37 @@ class _Control(warsong._Handoff):
         self.child = self.listener = self.recheck = None
         self.poll = select.poll()
         self.poll.register(revoked, select.POLLIN)
+        self._latch = threading.Lock()
+        self._armed = self._invalid_version = None
+        self.invalidated = False
+
+    def invalidate(self):
+        """Before EOF, make even a suspended final chmod unable to grant.
+
+        No offer, check, process wait, path lookup or cleanup under this
+        latch. It protects the lifetime of the exact staged descriptor.
+        In particular, never acquire _withdrawals here: the grant can
+        be suspended holding it after its last stopped() check.
+        """
+        with self._latch:
+            if self.invalidated:
+                return
+            self.invalidated = True
+            if self._armed is None:
+                return  # Earlier than arm, or already disabled.
+            pin, (hidden, _) = self._armed
+            current = os.fstat(pin)
+            if (stat.S_IMODE(current.st_mode) not in (0, 0o600)
+                    or warsong._stamp(current, permissions=0)[0] != hidden):
+                return  # Never mutate a different version.
+            os.ftruncate(pin, _RETIRED_SIZE)
+            changed = os.fstat(pin)
+            require(changed.st_size == _RETIRED_SIZE and changed.st_nlink == 1
+                    and changed.st_uid == current.st_uid)
+            self._invalid_version = warsong._stamp(changed, permissions=0)[0]
 
     def lost(self):
-        return self.retired or self.stop.is_set() or bool(self.poll.poll(0))
+        return self.invalidated or self.retired or self.stop.is_set() or bool(self.poll.poll(0))
 
     def grant(self, binding, allowed, stopped):
         self.recheck = allowed
@@ -46,6 +80,11 @@ class _Control(warsong._Handoff):
         with self._withdrawals:
             if self.retired:
                 return
+            with self._latch:
+                if self.invalidated:
+                    self.retired = True
+                    return
+                self._armed = self.published
             pin = os.dup(self.published[0])
         try:
             # Neither the source's write end nor any other owner descriptor
@@ -100,7 +139,20 @@ class _Control(warsong._Handoff):
 
     def _disable(self):
         super()._disable()
-        if self.published is not None and self.child is not None:
+        # _withdrawals excludes grants here. The old version is now hidden
+        # or the invalidator changed its contents. Retire that exact version
+        # only, then let _remove compare the name under the directory lock.
+        with self._latch:
+            self._armed = None
+            retired = self._invalid_version
+        if self.published is not None and retired is not None:
+            pin = self.published[0]
+            current = os.fstat(pin)
+            if warsong._stamp(current, permissions=0)[0] == retired:
+                self.disabled = retired, None
+                if stat.S_IMODE(current.st_mode) == 0o600:
+                    os.fchmod(pin, 0)
+        elif self.published is not None and self.child is not None:
             # Either process may have disabled this exact descriptor first.
             # Reconcile mode zero under the existing directory lock. Never
             # adopt a changed inode, owner, data stamp, size or link count.
@@ -108,6 +160,13 @@ class _Control(warsong._Handoff):
             current = os.fstat(pin)
             if warsong._stamp(current, permissions=0o600)[0] == identity:
                 self.disabled = warsong._stamp(current, permissions=0)[0], None
+
+    def _release_pin(self):
+        # Also cover an exceptional exit from _disable. A late callback
+        # must never see a descriptor number after it can be reused.
+        with self._latch:
+            self._armed = None
+        super()._release_pin()
 
     def close(self):
         try:
@@ -259,11 +318,16 @@ class SceneReceiver:
         with self.lock:
             self.retired.add(take)
             if self.active is not None and self.active.name == take:
-                self.active.stop.set()
+                try:
+                    self.active.control.invalidate()
+                finally:
+                    self.active.stop.set()
 
-    def offer(self, block, folder, check, revoked_fd):
+    def offer(self, block, folder, check, revocation):
         require(self.stack is not None)
         try:
+            require(type(revocation) is tuple and len(revocation) == 2)
+            revoked_fd, arm = revocation
             require(block.lane == self.lane and re.fullmatch("[0-9a-f]{32}", block.take)
                     and type(block.generation) is str and block.generation.strip()
                     and (self.generation is None or block.generation == self.generation)
@@ -274,6 +338,7 @@ class SceneReceiver:
                     require(self.active is None or self.active.name in self.retired)
                 self._finish()
                 active = _Take(self.stack, self.host, block, folder, revoked_fd)
+                require(callable(arm) and arm(active.control.invalidate) is True)
                 with self.lock:
                     require(block.take not in self.retired)
                     self.active = active
