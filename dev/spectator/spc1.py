@@ -25,6 +25,10 @@ VISUAL = {3, 0x17, 0x18, 0x20, 0x36, 0x37, 0x3B, 0x43, 0x44, 0x45, 0x4A,
 BATTLEGROUNDS = {30: 1, 489: 2, 529: 3}
 
 
+class SourceLoss(ValueError):
+    """An identified scene ended. A malformed or unknown record is different."""
+
+
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
@@ -102,12 +106,14 @@ class Scene:
         # Keep the scene unavailable on *any* failure, including truncation.
         self.ended = True
         magic, version, flags, seq, map_id, guid, _, _ = BATCH.unpack_from(batch)
-        require((magic, version, map_id, guid) == (b"SPC1", 1, self.map_id, self.guid),
-                "spectator binding changed")
+        require((magic, version, guid) == (b"SPC1", 1, self.guid), "spectator binding changed")
         require(flags == int(not self.ready) and len(batch) > BATCH.size, "snapshot boundary")
         if self.sequence is None:
             self.sequence = seq
-        require(seq == self.sequence, "spectator gap")
+        # Only a complete, understood batch can authorize a successor. We
+        # discard this terminal Scene even if its last record is malformed.
+        loss = ("player changed map" if map_id != self.map_id else
+                "spectator gap" if seq != self.sequence else None)
         if not flags:
             self.sequence = (seq + 1) & 0xFFFFFFFF
         offset = BATCH.size
@@ -132,8 +138,11 @@ class Scene:
                     self.seen.add(actor)
                     self._update(kind, actor, body)
             else:
-                self._update(kind, actor, body)
+                reason = self._update(kind, actor, body)
+                loss = loss or reason
             offset = end
+        if loss:
+            raise SourceLoss(loss)
         if self.ready:
             require(self._self() is not None, "missing observed player")
         self.ended = False
@@ -162,14 +171,19 @@ class Scene:
             if guid in self.units:
                 self.units[guid].words.update(changes)
         elif kind == 9:
-            require(not data and guid != self.guid, "player lost")
+            require(not data, "invalid destroy")
+            if guid == self.guid:
+                return "player lost"
             self.units.pop(guid, None)
+        elif kind == 10:
+            require(not data and guid == self.guid, "invalid clear")
+            return "world cleared"
         elif kind == 6:
             count, pad = VALUES.unpack_from(data)
             require(not pad and len(data) == 4 + 24 * count, "invalid aura length")
         else:
             # Cast and combat events carry no scene fields. No event feed.
-            require((kind, len(data)) in ((7, 12), (8, 24)), "clear or unknown record")
+            require((kind, len(data)) in ((7, 12), (8, 24)), "unknown record")
 
     def _self(self):
         unit = self.units.get(self.guid)
