@@ -1,4 +1,4 @@
-"""Accept only the explicit, revocable offers of one filtered PvE writer.
+"""Accept only the explicit, revocable offers of one filtered scene writer.
 
 The source owner supplies one SceneReceiver to one scene_delivery.stage call.
 Offer and context exit run on its commit thread. A stop callback may run on
@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from . import cli, mux, pvp, terminal, warsong
+from . import cli, mux, pvp, release, terminal, warsong
 from .mux import require
 
 
@@ -151,6 +151,8 @@ class _Take:
     def __init__(self, stack, host, block, folder, fd):
         self.name, self.generation, self.origin = block.take, block.generation, block.origin
         self.until = json.loads(block.manifest, object_pairs_hook=pvp.unique_fields)["until"]
+        if block.lane == "PVP":
+            require(self.until == release.OWNER_STOP)
         self.cutoff = pvp.Cutoff(self.until)
         self.sequence, self.seals = 0, {}
         self.target, self.assets = folder, host.assets
@@ -214,8 +216,20 @@ class _Take:
 
 class SceneReceiver:
     """Use offer and withdraw together, once per stage and lane, inside with."""
-    def __init__(self, lane):
-        require(lane in ("WORLD", "INSTANCE"))
+    def __init__(self, lane, *, warcraftbuddy=None):
+        # For the new spectator only, bind the owner's independently attested
+        # generation before any offer. The owner checks player, match and map
+        # on every observation and signals loss on a switch. The live sender
+        # labels PVP "Warsong team" even when the recording has no panel.
+        self.generation = None
+        if lane == "PVP":
+            require(type(warcraftbuddy) is tuple and len(warcraftbuddy) == 2)
+            generation, map_id = warcraftbuddy
+            require(type(generation) is str and generation.strip()
+                    and type(map_id) is int and map_id == 489)
+            self.generation = generation
+        else:
+            require(lane in ("WORLD", "INSTANCE") and warcraftbuddy is None)
         self.host = cli.Host(Path.home())
         self.output = self.host.home / ".local/share/atlas-fleet/incoming/party-line-goo35" / lane
         self.lane = lane
@@ -252,6 +266,7 @@ class SceneReceiver:
         try:
             require(block.lane == self.lane and re.fullmatch("[0-9a-f]{32}", block.take)
                     and type(block.generation) is str and block.generation.strip()
+                    and (self.generation is None or block.generation == self.generation)
                     and folder == self.output / block.take and type(block.origin) is int
                     and block.origin > 0 and type(block.sequence) is int)
             if block.sequence == 0:

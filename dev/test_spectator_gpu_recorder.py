@@ -36,6 +36,36 @@ class OffscreenRecorderTest(unittest.TestCase):
         stage(self.observer, self.package)
         self.video = VideoSettings(960, 600, 30, 30, 30, None, False)
 
+    def test_scene_receiver_requires_explicit_warcraftbuddy_warsong_generation(self):
+        from partyline import scene_receiver as receiver
+
+        with patch.object(Path, "home", return_value=self.root):
+            for source in (None, ("", 489), ("new", 529), ("new", "489")):
+                with self.subTest(source=source), self.assertRaises(ValueError):
+                    receiver.SceneReceiver("PVP", warcraftbuddy=source)
+            for lane in ("INSTANCE", "WORLD"):
+                with self.assertRaises(ValueError):
+                    receiver.SceneReceiver(lane, warcraftbuddy=("new", 489))
+                self.assertEqual(receiver.SceneReceiver(lane).output.name, lane)
+            with receiver.SceneReceiver("PVP", warcraftbuddy=("new", 489)) as camera:
+                block = SimpleNamespace(lane="PVP", generation="previous", take="a"*32,
+                                        sequence=0, origin=100, manifest=b'{"until":200}')
+                folder = camera.output / block.take
+                with self.assertRaises(ValueError):
+                    camera.offer(block, folder, lambda: True, -1)
+                block.generation = "new"
+                with self.assertRaises(ValueError):
+                    camera.offer(block, folder, lambda: True, -1)
+                with patch.object(receiver, "_Take") as take:
+                    block.manifest = b'{"until":"owner-stop"}'
+                    camera.offer(block, folder, lambda: True, -1)
+                    take.return_value.offer.assert_called_once()
+                    block.generation = "next"
+                    with self.assertRaises(ValueError):
+                        camera.offer(block, folder, lambda: True, -1)
+                    take.return_value.stop.set.assert_called_once()
+                    take.return_value.offer.assert_called_once()
+
     def test_scene_preparation_needs_current_positive_pair_but_airtime_still_waits(self):
         from partyline import scene_receiver as receiver
 
