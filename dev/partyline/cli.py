@@ -168,6 +168,7 @@ class BoundShot(sender.Verified):
     directory: Path
     identity: tuple
     original: sender.Verified
+    seals: tuple = ()
     _watch: _PinWatch = field(default_factory=_PinWatch, init=False, compare=False, repr=False)
 
     @property
@@ -190,6 +191,17 @@ class BoundShot(sender.Verified):
         for path, mask in ((self.control, common | written), (self.directory, common)):
             if libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
                 raise Problem("Cannot pin camera release")
+        # Public GPU cuts also pin both original manifests and media.
+        # Install watches before checking stamps to close the receive race.
+        if self.seals:
+            if len(self.seals) != 4 or self.sequence < 2:
+                raise Problem("Incomplete pair")
+            for i, expected in enumerate(self.seals):
+                suffix = ("json", "mkv")[i % 2]
+                path = self.directory / f"{self.sequence - 1 + i//2:06d}.{suffix}"
+                if (libc.inotify_add_watch(fd, os.fsencode(path), common | written) < 0
+                        or file_stamp(path, path.lstat()) != expected):
+                    raise Problem("Camera seal changed")
         events = select.poll()
         events.register(fd, select.POLLIN)
         header = struct.Struct("iIII")  # struct inotify_event
@@ -219,6 +231,9 @@ class BoundShot(sender.Verified):
         return changed
 
     def intact(self, now, *, wait=False):
+        return self._intact(now, wait, staging=False)
+
+    def _intact(self, now, wait, *, staging):
         # The lane, audio and compositor may share a pin. Serialize even the
         # first cached-property lookup, and latch a failed watch forever.
         # The final transport guard must never wait for a concurrent check.
@@ -227,16 +242,23 @@ class BoundShot(sender.Verified):
             return False
         try:
             return (not watch.failed and release.covers(self.until, now + mux.BLOCK_MS / 1000)
-                    and self.original.current(now) and not self.invalidated())
+                    and (self.original.staging(now) if staging else self.original.current(now))
+                    and not self.invalidated())
         except (OSError, Problem, AttributeError, RuntimeError, ValueError, struct.error):
             watch.failed = True
             return False
         finally:
             watch.lock.release()
 
+    def staging(self, now):
+        return self._current(now, staging=True)
+
     def current(self, now):
+        return self._current(now, staging=False)
+
+    def _current(self, now, *, staging):
         try:
-            if not self.intact(now, wait=True):
+            if not self._intact(now, True, staging=staging):
                 return False
             info = self.directory.lstat()
             return (self.oldest is not None
@@ -301,10 +323,10 @@ class Camera:
         write(adapter, code)
         self.reader = self.pvp.Reader(adapter, digest, until=self.args[-1])
 
-    def bound(self, item):
+    def bound(self, item, *, seals=()):
         return BoundShot(item.sequence, item.captured, item.flv, item.oldest, muted=item.muted,
                          control=self.control, version=self.version, until=self.args[-1],
-                         directory=Path(self.args[0]), identity=self.args[1], original=item)
+                         directory=Path(self.args[0]), identity=self.args[1], original=item, seals=seals)
 
     def active(self):
         try:
