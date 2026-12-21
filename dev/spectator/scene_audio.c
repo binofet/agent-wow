@@ -176,11 +176,14 @@ static void process(void *data) {
     struct spa_data *d = b->buffer->datas;
     struct spa_chunk *c = d->chunk;
     struct spa_meta_header *h = spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(*h));
-    if (!d->data || !c || c->flags || !c->size || c->size % 4 || c->stride != 4 ||
+    if (!d->data || !c || !c->size || c->size % 4 || c->stride != 4 ||
         c->size > sizeof(packet.data) || c->offset > d->maxsize || c->size > d->maxsize-c->offset ||
         (h && (h->offset || (h->flags & (SPA_META_HEADER_FLAG_DISCONT |
             SPA_META_HEADER_FLAG_CORRUPTED | SPA_META_HEADER_FLAG_GAP))))) stop();
-    if (t.ticks < (uint64_t)t.delay) {
+    /* An EMPTY startup quantum establishes neither PCM nor a clock origin.
+     * Mixed flags are fatal even at startup. Once started, any hole is loss. */
+    if (c->flags && c->flags != SPA_CHUNK_FLAG_EMPTY) stop();
+    if (c->flags == SPA_CHUNK_FLAG_EMPTY || t.ticks < (uint64_t)t.delay) {
         if (started || pw_stream_queue_buffer(stream, b) < 0) stop();
         return;
     }
