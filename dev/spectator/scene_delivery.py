@@ -382,11 +382,16 @@ def stage(directory, receivers, output, *, attest, loss_fd, offer, withdraw, rep
                     if boundary > start_boundary:
                         start_boundary = boundary
                         if inputs is not None:
-                            inputs.invalidate()
+                            inputs.invalidate(discard=boundary)
                         expired = detach_locked()
             if expired is not None:
                 retire(expired, "no new picture for a receiver block")
                 require(not ended.is_set(), "recording withdrawn")
+            # Both the status monitor and synchronous checks advance the
+            # same take. Never hold the sampling or withdrawal locks while
+            # scheduling an optional read.
+            if inputs is not None:
+                inputs.sample_panel(sample)
             return sample
 
         def observe():

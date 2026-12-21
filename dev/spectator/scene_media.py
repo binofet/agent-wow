@@ -10,7 +10,14 @@ import subprocess
 import threading
 import time
 
+from partyline import mux
+
 from .scene_blocks import BLOCK_NS, MUTE, NS, _checked, require
+
+
+def _panel_expired(origin, sequence, now_ns):
+    # Same exclusive upper bound as scene_receiver._seal, from block start.
+    return now_ns >= (origin + mux.MAX_CAMERA_AGE_SECONDS) * NS + sequence * BLOCK_NS
 
 
 def _audio_epoch(sample):
@@ -120,15 +127,22 @@ class Inputs:
         self.lost = lost
         self.lock = threading.Lock()
         self.busy = self.closed = False
-        self.pending = self.graphic = self.receipt = None
+        self.pending = self.receipt = None
+        self.discard = first.status.get("discardThroughSequence", 0)
+        self.timeline = None
+        self.requested = -1
+        self.graphics = {}
         self.audio_attempted = False
         self.audio_take = self.audio_epoch = None
 
-    def invalidate(self, *, close=False):
+    def invalidate(self, *, close=False, discard=None):
         # No I/O or waits on a renderer, reader or the offer thread.
         with self.lock:
             self.closed |= close
-            self.pending = self.graphic = self.receipt = None
+            if discard is not None:
+                self.discard = discard
+            self.pending = self.timeline = self.receipt = None
+            self.graphics.clear()
             # Disarm before waking the adapter's waiter. This adapter is
             # single-use, including when the next picture starts a new take.
             self.audio_attempted = True
@@ -189,11 +203,37 @@ class Inputs:
     def begin(self, sample, take, sequence, origin):
         if sequence == 0:
             self._attach_audio(sample, take, origin)
-        if not self.first.allows_panel():
-            return
-        with self.lock:
-            if self.busy or self.closed:
+            if not self.first.allows_panel():
                 return
+            with self.lock:
+                if (self.closed or self.timeline is not None
+                        or self.discard != sample.status.get("discardThroughSequence", 0)):
+                    return
+                self.timeline = take, origin
+                self.requested = -1
+        self.sample_panel(sample)
+
+    def sample_panel(self, sample):
+        """Schedule from the checked recorder tail, independent of delivery."""
+        with self.lock:
+            if (self.closed or self.timeline is None
+                    or self.discard != sample.status.get("discardThroughSequence", 0)):
+                return
+            take, origin = self.timeline
+            tail = min(sample.through_ns, sample.status["lastFrameUtcBoundsNs"][1])
+            # Prune even when a read or render stalls. Cancel only its
+            # token. The worker still owns busy and must report a changed
+            # identity on a late reply. Only the recorder schedules reads.
+            now = max(tail, time.time_ns())
+            for index in tuple(self.graphics):
+                if _panel_expired(origin, index, now):
+                    del self.graphics[index]
+            if self.pending is not None and _panel_expired(origin, self.requested, now):
+                self.pending = None
+            sequence = (tail - origin * NS) // BLOCK_NS
+            if self.busy or sequence <= self.requested or not sample.allows_panel():
+                return
+            self.requested = sequence
             token = self.pending = object()
             self.busy = True
         try:
@@ -201,6 +241,7 @@ class Inputs:
                              name="filtered camera statistics", daemon=True).start()
         except RuntimeError:
             with self.lock:
+                self.pending = None
                 self.busy = False
 
     def _wanted(self, token):
@@ -292,7 +333,9 @@ class Inputs:
         finally:
             with self.lock:
                 if token is self.pending:
-                    self.graphic = graphic
+                    self.pending = None
+                    if graphic is not None and not _panel_expired(origin, sequence, time.time_ns()):
+                        self.graphics[sequence] = graphic
                 self.busy = False
 
     def _can_cut(self, sample, take):
@@ -308,10 +351,17 @@ class Inputs:
 
     def consume(self, sample, take, sequence, origin, rows):
         with self.lock:
-            graphic = self.graphic
-            self.pending = self.graphic = None
+            graphic = None
+            if self.timeline == (take, origin):
+                graphic = self.graphics.pop(sequence, None)
+                # An older offer may return while a newer read is still
+                # running. Only cancel work for an already consumed cut.
+                if sequence >= self.requested:
+                    self.requested = sequence
+                    self.pending = None
         args = sample, take, sequence, origin, rows
-        if graphic is not None and not graphic.covers(*args):
+        if graphic is not None and (_panel_expired(origin, sequence, time.time_ns())
+                                    or not graphic.covers(*args)):
             graphic = None
         sound = None
         if self._can_cut(sample, take):

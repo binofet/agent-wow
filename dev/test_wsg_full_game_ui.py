@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from partyline import cli, scene_receiver, warsong
+from partyline import cli, mux, scene_receiver, warsong
 from spectator import gpu_capture as gpu, scene_blocks as blocks
 from spectator.scene_media import Inputs
 
@@ -122,6 +122,7 @@ class GameUITest(unittest.TestCase):
             for closed in (False, True):
                 losses, calls = [], []
                 inputs = Inputs(bound, None, losses.append)
+                inputs.timeline = ("take", 8)
                 token = inputs.pending = object()
 
                 def reply(method):
@@ -147,6 +148,132 @@ class GameUITest(unittest.TestCase):
         with patch.object(blocks.View, "_read", side_effect=[identity, {"self": actor}, identity]):
             self.assertEqual(inputs._snapshot(token), {"self": actor})
         self.assertFalse(losses)
+
+    def check_capture_during_delivery(self, bound):
+        # Drive the independent recorder updates without sleeping or running
+        # an encoder. A held worker models the ordering of a pending RPC.
+        inputs = Inputs(bound, None, self.fail)
+        take, origin = "a"*32, 10
+        identity = dict(sessionId=bound.view.session, characterGuid=bound.view.body, observationOnly=True)
+        if bound.bridge_pid is not None:
+            identity["pid"] = bound.bridge_pid
+        actor = dict(guid=bound.view.body, present=True, mapKnown=True, mapId=bound.map_id, positionKnown=True)
+
+        def tick(index, slot=1):
+            frame = index * blocks.PICTURES + slot
+            now = origin * blocks.NS + frame * blocks.NS // blocks.FPS
+            clock.return_value = now
+            video = bound.status["video"]
+            health = dict(video["captureHealth"], frames=frame+2)
+            status = dict(bound.status, sceneThroughUtcNs=now, lastFrameUtcBoundsNs=[now-4000, now],
+                          lastCoveredSequence=frame+2, coveredFrames=frame+1, lastCoveredSlot=frame,
+                          video=dict(video, captureHealth=health))
+            sample = replace(bound, through_ns=now, status=status)
+            self.assertEqual(blocks._checked(sample), inputs.pin)
+            inputs.sample_panel(sample)
+            return sample
+
+        def finish_read(index):
+            job = worker.call_args.kwargs
+            self.assertEqual(job["args"][1:], (take, index, origin))
+            others = [dict(actor, guid=str(10+i)) for i in range(index % 3 + 1)]
+            scene = {"self": dict(actor, visiblePartyCount=len(others)+1), "nearbyPlayers": others}
+            with patch.object(blocks.View, "_read", side_effect=[identity, scene, identity]):
+                job["target"](*job["args"])
+
+        def consume(index, sample):
+            slots = range(index * blocks.PICTURES, (index+1) * blocks.PICTURES)
+            times = (origin * blocks.NS + i*blocks.NS//blocks.FPS for i in slots)
+            rows = tuple((i+2, i*1_000_000//blocks.FPS, t-4000, t, i) for i, t in zip(slots, times))
+            args = sample, take, index, origin, rows
+            graphic, sound = inputs.consume(*args)
+            self.assertIsNone(sound)
+            self.assertEqual(inputs.consume(*args), (None, None))
+            block = blocks._block(*args, b"media", graphic=graphic)
+            self.assertTrue(inputs.issue(block, sample, graphic, None))
+            self.assertIs(inputs.check(block, sample).graphic, graphic)
+            inputs.release()
+            return json.loads(block.manifest)
+
+        with patch.object(blocks.time, "time_ns") as clock, patch("spectator.scene_media.threading.Thread") as worker, \
+                patch("spectator.scene_media.subprocess.run") as render:
+            render.return_value.stdout = bytes(1280 * 720 * 3 // 2)
+            inputs.begin(tick(0), take, 0, origin)
+            finish_read(0)
+            # The first offer blocks past the entire following interval.
+            # Consumption and release must leave the next read untouched.
+            first = consume(0, tick(1))
+            finish_read(1)
+            current = tick(2)
+            finish_read(2)
+            inputs.begin(current, take, 1, origin)  # delayed extractor catches up
+            second = consume(1, current)
+            third = consume(2, tick(3, blocks.PICTURES-1))
+            self.assertEqual(worker.call_count, 4)
+            for i, row in enumerate((first, second, third)):
+                self.assertEqual((row["sequence"], row["panel"], row["gameAudio"]), (i, bound.lane, False))
+                self.assertEqual(row["statistics"]["nearbyPlayers"], i+1)
+                if bound.lane != "PVP":
+                    self.assertEqual(row["statistics"]["visiblePartyCount"], i+2)
+            # Inside the display interval but no longer bracketed by actual
+            # capture. Then a delayed worker misses its interval entirely.
+            finish_read(3)
+            self.assertEqual(consume(3, tick(4))["panel"], "none")
+            tick(5)
+            finish_read(4)
+            self.assertEqual(consume(4, tick(5))["panel"], "none")
+            finish_read(5)
+            tick(6)
+            self.assertEqual(set(inputs.graphics), {5})
+
+            # Leave 5 queued and stall 6 inside the renderer. Keep the
+            # worker until it returns, even after both panels are too old.
+            age_slots = mux.MAX_CAMERA_AGE_SECONDS * blocks.FPS
+            observed = []
+
+            def stalled_render(*args, **kwargs):
+                for index, slot in ((5, age_slots-1), (5, age_slots), (6, age_slots)):
+                    tick(index, slot)
+                    observed.append((set(inputs.graphics), inputs.pending is not None, inputs.busy))
+                return render.return_value
+
+            render.side_effect = stalled_render
+            finish_read(6)
+            self.assertEqual(observed, [({5}, True, True), (set(), True, True), (set(), False, True)])
+            self.assertEqual(worker.call_count, 7)
+            self.assertFalse(inputs.graphics)
+            self.assertFalse(inputs.busy)
+
+            render.side_effect = None
+            fresh = 6 + age_slots // blocks.PICTURES
+            tick(fresh)
+            finish_read(fresh)
+            row = consume(fresh, tick(fresh+1))
+            self.assertEqual(row["statistics"]["nearbyPlayers"], fresh % 3 + 1)
+
+            # If the render returns before another status update, it
+            # must still check age before inserting its finished plate.
+            def late_render(*args, **kwargs):
+                clock.return_value += mux.MAX_CAMERA_AGE_SECONDS * blocks.NS
+                return render.return_value
+
+            render.side_effect = late_render
+            before = clock.return_value
+            finish_read(fresh+1)
+            self.assertEqual(clock.return_value - before, mux.MAX_CAMERA_AGE_SECONDS * blocks.NS)
+            self.assertFalse(inputs.graphics)
+            render.side_effect = None
+            current = fresh + 1 + age_slots // blocks.PICTURES
+            tick(current)
+            finish_read(current)
+            tick(current+1)
+            self.assertEqual(set(inputs.graphics), {current})
+            inputs.invalidate(discard=1)
+            finish_read(current+1)
+            self.assertFalse(inputs.graphics)
+            inputs.begin(tick(current+2), take, 0, origin)
+            self.assertIsNone(inputs.timeline)
+            self.assertEqual(worker.call_count, 11)
 
     def check_audio_without_panel(self, bound, alias):
         # Only a confirmed identity and isolated renderer can qualify.
@@ -316,6 +443,7 @@ class GameUITest(unittest.TestCase):
                             generation=sha256(session.encode()).hexdigest() if pvp else "owner")
             pin = blocks._checked(bound)
             self.check_observation_binding(bound)
+            self.check_capture_during_delivery(bound)
             self.assertNotEqual(pin, blocks._checked(replace(bound, view=replace(view, port=1235))))
             for wrong in (False, 489.0, 529.0, 2597, 429 if lane != "INSTANCE" else 0):
                 with self.assertRaises(ValueError):
