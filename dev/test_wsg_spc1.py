@@ -1,6 +1,7 @@
 """Synthetic spectator protocol cases. No client, media, publisher or game data."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -153,6 +154,8 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
             reply = json.loads((await self.rpc(method)).split(b"\r\n\r\n")[1])["result"]
             if method == DESCRIBE:
                 self.assertTrue(reply["observationOnly"])
+                self.assertEqual(reply["pid"], os.getpid())
+                self.assertNotIn("pid", self.row)
                 self.assertEqual(reply["sessionId"], self.row["sessionId"])
             else:
                 self.assertEqual(reply["self"]["guid"], self.row["characterGuid"])

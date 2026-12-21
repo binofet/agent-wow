@@ -68,7 +68,7 @@ class Watch:
         self.address = directory / "viewer.sock"
         self.binding = directory / "PVP.json"
         self.scene = Scene(guid, map_id)
-        self.identity = dict(observationOnly=True, sessionId="spc1-" + secrets.token_hex(16),
+        self.identity = dict(observationOnly=True, pid=os.getpid(), sessionId="spc1-" + secrets.token_hex(16),
                              characterGuid=str(guid))
         self.loop = asyncio.get_running_loop()
         self.lock = asyncio.Lock()
