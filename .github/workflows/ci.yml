@@ -51,6 +51,7 @@ jobs:
                 dev/spectator/scene_blocks.py|dev/spectator/scene_delivery.py|dev/spectator/scene_media.py) ;;
                 dev/spectator/spc1.py|dev/spectator/spc1_input.py|dev/spectator/warcraft_handoff.py|dev/spectator/warcraft_camera.py) ;;
                 cmd/observer-replay/live.go|cmd/observer-replay/live_names.go|cmd/observer-replay/live_scene.go) ;;
+                cmd/observer-replay/live_scene_test.go) ;;
                 cmd/observer-replay/observation_input.go|cmd/observer-replay/observation_input_test.go) ;;
                 cmd/observer-replay/world.go|cmd/observer-replay/visible_items.go|cmd/observer-replay/visible_items_test.go) ;;
                 cmd/observer-replay/visible_items.gz|dev/build-observer-items) ;;
@@ -279,7 +280,7 @@ jobs:
           fi
           go vet ./cmd/observer-replay
           go build -o "$RUNNER_TEMP/observer-replay" ./cmd/observer-replay
-          go test -race -count=1 -run 'Test(Observation|ObservedGear|VisibleEquipment|RecordedQueries|Live.*(Gear|Appearance|Visible|Name|ValuesClearKnownItems))' ./cmd/observer-replay
+          go test -race -count=1 -run 'Test(Observation|LiveScene|ObservedGear|VisibleEquipment|RecordedQueries|Live.*(Gear|Appearance|Visible|Name|ValuesClearKnownItems))' ./cmd/observer-replay
 
       - name: Check formatting
         if: matrix.partition == 'rest'
