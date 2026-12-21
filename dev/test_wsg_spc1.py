@@ -1,5 +1,6 @@
 """Synthetic spectator protocol cases. No client, media, publisher or game data."""
 import asyncio
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -198,6 +199,36 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"200 OK", await self.rpc(SNAPSHOT))
         await self.run_task
         self.assertFalse(self.watch.binding.exists())
+
+    async def test_camera_reads_real_binding_and_withdraws_during_silent_peer(self):
+        from spectator import warcraft_camera as camera
+
+        # Exercise both sides of the actual loopback connection. Only the
+        # WarcraftBuddy datagram peer is synthetic. No recorder is launched.
+        binding = camera.binding(self.watch.binding.read_bytes())
+        with ExitStack() as stack:
+            loss = camera._Loss(stack)
+            start = len(self.commands)
+            pid = await asyncio.to_thread(camera._describe, binding, loss)
+            self.assertEqual(pid, os.getpid())
+            await asyncio.to_thread(camera._verify, binding, pid, loss)
+            self.assertEqual(self.commands[start:], [b"status", b"bg", b"spectate"] * 3)
+
+            self.stalled = asyncio.Event()
+            read = asyncio.create_task(asyncio.to_thread(camera._verify, binding, pid, loss))
+            held = asyncio.create_task(self.stalled.wait())
+            done, _ = await asyncio.wait((read, held), return_when=asyncio.FIRST_COMPLETED)
+            if read in done:
+                held.cancel()
+                await read
+                self.fail("camera accepted a snapshot without a peer reply")
+            loss.withdraw()
+            with self.assertRaisesRegex(RuntimeError, "observer read withdrawn"):
+                await read
+        await self.run_task
+        self.assertFalse(self.watch.binding.exists())
+        self.assertFalse(self.watch.address.exists())
+        self.assertTrue(self.watch.scene.ended)
 
     async def test_viewer_leaves_during_unanswered_peer_query(self):
         self.stalled = asyncio.Event()
