@@ -297,14 +297,33 @@ func TestDisenchantAmbiguousStoreRetainsPendingAndLateProofNeverWrites(t *testin
 				}
 				// A new distinct press supersedes the pending record; it is
 				// kept as recorded and never replayed.
-				if _, err := s.Attempt(context.Background(), professionRequest(s, "after-pending-materials", 3275)); err != nil {
+				// The old worker has finished. Its hook fabricates disenchant
+				// replies and must never answer the replacement spell.
+				f.mu.Lock()
+				f.beforeSend = nil
+				f.mu.Unlock()
+				professionWaitPacket(t, f, opcode.CMSGAutostoreLootItem)
+				const spell = 3275
+				if _, err := s.Attempt(context.Background(), professionRequest(s, "after-pending-materials", spell)); err != nil {
 					t.Fatal("pending materials refused a new press", err)
+				}
+				// Exercise the ordering where the new cast wins the race
+				// with test teardown. Join its cleanup before checking writes.
+				professionWaitPacket(t, f, opcode.CMSGCastSpell)
+				s.mu.Lock()
+				replacement := s.last
+				s.mu.Unlock()
+				replacement.cancel()
+				professionWaitDone(t, replacement)
+				count := byte(replacement.receipt.CastCount)
+				if len(f.packets) != 4 || f.packets[2].Opcode != opcode.CMSGCastSpell ||
+					!reflect.DeepEqual(f.packets[2].Payload, castPacket(count, spell)) ||
+					f.packets[3].Opcode != opcode.CMSGCancelCast ||
+					!reflect.DeepEqual(f.packets[3].Payload, binary.LittleEndian.AppendUint32([]byte{count}, spell)) {
+					t.Fatal("expected only the replacement cast and its own cancellation")
 				}
 				s.mu.Lock()
 				ok := s.pendingDisenchant == nil && op.receipt.Superseded && op.receipt.Status == professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED
-				if s.active != nil {
-					s.active.cancel()
-				}
 				s.mu.Unlock()
 				if !ok {
 					t.Fatal("the pending disenchant lost its own receipt", op.receipt)
