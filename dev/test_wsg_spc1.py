@@ -8,7 +8,7 @@ import struct
 import tempfile
 import unittest
 
-from spectator.spc1 import BATCH, COUNT, ENTITY, FIELD, MOVE, RECORD, VALUES, Scene
+from spectator.spc1 import BATCH, BATTLEGROUNDS, COUNT, ENTITY, FIELD, MOVE, RECORD, VALUES, Scene
 from spectator.spc1_input import BUS, DESCRIBE, SNAPSHOT, Watch
 
 
@@ -62,6 +62,26 @@ class SpectatorScene(unittest.TestCase):
         self.assertEqual(scene.snapshot()["self"]["mapId"], 529)
         with self.assertRaises(ValueError):
             scene.apply(batch(STEP))
+
+    def test_alterac_split_full_field_of_view_still_has_one_observer(self):
+        self.assertEqual(BATTLEGROUNDS, {30: 1, 489: 2, 529: 3})
+        scene = Scene(42, 30)
+        scene.apply(batch(record(1, COUNT.pack(80)), *(avatar(i) for i in range(1, 41)),
+                          map_id=30, snapshot=True))
+        with self.assertRaises(ValueError):
+            scene.snapshot()
+        scene.apply(batch(*(avatar(i) for i in range(41, 81)), record(2, COUNT.pack(80)),
+                          map_id=30, snapshot=True))
+        scene.apply(batch(STEP, map_id=30))
+        view = scene.snapshot()
+        self.assertEqual((view["self"]["guid"], view["self"]["mapId"], view["self"]["x"]),
+                         ("42", 30, 10))
+        self.assertEqual(len(view["nearbyPlayers"]), 79)
+        self.assertLess(len(json.dumps(view)), 1 << 20)
+        with self.assertRaises(ValueError):
+            scene.apply(batch(STEP, seq=18, map_id=529))
+        with self.assertRaises(ValueError):
+            scene.snapshot()
 
     def test_discontinuity_is_terminal(self):
         for bad in [batch(STEP, seq=18), batch(STEP, guid=43), batch(STEP, map_id=529),

@@ -21,7 +21,8 @@ VALUES = Struct("<HH")
 # inventory, quest state, targets, account-related fields and nonvisual data.
 VISUAL = {3, 0x17, 0x18, 0x20, 0x36, 0x37, 0x3B, 0x43, 0x44, 0x45, 0x4A,
           0x96, 0x99, 0x9A, *range(0x19, 0x20), *range(0x21, 0x28), *range(0x11B, 0x141)}
-BATTLEGROUNDS = {489: 2, 529: 3}
+# Map -> live battleground type from WarcraftBuddy's observation-only bg read.
+BATTLEGROUNDS = {30: 1, 489: 2, 529: 3}
 
 
 def require(ok, reason):
