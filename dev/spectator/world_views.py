@@ -11,6 +11,13 @@ import stat
 import time
 
 
+def _unique(fields):
+    result = dict(fields)
+    if len(result) != len(fields):
+        raise ValueError("ambiguous filtered input")
+    return result
+
+
 @dataclass(frozen=True, repr=False)
 class View:
     port: int
@@ -33,7 +40,11 @@ class View:
             response = connection.getresponse()
             if response.status != 200 or response.getheader("Cache-Control") != "no-store":
                 raise ValueError("unavailable filtered input")
-            row = json.load(response)
+            # Same maxSnapshotBytes as cmd/observer-replay/live.go and SPC1.
+            raw = response.read((1 << 20) + 1)
+            if len(raw) > 1 << 20:
+                raise ValueError("oversize filtered input")
+            row = json.loads(raw, object_pairs_hook=_unique)
             if (set(row) != {"jsonrpc", "id", "result"} or row["jsonrpc"] != "2.0"
                     or type(row["id"]) is not int or row["id"] != 1):
                 raise ValueError("filtered input ended")

@@ -179,22 +179,57 @@ class _Control(warsong._Handoff):
                         self.listener.join()
 
 
-def _seal(block, until, directory):
+def _seal(block, until, directory, proof=None, binding=None):
+    from spectator.gpu_capture import FULL_GAME_UI
+    from spectator.scene_blocks import MUTE, _verify_media
+
     n = block.sequence
     start = block.origin + n * pvp.SECONDS
     end = start + pvp.SECONDS
     row = json.loads(block.manifest, object_pairs_hook=pvp.unique_fields)
+    # Never infer evidence from the public seal, even with a correct hash.
+    # check() returns the current stage's private, one-off receipt. Older
+    # silent producers do not need a graphics or audio module installed.
+    graphic = sound = None
+    if proof is not None and proof is not True:
+        from spectator.scene_media import Evidence
+        require(type(proof) is Evidence and proof.block is block and proof.active())
+        graphic, sound = proof.graphic, proof.sound
+        if graphic is not None or sound is not None:
+            require(type(proof.map_id) is int)
+            if block.lane == "PVP":
+                require(proof.map_id == (binding or {}).get("mapId", 489) == 489)
+    muted = pvp.scene_muted(row, block.lane, until)
     require(row["source"] == block.lane and row["take"] == block.take
             and type(row["sequence"]) is int and row["sequence"] == n
             and row["startUtc"] == pvp._utc(start) and row["endUtc"] == pvp._utc(end)
-            and row["durationMs"] == mux.BLOCK_MS and row["privacyCleared"] is True
+            and type(row["durationMs"]) is int and row["durationMs"] == mux.BLOCK_MS
+            and row["privacyCleared"] is True and row["gameUI"] == FULL_GAME_UI
             and row["live"] is True and row["recorded"] is False
-            and row["panel"] == "none" and pvp.scene_muted(row, block.lane, until)
+            and row["panel"] == ("none" if graphic is None else block.lane)
+            and muted is (sound is None)
             and row["sha256"] == hashlib.sha256(block.media).hexdigest()
-            and end <= time.time() and len(block.rows) == 60)
+            and end <= time.time() < start + mux.MAX_CAMERA_AGE_SECONDS and len(block.rows) == 60)
+    fields = {"source", "take", "sequence", "startUtc", "endUtc", "durationMs", "sha256",
+              "sceneCovered", "privacyCleared", "live", "recorded", "panel", "until",
+              "audioSource", "gameAudio", "audio", "gameUI", "content"}
+    if graphic is not None:
+        fields.add("statistics")
+        require(row["statistics"] == graphic.facts
+                and all(type(value) is int for value in row["statistics"].values()))
+    require(set(row) == fields)
+    if sound is not None:
+        require(sound.pcm != MUTE and sound.digest == hashlib.sha256(sound.pcm).hexdigest())
     # The owner verified the packet-to-readback mapping. Preserve its true
     # upper UTC bound even when a held image occupies several display slots.
     ns = 1_000_000_000
+    previous = None
+    for sample in block.rows:
+        require(type(sample) is tuple and len(sample) == 5 and all(type(v) is int for v in sample)
+                and sample[0] > 0 and sample[1] >= 0 and 0 < sample[2] <= sample[3] and sample[4] >= 0
+                and (previous is None or sample == previous or
+                     (sample[0] > previous[0] and sample[1] > previous[1] and sample[3] > previous[3])))
+        previous = sample
     upper = [sample[3] for sample in block.rows]
     require(upper == sorted(upper) and upper[-1] >= start * ns
             and all((start * ns + i * ns // 30) - 2 * ns < stamp <= start * ns + i * ns // 30
@@ -204,6 +239,8 @@ def _seal(block, until, directory):
         name = f"{n:06d}.{suffix}"
         raw, files[name] = pvp._read(directory, name)
         require(raw == data)
+    _verify_media(block.media, MUTE if sound is None else sound.pcm, graphic)
+    warsong._verify_files(directory, files)
     return files
 
 class _Take:
@@ -234,18 +271,20 @@ class _Take:
 
     def check(self, check):
         require(not self.control.lost() and self.cutoff.allows(time.time()))
-        require(check() is not False)
+        evidence = check()
+        require(evidence is not False)
         warsong._check(self.directory, self.target)
         warsong._check(self.control.folder, self.assets)
         require(terminal._clear(self.stops) and not self.control.lost())
+        return evidence
 
     def offer(self, block, check, fd):
         require((block.generation, block.take, block.origin, block.sequence)
                 == (self.generation, self.name, self.origin, self.sequence)
                 and os.path.samestat(os.fstat(self.revoked), os.fstat(fd)))
-        self.check(check)
+        proof = self.check(check)
         n = self.sequence
-        self.seals[n] = _seal(block, self.until, self.directory)
+        self.seals[n] = _seal(block, self.until, self.directory, proof, self.binding)
         self.check(check)
         self.sequence += 1
         # Release for preparation once zero and both positive seals exist.
