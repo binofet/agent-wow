@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import signal
 import stat
 import subprocess
@@ -290,6 +291,171 @@ class OffscreenRecorderTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.launcher("--party-chat", observed=observed, session=session)
         self.assertFalse(list(self.package.glob("view-*")))
+
+    def filtered(self):
+        recorder = self.launcher("--observation-only", "--select-observation", observed=False)
+        clock = recorder["observation_clock"]
+        clock.selected.stage = "attached"
+        clock.watch = Mock()
+        clock.watch.poll.return_value = [(1, select.EPOLLIN)]
+        return recorder, clock
+
+    def test_filtered_reader_pins_the_observer_before_the_first_write(self):
+        for change in ("rotate", "foreign_append", "ok"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                r = self.launcher("--observation-only", "--select-observation", "--output-root", tmp, observed=False)
+                r["WORK"].mkdir()
+                clock = r["observation_clock"]
+                self.addCleanup(clock.close)
+                log = r["WORK"] / ".viewer-playback.log"
+
+                def child(argv, **options):
+                    self.assertEqual(argv[-2:], ["--viewer-watch-fd", str(clock.watch.fileno())])
+                    self.assertEqual(options["pass_fds"], (clock.watch.fileno(),))
+                    self.assertIs(options["stdout"], options["stderr"])
+                    row = b"Loopback login 127.0.0.52:3724, playback 127.0.0.52:18085\n"
+                    if change == "rotate":
+                        log.rename(log.with_suffix(".old"))
+                    if change == "ok":
+                        os.write(options["stdout"].fileno(), row)
+                    else:
+                        log.write_bytes(row)
+                    return Mock(poll=Mock(return_value=None))
+
+                with patch("subprocess.Popen", side_effect=child):
+                    r["spawn"]("observer", r["observer_command"](), log.name, {})
+                if change == "ok":
+                    r["check_stop"](log)
+                    self.assertEqual(clock.selected.stage, "bound")
+                else:
+                    with self.assertRaises(r["RecordingEnded"]) as end:
+                        r["check_stop"](log)
+                    code = "replaced" if change == "rotate" else "writer_position_changed"
+                    self.assertEqual(end.exception.fields["observerLogCheck"], code)
+
+    def test_filtered_history_consumed_once_with_split_utf8_and_partial_sample(self):
+        recorder, clock = self.filtered()
+        check = recorder["check_stop"]
+        log = self.root / "filtered.log"
+        block = self.root.stat().st_blksize
+        history = b"".join(b"Observation verified %d\n" % i for i in range(1, 1025))
+        log.write_bytes(history + b"2026/12/20 18:01:00 viewer \xe2")
+        check(log)
+        self.assertEqual(clock.verified_ns, 1024)
+        self.assertFalse(clock.complete)
+        with patch.object(os, "pread", wraps=os.pread) as read, \
+                patch.object(Path, "read_text", side_effect=AssertionError("reread full log")), \
+                patch.object(Path, "iterdir", side_effect=AssertionError("walked descriptors")):
+            check(log)
+            self.assertEqual(read.call_args.args[1], block)
+            added = b"\x86\x92 replay CMSG_TIME_SYNC_RESP (0x391)\nObservation verified 1025\r"
+            with log.open("ab") as stream:
+                stream.write(added)
+            check(log)
+            self.assertEqual(read.call_args.args[1], block + len(added))
+            self.assertTrue(clock.selected.synced)
+            self.assertFalse(clock.complete)
+            self.assertEqual(clock.verified_ns, 1024)
+            with log.open("ab") as stream:
+                stream.write(b"\n")
+            check(log)
+            self.assertTrue(clock.complete)
+            self.assertEqual(clock.verified_ns, 1025)
+        self.assertEqual(clock.watch.poll.call_count, 4)
+
+    def test_filtered_reader_withdraws_on_ambiguous_evidence(self):
+        log = self.root / "filtered.log"
+        for change in ("missing", "rotated", "shortened", "regrown", "incomplete_exit",
+                       b"\xff", b"\x00\n", b"Observation verified 30\rjunk\n",
+                       b"Observation verified 30x\n", b"Observation verified 20\n",
+                       b"Observation verified 31\nObservation verified 30\n",
+                       b"Observation verified 9999999999999999999\n",
+                       b"Observation truncated\n", b"Viewer attached live to West in fixture\n",
+                       "replay → viewer SMSG_AUTH_CHALLENGE (0x1ec)\n".encode(),
+                       "replay → viewer SMSG_CHAR_ENUM (0x3b)\n".encode(),
+                       "viewer → replay CMSG_PLAYER_LOGIN (0x3d)\n".encode()):
+            with self.subTest(change=change):
+                r, clock = self.filtered()
+                log.write_bytes(b"Observation verified 20\n")
+                r["check_stop"](log)
+                if change == "missing":
+                    log.unlink()
+                elif change == "rotated":
+                    log.rename(self.root / "rotated.log")
+                    log.write_bytes(b"Observation verified 20\nObservation verified 40\n")
+                elif change == "shortened":
+                    log.write_bytes(b"")
+                elif change == "regrown":
+                    log.write_bytes(b"Observation verified 21\nObservation verified 40\n")
+                elif change == "incomplete_exit":
+                    with log.open("ab") as stream:
+                        stream.write(b"Observation verified 30")
+                    r["check_stop"](log)
+                    r["children"]["observer"] = Mock(poll=Mock(return_value=0))
+                else:
+                    with log.open("ab") as stream:
+                        stream.write(change + b"Observation verified 40\n")
+                with self.assertRaises(r["RecordingEnded"]) as end:
+                    r["check_stop"](log)
+                self.assertEqual(end.exception.fields["reason"], "feed_ended")
+                self.assertEqual(clock.verified_ns, 20)
+
+    def test_filtered_gpu_withdraws_between_readback_and_confirmation(self):
+        for change in ("fin", "replace", "closed", "marker", "signal", "partial", "mask_error",
+                       "Observation map transition", "live buddy feed stopped", "buddy session changed",
+                       "viewer connection:", "ok"):
+            with self.subTest(change=change):
+                r, clock = self.filtered()
+                log = self.root / "filtered.log"
+                log.write_bytes(b"Observation verified 20\n")
+                marker = r["ROOT"] / "STOP_RECORDING"
+                gpu, frames = Mock(closed=False), Mock()
+                health = {"preEncodeMask": "fixture"}
+
+                def poll(receive):
+                    receive(1, 0)
+                    if change == "fin":
+                        clock.watch.poll.return_value = [(1, select.EPOLLIN), (3, select.EPOLLRDHUP)]
+                    elif change == "replace":
+                        clock.watch.poll.return_value = [(2, select.EPOLLIN), (1, select.EPOLLIN)]
+                    elif change == "closed":
+                        clock.watch.poll.return_value = []
+                    elif change == "marker":
+                        marker.touch()
+                    elif change == "signal":
+                        r["stop"](signal.SIGTERM, None)
+                    elif change == "mask_error":
+                        return {"error": "missing filtered GPU mask receipt"}
+                    elif change == "partial":
+                        with log.open("a") as stream:
+                            stream.write("Observation verified 30")
+                    elif change != "ok":
+                        with log.open("a") as stream:
+                            stream.write(change + "\nObservation verified 30\n")
+                    return health
+
+                gpu.poll.side_effect = poll
+                updates = r["filtered_gpu_updates"](gpu, frames, log, {})
+                if change == "ok":
+                    self.assertEqual(next(updates), health)
+                    frames.confirm.assert_called_once_with(20, {})
+                    continue
+                if change == "partial":
+                    with patch.object(r["time"], "sleep", side_effect=InterruptedError), \
+                            self.assertRaises(InterruptedError):
+                        next(updates)
+                elif change == "mask_error":
+                    with self.assertRaisesRegex(RuntimeError, "filtered GPU capture ended"):
+                        next(updates)
+                else:
+                    with self.assertRaises(r["RecordingEnded"]) as end:
+                        next(updates)
+                    reason = {"marker": "stop_marker", "signal": "signal"}.get(change, "feed_ended")
+                    self.assertEqual(end.exception.fields["reason"], reason)
+                marker.unlink(missing_ok=True)
+                self.assertEqual(clock.verified_ns, 20)
+                frames.receive.assert_called_once_with(1, 0)
+                frames.confirm.assert_not_called()
 
     def test_stop_scan_starts_at_zero_then_reads_only_boundary_and_append(self):
         recorder = self.launcher()

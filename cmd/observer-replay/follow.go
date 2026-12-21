@@ -395,7 +395,7 @@ func serveFollowCapture(ctx context.Context, feed *followCapture, realmName, lis
 		terminal <- err
 		cancel()
 	}
-	if err := serveObserver(viewCtx, feed, realmName, listenIP, authPort, worldPort, trace, keepOpen); err != nil {
+	if err := serveObserver(viewCtx, feed, realmName, listenIP, authPort, worldPort, trace, keepOpen, -1); err != nil {
 		return err
 	}
 	select {
