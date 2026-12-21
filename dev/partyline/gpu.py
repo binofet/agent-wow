@@ -26,8 +26,7 @@ class LaneSignal:
     """One nonblocking revocation pipe per public lane, outside the media FIFO."""
     def __init__(self, reader):
         self.reader = reader
-        self.events = select.poll()
-        self.events.register(reader, select.POLLIN)
+        self.watch = threading.local()
         self.epoch = 0
 
     def advance(self, epoch):
@@ -44,9 +43,17 @@ class LaneSignal:
             self.epoch = epoch
 
     def current(self, epoch):
+        # Staging and final delivery can overlap. CPython rejects concurrent
+        # poll() calls on one poller, even when they do not wait. Each thread
+        # observes the same read end independently. Only advance() drains it.
+        events = getattr(self.watch, "events", None)
+        if events is None:
+            events = select.poll()
+            events.register(self.reader, select.POLLIN)
+            self.watch.events = events
         # A write, writer death or error withdraws even a playing cut. Check
         # the generation last in case the pump drained the pipe concurrently.
-        return not self.events.poll(0) and self.epoch == epoch
+        return not events.poll(0) and self.epoch == epoch
 
 
 @dataclass(frozen=True)

@@ -381,6 +381,15 @@ class Selector:
         return selected, list(available), depths
 
 
+def view_status(key, selected, ready):
+    if key not in selected:
+        return "Ready" if key in ready else "Picture unavailable"
+    if key != next(iter(selected)):
+        return "Second view  /  Muted"
+    # An aligned cut may include a muted half from the preceding block.
+    return "Main view  /  Muted" if selected[key].muted else "Main view"
+
+
 def strip(av, selected, ready):
     """Render trusted titles in a reserved strip. No producer text or cropped UI."""
     from PIL import Image, ImageDraw, ImageFont
@@ -388,7 +397,6 @@ def strip(av, selected, ready):
     image = Image.new("RGB", (1280, 36), "#0b1728")
     draw = ImageDraw.Draw(image)
     font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 15)
-    primary = next(iter(selected), None)
     # Lead with the visible sources in screen order. A custom secondary
     # must never overwrite the primary or displace a team's status.
     slots = [*selected, *(key for key in names if key not in selected)]
@@ -399,12 +407,7 @@ def strip(av, selected, ready):
         if draw.textlength(title, font=font) > width - 48:
             suffix = hashlib.sha256(key.encode()).hexdigest()[:8]
             title = key[:8] + "…" + suffix
-        if key in selected:
-            status = "Main view" if key == primary else "Second view"
-            if key != primary or selected[key].pin.muted:
-                status += "  /  Muted"
-        else:
-            status = "Ready" if key in ready else "Picture unavailable"
+        status = view_status(key, selected, ready)
         x = 12 + i * width
         draw.ellipse((x, 14, x + 8, 22), fill="#54e0b4" if key in selected else "#899bb5")
         draw.text((x + 18, 9 if stacked else 18), title, font=font, fill="#edf5ff", anchor="lm")

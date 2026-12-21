@@ -836,6 +836,55 @@ class GPUHandoffTest(unittest.TestCase):
         self.assertTrue(self.signal.current(2))
         self.assertFalse(self.signal.current(1))
 
+    def test_staging_and_delivery_poll_independently_during_withdrawal(self):
+        from concurrent.futures import ThreadPoolExecutor
+        real_poll = gpu.select.poll
+        delivery = threading.current_thread()
+        observed = []
+
+        def watch():
+            events = real_poll()
+            active = False
+
+            def poll(wait):
+                nonlocal active
+                self.assertEqual(wait, 0)
+                self.assertFalse(active, "concurrent poll on the same object")
+                active = True
+                try:
+                    if threading.current_thread() is delivery:
+                        # Hold delivery inside poll while the pump stages B.
+                        if revoke:
+                            self.buffer.invalidate()
+                        observed.append(pump.submit(b.staged, 120).result())
+                    return events.poll(wait)
+                finally:
+                    active = False
+
+            return SimpleNamespace(register=events.register, poll=poll)
+
+        with patch.object(gpu.select, "poll", watch), ThreadPoolExecutor(max_workers=1) as pump:
+            self.signal = gpu.LaneSignal(self.signal.reader)
+            a, b = self.picture(2, 100), self.picture(3, 102)
+            for revoke in (False, True):
+                self.assertEqual(a.intact(120), not revoke)
+            self.assertEqual(observed, [True, False])
+            pump.submit(self.signal.advance, 1).result()
+            self.assertFalse(pump.submit(b.staged, 120).result())
+            self.assertTrue(pump.submit(self.signal.current, 1).result())
+
+    def test_primary_strip_tracks_mute_across_aligned_halves(self):
+        newer = gpu_worker.Cut(Mock(captured=102, muted=False), (), (1, 2), b"abcd",
+                               preceding=((3, 4), bytes(4), True))
+        joined, whole = newer.aligned(101), newer.aligned(102)
+        selected = {"WORLD": joined, "INSTANCE": whole}
+        self.assertFalse(joined.pin.muted)
+        self.assertEqual(joined.pcm, bytes(4))
+        self.assertTrue(joined.row("WORLD")[-1])
+        self.assertEqual(gpu_worker.view_status("WORLD", selected, ()), "Main view  /  Muted")
+        self.assertEqual(gpu_worker.view_status("INSTANCE", selected, ()), "Second view  /  Muted")
+        self.assertEqual(gpu_worker.view_status("INSTANCE", {"INSTANCE": whole}, ()), "Main view")
+
     def test_opposite_camera_phases_share_picture_panel_and_audio_interval(self):
         for rate in mux.Cadence:
             for first in (99, 100):
