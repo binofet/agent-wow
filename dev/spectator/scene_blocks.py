@@ -58,6 +58,7 @@ class Block:
 def _block(sample, take, index, origin, clock, raw):
     # Only the compact receiver fields leave the owner. In particular, keep
     # the process identity, private generation and capture ledger out of JSON.
+    _checked(sample)
     start = origin + index * 2
     end = start + 2
     require(sample.until == "owner-stop" or type(sample.until) is int and end <= sample.until,
@@ -72,11 +73,8 @@ def _block(sample, take, index, origin, clock, raw):
                 durationMs=2000, sha256=sha256(raw).hexdigest(), sceneCovered=True,
                 privacyCleared=True, live=True, recorded=False, panel="none", until=sample.until,
                 audioSource="muted", gameAudio=False, audio="muted stereo 48000 Hz PCM",
+                gameUI=sample.status["video"]["captureHealth"]["gameUI"],
                 content=ALIASES[sample.lane] + " camera")
-    if sample.lane == "PVP":
-        health = sample.status["video"]["captureHealth"]
-        require(verified_scene_ui(sample.lane, health), "missing full game UI evidence")
-        seal["gameUI"] = health["gameUI"]
     return Block(sample.lane, sample.generation, take, index, origin, tuple(clock), raw,
                  json.dumps(seal).encode())
 
@@ -179,7 +177,8 @@ def _checked(sample):
     health = s["video"]["captureHealth"]
     require(s["phase"] == "recording" and s["kind"] == "observed-scene-spectator-gpu"
             and s["character"] == ALIASES[sample.lane] and s["source"] == "filtered_scene"
-            and s["observationOnly"] is True and s["video"]["trackReady"] is True
+            and s["observationOnly"] is True and s.get("audio") == {"mode": "none"}
+            and s["video"]["trackReady"] is True
             and s["privateEntry"] == {"login": "character_list", "selection": "confirmed"}
             and not {"error", "reason", "marker", "signal", "exitedChildren", "cleanup"} & s.keys()
             and s["video"]["viewport"] == {"width": 1280, "height": 720}

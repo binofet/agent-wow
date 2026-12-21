@@ -306,6 +306,28 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.addCleanup(recorder["observation_clock"].close)
         self.assertTrue(recorder["FILTERED_GPU"] and recorder["args"].full_game_ui)
 
+    def test_full_game_ui_pve_requires_muted_filtered_selection_and_matching_session(self):
+        args = ("--observation-only", "--select-observation", "--full-game-ui")
+        for alias in ("World", "West"):
+            spec = dict(name=alias, session="aw-12345", observed=False)
+            recorder = self.launcher(*args, **spec)
+            self.addCleanup(recorder["observation_clock"].close)
+            self.assertTrue(recorder["FILTERED_GPU"] and recorder["args"].full_game_ui)
+            self.assertEqual((recorder["NAME"], recorder["SESSION"], recorder["args"].audio),
+                             (alias, spec["session"], "none"))
+            for change in (dict(name="PvP"), dict(name="Other"), dict(session="auto"),
+                           dict(session="spc1-" + "a" * 32), dict(session="aw-"),
+                           dict(display="private"), dict(display="desktop"), dict(observed=True)):
+                with self.subTest(alias=alias, change=change), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    self.launcher(*args, **(spec | change))
+            for extra in (("--audio", "game"), ("--listen-game-audio",), ("--party-chat",),
+                          ("--event-feed",), ("--ui-source", "."), ("--spool-dir", ".")):
+                with self.subTest(alias=alias, extra=extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    self.launcher(*args, *extra, **spec)
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.launcher("--observation-only", "--full-game-ui", **spec)
+        self.assertFalse(list(self.package.glob("view-*")))
+
     def filtered(self):
         recorder = self.launcher("--observation-only", "--select-observation", observed=False)
         clock = recorder["observation_clock"]
