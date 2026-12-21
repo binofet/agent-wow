@@ -42,6 +42,7 @@ type liveBuddy struct {
 
 type liveFrame struct {
 	publicNames map[uint64]ViewCharacter
+	creatures   map[uint64]visibleCreature
 	pose        ViewPose
 	actor       ViewCharacter
 	visuals     LiveActionVisuals
@@ -271,6 +272,7 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 	frame := liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals, scene: snapshot.scene(p.MapID, p.GUID)}
 	if b.observationOnly {
 		frame.publicNames = frame.observedNames(p.CharacterName, snapshot.NearbyPlayers)
+		frame.creatures = frame.observedCreatures(snapshot.NearbyCreatures)
 		if self, ok := frame.publicNames[p.GUID]; ok {
 			frame.actor.Name = self.Name
 		}
