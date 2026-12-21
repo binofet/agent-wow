@@ -46,6 +46,7 @@ jobs:
                 .github/workflows/ci.yml|dev/partyline/com.goobwerx.PartyLine.desktop) ;;
                 dev/partyline/cli.py|dev/partyline/commentary.py|dev/partyline/duck.py|dev/partyline/recovery.py) ;;
                 dev/partyline/sender.py|dev/partyline/talk.py|dev/partyline/talk_control.py|dev/partyline/scene_receiver.py) ;;
+                dev/partyline/team_stats.py|dev/spectator/world_views.py) ;;
                 dev/spectator/audio_capture.py|dev/spectator/gpu_audio.py|dev/spectator/record_view.py) ;;
                 dev/spectator/scene_blocks.py|dev/spectator/scene_delivery.py|dev/spectator/scene_media.py) ;;
                 dev/spectator/spc1.py|dev/spectator/spc1_input.py|dev/spectator/warcraft_handoff.py|dev/spectator/warcraft_camera.py) ;;
@@ -107,6 +108,8 @@ jobs:
             test_wsg_warcraft_handoff.HandoffTest.test_two_distinct_attempts_and_no_restart_on_stop \
             test_wsg_warcraft_handoff.HandoffTest.test_stalled_child_cleanup_precedes_return \
             test_wsg_full_game_ui.GameUITest.test_block_clearance_rechecks_ui_and_entry \
+            test_wsg_full_game_ui.GameUITest.test_visible_party_count \
+            test_wsg_warcraft_camera.WarcraftCameraTest.test_filtered_pve_discovery_anchor \
             test_wsg_warcraft_camera.WarcraftCameraTest.test_stage_only_for_pinned_selection_and_revoke_on_replacement \
             test_wsg_warcraft_camera.WarcraftCameraTest.test_exact_offscreen_recorder \
             test_wsg_warcraft_camera.WarcraftCameraTest.test_entry_and_snapshot_must_both_match_the_selected_map
