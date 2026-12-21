@@ -291,7 +291,10 @@ class _RendererBuffer:
                     pcm, offsets = cut
                     block = _Buffered(sequence, pcm, sha256(pcm).hexdigest())
                     with self.lock:
-                        if not self._lost.is_set() and self.pending is None and sequence == self._next:
+                        # A concurrent or reentrant producer may have finished
+                        # the previous interval during packet iteration.
+                        if (not self._lost.is_set() and self.pending is None and sequence == self._next
+                                and (self._offsets is None or self._offsets == offsets)):
                             self._offsets = offsets
                             self.pending = block
                             self._next += 1
