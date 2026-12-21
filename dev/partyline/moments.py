@@ -69,22 +69,22 @@ def _invalid(row, match, map_id, generation):
         return "stale or unknown freshness"
 
 
-def select(match, map_id, generation, events, angles, previous=None):
-    """One pinned source snapshot. Pass the last result's cursor for continuity."""
-    trace = {"choice": None, "cursor": None, "ranked": [], "rejected": [],
-             "reason": "no covered moment"}
+def _rank(match, map_id, generation, events, angles):
+    """Validate a single pinned source before combining candidates."""
+    ranked, rejected = [], []
     if (not _id(match) or not _id(generation) or type(map_id) is not int
             or map_id not in OBJECTIVES):
-        trace["reason"] = "unknown scope"
-        return trace
+        return [], [("unknown scope",)]
 
     weights = COMMON | OBJECTIVES[map_id]
     moments = {}
-    rejected = trace["rejected"]
     for i, event in enumerate(events):
         reason = _invalid(event, match, map_id, generation)
         if reason:
             rejected.append(("event", i, reason))
+        elif event.moment in moments and event == moments[event.moment] and _stamp(event.event_ns) and (
+                event.unexpected is None or type(event.unexpected) is bool):
+            rejected.append(("event", i, "duplicate report"))
         elif event.moment in moments:
             moments[event.moment] = None
             rejected.append(("event", i, "ambiguous moment"))
@@ -105,7 +105,6 @@ def select(match, map_id, generation, events, angles, previous=None):
     lost = {a.camera for a in angles if _id(a.camera) and a.match == match
             and a.map_id == map_id and a.generation == generation
             and (a.withdrawn is not False or a.available is not True or a.fresh is not True)}
-    ranked = trace["ranked"]
     for i, angle in enumerate(angles):
         reason = _invalid(angle, match, map_id, generation)
         if reason:
@@ -133,18 +132,51 @@ def select(match, map_id, generation, events, angles, previous=None):
                            event_ns=event.event_ns, clock=event.clock, outcome=event.outcome,
                            unexpected=event.unexpected, points=points, score=sum(points.values())))
 
+    return ranked, rejected
+
+
+def _cursor(row):
+    return [row[key] for key in ("match", "map_id", "generation", "camera")]
+
+
+def select(match, map_id, generation, events, angles, previous=None, *, cut_ready=False):
+    """Single-source convenience interface."""
+    return arbitrate({(match, map_id, generation): (events, angles)}, previous,
+                     cut_ready=cut_ready)
+
+
+def arbitrate(sources, previous=None, *, cut_ready=False):
+    """Map each trusted (match, map_id, generation) to (events, angles).
+
+    Supply the actual on-air cursor and playout's shot-boundary signal on
+    each update. Missing readiness holds a still-eligible shot. No timers.
+    """
+    ranked, rejected = [], []
+    for index, (scope, (events, angles)) in enumerate(sources.items()):
+        candidates, errors = _rank(*scope, events, angles)
+        ranked.extend(candidates)
+        rejected.extend((index, *item) for item in errors)
+
+    trace = dict(choice=None, cursor=None, ranked=ranked, rejected=rejected,
+                 reason="no covered moment")
     if not ranked:
         return trace
-    ranked.sort(key=lambda r: (-r["score"], -r["event_ns"], r["camera"], r["moment"]))
+    ranked.sort(key=lambda r: (-r["score"], -r["event_ns"], r["camera"], r["moment"],
+                               r["match"], r["map_id"], r["generation"]))
     best = ranked[0]
-    reason = "highest score, then newest, camera and moment ID"
-    for row in ranked:
-        if previous == [match, map_id, generation, row["camera"]]:
-            if best["score"] - row["score"] <= SWITCH_MARGIN:
-                best = row
-                reason = "keep current within 10 points"
-            else:
-                reason = "challenger leads by more than 10"
-            break
-    trace.update(choice=best, cursor=[match, map_id, generation, best["camera"]], reason=reason)
+    reason = "highest score, then newest, camera, moment and scope"
+    current = next((r for r in ranked if previous == _cursor(r)), None)
+    if current is None:
+        if previous is not None:
+            reason = "current lost, immediate highest ranked replacement"
+    elif current is not best:
+        if cut_ready is not True:
+            best = current
+            reason = "keep current until playout cut"
+        elif best["score"] - current["score"] <= SWITCH_MARGIN:
+            best = current
+            reason = "keep current within 10 points"
+        else:
+            reason = "cut ready and challenger leads by more than 10"
+    trace.update(choice=best, cursor=_cursor(best), reason=reason)
     return trace
