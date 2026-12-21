@@ -356,6 +356,17 @@ class OffscreenRecorderTest(unittest.TestCase):
                         with self.assertRaises(cli.Problem):
                             cli.Camera(host, lane)
 
+    def test_scene_audio_requires_filtered_full_ui_and_keeps_archive_silent(self):
+        flags = ("--observation-only", "--select-observation", "--scene-audio")
+        spec = dict(name="World", session="aw-123", observed=False)
+        for extra in ((), ("--full-game-ui", "--audio", "game")):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.launcher(*flags, *extra, **spec)
+        recorder = self.launcher(*flags, "--full-game-ui", **spec)
+        self.addCleanup(recorder["observation_clock"].close)
+        self.assertTrue(recorder["args"].scene_audio)
+        self.assertEqual(recorder["args"].audio, "none")
+
     def test_full_game_ui_only_for_exact_muted_pvp_selection(self):
         args = ("--observation-only", "--select-observation", "--full-game-ui")
         spec = dict(name="PvP", session="spc1-" + "a" * 32, observed=False)

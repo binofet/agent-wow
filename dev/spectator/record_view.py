@@ -112,6 +112,8 @@ parser.add_argument("--camera-orbit", choices=("none", "left", "right"), default
                     help="orbit once after entering the world, before the framing screenshot (default: none)")
 parser.add_argument("--ui-source", type=Path, metavar="GAME_DIR",
                     help="copy the watched character's installed addons and local UI settings from this game directory")
+parser.add_argument("--scene-audio", action="store_true",
+                    help="request isolated full-UI PCM evidence, retaining silent video on unavailable proof")
 parser.add_argument("--audio", choices=("none", "game"), default="none",
                     help="record copied-client audio only, or record silent video (default: none)")
 parser.add_argument("--listen-game-audio", action="store_true",
@@ -157,6 +159,8 @@ RECORD_WINDOW = args.record_desktop or PRIVATE and not FILTERED_GPU
 RECORDING = not DESKTOP or args.record_desktop
 if args.select_observation and not args.observation_only:
     parser.error("--select-observation requires --observation-only")
+if args.scene_audio and not args.full_game_ui:
+    parser.error("--scene-audio requires --full-game-ui")
 if args.full_game_ui:
     # The PvE filter retains the module runtime's aw- directory name.
     # Never accept a battleground session under a PvE alias or vice versa.
@@ -1399,6 +1403,11 @@ def record_gpu(env):
             # timestamps and let the owner match covered frames to the MKV.
             active["camera"]["checkpointSource"] = "filtered post-framing NVENC receipts"
             frames = SceneFrames(gpu, checkpoint_after)
+            if args.scene_audio:
+                # A distinct recording epoch even for reused PIDs. The stock
+                # monitor cannot attest writer identity or sample continuity.
+                active["sceneAudio"] = dict(epoch=secrets.token_hex(16), state="muted",
+                                            reason="no renderer-bound sample clock")
             for health in filtered_gpu_updates(gpu, frames, logfile, active):
                 if frames.count:
                     frames.check_delivery(observation_clock.verified_ns, active)

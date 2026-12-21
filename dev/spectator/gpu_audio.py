@@ -1,5 +1,8 @@
 """Timestamped isolated game audio for the recorder-owned GPU capture path."""
 
+from dataclasses import dataclass
+from hashlib import sha256
+from threading import Lock
 from fractions import Fraction
 import json
 import os
@@ -8,9 +11,9 @@ import signal
 import subprocess
 
 try:
-    from .audio_capture import GameAudio, SINK
+    from .audio_capture import GameAudio, SINK, scene_pcm
 except ImportError:  # The staged recorder keeps its helpers beside the launcher.
-    from audio_capture import GameAudio, SINK
+    from audio_capture import GameAudio, SINK, scene_pcm
 
 
 def capture_argv(ffmpeg, socket, output):
@@ -174,3 +177,122 @@ class TimestampedGameAudio(GameAudio):
         self.terminal = {"failed": bool(failed), "outcomes": outcomes,
                          "audibleSoundQualified": False, "synchronizationQualified": False}
         return self.terminal
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class _Cut:
+    binding: tuple
+    sequence: int
+    rows: tuple
+    pcm: bytes
+    digest: str
+
+
+def _interval(sample, take, sequence, origin, rows):
+    # Reuse the owner's filtered, post-entry, focus and freshness checks.
+    from .scene_blocks import _checked, require
+
+    pin = _checked(sample)
+    status = sample.status
+    evidence = status["sceneAudio"]
+    epoch = evidence["epoch"]
+    boundary = status.get("discardThroughSequence", 0)
+    require(evidence["state"] == "isolated" and type(epoch) is str and len(epoch) == 32
+            and type(take) is str and len(take) == 32 and type(sequence) is int and sequence >= 0
+            and type(origin) is int and origin > 0 and len(rows) == 60, "no audio binding")
+    start = origin + 2 * sequence
+    ns = start * 1_000_000_000
+    end = ns + 2_000_000_000
+    require(status["firstFrameUtcBoundsNs"][1] <= ns and end <= sample.through_ns
+            and end <= status["lastFrameUtcBoundsNs"][0]
+            and (sample.until == "owner-stop" or start + 2 <= sample.until), "uncovered audio")
+    previous = None
+    for i, row in enumerate(rows):
+        number, pts, low, high, slot = row
+        require(type(row) is tuple and all(type(x) is int for x in row)
+                and boundary < number <= status["lastCoveredSequence"]
+                and number >= status["firstCoveredSequence"] and pts >= 0 and slot >= 0
+                and 0 < low <= high <= ns + i * 1_000_000_000 // 30
+                and (previous is None or previous == row or
+                     (number > previous[0] and pts > previous[1] and high > previous[3])),
+                "unbound display row")
+        previous = row
+    return (pin, epoch, boundary, take, origin), start * 48_000
+
+
+class SceneAudio:
+    """Private, one-camera handoff. None always means explicit mute.
+
+    A native provider must pin the actual renderer's game-only (voice-free)
+    stream to the checked camera epoch, independently of status JSON. It
+    must expose only already buffered packets, signal loss via invalidate,
+    and never reuse a source object after loss. Neither the stock Pulse
+    millisecond MKV nor pw-record supplies this capability. No ambient
+    path, user-supplied file, ready flag or default device is consulted.
+    Invalidation is terminal. The provider owns and must drop any native
+    buffers on loss. A new take needs a fresh adapter and SceneAudio.
+    """
+
+    def __init__(self, *, renderer=None):
+        # Only a trusted in-process renderer adapter may be installed by
+        # the owner. No discovery or deserialization of provider objects.
+        self._provider = renderer
+        self._lock = Lock()
+        self._epoch = object()
+        self._last = None
+        self._source = None
+
+    def invalidate(self):
+        with self._lock:
+            self._provider = None
+            self._epoch = object()
+            self._source = self._last = None
+
+    def _renderer(self, binding):
+        # resolve must check the entire pin, boundary, take and origin
+        # against its independently owned live renderer before every use.
+        provider = self._provider
+        return None if provider is None else provider.resolve(binding)
+
+    def cut(self, sample, take, sequence, origin, rows):
+        with self._lock:
+            if self._provider is None:
+                return None
+            epoch, last, source = self._epoch, self._last, self._source
+        try:
+            rows = tuple(rows)
+            binding, start = _interval(sample, take, sequence, origin, rows)
+            stream = self._renderer(binding)
+            if stream is None or (last is not None and (
+                    stream is not source or binding != last.binding or sequence != last.sequence + 1)):
+                self.invalidate()
+                return None
+            pcm = scene_pcm(stream.packets(start, start + 96_000), stream, start)
+            if pcm is None or self._renderer(binding) is not stream:
+                self.invalidate()
+                return None
+            result = _Cut(binding, sequence, rows, pcm, sha256(pcm).hexdigest())
+            with self._lock:
+                if epoch is self._epoch and last is self._last:
+                    self._last, self._source = result, stream
+                    return result
+        except Exception:
+            # Audio failure must not propagate into video extraction.
+            pass
+        self.invalidate()
+        return None
+
+    def current(self, result, sample, take, sequence, origin, rows):
+        try:
+            rows = tuple(rows)
+            binding, _ = _interval(sample, take, sequence, origin, rows)
+            stream = self._renderer(binding)
+            with self._lock:
+                valid = (result is not None and result is self._last and stream is not None
+                        and stream is self._source and binding == result.binding
+                        and sequence == result.sequence and rows == result.rows)
+        except Exception:
+            valid = False
+        if not valid:
+            self.invalidate()
+        return valid

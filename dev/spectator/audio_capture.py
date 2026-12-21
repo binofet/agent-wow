@@ -131,3 +131,29 @@ def inspect_audio_track(segment):
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass
     return {"trackReady": False}
+
+
+def scene_pcm(packets, source, start):
+    """Slice trusted renderer packets on the UTC 48 kHz grid, or return mute.
+
+    Each packet carries a pinned stream identity, first pair index, exclusive
+    end index and raw interleaved s16le. Both endpoints must be measured on
+    that grid. Never infer a missing endpoint from byte count or arrival time.
+    This checks continuity, not provenance. GameAudio.monitor is a sink mix
+    without timestamps and must never be used as the packet provider.
+    """
+    end = start + 96_000
+    cursor = start
+    data = bytearray()
+    for identity, left, right, raw in packets:
+        if (identity is not source or source is None or type(left) is not int or type(right) is not int
+                or type(raw) is not bytes or len(raw) != 4 * (right - left)
+                or not left <= cursor < right or (cursor != start and left != cursor)):
+            return None
+        data.extend(raw[4 * (cursor - left):4 * (min(right, end) - left)])
+        cursor = min(right, end)
+        if cursor == end:
+            break
+    if cursor == end and any(data):
+        return bytes(data)
+    return None

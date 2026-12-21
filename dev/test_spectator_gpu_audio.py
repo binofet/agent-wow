@@ -19,6 +19,50 @@ def probe(pts=(1700000000000, 1700000000021, 1700000000045)):
             "packets": [{"pts": str(value)} for value in pts]}
 
 
+class SceneAudioTest(unittest.TestCase):
+    def test_renderer_packets(self):
+        from spectator.audio_capture import scene_pcm
+
+        stream = object()
+        first = (stream, 8, 11, b"x" * 8 + b"0123")
+        last = (stream, 11, 96012, b"a" * 384004)
+        self.assertEqual(scene_pcm([first, last], stream, 10), b"0123" + b"a" * 383996)
+        for bad in ((object(), *last[1:]), (stream, 12, 96013, last[3]),
+                    (stream, 10, 96011, last[3]), (stream, 11, 96012, b"a")):
+            self.assertIsNone(scene_pcm([first, bad], stream, 10))
+        self.assertIsNone(scene_pcm([first], stream, 10))
+        self.assertIsNone(scene_pcm([(stream, 10, 96010, bytes(384000))], stream, 10))
+
+    @patch("spectator.scene_blocks._checked", return_value=("WORLD", "generation"))
+    def test_cut(self, checked):
+        from spectator.gpu_audio import SceneAudio
+
+        status = dict(sceneAudio=dict(epoch="f"*32, state="isolated"),
+                      firstFrameUtcBoundsNs=[1, 2001], lastFrameUtcBoundsNs=[13*10**9, 13*10**9+2000],
+                      firstCoveredSequence=1, lastCoveredSequence=100)
+        sample = SimpleNamespace(status=status, through_ns=14*10**9, until="owner-stop")
+        rows = tuple((i+1, i*33000, 10**10-2000+i*33000000, 10**10+i*33000000, i) for i in range(60))
+        args = sample, "a"*32, 0, 10, rows
+        self.assertIsNone(SceneAudio().cut(*args))  # Status alone cannot qualify.
+        provider = Mock()
+        source = provider.resolve.return_value
+        source.packets.return_value = [(source, 480000, 576000, b"p"*384000)]
+        for field, change in (("discardThroughSequence", 1), ("lastCoveredSequence", 50),
+                              ("sceneAudio", dict(epoch="f"*32, state="muted"))):
+            with patch.dict(status, {field: change}):
+                self.assertIsNone(SceneAudio(renderer=provider).cut(*args))
+        sound = SceneAudio(renderer=provider)
+        result = sound.cut(*args)
+        self.assertEqual(result.pcm, b"p"*384000)
+        source.packets.assert_called_once_with(480000, 576000)
+        self.assertTrue(sound.current(result, *args))
+        self.assertFalse(sound.current(result, sample, "b"*32, *args[2:]))
+        self.assertFalse(sound.current(result, *args))
+        sound = SceneAudio(renderer=provider)
+        source.packets.side_effect = lambda *_: (sound.invalidate() or source.packets.return_value)
+        self.assertIsNone(sound.cut(*args))
+
+
 class TimestampedGameAudioTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
