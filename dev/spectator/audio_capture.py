@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from threading import Thread
 from pathlib import Path
 
 
@@ -87,6 +88,43 @@ pulse.properties = {
                       PIPEWIRE_RUNTIME_DIR=str(self.root), PIPEWIRE_REMOTE="pipewire-0")
         return result
 
+    def scene_environment(self, env, children):
+        """Private playback only. Never use the null sink monitor as input."""
+        if any(children[role].poll() is not None for role in
+               ("audio_graph", "audio_policy", "audio_pulse")) or not self.pulse.is_socket():
+            raise RuntimeError("private playback graph lost")
+        result = self.renderer_environment(env)
+        # The copy cannot fall back to an ALSA hardware default. No input
+        # device is provisioned. Disable Pulse autospawn on server loss.
+        client = self.root / "client.conf"
+        client.write_text("autospawn = no\n")
+        result.update(PULSE_CLIENTCONFIG=str(client), PULSE_SOURCE="wb_no_input",
+                      PULSE_RUNTIME_PATH=str(self.pulse.parent), ALSA_CONFIG_PATH=os.devnull)
+        return result
+
+    def check_scene_writer(self, spawn, renderer):
+        """One private post-entry diagnostic. Never an audio grant.
+
+        A Pulse proxy may be the only peer the core can authenticate. In
+        that case the renderer is unproven, even with an application PID.
+        Never block a frame read on the graph or report graph contents.
+        """
+        self.writer_snapshot = False
+        self.roles += ("scene_graph_check",)
+        proc = spawn("scene_graph_check", ["pw-dump"], "scene-graph-check.log",
+                     self.plumbing, stdout_pipe=True)
+
+        def inspect():
+            try:
+                with proc.stdout as pipe:
+                    objects = json.load(pipe)
+                if proc.wait() == 0:
+                    self.writer_snapshot = _scene_writer(objects, renderer)
+            except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError):
+                pass
+
+        Thread(target=inspect, name="private playback identity", daemon=True).start()
+
     def monitor(self, spawn, role="audio_monitor"):
         properties = ('{"stream.capture.sink":true,"node.dont-fallback":true,'
                       '"node.dont-move":true,"node.dont-reconnect":true}')
@@ -131,6 +169,38 @@ def inspect_audio_track(segment):
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass
     return {"trackReady": False}
+
+
+def _scene_writer(objects, renderer):
+    """Reject additional devices, streams and any proxy-only PID."""
+    if renderer.poll() is not None:
+        return False
+    nodes = {o["id"]: o["info"]["props"] for o in objects
+             if o["type"] == "PipeWire:Interface:Node"}
+    clients = {o["id"]: o["info"]["props"] for o in objects
+               if o["type"] == "PipeWire:Interface:Client"}
+    sink, = [n for n, p in nodes.items() if p.get("media.class", "").startswith("Audio/")]
+    source, = [n for n, p in nodes.items() if p.get("media.class", "").startswith("Stream/")]
+    if (nodes[sink].get("node.name") != SINK or nodes[sink]["media.class"] != "Audio/Sink"
+            or nodes[source]["media.class"] != "Stream/Output/Audio"):
+        return False
+    links = [o["info"] for o in objects if o["type"] == "PipeWire:Interface:Link"]
+    if not links or any(link["state"] != "active" or link["output-node-id"] != source
+                        or link["input-node-id"] != sink for link in links):
+        return False
+    peer = clients[int(nodes[source]["client.id"])]
+    pid = int(peer["pipewire.sec.pid"])
+    if pid != int(nodes[source]["application.process.id"]) or int(peer["pipewire.sec.uid"]) != os.getuid():
+        return False
+    # Follow only the reported peer's ancestry to the owned live launcher.
+    seen = set()
+    while pid != renderer.pid:
+        if pid <= 1 or pid in seen:
+            return False
+        seen.add(pid)
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        pid = int(stat.rsplit(")", 1)[1].split()[1])
+    return renderer.poll() is None
 
 
 def scene_pcm(packets, source, start):
