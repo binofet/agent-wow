@@ -34,6 +34,7 @@ func main() {
 	wireCapturePath := flag.String("capture-viewer-wire", "", "save the live spectator's public synthetic world packets to a new local replay file")
 	buddyPort := flag.Int("buddy-rpc-port", 0, "read-only live source on the given loopback buddy RPC port")
 	observationOnly := flag.Bool("observation-only", false, "require a filtered observation input with an explicit session and player GUID")
+	viewerWatch := flag.Int("viewer-watch-fd", -1, "inherited Linux epoll descriptor for one selected observation viewer")
 	buddyName := flag.String("buddy-name", "", "character name to show for the live source")
 	buddyGUID := flag.Uint64("buddy-guid", 1, "expected character GUID at the live source")
 	buddySessionID := flag.String("buddy-session", "", "require this exact live buddy session at startup")
@@ -50,6 +51,9 @@ func main() {
 	eventFeed := flag.Bool("event-feed", false, "show the watched character's chat, whispers, system messages, loot rolls, loot and money in the viewer chat frame")
 	navigation := registerNavigationFlags()
 	flag.Parse()
+	if *viewerWatch != -1 && (*viewerWatch < 3 || !*observationOnly || !*trace) {
+		log.Fatal("--viewer-watch-fd requires an inherited descriptor and traced observation-only playback")
+	}
 	if *observationOnly {
 		var explicitGUID bool
 		flag.Visit(func(f *flag.Flag) { explicitGUID = explicitGUID || f.Name == "buddy-guid" })
@@ -137,12 +141,12 @@ func main() {
 		}
 		return
 	}
-	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, *observationOnly, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat, *eventFeed, *wireCapturePath); err != nil {
+	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, *observationOnly, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat, *eventFeed, *wireCapturePath, *viewerWatch); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, observationOnly bool, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation viewPresentation, partyChat, eventFeed bool, wireCapturePath string) error {
+func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, observationOnly bool, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation viewPresentation, partyChat, eventFeed bool, wireCapturePath string, viewerWatch int) error {
 	var scene observerScene
 	realmName := "Buddy Playback"
 	if buddyPort != 0 {
@@ -171,10 +175,10 @@ func run(ctx context.Context, path string, buddyPort int, expectedSessionID stri
 		}
 		scene = recording
 	}
-	return serveObserver(ctx, scene, realmName, listenIP, authPort, worldPort, trace, keepOpen)
+	return serveObserver(ctx, scene, realmName, listenIP, authPort, worldPort, trace, keepOpen, viewerWatch)
 }
 
-func serveObserver(ctx context.Context, scene observerScene, realmName, listenIP string, authPort, worldPort int, trace, keepOpen bool) error {
+func serveObserver(ctx context.Context, scene observerScene, realmName, listenIP string, authPort, worldPort int, trace, keepOpen bool, viewerWatch int) error {
 	var secret [8]byte
 	if _, err := rand.Read(secret[:]); err != nil {
 		return err
@@ -199,8 +203,18 @@ func serveObserver(ctx context.Context, scene observerScene, realmName, listenIP
 	}
 	fmt.Printf("Loopback login %s, playback %s\nAccount %s, one-run password %s\n",
 		login.Addr(), world.Addr(), observerAccount, state.password)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var listeners sync.WaitGroup
 	listeners.Go(func() { acceptLocal(ctx, login, state.serveLogin) })
+	if viewerWatch >= 0 {
+		// This take has exactly one world connection. Even a clean EOF ends
+		// it. Never admit a successor using the previous scene's evidence.
+		err := serveWatchedWorld(ctx, viewerWatch, world, state.serveWorld)
+		cancel()
+		listeners.Wait()
+		return err
+	}
 	listeners.Go(func() { acceptLocal(ctx, world, state.serveWorld) })
 	listeners.Wait()
 	return nil
