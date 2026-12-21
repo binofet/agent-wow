@@ -85,9 +85,10 @@ func TestFollowCaptureRejectsForeignOrSkippedContinuation(t *testing.T) {
 		session string
 		segment int
 	}{
-		"foreign session": {link: 1, session: "aw-other", segment: 1},
-		"wrong number":    {link: 1, session: "aw-fixture", segment: 2},
-		"skipped segment": {link: 2, session: "aw-fixture", segment: 2},
+		"missing selection": {link: 1, session: "aw-fixture", segment: 1},
+		"foreign session":   {link: 1, session: "aw-other", segment: 1},
+		"wrong number":      {link: 1, session: "aw-fixture", segment: 2},
+		"skipped segment":   {link: 2, session: "aw-fixture", segment: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -115,6 +116,9 @@ func TestFollowCaptureRejectsForeignOrSkippedContinuation(t *testing.T) {
 				"sessionId": tc.session, "startedAt": time.Now().UTC(), "segment": tc.segment,
 				"character": map[string]string{"guid": "3", "name": who.Name},
 			}
+			if name != "missing selection" {
+				header["selection"] = observercapture.SyntheticSelection{Race: who.Race, Class: who.Class, Level: who.Level}
+			}
 			if err := json.NewEncoder(next).Encode(header); err != nil {
 				t.Fatal(err)
 			}
@@ -129,6 +133,55 @@ func TestFollowCaptureRejectsForeignOrSkippedContinuation(t *testing.T) {
 			defer func() { _ = feed.close() }()
 			if packet, err := feed.next(ctx); !errors.Is(err, errObservedSegment) {
 				t.Fatalf("continuation was accepted: %+v (%v)", packet, err)
+			}
+		})
+	}
+}
+
+func TestFollowBootstrapRequiresCurrentVisitAndFinalSelf(t *testing.T) {
+	who := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Class: 1, Level: 60}
+	old := ViewPose{MapID: 1}
+	current := ViewPose{MapID: 489, X: 4}
+	removed := liveSelfCreate(who, old, 0)
+	removed[0] = 2
+	removed = append(removed, 4, 1, 0, 0, 0, 1, 3) // out of range after create
+	for name, tail := range map[string]uint64{"ordered": 7, "repeat": 6, "gap": 8} {
+		t.Run(name, func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "capture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			followFixtureHeader(t, file, who)
+			followFixtureAppend(t, file,
+				followFixtureRow(t, 1, "server", opcode.SMSGLoginVerifyWorld, liveWorldPosition(old)),
+				followFixtureRow(t, 2, "server", opcode.SMSGUpdateObject, removed),
+				followFixtureRow(t, 3, "server", opcode.SMSGTransferPending, []byte{233, 1, 0, 0}),
+				followFixtureRow(t, 4, "server", opcode.SMSGUpdateObject, liveSelfCreate(who, old, 0)),
+				followFixtureRow(t, 5, "server", opcode.SMSGNewWorld, liveWorldPosition(current)),
+				followFixtureRow(t, 6, "server", opcode.SMSGCompressedUpdateObject, followFixtureCreate(t, who, current)),
+				followFixtureRow(t, tail, "server", opcode.SMSGGroupDestroyed, []byte{}),
+				[]byte("{\"complete\":true}\n"))
+			f, err := openFollowCapture(t.Context(), file.Name(), who, "aw-fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.close()
+			if f.pose != current || f.sequence != 6 || len(f.bootstrap) != 6 {
+				t.Fatal("bootstrap accepted a withdrawn or transferring player")
+			}
+			p, err := f.next(t.Context())
+			if tail != 7 {
+				if err == nil || errors.Is(err, errObservedEnded) {
+					t.Fatal("invalid boundary accepted")
+				}
+				return
+			}
+			if err != nil || p.Sequence != 7 || p.Opcode != opcode.SMSGGroupDestroyed || *p.AtUS != 6000 {
+				t.Fatal("lost ordered party change or source time", err)
+			}
+			if _, err := f.next(t.Context()); !errors.Is(err, errObservedEnded) {
+				t.Fatal("lost terminal", err)
 			}
 		})
 	}
