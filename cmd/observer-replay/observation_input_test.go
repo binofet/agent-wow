@@ -142,11 +142,12 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 				result = strings.Replace(result, `"mapKnown":true`, `"mapKnown":false`, 1)
 			case "absent":
 				result = strings.Replace(result, `"present":true`, `"present":false`, 1)
-			case "anchor", "moved", "lost", "wrong-map", "wrong-body", "wrong-revision", "unmarked", "invalid-anchor", "no-revision":
-				ax, rev, base, estimated := 10, 2, 2, true
+			case "anchor", "moved", "lost", "wrong-map", "wrong-body", "wrong-revision", "unmarked", "invalid-anchor", "no-revision", "missing-self-rev", "missing-anchor-rev", "missing-both":
+				// Reproduce the two reported offsets from server X=1 at fixed Y and Z.
+				ax, rev, base, estimated := 63.32, 2, 2, true
 				switch fault {
 				case "moved":
-					ax = 20
+					ax = 55.87
 				case "wrong-map":
 					mapID++
 				case "wrong-body":
@@ -162,7 +163,13 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 				}
 				result = strings.Replace(result, fmt.Sprintf(`"x":%d`, x), fmt.Sprintf(`"positionRevision":"%d","x":1`, base), 1)
 				if fault != "lost" {
-					result = fmt.Sprintf(`{"discoveryAnchor":{"selfGuid":"%d","mapId":%d,"serverPositionRevision":"%d","estimated":%t,"x":%d,"y":4,"z":5,"orientation":1,"sequence":"77","ageMs":"88","extra":"PRIVATE"},`, body, mapID, rev, estimated, ax) + result[1:]
+					result = fmt.Sprintf(`{"discoveryAnchor":{"selfGuid":"%d","mapId":%d,"serverPositionRevision":"%d","estimated":%t,"x":%g,"y":2,"z":3,"orientation":1,"sequence":"77","ageMs":"88","extra":"PRIVATE"},`, body, mapID, rev, estimated, ax) + result[1:]
+					if fault == "missing-self-rev" || fault == "missing-both" {
+						result = strings.Replace(result, `"positionRevision":"2",`, "", 1)
+					}
+					if fault == "missing-anchor-rev" || fault == "missing-both" {
+						result = strings.Replace(result, `"serverPositionRevision":"2",`, "", 1)
+					}
 				}
 			case "invalid":
 				result = strings.Replace(result, `"y":2`, `"y":"PRIVATE"`, 1)
@@ -249,7 +256,7 @@ func TestObservationInputTwoLanes(t *testing.T) {
 func TestObservationInputLeaderMovement(t *testing.T) {
 	for _, m := range []uint32{0, 429} {
 		f := newObservationFixture(t, "leader", 11, m)
-		for _, fault := range []string{"anchor", "moved", "lost", "anchor", "wrong-map", "wrong-body", "wrong-revision", "unmarked", "invalid-anchor", "no-revision"} {
+		for _, fault := range []string{"anchor", "moved", "lost", "anchor", "wrong-map", "wrong-body", "wrong-revision", "unmarked", "invalid-anchor", "no-revision", "missing-self-rev", "missing-anchor-rev", "missing-both"} {
 			f.fault.Store(fault)
 			var raw json.RawMessage
 			if err := f.viewer.read(t.Context(), "buddy-world.snapshot", &raw); err != nil {
@@ -268,9 +275,9 @@ func TestObservationInputLeaderMovement(t *testing.T) {
 			want := f.viewer.initial.pose
 			a := scene.DiscoveryAnchor
 			if fault == "anchor" || fault == "moved" {
-				want = ViewPose{MapID: m, X: 10, Y: 4, Z: 5, Orientation: 1}
+				want = ViewPose{MapID: m, X: 63.32, Y: 2, Z: 3, Orientation: 1}
 				if fault == "moved" {
-					want.X = 20
+					want.X = 55.87
 				}
 				if scene.Self.PositionRevision != "2" || a["estimated"] != true || a["serverPositionRevision"] != "2" || a["selfGuid"] != "11" {
 					t.Fatal("lost estimate binding")
