@@ -15,7 +15,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from spectator import gpu_capture
 from spectator.gpu_capture import (DEVICE, GPU_FILES, RUNTIME_FILES, GpuCapture, copy_game_data,
@@ -23,7 +23,7 @@ from spectator.gpu_capture import (DEVICE, GPU_FILES, RUNTIME_FILES, GpuCapture,
                                    validate_video, verify_runtime)
 from spectator.package_recorder import stage
 from spectator.video_settings import VideoSettings
-from partyline import gpu, gpu_worker, mux, pvp, sender
+from partyline import cli, gpu, gpu_worker, mux, pvp, sender
 
 
 class OffscreenRecorderTest(unittest.TestCase):
@@ -183,6 +183,64 @@ class OffscreenRecorderTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.launcher("--party-chat", observed=observed, session=session)
         self.assertFalse(list(self.package.glob("view-*")))
+
+    def test_battleground_strip_keeps_pve_titles_and_actual_view_status(self):
+        # Observe the text sent to the strip without a display, camera or encoder.
+        pil = Mock()
+        pil.Image.new.return_value.width = 1280
+        draw = pil.ImageDraw.Draw.return_value
+        draw.textlength.return_value = 100
+        muted = gpu_worker.Cut(SimpleNamespace(muted=True), (), (), b"")
+        with patch.dict(sys.modules, {"PIL": pil}):
+            for selected, ready, status in (
+                    ({"PVP": muted}, (), "Main view  /  Muted"),
+                    ({"WORLD": muted, "PVP": muted}, (), "Second view  /  Muted"),
+                    ({"INSTANCE": muted}, ("PVP",), "Ready"),
+                    ({}, (), "Picture unavailable")):
+                with self.subTest(status=status):
+                    draw.text.reset_mock()
+                    gpu_worker.strip(MagicMock(), selected, ready)
+                    text = [call.args[1] for call in draw.text.call_args_list]
+                    self.assertCountEqual(text[::2], ["World PvE", "Dire Maul West", "Battlegrounds"])
+                    self.assertEqual(text[text.index("Battlegrounds") + 1], status)
+
+    def test_battleground_binding_rejects_other_lanes_and_revokes_on_loss(self):
+        host = cli.Host(self.root)
+        host.assets.mkdir(parents=True, mode=0o700)
+        for lane, name in cli.CONTROLS.items():
+            folder = self.root / ".local/share/atlas-fleet/incoming/party-line-goo35" / lane / "fresh"
+            folder.mkdir(parents=True, mode=0o700)
+            control = host.assets / name
+            binding = dict(take=folder.name, device=folder.stat().st_dev, inode=folder.stat().st_ino,
+                           origin=100, until="owner-stop")
+            cli.write(control, json.dumps(binding).encode())
+            control.chmod(0o600)
+            shot = pvp.Shot(2, 106, b"", 104, "owner-stop", muted=True)
+            original = cli.Camera(host, lane).bound(shot)
+            self.assertTrue(original.current(121))
+            for map_id in (529, 30):
+                with self.subTest(lane=lane, map_id=map_id):
+                    extended = dict(binding, mapId=map_id)
+                    replacement = control.with_suffix(".next")
+                    cli.write(replacement, json.dumps(extended).encode())
+                    replacement.chmod(0o600)
+                    replacement.replace(control)
+                    self.assertFalse(original.current(121))
+                    if lane != "PVP":
+                        with self.assertRaises(cli.Problem):
+                            cli.Camera(host, lane)
+                        continue
+                    current = cli.Camera(host, lane).bound(shot)
+                    self.assertTrue(current.current(121))
+                    control.chmod(0)
+                    self.assertFalse(current.current(121))
+                    control.chmod(0o600)
+                    self.assertFalse(current.current(121))
+                    for invalid in (dict(mapId=489), dict(mapId=530), dict(mapId=str(map_id)),
+                                    dict(mapId=float(map_id)), dict(until=2**62), dict(title="custom")):
+                        control.write_text(json.dumps(extended | invalid))
+                        with self.assertRaises(cli.Problem):
+                            cli.Camera(host, lane)
 
     def test_stop_scan_starts_at_zero_then_reads_only_boundary_and_append(self):
         recorder = self.launcher()
