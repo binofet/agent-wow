@@ -49,6 +49,17 @@ class Selection(unittest.TestCase):
         self.assertIsNone(handoff.choose(query, [30], 4))
         self.assertIsNone(handoff.choose(lambda *a: "not in progress" if a[-1] == "bg" else query(*a), [489]))
 
+    def test_in_world_before_self_entity_is_ineligible(self):
+        def entering(*args):
+            reply = query(*args)
+            if args == ("ctl", "Beta", "status"):
+                return reply.replace("health=1/9\n", "")
+            self.assertNotEqual(args, ("ctl", "Beta", "bg"))
+            return reply
+
+        self.assertEqual(handoff.choose(entering, [489]), ("alpha", 1, 489))
+        self.assertIsNone(handoff.choose(entering, [489], 1))
+
     def test_rotation_requires_positive_loss(self):
         for change, eligible in [(batch(record(10)), True), (batch(record(9)), True),
                                  (batch(record(9, guid=43), seq=18), True),
@@ -183,6 +194,69 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(history[0].identity["sessionId"], history[1].identity["sessionId"])
         self.assertNotEqual(history[0].directory, history[1].directory)
         self.assertFalse(history[1].loss)
+
+    async def test_empty_match_after_clear_recovers_without_an_owner_signal(self):
+        history, delays = [], []
+        wait_for = asyncio.wait_for
+
+        def roster(*args):
+            if args == ("ps",) and history and len(delays) < 6:
+                # Even if the old player returns first, a successor must differ.
+                rows = query(*args).splitlines()
+                return rows[0] if not delays else "\n".join((rows[0], rows[2]))
+            return query(*args)
+
+        async def expire(event, seconds):
+            self.assertIsNone(self.owner.current)
+            self.assertFalse(self.owner.next_player.is_set())
+            delays.append(seconds)
+            return await wait_for(event, 0)
+
+        async def take(watch, spec):
+            history.append(watch)
+            watch.ready.set()
+            if len(history) == 1:
+                self.final(watch)
+                watch.retire(SourceLoss("world cleared"))
+            else:
+                self.owner.stop()
+            return 0
+
+        self.owner.query = roster
+        with patch.object(handoff, "camera_once", take), patch.object(asyncio, "wait_for", expire), \
+                self.assertRaisesRegex(RuntimeError, "owner stop"):
+            await self.owner.run()
+        self.assertEqual(delays, [2, 4, 8, 16, 30, 30])
+        self.assertEqual([w.scene.guid for w in history], [2, 1])
+        self.assertNotEqual(history[0].identity["sessionId"], history[1].identity["sessionId"])
+
+    async def test_owner_stop_while_waiting_between_matches_prevents_reselection(self):
+        wait = self.owner.next_player.wait
+
+        async def stopped():
+            self.owner.stop()
+            await wait()
+
+        async def take(watch, spec):
+            watch.ready.set()
+            self.final(watch)
+            watch.retire(SourceLoss("world cleared"))
+            self.owner.query = lambda *a: query("ps").splitlines()[0]
+            return 0
+
+        with patch.object(handoff, "camera_once", AsyncMock(side_effect=take)) as start, \
+                patch.object(self.owner.next_player, "wait", stopped):
+            await self.owner.run()
+        start.assert_awaited_once()
+        self.assertTrue(self.owner.stopped)
+
+    async def test_empty_startup_still_needs_an_owner_signal(self):
+        self.owner.query = lambda *a: query("ps").splitlines()[0]
+        with patch.object(handoff, "camera_once") as start, \
+                patch.object(asyncio, "wait_for", side_effect=AssertionError("unexpected rescan")), \
+                patch.object(self.owner.next_player, "wait", AsyncMock(side_effect=self.owner.stop)):
+            await self.owner.run()
+        start.assert_not_called()
 
     async def test_cycle_again_on_actual_scene_boundaries(self):
         self.spec.maps = [489, 529, 30]

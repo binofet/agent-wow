@@ -68,8 +68,18 @@ class WarcraftCameraTest(unittest.TestCase):
                             <= set(args))
             self.assertIn("--full-game-ui", args)
             self.assertEqual(args[args.index("--audio")+1], "none")
+            self.assertNotIn("--scene-audio", args)
             self.assertFalse({"--ui-source", "--party-chat", "--event-feed", "--observed-packets",
                               "--record-desktop", "--detach", "--capture-viewer-wire"} & set(args))
+            # An optional request cannot turn on a shared device, force a
+            # new flag into an older kit or label another map as Warsong.
+            for map_id, compatible in ((489, False), (489, True), (529, True), (30, True)):
+                with patch.object(camera, "_sound_kit", return_value=compatible):
+                    camera._record(self.root, self.root / "data", "127.0.0.77", self.row | {"mapId": map_id},
+                                   self.root / "take", scene_audio=True)
+                args = start.call_args.args[0]
+                self.assertEqual(args[args.index("--audio")+1], "none")
+                self.assertEqual("--scene-audio" in args, compatible and map_id == 489)
 
     def test_entry_and_snapshot_must_both_match_the_selected_map(self):
         maps = {489: "Warsong Gulch", 529: "Arathi Basin", 30: "Alterac Valley"}
