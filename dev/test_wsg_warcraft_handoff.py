@@ -266,6 +266,14 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(handoff._children_closed({"gpu_finalize": {"outputClosed": True},
                                                    "final_media": {"action": "withdrawn"}}))
 
+    async def test_early_observer_exit_is_still_terminal_after_clear(self):
+        watch = handoff.Watch(self.owner.bus / "beta.sock", 2, 489, self.root / "receiver")
+        watch.ready.set()
+        watch.retire(SourceLoss("world cleared"))
+        self.final(watch, children={"observer": dict(action="already_exited", returncode=1)})
+        with self.assertRaisesRegex(RuntimeError, "unreconciled"):
+            handoff.reconciled(watch, 0, self.owner.state)
+
     async def test_coincident_recorder_exit_is_not_source_withdrawal(self):
         source = os.eventfd(1, os.EFD_NONBLOCK)
         self.addCleanup(os.close, source)
@@ -311,6 +319,7 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
             detached.set()
 
         async def child():
+            self.assertIsNotNone(watch.camera_server)
             watch.retire(SourceLoss("world cleared"))
             self.assertEqual(os.eventfd_read(watch.loss_fd), 1)
             await release.wait()
@@ -322,8 +331,10 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
             job = asyncio.create_task(handoff.camera_once(watch, self.spec))
             await detached.wait()
             self.assertFalse(job.done())
+            self.assertIsNotNone(watch.camera_server)
             release.set()
             self.assertEqual(await job, 0)
+            self.assertIsNone(watch.camera_server)
             self.assertEqual(start.await_args.kwargs["pass_fds"], (watch.loss_fd,))
             self.assertIn("spectator.warcraft_camera", start.await_args.args)
             start.assert_awaited_once()

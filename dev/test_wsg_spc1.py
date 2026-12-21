@@ -1,6 +1,6 @@
 """Synthetic spectator protocol cases. No client, media, publisher or game data."""
 import asyncio
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack
 import json
 import os
 from pathlib import Path
@@ -107,7 +107,9 @@ class SpectatorScene(unittest.TestCase):
                 scene.apply(bad)
 
 
-class LocalInput(unittest.IsolatedAsyncioTestCase):
+class InputFixture(unittest.IsolatedAsyncioTestCase):
+    supervised = False
+
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(temp.cleanup)
@@ -118,11 +120,26 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
         self.peer.setblocking(False)
         self.watch = Watch(root / "unit.sock", 42, 489, root / "take")
         self.commands = []
+        self.detached = asyncio.Event()
         self.lost = 0
         self.stalled = None
         loop = asyncio.get_running_loop()
         loop.add_reader(self.peer, self.respond)
         self.addCleanup(loop.remove_reader, self.peer)
+        if self.supervised:
+            self.handled = asyncio.Queue()
+            serve = self.watch.serve
+
+            async def observed(reader, writer):
+                await serve(reader, writer)
+                self.handled.put_nowait(writer)
+
+            self.watch.serve = observed
+            self.camera = AsyncExitStack()
+            self.addAsyncCleanup(self.camera.aclose)
+            await self.camera.enter_async_context(self.watch.camera_listener())
+            self.watch.loss_fd = os.eventfd(0, os.EFD_NONBLOCK)
+            self.addCleanup(os.close, self.watch.loss_fd)
         self.run_task = asyncio.create_task(self.watch.run())
         self.addAsyncCleanup(self.finish)
         ready = asyncio.create_task(self.watch.ready.wait())
@@ -143,6 +160,7 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
         command = data[BUS.size:]
         self.commands.append(command)
         if command.startswith(b"spectate off "):
+            self.detached.set()
             return
         if command.startswith(b"spectate on "):
             for part in (FIRST, SECOND):
@@ -176,6 +194,8 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
         await w.wait_closed()
         return result
 
+
+class LocalInput(InputFixture):
     async def test_only_selected_scene_and_two_methods(self):
         self.assertEqual(self.watch.binding.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.row["source"], "WarcraftBuddy")
@@ -248,6 +268,58 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
         await self.run_task
         self.assertFalse(self.watch.binding.exists())
         self.assertFalse(self.watch.address.exists())
+
+
+class SupervisedInput(InputFixture):
+    async def test_clear_detaches_before_pending_and_next_read_close(self):
+        self.stalled = asyncio.Event()
+        waiting, writer = await self.open_request(SNAPSHOT)
+        self.addCleanup(writer.close)
+        await self.stalled.wait()
+        self.peer.sendto(BUS.pack(b"WBB1", 48, 0, 0, 42) + batch(record(10)), str(self.watch.address))
+        await self.run_task
+        await self.detached.wait()
+        self.assertEqual(os.eventfd_read(self.watch.loss_fd), 1)
+        self.assertFalse(self.watch.binding.exists())
+        self.assertFalse(self.watch.address.exists())
+        self.assertTrue(self.watch.scene.ended)
+        self.assertEqual(sum(c.startswith(b"spectate off ") for c in self.commands), 1)
+        before = list(self.commands)
+
+        # The recorder has yet to reap its observer. Its next read must not
+        # get connection refused, EOF, or any stale state in this interval.
+        late, other = await self.open_request(DESCRIBE)
+        self.addCleanup(other.close)
+        await other.drain()
+        handled = {await self.handled.get(), await self.handled.get()}
+        self.assertEqual(len(handled), 2)
+        self.assertEqual(self.watch.connections, handled)
+        self.assertTrue(all(not w.is_closing() for w in self.watch.connections))
+        self.assertFalse(waiting.at_eof() or late.at_eof())
+        self.assertEqual(self.commands, before)
+        await self.camera.aclose()
+        self.assertFalse(self.watch.connections)
+        for reader in (waiting, late):
+            try:
+                self.assertEqual(await reader.read(), b"")
+            except ConnectionResetError:
+                pass  # An unread late request may reset at camera shutdown.
+        self.assertEqual(self.commands, before)
+        with self.assertRaises(ConnectionRefusedError):
+            await asyncio.open_connection("127.0.0.1", self.row["port"])
+
+    async def test_owner_stop_never_waits_for_camera_exit(self):
+        self.stalled = asyncio.Event()
+        pending, writer = await self.open_request(SNAPSHOT)
+        self.addCleanup(writer.close)
+        await self.stalled.wait()
+        self.watch.retire("owner stop")
+        await self.run_task
+        self.assertEqual(await pending.read(), b"")
+        self.assertFalse(self.watch.loss)
+        self.assertFalse(self.watch.connections)
+        with self.assertRaises(BlockingIOError):
+            os.eventfd_read(self.watch.loss_fd)
 
 
 if __name__ == "__main__":

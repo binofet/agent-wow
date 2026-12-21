@@ -144,7 +144,8 @@ async def camera_once(watch, spec):
     with ExitStack() as stack:
         watch.loss_fd = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
         stack.callback(os.close, watch.loss_fd)
-        return await _camera_once(watch, spec, stack)
+        async with watch.camera_listener():
+            return await _camera_once(watch, spec, stack)
 
 
 async def _camera_once(watch, spec, stack):

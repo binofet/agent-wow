@@ -6,7 +6,7 @@ old take before changing selection. No recording or gameplay interface.
 """
 import argparse
 import asyncio
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from http.client import parse_headers
 from io import BytesIO
 import json
@@ -98,6 +98,29 @@ class Watch:
         self.loss = False
         self.detach_sent = False
         self.loss_fd = None
+        self.camera_server = None
+        self.connections = set()
+
+    def listener(self):
+        return asyncio.start_server(self.serve, "127.0.0.1", 0, start_serving=False)
+
+    @asynccontextmanager
+    async def camera_listener(self):
+        # The camera receives loss through its own eventfd. Refusing a new
+        # viewer read or closing one in flight makes the Go observer exit 1
+        # before the recorder can stop it. Keep only the loopback transport
+        # until the supervised camera has exited. Watch.run still unbinds
+        # and detaches the game subscription immediately.
+        async with await self.listener() as server:
+            self.camera_server = server
+            try:
+                yield
+            finally:
+                server.close()
+                self.camera_server = None
+                for writer in self.connections:
+                    writer.close()
+                self.connections.clear()
 
     def retire(self, reason):
         if self.done.is_set():
@@ -202,11 +225,15 @@ class Watch:
 
     async def serve(self, reader, writer):
         disconnect = None
+        self.connections.add(writer)
         try:
+            if self.done.is_set():
+                return
             try:
                 method = await request(reader, self.host)
             except Exception:
-                writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                if not self.done.is_set():
+                    writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
             disconnect = asyncio.create_task(self.watch_request(reader))
             async with self.lock:
@@ -227,7 +254,11 @@ class Watch:
         finally:
             if disconnect is not None:
                 disconnect.cancel()
-            writer.close()
+            # No reply, stale state or additional status request after loss.
+            # Owner stops and malformed inputs retain immediate close.
+            if self.camera_server is None or not self.loss:
+                self.connections.discard(writer)
+                writer.close()
 
     def detach(self):
         if self.subscribed:
@@ -256,7 +287,8 @@ class Watch:
             self.subscribed = True
             ack, _ = await self.query(b"spectate on " + bytes(self.address))
             require(ack == b"subscribed\n" and self.scene.ready, "missing complete snapshot")
-            async with await asyncio.start_server(self.serve, "127.0.0.1", 0, start_serving=False) as server:
+            scope = nullcontext(self.camera_server) if self.camera_server is not None else await self.listener()
+            async with scope as server:
                 port = server.sockets[0].getsockname()[1]
                 self.host = f"127.0.0.1:{port}"
                 await self.verify()
