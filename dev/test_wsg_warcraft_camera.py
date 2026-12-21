@@ -31,7 +31,8 @@ class WarcraftCameraTest(unittest.TestCase):
     def test_explicit_selection_only(self):
         raw = json.dumps(self.row)
         self.assertEqual(camera.binding(raw), self.row)
-        for change in (dict(source="PVP"), dict(sessionId="auto"), dict(mapId=529),
+        for change in (dict(source="PVP"), dict(sessionId="auto"), dict(mapId=1),
+                       dict(mapId=2597), dict(mapId="30"), dict(mapId=True), dict(mapId=529.0),
                        dict(characterGuid=str(1 << 48)), dict(characterGuid=9),
                        dict(mapId=489.0), dict(port=True), dict(port=65536), dict(extra=1)):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
@@ -53,7 +54,7 @@ class WarcraftCameraTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     camera._verify(self.row, os.getpid(), None)
 
-    def test_exact_offscreen_recorder_and_entry(self):
+    def test_exact_offscreen_recorder(self):
         (self.root / "record_view.py").write_bytes(b"fixture")
         manifest = self.root / "manifest.json"
         manifest.write_text(json.dumps({"launcher": {"sha256": sha256(b"fixture").hexdigest()}}))
@@ -68,12 +69,38 @@ class WarcraftCameraTest(unittest.TestCase):
             self.assertEqual(args[args.index("--audio")+1], "none")
             self.assertFalse({"--ui-source", "--party-chat", "--event-feed", "--observed-packets",
                               "--record-desktop", "--detach", "--capture-viewer-wire"} & set(args))
+
+    def test_entry_and_snapshot_must_both_match_the_selected_map(self):
+        maps = {489: "Warsong Gulch", 529: "Arathi Basin", 30: "Alterac Valley"}
         log = self.root / ".viewer-playback.log"
-        log.write_text("Viewer attached live to PvP in Arathi Basin\n")
-        with self.assertRaises(RuntimeError):
-            camera._entry(self.root, 489)
-        log.write_text("Viewer attached live to PvP in Warsong Gulch\n")
-        camera._entry(self.root, 489)
+        for selected in maps:
+            b = camera.binding(json.dumps(self.row | {"mapId": selected}))
+            for actual, name in maps.items():
+                with self.subTest(selected=selected, actual=actual):
+                    log.write_text(f"Viewer attached live to PvP in {name}\n")
+                    snapshot = {"self": self.actor | {"mapId": actual}}
+                    with patch.object(camera, "_rpc", side_effect=[snapshot, self.identity]):
+                        if selected == actual:
+                            camera._entry(self.root, selected)
+                            camera._verify(b, os.getpid(), None)
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                camera._entry(self.root, selected)
+                            with self.assertRaises(RuntimeError):
+                                camera._verify(b, os.getpid(), None)
+
+    def test_warsong_only_reader_refuses_extended_maps_before_claim(self):
+        spec = SimpleNamespace(receivers=self.root)
+        path = self.root / "PVP.json"
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(camera.cli, "EXTENDED_PVP_MAPS", (), create=True), \
+                patch.object(camera, "_claim") as claim:
+            for map_id in (529, 30):
+                path.write_text(json.dumps(self.row | {"mapId": map_id}))
+                path.chmod(0o600)
+                with self.subTest(map_id=map_id), self.assertRaisesRegex(RuntimeError, "incompatible"):
+                    camera._serve(spec, {}, Mock(), Mock(), Mock())
+            claim.assert_not_called()
 
     def test_latched_process_death_and_owner_stop(self):
         for death in (True, False):
@@ -91,14 +118,23 @@ class WarcraftCameraTest(unittest.TestCase):
                         loss.check()
 
     def test_stage_only_for_pinned_selection_and_revoke_on_replacement(self):
-        receivers = self.root / "receivers"
+        with patch.object(camera.cli, "EXTENDED_PVP_MAPS", (529, 30), create=True):
+            for index, (selected, name) in enumerate(((489, "Warsong Gulch"), (529, "Arathi Basin"),
+                                                      (30, "Alterac Valley"), (489, "Warsong Gulch"))):
+                with self.subTest(selected=selected, index=index):
+                    self._stage_take(selected, name, f"spc1-{index:032x}")
+
+    def _stage_take(self, selected, name, session):
+        receivers = self.root / session
         host = camera.cli.Host(self.root)
         output = self.root / "PVP"
         for path in (receivers, host.assets, host.state, output):
-            path.mkdir(mode=0o700, parents=True)
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
         original = receivers / "PVP.json"
-        original.write_text(json.dumps(self.row))
+        original.write_text(json.dumps(self.row | {"mapId": selected, "sessionId": session}))
         original.chmod(0o600)
+        identity = self.identity | {"sessionId": session}
+        actor = self.actor | {"mapId": selected}
         aliases = {"WORLD": "World", "INSTANCE": "West"}
         receiver = MagicMock(host=host, output=output)
         factory = Mock(return_value=receiver)
@@ -117,7 +153,7 @@ class WarcraftCameraTest(unittest.TestCase):
             path = work / "recording-status.json"
             path.write_text('{"phase":"recording"}')
             path.chmod(0o600)
-            (work / ".viewer-playback.log").write_text("Viewer attached live to PvP in Warsong Gulch\n")
+            (work / ".viewer-playback.log").write_text(f"Viewer attached live to PvP in {name}\n")
             yield recorder
 
         def stage(directory, inputs, target, *, attest, loss_fd, offer, withdraw, report_gap):
@@ -126,11 +162,12 @@ class WarcraftCameraTest(unittest.TestCase):
             target = output / "new"
             block = SimpleNamespace(sequence=3)
             verify = Mock()
-            offer(block, target, verify, loss_fd)
-            receiver.offer.assert_called_once_with(block, target, verify, loss_fd)
+            revoke = (loss_fd, Mock())
+            offer(block, target, verify, revoke)
+            receiver.offer.assert_called_once_with(block, target, verify, revoke)
             evidence = camera.read(directory / "source.json")
             generation, map_id = factory.call_args.kwargs["warcraftbuddy"]
-            self.assertEqual(map_id, 489)
+            self.assertEqual((generation, map_id), (sha256(session.encode()).hexdigest(), selected))
             self.assertEqual(attest(evidence, status), ("PVP", generation, 123, True, True, "owner-stop", status))
             for change in (dict(audio={"mode": "game"}), dict(launcherPid=-1), dict(privateEntry={}),
                            dict(video=status["video"] | {"captureHealth": {}}),
@@ -148,7 +185,7 @@ class WarcraftCameraTest(unittest.TestCase):
         spec = SimpleNamespace(receivers=receivers)
         with patch.object(Path, "home", return_value=self.root), patch.object(camera, "_recorder", launch), \
                 patch.object(camera, "_rpc", side_effect=lambda port, method, loss:
-                             self.identity if method == "session.describe" else {"self": self.actor}):
+                             identity if method == "session.describe" else {"self": actor}):
             mock_stage = Mock(side_effect=stage)
             camera._serve(spec, aliases, lambda *args: args, mock_stage, factory)
             self.assertEqual(aliases, {"WORLD": "World", "INSTANCE": "West"})

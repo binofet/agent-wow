@@ -26,8 +26,9 @@ from .private_preview import Changes, read, require
 
 LANE = "PVP"
 ALIAS = "PvP"
-# The installed program labels every PVP shot "Warsong team".
-MAPS = {489: "Warsong Gulch"}
+# Exact observer-replay entry labels from pkg/maps/labels_gen.go. A matching
+# name alone cannot qualify another map ID or a switch during a take.
+MAPS = {489: "Warsong Gulch", 529: "Arathi Basin", 30: "Alterac Valley"}
 
 
 def binding(raw):
@@ -256,6 +257,11 @@ def _serve(spec, aliases, coverage, stage, receiver_type):
         parent = warsong._pin(stack, receivers)
         raw, version = pvp._read(parent, source.name)
         b = binding(raw)
+        # A Warsong-only release has no extended control format. Refuse it
+        # before claiming a session. The sender owner separately confirms
+        # live adoption of the neutral strip before any extended selection.
+        require(b["mapId"] == 489 or b["mapId"] in getattr(cli, "EXTENDED_PVP_MAPS", ()),
+                "incompatible battleground reader")
         generation, directory = _claim(state, b["sessionId"])
         root = directory / "take"
         receiver = receiver_type(LANE, warcraftbuddy=(generation, b["mapId"]))
