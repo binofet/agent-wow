@@ -74,15 +74,35 @@ class WarcraftCameraTest(unittest.TestCase):
                               "--record-desktop", "--detach", "--capture-viewer-wire"} & set(args))
             # An optional request cannot turn on a shared device, force a
             # new flag into an older kit or label another map as Warsong.
-            for map_id, compatible in ((489, False), (489, True), (529, True), (30, True),
-                                       (529, False), (30, False), (429, True), (529.0, True)):
-                with patch.object(camera, "_sound_kit", return_value=compatible):
+            outer = self.root / "outer"
+            outer.mkdir()
+            files = {"record_view.py": b"fixture", "gpu_audio.py": b"adapter", "audio_capture.py": b"helper"}
+            for name, data in files.items():
+                (outer / name).write_bytes(data)
+                (self.root / name).write_bytes(data)
+            manifest.write_text(json.dumps({
+                "launcher": {"sha256": sha256(files["record_view.py"]).hexdigest()},
+                "launcherFiles": {n: sha256(data).hexdigest() for n, data in files.items() if n != "record_view.py"}
+            }))
+            with patch.object(camera, "__file__", str(outer / "warcraft_camera.py")), \
+                    patch.object(gpu_audio, "SceneAudio", create=True):
+                def expect(map_id, enabled):
                     camera._record(self.root, self.root / "data", "127.0.0.77", self.row | {"mapId": map_id},
                                    self.root / "take", scene_audio=True)
-                args = start.call_args.args[0]
-                self.assertEqual(args[args.index("--audio")+1], "none")
-                self.assertEqual("--scene-audio" in args, compatible and type(map_id) is int
-                                 and map_id in (489, 529, 30))
+                    args = start.call_args.args[0]
+                    self.assertEqual(args[args.index("--audio")+1], "none")
+                    self.assertEqual("--scene-audio" in args, enabled)
+
+                for map_id in (489, 529, 30, 429, 529.0):
+                    expect(map_id, type(map_id) is int and map_id in (489, 529, 30))
+                for location in (self.root, outer):
+                    for name in ("gpu_audio.py", "audio_capture.py"):
+                        with self.subTest(copy=location.name, helper=name):
+                            (location / name).write_bytes(b"stale")
+                            expect(529, False)
+                            (location / name).write_bytes(files[name])
+                (outer / "record_view.py").write_bytes(b"stale")
+                expect(30, False)
 
     def test_entry_and_snapshot_must_both_match_the_selected_map(self):
         maps = {489: "Warsong Gulch", 529: "Arathi Basin", 30: "Alterac Valley"}
