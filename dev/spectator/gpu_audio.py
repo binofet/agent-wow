@@ -1,5 +1,12 @@
 """Timestamped isolated game audio for the recorder-owned GPU capture path."""
 
+from dataclasses import dataclass
+from hashlib import sha256
+from threading import Event, Lock, Thread
+from collections import deque
+import socket
+import struct
+import select
 from fractions import Fraction
 import json
 import os
@@ -8,9 +15,9 @@ import signal
 import subprocess
 
 try:
-    from .audio_capture import GameAudio, SINK
+    from .audio_capture import GameAudio, SINK, OutputQuantum, _pair, scene_pcm
 except ImportError:  # The staged recorder keeps its helpers beside the launcher.
-    from audio_capture import GameAudio, SINK
+    from audio_capture import GameAudio, SINK, OutputQuantum, _pair, scene_pcm
 
 
 def capture_argv(ffmpeg, socket, output):
@@ -174,3 +181,343 @@ class TimestampedGameAudio(GameAudio):
         self.terminal = {"failed": bool(failed), "outcomes": outcomes,
                          "audibleSoundQualified": False, "synchronizationQualified": False}
         return self.terminal
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class _Cut:
+    binding: tuple
+    sequence: int
+    rows: tuple
+    pcm: bytes
+    digest: str
+
+
+def _binding(sample, take, origin):
+    # Reuse the owner's filtered, post-entry, focus and freshness checks.
+    from .scene_blocks import _checked, require
+
+    pin = _checked(sample)
+    maps = {"WORLD": (0, 1, 530, 571), "INSTANCE": (429,), "PVP": (489, 529, 30)}
+    require(type(sample.map_id) is int and sample.map_id in maps[sample.lane]
+            and sample.view is not None
+            and (sample.lane != "INSTANCE" or sample.west_verified is True)
+            and (sample.lane != "PVP" or type(sample.bridge_pid) is int and sample.bridge_pid > 0),
+            "missing confirmed view or map")
+    status = sample.status
+    evidence = status["sceneAudio"]
+    epoch = evidence["epoch"]
+    boundary = status.get("discardThroughSequence", 0)
+    require(evidence["state"] == "isolated" and type(epoch) is str and len(epoch) == 32
+            and type(take) is str and len(take) == 32 and type(origin) is int and origin > 0,
+            "no audio binding")
+    return pin, sample.map_id, epoch, boundary, evidence.get("helperPid"), take, origin
+
+
+def _interval(sample, take, sequence, origin, rows):
+    from .scene_blocks import require
+
+    binding = _binding(sample, take, origin)
+    status = sample.status
+    boundary = binding[3]
+    require(type(sequence) is int and sequence >= 0 and type(rows) is tuple and len(rows) == 60,
+            "invalid audio interval")
+    start = origin + 2 * sequence
+    ns = start * 1_000_000_000
+    end = ns + 2_000_000_000
+    require(status["firstFrameUtcBoundsNs"][1] <= ns and end <= sample.through_ns
+            and end <= status["lastFrameUtcBoundsNs"][0]
+            and (sample.until == "owner-stop" or start + 2 <= sample.until), "uncovered audio")
+    previous = None
+    for i, row in enumerate(rows):
+        number, pts, low, high, slot = row
+        require(type(row) is tuple and all(type(x) is int for x in row)
+                and boundary < number <= status["lastCoveredSequence"]
+                and number >= status["firstCoveredSequence"] and pts >= 0 and slot >= 0
+                and 0 < low <= high <= ns + i * 1_000_000_000 // 30
+                and (previous is None or previous == row or
+                     (number > previous[0] and pts > previous[1] and high > previous[3])),
+                "unbound display row")
+        previous = row
+    require(previous[3] >= ns, "no new picture in audio interval")
+    return binding
+
+
+@dataclass(frozen=True, repr=False)
+class _Buffered:
+    sequence: int
+    pcm: bytes
+    digest: str
+
+
+class _RendererBuffer:
+    """One trusted game-only stream per take. Never constructed from status.
+
+    The renderer producer must independently verify the full _binding tuple,
+    including the active filtered view, before publishing each interval.
+    It must signal loss directly on any change, clear its native queue and
+    propagate lost to recorder status even after delivery released its cut.
+    No Pulse monitor or file provides this evidence. No stock producer.
+    """
+
+    def __init__(self, stream, source_pin):
+        self._stream = stream
+        self.source_pin = source_pin
+        self.binding = None
+        self._attached = Event()
+        self._lost = Event()
+        self.lock = Lock()
+        self.pending = self.last = None
+        self._next = 0
+        self._offset = None
+        self.consumer = None
+
+    @property
+    def revoked(self):
+        return self._lost.is_set()
+
+    def invalidate(self, consumer=None):
+        # Neither packet reads nor validation ever hold this lock.
+        with self.lock:
+            if consumer is not None and self.consumer is not None and self.consumer is not consumer:
+                return
+            self.pending = self.last = None
+            self._lost.set()
+            self._attached.set()
+
+    def wait_binding(self):
+        """Producer worker only. Recheck this request against live ownership."""
+        self._attached.wait()
+        with self.lock:
+            return None if self.revoked else self.binding
+
+    def publish(self, stream, binding, sequence, packets):
+        """Producer thread only. Never wait for the consumer or overwrite PCM."""
+        if self._lost.is_set():
+            return False
+        try:
+            if (stream is self._stream and stream is not None and type(binding[1]) is int
+                    and type(binding[-1]) is int and binding == self.binding
+                    and type(sequence) is int and sequence >= 0):
+                start = (binding[-1] + 2 * sequence) * 48_000
+                cut = scene_pcm(packets, stream, start, self._offset)
+                if cut is not None:
+                    pcm, offset = cut
+                    block = _Buffered(sequence, pcm, sha256(pcm).hexdigest())
+                    with self.lock:
+                        # A concurrent or reentrant producer may have finished
+                        # the previous interval during packet iteration.
+                        if (not self._lost.is_set() and self.pending is None and sequence == self._next
+                                and (self._offset is None or self._offset == offset)):
+                            self._offset = offset
+                            self.pending = block
+                            self._next += 1
+                            return True
+        except Exception:
+            pass
+        self.invalidate()
+        return False
+
+
+class _NativeReader:
+    """One inherited recorder channel. No filesystem or device discovery."""
+    header = struct.Struct("=6Q")
+    cred = struct.Struct("3i")
+
+    def __init__(self, sock, launcher, buf):
+        if (sock.family != socket.AF_UNIX or sock.type != socket.SOCK_SEQPACKET
+                or type(launcher) is not int or launcher <= 1):
+            raise ValueError("invalid recorder channel")
+        sock.getpeername()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        self.sock, self.launcher, self.buf = sock, launcher, buf
+        self.peer = None
+        self.history = deque()
+        self.previous = None
+
+    def receive(self):
+        data, control, flags, _ = self.sock.recvmsg(
+            self.header.size + 384000, socket.CMSG_SPACE(self.cred.size))
+        if flags or len(control) != 1 or len(data) <= self.header.size:
+            raise ValueError("lost graph channel")
+        level, kind, raw = control[0]
+        if level != socket.SOL_SOCKET or kind != socket.SCM_CREDENTIALS:
+            raise ValueError("missing source identity")
+        pid, uid, _ = self.cred.unpack(raw)
+        tick, low, high, count, launcher, renderer = self.header.unpack_from(data)
+        if (pid <= 1 or uid != os.getuid() or launcher != self.launcher or renderer <= 1
+                or len(data) != self.header.size + 4 * count or low > high):
+            raise ValueError("changed graph peer")
+        peer = launcher, renderer, pid
+        if self.peer is not None and self.peer != peer:
+            raise ValueError("changed audio writer")
+        self.peer = peer
+        duration, rem = divmod(count * 1_000_000_000, 48_000)
+        return OutputQuantum(self.buf._stream, (tick, tick + count), (low, high),
+                             (low + duration, high + duration + bool(rem)),
+                             data[self.header.size:], tick + count)
+
+    def watch(self):
+        # EOF is independent of buffered audio and picture reads.
+        try:
+            poll = select.poll()
+            poll.register(self.sock, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
+            if not self.buf.revoked:
+                poll.poll()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.buf.invalidate()
+
+    def consume(self, packet):
+        left, right = _pair(packet.start_ns), _pair(packet.end_ns)
+        if left is None or right is None or right-left != packet.graph[1]-packet.graph[0]:
+            raise ValueError("ambiguous graph clock")
+        history = self.history
+        if self.previous is not None and self.previous != (packet.graph[0], left):
+            raise ValueError("lost output interval")
+        self.previous = packet.graph[1], right
+        history.append(packet)
+        binding = self.buf.binding
+        if binding is None:
+            # Retain one candidate interval before the camera knows slot zero.
+            while history and _pair(history[0].end_ns) <= right - 96000:
+                history.popleft()
+            return
+        sequence = self.buf._next
+        start = (binding[-1] + 2 * sequence) * 48000
+        while history and _pair(history[0].end_ns) <= start:
+            history.popleft()
+        if right >= start + 96000:
+            if not self.buf.publish(self.buf._stream, binding, sequence, history):
+                raise ValueError("uncovered output")
+            while history and _pair(history[0].end_ns) <= start + 96000:
+                history.popleft()
+
+    def run(self):
+        try:
+            while not self.buf.revoked:
+                self.consume(self.receive())
+        except (OSError, ValueError, struct.error):
+            pass
+        finally:
+            self.buf.invalidate()
+            self.history.clear()
+            self.sock.close()
+
+
+class SceneAudio:
+    """One camera, one take. Stock construction always returns explicit mute."""
+
+    def __init__(self, *, renderer=None):
+        self._buffer = renderer if type(renderer) is _RendererBuffer else None
+        self._token = object()
+        self._native = None
+
+    @classmethod
+    def from_recorder(cls, sock, launcher_pid):
+        """Take ownership immediately after spawning the pinned recorder."""
+        buf = _RendererBuffer(object(), None)
+        sound = cls(renderer=buf)
+        try:
+            reader = _NativeReader(sock, launcher_pid, buf)
+            sound._native = reader
+            Thread(target=reader.watch, daemon=True, name="scene audio loss").start()
+            Thread(target=reader.run, daemon=True, name="scene audio output").start()
+            return sound
+        except (OSError, ValueError, RuntimeError):
+            sound.invalidate()
+            sock.close()
+            return cls()
+
+    def attach(self, sample, take, origin):
+        """Claim an independently supplied stream once at take start.
+
+        Call with fresh Coverage when sequence zero begins. A recording
+        path or a status document cannot supply a renderer. False means
+        continue with silent video. Never discover a source from disk.
+        """
+        buf = self._buffer
+        if buf is None:
+            return False
+        try:
+            binding = _binding(sample, take, origin)
+            if self._native is None:
+                matches = binding[:-2] == buf.source_pin
+            else:
+                status = sample.status
+                matches = self._native.peer == (status["launcherPid"], status["rendererPid"],
+                                                 status["sceneAudio"]["helperPid"])
+            with buf.lock:
+                if buf.consumer is not None or buf.revoked:
+                    return False
+                if matches:
+                    buf.binding = binding
+                    buf.consumer = self._token
+                    buf._attached.set()
+                    return True
+        except Exception:
+            pass
+        self.invalidate()
+        return False
+
+    def wait_revoked(self):
+        """Dedicated watcher only. Never call in delivery or withdrawal.
+
+        Returns False immediately without an attachment. True means the
+        take ended or lost its source, even if loss preceded this wait.
+        The camera checks the same take is still admitted before retiring
+        it. Always invalidate on teardown to release the watcher.
+        """
+        buf = self._buffer
+        if buf is None or buf.consumer is not self._token:
+            return False
+        return buf._lost.wait()
+
+    @property
+    def revoked(self):
+        """Loss signal for the independent watcher, even after release."""
+        return self._buffer is not None and self._buffer.revoked
+
+    def invalidate(self):
+        buf = self._buffer
+        if buf is not None:
+            buf.invalidate(self._token)
+            if self._native is not None:
+                try:
+                    self._native.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def cut(self, sample, take, sequence, origin, rows):
+        buf = self._buffer
+        if buf is None or buf.consumer is not self._token or buf.revoked:
+            return None
+        try:
+            binding = _interval(sample, take, sequence, origin, rows)
+            if binding == buf.binding:
+                with buf.lock:
+                    block = buf.pending
+                    if block is not None and block.sequence == sequence and not buf.revoked:
+                        buf.pending = None
+                        buf.last = _Cut(binding, sequence, rows, block.pcm, block.digest)
+                        return buf.last
+        except Exception:
+            pass
+        self.invalidate()
+        return None
+
+    def current(self, result, sample, take, sequence, origin, rows):
+        buf = self._buffer
+        if buf is None or buf.consumer is not self._token or buf.revoked:
+            return False
+        try:
+            binding = _interval(sample, take, sequence, origin, rows)
+            if (type(result) is _Cut and binding == result.binding
+                    and sequence == result.sequence and rows == result.rows):
+                with buf.lock:
+                    if result is buf.last and not buf.revoked:
+                        return True
+        except Exception:
+            pass
+        self.invalidate()
+        return False

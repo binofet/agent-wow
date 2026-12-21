@@ -1,5 +1,8 @@
+from dataclasses import replace
 from fractions import Fraction
 import json
+import os
+import socket
 from pathlib import Path
 import shutil
 import signal
@@ -9,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from spectator.audio_capture import GameAudio
+from spectator.audio_capture import GameAudio, OutputQuantum
 from spectator.gpu_audio import TimestampedGameAudio, capture_argv, mux_plan, parse_audio_probe
 
 
@@ -17,6 +20,164 @@ def probe(pts=(1700000000000, 1700000000021, 1700000000045)):
     return {"streams": [{"codec_name": "pcm_s16le", "sample_rate": "48000", "channels": 2,
                          "time_base": "1/1000"}],
             "packets": [{"pts": str(value)} for value in pts]}
+
+
+def quantum(stream, left, right, raw):
+    def bounds(pair):
+        ns = pair * 1_000_000_000
+        return (ns + 47_999) // 48_000, (ns + 47_999) // 48_000 + 1
+    return OutputQuantum(stream, (left + 7, right + 7),
+                         bounds(left), bounds(right), raw, right + 7)
+
+
+class SceneAudioTest(unittest.TestCase):
+    def test_renderer_packets(self):
+        from spectator.audio_capture import scene_pcm
+
+        stream = object()
+        first = quantum(stream, 8, 11, b"x" * 8 + b"0123")
+        last = quantum(stream, 11, 96012, b"a" * 384004)
+        self.assertEqual(scene_pcm([first, last], stream, 10), (b"0123" + b"a" * 383996, 7))
+        for bad in (replace(last, stream=object()), quantum(stream, 12, 96013, last.pcm),
+                    quantum(stream, 10, 96011, last.pcm), replace(last, pcm=b"a"),
+                    replace(last, closed_through=96018), replace(last, graph=(19, 96020)),
+                    replace(last, start_ns=(1, 1_000_000)), replace(last, end_ns=(1, 1)),
+                    (stream, 11, 96012, last.pcm)):
+            self.assertIsNone(scene_pcm([first, bad], stream, 10))
+        rendered = b"abcd" + bytes(383996)
+        self.assertEqual(scene_pcm([quantum(stream, 10, 96010, rendered)], stream, 10), (rendered, 7))
+        self.assertIsNone(scene_pcm([first], stream, 10))
+        self.assertIsNone(scene_pcm([quantum(stream, 10, 96010, bytes(384000))], stream, 10))
+
+    @patch("spectator.scene_blocks._checked", return_value=("WORLD", "generation"))
+    def test_cut(self, checked):
+        from spectator.gpu_audio import SceneAudio, _RendererBuffer, _binding
+
+        status = dict(sceneAudio=dict(epoch="f"*32, state="isolated"),
+                      firstFrameUtcBoundsNs=[1, 2001], lastFrameUtcBoundsNs=[13*10**9, 13*10**9+2000],
+                      firstCoveredSequence=1, lastCoveredSequence=100)
+        sample = SimpleNamespace(status=status, through_ns=14*10**9, until="owner-stop",
+                                 lane="WORLD", map_id=0, view=object(), bridge_pid=None)
+        rows = tuple((i+1, i*33000, 10**10-2000+i*33000000, 10**10+i*33000000, i) for i in range(60))
+        args = sample, "a"*32, 0, 10, rows
+        empty = SceneAudio()
+        self.assertFalse(empty.attach(sample, args[1], 10))
+        self.assertFalse(empty.wait_revoked())
+        self.assertIsNone(empty.cut(*args))  # Status alone cannot qualify.
+        stream = object()  # No resolve or packet-read methods on the consumer path.
+        data = b"p"*384000
+        packets = [quantum(stream, 480000, 576000, data)]
+
+        # Exercise the native wire without starting a reader or a device.
+        from spectator.gpu_audio import _NativeReader
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with tx, rx, patch.dict(status, launcherPid=20, rendererPid=21,
+                               sceneAudio=dict(epoch="f"*32, state="isolated", helperPid=os.getpid())):
+            buf = _RendererBuffer(stream, None)
+            sound = SceneAudio(renderer=buf)
+            reader = sound._native = _NativeReader(rx, 20, buf)
+            for i in range(4):
+                ns = 10**10 + i * 500_000_000
+                tx.send(reader.header.pack(24000*i, ns, ns+1, 24000, 20, 21) + data[:96000])
+                reader.consume(reader.receive())
+                if i == 0:
+                    self.assertTrue(sound.attach(sample, args[1], 10))
+            result = sound.cut(*args)
+            self.assertEqual(result.pcm, data)
+            self.assertTrue(sound.current(result, *args))
+            tx.close()
+            reader.watch()
+            self.assertTrue(sound.revoked)
+            self.assertFalse(sound.current(result, *args))
+
+        def prepared():
+            binding = _binding(sample, args[1], 10)
+            buf = _RendererBuffer(stream, binding[:-2])
+            sound = SceneAudio(renderer=buf)
+            self.assertTrue(sound.attach(sample, args[1], 10))
+            self.assertEqual(buf.wait_binding(), binding)
+            self.assertTrue(buf.publish(stream, binding, 0, packets))
+            return sound, buf
+
+        binding = _binding(sample, args[1], 10)
+        buf = _RendererBuffer(stream, binding[:-2])
+        orphan = SceneAudio(renderer=buf)
+        with patch.object(sample, "map_id", 1):
+            self.assertFalse(orphan.attach(sample, args[1], 11))
+        self.assertIsNone(buf.wait_binding())
+        self.assertTrue(buf.revoked)
+        sound, buf = prepared()
+        duplicate = SceneAudio(renderer=buf)
+        self.assertFalse(duplicate.attach(sample, args[1], 10))
+        self.assertIsNone(duplicate.cut(*args))
+        duplicate.invalidate()
+        self.assertIsNotNone(sound.cut(*args))
+        buf.invalidate()
+        self.assertTrue(sound.revoked)
+        self.assertTrue(sound.wait_revoked())
+
+        for field, change in (("discardThroughSequence", 1), ("lastCoveredSequence", 50),
+                              ("sceneAudio", dict(epoch="f"*32, state="muted"))):
+            sound, buf = prepared()
+            with patch.dict(status, {field: change}):
+                self.assertIsNone(sound.cut(*args))
+            self.assertTrue(sound.revoked)
+        for bad in (None, False, 0.0, 1, 489):
+            sound, buf = prepared()
+            with patch.object(sample, "map_id", bad):
+                self.assertIsNone(sound.cut(*args))
+            self.assertIsNone(buf.pending)
+            sound, buf = prepared()
+            result = sound.cut(*args)
+            self.assertEqual(result.pcm, data)
+            self.assertTrue(sound.current(result, *args))
+            with patch.object(sample, "map_id", bad):
+                self.assertFalse(sound.current(result, *args))
+            self.assertFalse(sound.current(result, *args))
+        for lane, mid in (("INSTANCE", 429), ("PVP", 489), ("PVP", 529), ("PVP", 30)):
+            # Exercise the audio policy independently of the camera allowlist.
+            with patch.dict(vars(sample), lane=lane, map_id=mid, west_verified=True, bridge_pid=7):
+                sound, buf = prepared()
+                result = sound.cut(*args)
+                self.assertTrue(sound.current(result, *args))
+                if lane == "INSTANCE":
+                    sample.west_verified = False
+                else:
+                    sample.bridge_pid = None
+                self.assertFalse(sound.current(result, *args))
+        sound, buf = prepared()
+        result = sound.cut(*args)
+        self.assertFalse(sound.current(result, sample, "b"*32, *args[2:]))
+        self.assertFalse(sound.current(result, *args))
+
+        sound, buf = prepared()
+        result = sound.cut(*args)
+        self.assertTrue(buf.publish(stream, buf.binding, 1, [quantum(stream, 576000, 672000, data)]))
+        sound.invalidate()
+        self.assertIsNone(buf.pending)
+        self.assertFalse(sound.current(result, *args))
+
+        sound, buf = prepared()
+        result = sound.cut(*args)
+
+        # Correct byte count and UTC interval, but a one-pair graph skip.
+        skipped = replace(quantum(stream, 576000, 672000, data), graph=(576008, 672008), closed_through=672008)
+        self.assertFalse(buf.publish(stream, buf.binding, 1, [skipped]))
+        self.assertTrue(sound.revoked)
+        self.assertFalse(sound.current(result, *args))
+
+        sound, buf = prepared()
+        result = sound.cut(*args)
+
+        def interrupted():
+            self.assertTrue(sound.current(result, *args))
+            sound.invalidate()
+            yield quantum(stream, 576000, 672000, data)
+
+        self.assertFalse(buf.publish(stream, buf.binding, 1, interrupted()))
+        self.assertTrue(sound.revoked)
+        self.assertIsNone(buf.pending)
+        self.assertFalse(sound.current(result, *args))
 
 
 class TimestampedGameAudioTest(unittest.TestCase):

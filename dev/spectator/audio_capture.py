@@ -1,10 +1,14 @@
 """A recorder-owned PipeWire graph, with no physical source or sink."""
 
+from dataclasses import dataclass
 import json
+import socket
+import struct
 import os
 import shutil
 import subprocess
 import tempfile
+import secrets
 from pathlib import Path
 
 
@@ -87,6 +91,57 @@ pulse.properties = {
                       PIPEWIRE_RUNTIME_DIR=str(self.root), PIPEWIRE_REMOTE="pipewire-0")
         return result
 
+    def scene_environment(self, env, children):
+        """Private playback only. Never use the null sink monitor as input."""
+        if any(children[role].poll() is not None for role in
+               ("audio_graph", "audio_policy", "audio_pulse")) or not self.pulse.is_socket():
+            raise RuntimeError("private playback graph lost")
+        result = self.renderer_environment(env)
+        # The copy cannot fall back to an ALSA hardware default. No input
+        # device is provisioned. Disable Pulse autospawn on server loss.
+        client = self.root / "client.conf"
+        client.write_text("autospawn = no\n")
+        self.scene_tag = secrets.token_hex(16)
+        result.update(PULSE_PROP="wb.scene=" + self.scene_tag, PULSE_CLIENTCONFIG=str(client), PULSE_SOURCE="wb_no_input",
+                      PULSE_RUNTIME_PATH=str(self.pulse.parent), ALSA_CONFIG_PATH=os.devnull)
+        return result
+
+    def start_scene(self, spawn, children, helper, endpoint):
+        # A dedicated socket to our core. No server lookup by the reader.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as graph:
+            graph.connect(str(self.root / "pipewire-0"))
+            pid, uid, _ = struct.unpack("iII", graph.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")))
+            if (pid != children["audio_graph"].pid or uid != os.getuid()
+                    or any(children[k].poll() is not None for k in
+                           ("audio_graph", "audio_policy", "audio_pulse", "renderer"))):
+                raise ValueError("private graph changed")
+            read, write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+            self.roles += ("scene_reader",)
+            try:
+                self.reader = spawn("scene_reader", [helper, endpoint, write,
+                    children["renderer"].pid, children["audio_pulse"].pid, graph.fileno()],
+                    "scene-reader.log", dict(self.plumbing, WB_SCENE_TAG=self.scene_tag),
+                    pass_fds=(endpoint, write, graph.fileno()))
+            except BaseException:
+                os.close(read)
+                raise
+            finally:
+                os.close(write)
+            self.ready_fd = read
+            self.confirmed = False
+
+    def scene_active(self, children):
+        if any(children[k].poll() is not None for k in
+               ("audio_graph", "audio_policy", "audio_pulse", "scene_reader", "renderer")):
+            return False
+        if not self.confirmed:
+            try:
+                self.confirmed = os.read(self.ready_fd, 1) == b"R"
+            except BlockingIOError:
+                return False
+        return self.confirmed
+
     def monitor(self, spawn, role="audio_monitor"):
         properties = ('{"stream.capture.sink":true,"node.dont-fallback":true,'
                       '"node.dont-move":true,"node.dont-reconnect":true}')
@@ -106,6 +161,9 @@ pulse.properties = {
                   "audio-playback.log", caller_env, stdin=monitor)
 
     def release(self, children):
+        if hasattr(self, "ready_fd"):
+            os.close(self.ready_fd)
+            del self.ready_fd
         if any(children[role].poll() is None for role in self.roles if role in children):
             return {"action": "kept_owned_audio_runtime", "error": "an owned audio process is still running"}
         try:
@@ -131,3 +189,63 @@ def inspect_audio_track(segment):
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass
     return {"trackReady": False}
+
+
+@dataclass(frozen=True, repr=False)
+class OutputQuantum:
+    """A rendered stereo interval, including any silence on the device.
+
+    Graph positions are measured in 48 kHz pairs. The independent graph
+    observer must confirm the same route through the exclusive endpoint.
+    Bounds are UTC presentation times, never read or callback times.
+    """
+    stream: object
+    graph: tuple
+    start_ns: tuple
+    end_ns: tuple
+    pcm: bytes
+    closed_through: int
+
+
+def _pair(bounds):
+    # Label each sample by the UTC cell containing its presentation.
+    # The first sample on or after a whole second starts the block.
+    # Reject uncertainty that crosses a cell boundary.
+    low, high = bounds
+    if type(low) is not int or type(high) is not int or not 0 < low <= high:
+        return None
+    first = low * 48_000 // 1_000_000_000
+    return first if first == high * 48_000 // 1_000_000_000 else None
+
+
+def scene_pcm(packets, source, start, offset=None):
+    """Return an exact cut and its retained graph offset or mute.
+
+    Only an authenticated producer may supply quanta. Device silence is
+    valid within a block, but no missing output may be synthesized.
+    """
+    end = start + 96_000
+    cursor = start
+    data = bytearray()
+    for packet in packets:
+        if (type(packet) is not OutputQuantum or packet.stream is not source or source is None
+                or type(packet.pcm) is not bytes or any(type(pair) is not tuple or len(pair) != 2
+                    for pair in (packet.graph, packet.start_ns, packet.end_ns))):
+            return None
+        left, right = _pair(packet.start_ns), _pair(packet.end_ns)
+        if (left is None or right is None or not left <= cursor < right
+                or (cursor != start and left != cursor) or len(packet.pcm) != 4 * (right - left)):
+            return None
+        a, b = packet.graph
+        if (type(a) is not int or type(b) is not int or a < 0 or b - a != right - left
+                or type(packet.closed_through) is not int or packet.closed_through < b):
+            return None
+        measured = a - left
+        if offset is not None and offset != measured:
+            return None
+        offset = measured
+        data.extend(packet.pcm[4 * (cursor - left):4 * (min(right, end) - left)])
+        cursor = min(right, end)
+        if cursor == end:
+            return (bytes(data), offset) if any(data) else None
+    return None
