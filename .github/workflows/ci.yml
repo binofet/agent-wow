@@ -47,6 +47,7 @@ jobs:
                 dev/partyline/cli.py|dev/partyline/commentary.py|dev/partyline/duck.py|dev/partyline/recovery.py) ;;
                 dev/partyline/sender.py|dev/partyline/talk.py|dev/partyline/talk_control.py|dev/partyline/scene_receiver.py) ;;
                 dev/spectator/audio_capture.py|dev/spectator/gpu_audio.py|dev/spectator/record_view.py) ;;
+                dev/spectator/scene_audio.c|dev/spectator/package_recorder.py) ;;
                 dev/spectator/scene_blocks.py|dev/spectator/scene_delivery.py|dev/spectator/scene_media.py) ;;
                 dev/spectator/spc1.py|dev/spectator/spc1_input.py|dev/spectator/warcraft_handoff.py|dev/spectator/warcraft_camera.py) ;;
                 cmd/observer-replay/live.go|cmd/observer-replay/live_names.go|cmd/observer-replay/live_scene.go) ;;
@@ -91,6 +92,17 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
+      - name: Build the private renderer audio helper
+        if: matrix.partition == 'media' && hashFiles('dev/spectator/scene_audio.c') != ''
+        run: |
+          if ! pkg-config --atleast-version=1.0.5 libpipewire-0.3; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libspa-0.2-dev
+          fi
+          pkg-config --atleast-version=1.0.5 libpipewire-0.3
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror dev/spectator/scene_audio.c \
+            -o "$RUNNER_TEMP/scene-audio" $(pkg-config --cflags --libs libpipewire-0.3)
+
       - name: Check the sender, camera handoff and isolated audio
         if: matrix.partition == 'media'
         run: |
@@ -111,7 +123,7 @@ jobs:
             test_wsg_warcraft_camera.WarcraftCameraTest.test_exact_offscreen_recorder \
             test_wsg_warcraft_camera.WarcraftCameraTest.test_entry_and_snapshot_must_both_match_the_selected_map
           python3 -B -m unittest -v test_spectator_gpu_audio
-          python3 -B -m unittest -v -k test_scene_ -k test_opposite_camera_phases test_spectator_gpu_recorder
+          python3 -B -m unittest -v -k test_scene_ -k test_opposite_camera_phases -k test_gpu_package_and_runtime_are_exact test_spectator_gpu_recorder
 
       - name: Check development launchers
         if: matrix.partition == 'core'
