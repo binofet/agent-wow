@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 import json
 import select
+import socket
+import struct
 import os
 import shutil
 import subprocess
@@ -103,6 +105,39 @@ pulse.properties = {
         result.update(PULSE_CLIENTCONFIG=str(client), PULSE_SOURCE="wb_no_input",
                       PULSE_RUNTIME_PATH=str(self.pulse.parent), ALSA_CONFIG_PATH=os.devnull)
         return result
+
+    def output_source(self, graph_socket, graph_process, sink_serial):
+        """Configure an inactive source on the owned server connection.
+
+        Caller retains the socket through source teardown. The independently
+        watched route must still verify renderer -> sink -> reader links and
+        close each graph cycle. Property readback alone is never admission.
+        """
+        if (graph_socket.family != socket.AF_UNIX or graph_process.poll() is not None
+                or graph_socket.getpeername() != str(self.root / "pipewire-0")
+                or type(sink_serial) is not int or not 0 < sink_serial < 2**64 - 1):
+            raise ValueError("unbound output target")
+        peer = graph_socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        pid, uid, _ = struct.unpack("iII", peer)
+        if pid != graph_process.pid or uid != os.getuid() or graph_process.poll() is not None:
+            raise ValueError("wrong private graph peer")
+        from gi.repository import Gst
+
+        source = Gst.ElementFactory.make("pipewiresrc")
+        props = Gst.Structure.new_empty("properties")
+        for key in ("stream.capture.sink", "node.dont-fallback", "node.dont-move", "node.dont-reconnect"):
+            props.set_value(key, True)
+        settings = {"fd": graph_socket.fileno(), "target-object": str(sink_serial),
+                    "do-timestamp": False, "provide-clock": True, "keepalive-time": 0,
+                    "resend-last": False, "on-disconnect": 2}
+        if settings["fd"] < 0:
+            raise ValueError("closed private graph")
+        source.set_property("stream-properties", props)
+        for key, value in settings.items():
+            source.set_property(key, value)
+            if source.get_property(key) != value:
+                raise ValueError("unavailable private output control")
+        return source
 
     def check_scene_writer(self, spawn, renderer):
         """Subscribe before the initial graph snapshot, fail on any change.
