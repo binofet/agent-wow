@@ -244,6 +244,11 @@ func sendLiveScene(world *worldWire, previous, next map[uint64]liveSceneUnit, se
 		if !has {
 			continue
 		}
+		if u.player && (!had || old.character.VisibleItems != u.character.VisibleItems) {
+			if err := world.sendPeerEquipment(u.character, old.character); err != nil {
+				return err
+			}
+		}
 		if !had {
 			body := u.create(at)
 			if body == nil {
