@@ -2,14 +2,13 @@
 
 from dataclasses import dataclass
 import json
-import select
 import socket
 import struct
 import os
 import shutil
 import subprocess
 import tempfile
-from threading import Thread
+import secrets
 from pathlib import Path
 
 
@@ -102,83 +101,46 @@ pulse.properties = {
         # device is provisioned. Disable Pulse autospawn on server loss.
         client = self.root / "client.conf"
         client.write_text("autospawn = no\n")
-        result.update(PULSE_CLIENTCONFIG=str(client), PULSE_SOURCE="wb_no_input",
+        self.scene_tag = secrets.token_hex(16)
+        result.update(PULSE_PROP="wb.scene=" + self.scene_tag, PULSE_CLIENTCONFIG=str(client), PULSE_SOURCE="wb_no_input",
                       PULSE_RUNTIME_PATH=str(self.pulse.parent), ALSA_CONFIG_PATH=os.devnull)
         return result
 
-    def output_source(self, graph_socket, graph_process, sink_serial):
-        """Configure an inactive source on the owned server connection.
-
-        Caller retains the socket through source teardown. The independently
-        watched route must still verify renderer -> sink -> reader links and
-        close each graph cycle. Property readback alone is never admission.
-        """
-        if (graph_socket.family != socket.AF_UNIX or graph_process.poll() is not None
-                or graph_socket.getpeername() != str(self.root / "pipewire-0")
-                or type(sink_serial) is not int or not 0 < sink_serial < 2**64 - 1):
-            raise ValueError("unbound output target")
-        peer = graph_socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
-        pid, uid, _ = struct.unpack("iII", peer)
-        if pid != graph_process.pid or uid != os.getuid() or graph_process.poll() is not None:
-            raise ValueError("wrong private graph peer")
-        from gi.repository import Gst
-
-        source = Gst.ElementFactory.make("pipewiresrc")
-        props = Gst.Structure.new_empty("properties")
-        for key in ("stream.capture.sink", "node.dont-fallback", "node.dont-move", "node.dont-reconnect"):
-            props.set_value(key, True)
-        settings = {"fd": graph_socket.fileno(), "target-object": str(sink_serial),
-                    "do-timestamp": False, "provide-clock": True, "keepalive-time": 0,
-                    "resend-last": False, "on-disconnect": 2}
-        if settings["fd"] < 0:
-            raise ValueError("closed private graph")
-        source.set_property("stream-properties", props)
-        for key, value in settings.items():
-            source.set_property(key, value)
-            if source.get_property(key) != value:
-                raise ValueError("unavailable private output control")
-        return source
-
-    def check_scene_writer(self, spawn, renderer):
-        """Subscribe before the initial graph snapshot, fail on any change.
-
-        A graph diagnostic alone never grants sound. Even a matching PID
-        cannot establish a graph clock fence for the final output sample.
-        """
-        self.writer_snapshot = False
-        self.roles += ("scene_graph_check",)
-        proc = spawn("scene_graph_check", ["pw-dump", "--monitor", "--no-colors"],
-                     "scene-graph-check.log", self.plumbing, stdout_pipe=True)
-
-        def inspect():
+    def start_scene(self, spawn, children, helper, endpoint):
+        # A dedicated socket to our core. No server lookup by the reader.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as graph:
+            graph.connect(str(self.root / "pipewire-0"))
+            pid, uid, _ = struct.unpack("iII", graph.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")))
+            if (pid != children["audio_graph"].pid or uid != os.getuid()
+                    or any(children[k].poll() is not None for k in
+                           ("audio_graph", "audio_policy", "audio_pulse", "renderer"))):
+                raise ValueError("private graph changed")
+            read, write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+            self.roles += ("scene_reader",)
             try:
-                with proc.stdout as pipe:
-                    # pw-dump emits a top-level JSON array for each batch.
-                    # Retain only the initial snapshot. Any further event,
-                    # including a transient second link, retires this epoch.
-                    snapshot = bytearray()
-                    while True:
-                        chunk = pipe.read1()
-                        if not chunk:
-                            return
-                        snapshot.extend(chunk)
-                        if b"\n]" in snapshot:
-                            break
-                    objects = json.loads(snapshot)
-                    if not _scene_writer(objects, renderer):
-                        return
-                    del objects, snapshot
-                    with os.fdopen(os.pidfd_open(renderer.pid), "rb", buffering=0) as pid:
-                        if renderer.poll() is not None:
-                            return
-                        self.writer_snapshot = True
-                        select.select([pipe, pid], [], [])
-            except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError):
-                pass
+                self.reader = spawn("scene_reader", [helper, endpoint, write,
+                    children["renderer"].pid, children["audio_pulse"].pid, graph.fileno()],
+                    "scene-reader.log", dict(self.plumbing, WB_SCENE_TAG=self.scene_tag),
+                    pass_fds=(endpoint, write, graph.fileno()))
+            except BaseException:
+                os.close(read)
+                raise
             finally:
-                self.writer_snapshot = False
+                os.close(write)
+            self.ready_fd = read
+            self.confirmed = False
 
-        Thread(target=inspect, name="private playback identity", daemon=True).start()
+    def scene_active(self, children):
+        if any(children[k].poll() is not None for k in
+               ("audio_graph", "audio_policy", "audio_pulse", "scene_reader", "renderer")):
+            return False
+        if not self.confirmed:
+            try:
+                self.confirmed = os.read(self.ready_fd, 1) == b"R"
+            except BlockingIOError:
+                return False
+        return self.confirmed
 
     def monitor(self, spawn, role="audio_monitor"):
         properties = ('{"stream.capture.sink":true,"node.dont-fallback":true,'
@@ -199,6 +161,9 @@ pulse.properties = {
                   "audio-playback.log", caller_env, stdin=monitor)
 
     def release(self, children):
+        if hasattr(self, "ready_fd"):
+            os.close(self.ready_fd)
+            del self.ready_fd
         if any(children[role].poll() is None for role in self.roles if role in children):
             return {"action": "kept_owned_audio_runtime", "error": "an owned audio process is still running"}
         try:
@@ -226,38 +191,6 @@ def inspect_audio_track(segment):
     return {"trackReady": False}
 
 
-def _scene_writer(objects, renderer):
-    """Reject additional devices, streams and any proxy-only PID."""
-    if renderer.poll() is not None:
-        return False
-    nodes = {o["id"]: o["info"]["props"] for o in objects
-             if o["type"] == "PipeWire:Interface:Node"}
-    clients = {o["id"]: o["info"]["props"] for o in objects
-               if o["type"] == "PipeWire:Interface:Client"}
-    sink, = [n for n, p in nodes.items() if p.get("media.class", "").startswith("Audio/")]
-    source, = [n for n, p in nodes.items() if p.get("media.class", "").startswith("Stream/")]
-    if (nodes[sink].get("node.name") != SINK or nodes[sink]["media.class"] != "Audio/Sink"
-            or nodes[source]["media.class"] != "Stream/Output/Audio"):
-        return False
-    links = [o["info"] for o in objects if o["type"] == "PipeWire:Interface:Link"]
-    if not links or any(link["state"] != "active" or link["output-node-id"] != source
-                        or link["input-node-id"] != sink for link in links):
-        return False
-    peer = clients[int(nodes[source]["client.id"])]
-    pid = int(peer["pipewire.sec.pid"])
-    if pid != int(nodes[source]["application.process.id"]) or int(peer["pipewire.sec.uid"]) != os.getuid():
-        return False
-    # Follow only the reported peer's ancestry to the owned live launcher.
-    seen = set()
-    while pid != renderer.pid:
-        if pid <= 1 or pid in seen:
-            return False
-        seen.add(pid)
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        pid = int(stat.rsplit(")", 1)[1].split()[1])
-    return renderer.poll() is None
-
-
 @dataclass(frozen=True, repr=False)
 class OutputQuantum:
     """A rendered stereo interval, including any silence on the device.
@@ -272,46 +205,6 @@ class OutputQuantum:
     end_ns: tuple
     pcm: bytes
     closed_through: int
-
-
-def output_sample(sample, stream, graph, pts_ns, utc_offset, closed_through):
-    """Read an unconverted pipewiresrc sample on the producer worker.
-
-    graph and pts_ns must come from an independent observation of the
-    same graph cycle, with a bracketed graph-clock to UTC conversion.
-    A GstBuffer offset may be a header sequence number, not a pair count.
-    A monitor notification is not evidence of closure through a cycle.
-    """
-    from gi.repository import Gst
-
-    caps = sample.get_caps()
-    buf = sample.get_buffer()
-    if not caps or not caps.is_fixed() or caps.get_size() != 1 or buf is None:
-        raise ValueError("missing audio format")
-    fmt = caps.get_structure(0)
-    if (fmt.get_name() != "audio/x-raw" or fmt.get_string("format") != "S16LE"
-            or fmt.get_string("layout") != "interleaved"
-            or fmt.get_int("rate") != (True, 48000) or fmt.get_int("channels") != (True, 2)):
-        raise ValueError("unexpected audio format")
-    flags = Gst.BufferFlags
-    if buf.get_flags() & (flags.DISCONT | flags.GAP | flags.CORRUPTED | flags.RESYNC
-                          | flags.DECODE_ONLY | flags.HEADER):
-        raise ValueError("invalid output buffer")
-    a, b = graph
-    size = buf.get_size()
-    if (type(pts_ns) is not int or not 0 < pts_ns < Gst.CLOCK_TIME_NONE
-            or buf.pts != pts_ns or size == 0 or size != (b - a) * 4
-            or buf.duration != (b - a) * 1_000_000_000 // 48_000
-            or closed_through < b):
-        raise ValueError("unconfirmed output clock")
-    low, high = utc_offset
-    # The plugin truncates duration to integer ns. Carry its full
-    # fractional remainder into the upper bound at the exclusive end.
-    end = pts_ns + buf.duration
-    remainder = int((b - a) * 1_000_000_000 % 48_000 != 0)
-    return OutputQuantum(stream, graph, (pts_ns + low, pts_ns + high),
-                         (end + low, end + high + remainder),
-                         buf.extract_dup(0, size), closed_through)
 
 
 def _pair(bounds):

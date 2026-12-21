@@ -112,6 +112,7 @@ parser.add_argument("--camera-orbit", choices=("none", "left", "right"), default
                     help="orbit once after entering the world, before the framing screenshot (default: none)")
 parser.add_argument("--ui-source", type=Path, metavar="GAME_DIR",
                     help="copy the watched character's installed addons and local UI settings from this game directory")
+parser.add_argument("--scene-audio-fd", type=int)
 parser.add_argument("--scene-audio", action="store_true",
                     help="request isolated full-UI PCM evidence, retaining silent video on unavailable proof")
 parser.add_argument("--audio", choices=("none", "game"), default="none",
@@ -159,6 +160,14 @@ RECORD_WINDOW = args.record_desktop or PRIVATE and not FILTERED_GPU
 RECORDING = not DESKTOP or args.record_desktop
 if args.select_observation and not args.observation_only:
     parser.error("--select-observation requires --observation-only")
+if args.scene_audio_fd is not None:
+    if not args.scene_audio or args.scene_audio_fd < 3 or args.detach:
+        parser.error("scene audio endpoint requires a directly owned launcher")
+    with socket.socket(fileno=os.dup(args.scene_audio_fd)) as endpoint:
+        if endpoint.family != socket.AF_UNIX or endpoint.type != socket.SOCK_SEQPACKET:
+            parser.error("invalid scene endpoint")
+        endpoint.getpeername()
+    os.set_inheritable(args.scene_audio_fd, False)
 if args.scene_audio and not args.full_game_ui:
     parser.error("--scene-audio requires --full-game-ui")
 if args.full_game_ui:
@@ -604,7 +613,7 @@ def check_stop(logfile=None):
     if args.scene_audio:
         # Optional, silent scene plumbing is never a picture dependency.
         # Keep the children registered for normal owned cleanup.
-        for role in ("audio_graph", "audio_policy", "audio_pulse", "scene_graph_check"):
+        for role in ("audio_graph", "audio_policy", "audio_pulse", "scene_reader"):
             exited.pop(role, None)
     if exited:
         request["exitedChildren"] = exited
@@ -1383,8 +1392,10 @@ def record_gpu(env):
             scene_ready = False
             scene_reason = "private playback unavailable"
             try:
+                if args.scene_audio_fd is None:
+                    raise ValueError("no scene audio endpoint")
                 pins = json.loads((PACKAGE / "manifest.json").read_text())["launcherFiles"]
-                for helper in ("audio_capture.py", "gpu_audio.py"):
+                for helper in ("audio_capture.py", "gpu_audio.py", "scene-audio"):
                     if sha256((PACKAGE / helper).read_bytes()).hexdigest() != pins[helper]:
                         raise ValueError("unverified scene helper")
                 from audio_capture import GameAudio
@@ -1435,6 +1446,19 @@ def record_gpu(env):
             active.update(observerPid=children["observer"].pid, rendererPid=children["renderer"].pid)
             active["window"] = select_observation(logfile, env, active, video, gpu=gpu)
             active["focusPid"] = children["private_watch"].pid
+            if args.scene_audio:
+                # A distinct recording epoch even for reused PIDs. The stock
+                # monitor cannot attest writer identity or sample continuity.
+                active["sceneAudio"] = dict(epoch=secrets.token_hex(16), state="muted",
+                                            reason=scene_reason)
+                if scene_ready:
+                    try:
+                        scene_graph.start_scene(spawn, children, PACKAGE / "scene-audio", args.scene_audio_fd)
+                        active["sceneAudio"]["helperPid"] = scene_graph.reader.pid
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        scene_ready = False
+                if args.scene_audio_fd is not None:
+                    os.close(args.scene_audio_fd)
         else:
             active["syntheticWindow"] = synthetic_input(WORK, PROTON, renderer_env, spawn, forget, wait_gpu, logfile, check_stop)
             wait_gpu(lambda: viewer_in_world(logfile.read_text()), 30, "offscreen spectator did not enter the world", logfile)
@@ -1455,20 +1479,15 @@ def record_gpu(env):
             # timestamps and let the owner match covered frames to the MKV.
             active["camera"]["checkpointSource"] = "filtered post-framing NVENC receipts"
             frames = SceneFrames(gpu, checkpoint_after)
-            if args.scene_audio:
-                # A distinct recording epoch even for reused PIDs. The stock
-                # monitor cannot attest writer identity or sample continuity.
-                active["sceneAudio"] = dict(epoch=secrets.token_hex(16), state="muted",
-                                            reason=scene_reason)
-                if scene_ready:
-                    try:
-                        scene_graph.check_scene_writer(spawn, children["renderer"])
-                    except (OSError, RuntimeError, subprocess.SubprocessError):
-                        scene_ready = False
             for health in filtered_gpu_updates(gpu, frames, logfile, active):
                 if frames.count:
                     if args.scene_audio and scene_ready:
-                        active["sceneAudio"]["writerSnapshotMatched"] = scene_graph.writer_snapshot
+                        evidence = active["sceneAudio"]
+                        if scene_graph.scene_active(children):
+                            evidence.update(state="isolated")
+                            evidence.pop("reason", None)
+                        else:
+                            evidence.update(state="muted", reason="private graph unconfirmed")
                     frames.check_delivery(observation_clock.verified_ns, active)
                     active["sceneThroughUtcNs"] = observation_clock.verified_ns
                     active["video"].update(captureHealth=health, trackReady=True)

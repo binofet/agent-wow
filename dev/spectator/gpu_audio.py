@@ -2,7 +2,11 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
-from threading import Event, Lock
+from threading import Event, Lock, Thread
+from collections import deque
+import socket
+import struct
+import select
 from fractions import Fraction
 import json
 import os
@@ -11,9 +15,9 @@ import signal
 import subprocess
 
 try:
-    from .audio_capture import GameAudio, SINK, output_sample, scene_pcm
+    from .audio_capture import GameAudio, SINK, OutputQuantum, _pair, scene_pcm
 except ImportError:  # The staged recorder keeps its helpers beside the launcher.
-    from audio_capture import GameAudio, SINK, output_sample, scene_pcm
+    from audio_capture import GameAudio, SINK, OutputQuantum, _pair, scene_pcm
 
 
 def capture_argv(ffmpeg, socket, output):
@@ -286,16 +290,6 @@ class _RendererBuffer:
         with self.lock:
             return None if self.revoked else self.binding
 
-    def publish_output(self, stream, binding, sequence, cycles):
-        """Consume samples only after the graph observer closed each cycle.
-
-        A lost link, writer change or clock loss must also call invalidate
-        independently, including while the sample iterator is blocked.
-        """
-        packets = (output_sample(sample, stream, graph, pts, offset, through)
-                   for sample, graph, pts, offset, through in cycles)
-        return self.publish(stream, binding, sequence, packets)
-
     def publish(self, stream, binding, sequence, packets):
         """Producer thread only. Never wait for the consumer or overwrite PCM."""
         if self._lost.is_set():
@@ -324,12 +318,113 @@ class _RendererBuffer:
         return False
 
 
+class _NativeReader:
+    """One inherited recorder channel. No filesystem or device discovery."""
+    header = struct.Struct("=6Q")
+    cred = struct.Struct("3i")
+
+    def __init__(self, sock, launcher, buf):
+        if (sock.family != socket.AF_UNIX or sock.type != socket.SOCK_SEQPACKET
+                or type(launcher) is not int or launcher <= 1):
+            raise ValueError("invalid recorder channel")
+        sock.getpeername()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        self.sock, self.launcher, self.buf = sock, launcher, buf
+        self.peer = None
+        self.history = deque()
+
+    def receive(self):
+        data, control, flags, _ = self.sock.recvmsg(
+            self.header.size + 384000, socket.CMSG_SPACE(self.cred.size))
+        if flags or len(control) != 1 or len(data) <= self.header.size:
+            raise ValueError("lost graph channel")
+        level, kind, raw = control[0]
+        if level != socket.SOL_SOCKET or kind != socket.SCM_CREDENTIALS:
+            raise ValueError("missing source identity")
+        pid, uid, _ = self.cred.unpack(raw)
+        tick, low, high, count, launcher, renderer = self.header.unpack_from(data)
+        if (pid <= 1 or uid != os.getuid() or launcher != self.launcher or renderer <= 1
+                or len(data) != self.header.size + 4 * count or low > high):
+            raise ValueError("changed graph peer")
+        peer = launcher, renderer, pid
+        if self.peer is not None and self.peer != peer:
+            raise ValueError("changed audio writer")
+        self.peer = peer
+        duration, rem = divmod(count * 1_000_000_000, 48_000)
+        return OutputQuantum(self.buf._stream, (tick, tick + count), (low, high),
+                             (low + duration, high + duration + bool(rem)),
+                             data[self.header.size:], tick + count)
+
+    def watch(self):
+        # EOF is independent of buffered audio and picture reads.
+        try:
+            poll = select.poll()
+            poll.register(self.sock, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
+            if not self.buf.revoked:
+                poll.poll()
+        finally:
+            self.buf.invalidate()
+
+    def consume(self, packet):
+        left, right = _pair(packet.start_ns), _pair(packet.end_ns)
+        if left is None or right is None or right-left != packet.graph[1]-packet.graph[0]:
+            raise ValueError("ambiguous graph clock")
+        history = self.history
+        if history and (history[-1].graph[1] != packet.graph[0]
+                        or _pair(history[-1].end_ns) != left):
+            raise ValueError("lost output interval")
+        history.append(packet)
+        binding = self.buf.binding
+        if binding is None:
+            # Retain one candidate interval before the camera knows slot zero.
+            while history and _pair(history[0].end_ns) <= right - 96000:
+                history.popleft()
+            return
+        sequence = self.buf._next
+        start = (binding[-1] + 2 * sequence) * 48000
+        while history and _pair(history[0].end_ns) <= start:
+            history.popleft()
+        if right >= start + 96000:
+            if not self.buf.publish(self.buf._stream, binding, sequence, history):
+                raise ValueError("uncovered output")
+            while history and _pair(history[0].end_ns) <= start + 96000:
+                history.popleft()
+
+    def run(self):
+        try:
+            while not self.buf.revoked:
+                self.consume(self.receive())
+        except (OSError, ValueError, struct.error):
+            pass
+        finally:
+            self.buf.invalidate()
+            self.history.clear()
+            self.sock.close()
+
+
 class SceneAudio:
     """One camera, one take. Stock construction always returns explicit mute."""
 
     def __init__(self, *, renderer=None):
         self._buffer = renderer if type(renderer) is _RendererBuffer else None
         self._token = object()
+        self._native = None
+
+    @classmethod
+    def from_recorder(cls, sock, launcher_pid):
+        """Take ownership immediately after spawning the pinned recorder."""
+        buf = _RendererBuffer(object(), None)
+        sound = cls(renderer=buf)
+        try:
+            reader = _NativeReader(sock, launcher_pid, buf)
+            sound._native = reader
+            Thread(target=reader.watch, daemon=True, name="scene audio loss").start()
+            Thread(target=reader.run, daemon=True, name="scene audio output").start()
+            return sound
+        except (OSError, ValueError, RuntimeError):
+            sound.invalidate()
+            sock.close()
+            return cls()
 
     def attach(self, sample, take, origin):
         """Claim an independently supplied stream once at take start.
@@ -343,7 +438,12 @@ class SceneAudio:
             return False
         try:
             binding = _binding(sample, take, origin)
-            matches = binding[:-2] == buf.source_pin
+            if self._native is None:
+                matches = binding[:-2] == buf.source_pin
+            else:
+                status = sample.status
+                matches = self._native.peer == (status["launcherPid"], status["rendererPid"],
+                                                 status["sceneAudio"]["helperPid"])
             with buf.lock:
                 if buf.consumer is not None or buf.revoked:
                     return False
@@ -379,6 +479,11 @@ class SceneAudio:
         buf = self._buffer
         if buf is not None:
             buf.invalidate(self._token)
+            if self._native is not None:
+                try:
+                    self._native.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def cut(self, sample, take, sequence, origin, rows):
         buf = self._buffer

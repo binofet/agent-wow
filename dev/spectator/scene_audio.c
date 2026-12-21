@@ -26,7 +26,7 @@ static struct {
 } links[4]; // FL and FR on playback and monitor
 static unsigned nlinks;
 static struct {
-    uint64_t tick, low, high, frames;
+    uint64_t tick, low, high, frames, launcher, root;
     uint8_t data[96000 * 4];
 } packet;
 static size_t pending;
@@ -200,7 +200,8 @@ static void done(void *data, uint32_t id, int seq) {
             PW_KEY_NODE_NAME, "wb_scene_reader", PW_KEY_TARGET_OBJECT, target,
             PW_KEY_MEDIA_CLASS, "Stream/Input/Audio", "stream.capture.sink", "true",
             "node.dont-fallback", "true", "node.dont-move", "true", "node.dont-reconnect", "true", NULL));
-        if (!stream || pw_stream_add_listener(stream, &stream_hook, &audio_events, NULL) < 0) stop();
+        if (!stream) stop();
+        pw_stream_add_listener(stream, &stream_hook, &audio_events, NULL);
         uint8_t buf[1024];
         struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
         struct spa_audio_info_raw spec = { .format=SPA_AUDIO_FORMAT_S16_LE, .rate=48000,
@@ -226,6 +227,7 @@ int main(int argc, char **argv) {
     if (argc != 6) stop();
     channel = number(argv[1]); ready = number(argv[2]); renderer = number(argv[3]);
     pulse = number(argv[4]);
+    packet.launcher = getppid(); packet.root = renderer;
     tag = getenv("WB_SCENE_TAG");
     if (!tag || !*tag) stop();
     pw_init(NULL, NULL);

@@ -16,7 +16,7 @@ ADDON_DIR = Path("addons/WarcraftBuddySpectator")
 ADDON_FILES = ("RecorderCamera.lua", "WarcraftBuddySpectator.lua", "WarcraftBuddySpectator.toc")
 
 
-def stage(observer, destination, *, gpu_build=None, gpu_proton=None):
+def stage(observer, destination, *, gpu_build=None, gpu_proton=None, scene_audio=None):
     source = Path(__file__).resolve().parent
     repo = source.parents[1]
     if not observer.is_file() or not os.access(observer, os.X_OK):
@@ -49,6 +49,11 @@ def stage(observer, destination, *, gpu_build=None, gpu_proton=None):
     (destination / "observer-replay").chmod(0o700)
     (destination / LAUNCHER).chmod(0o700)
     helpers = {name: copy(source / name, name) for name in HELPERS}
+    if scene_audio is not None:
+        if not gpu_build or not scene_audio.is_file() or scene_audio.is_symlink():
+            raise ValueError("scene audio needs a regular native helper and GPU kit")
+        helpers["scene-audio"] = copy(scene_audio, "scene-audio")
+        (destination / "scene-audio").chmod(0o700)
     addon_files = {}
     for name in ADDON_FILES:
         path = ADDON_DIR / name
@@ -74,12 +79,13 @@ def main():
     parser.add_argument("destination", type=Path, help="new local instance directory")
     parser.add_argument("--gpu-build", type=Path, help="built opt-in offscreen backend, including the input helper")
     parser.add_argument("--gpu-proton", type=Path, help="installed Proton script to pin with the offscreen backend")
+    parser.add_argument("--scene-audio", type=Path, help="built private PipeWire reader")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         stage(args.observer.resolve(), args.destination.resolve(),
               gpu_build=args.gpu_build.resolve() if args.gpu_build else None,
-              gpu_proton=args.gpu_proton.resolve() if args.gpu_proton else None)
+              gpu_proton=args.gpu_proton.resolve() if args.gpu_proton else None, scene_audio=args.scene_audio)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
