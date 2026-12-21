@@ -14,9 +14,10 @@ type livePartyNames struct {
 		GUID           uint64 `json:"groupGuid,string"`
 		ServerCounter  uint32
 		Members        []struct {
-			GUID     uint64 `json:"guid,string"`
-			Name     string
-			Subgroup uint32
+			GUID         uint64 `json:"guid,string"`
+			Name         string
+			Subgroup     uint32
+			Self, Online bool
 		}
 	}
 }
@@ -66,8 +67,9 @@ func (world *worldWire) liveNameQuery(body []byte) error {
 	}
 	guid := binary.LittleEndian.Uint64(body)
 	world.namesMu.RLock()
+	defer world.namesMu.RUnlock()
 	c, ok := world.liveNames[guid]
-	world.namesMu.RUnlock()
+
 	if !ok {
 		return nil
 	}
@@ -78,4 +80,47 @@ func viewerNameResponse(c ViewCharacter) []byte {
 	packet := append(packedGUID(c.GUID), 0) // found; local realm name follows player name
 	packet = append(packet, c.Name...)
 	return append(packet, 0, 0, c.Race, c.Gender, c.Class, 0) // no realm suffix or declined names
+}
+
+// The selection label can be a local camera alias. Never use it as evidence.
+func (f liveFrame) observedNames(self string, players []liveObservedUnit) map[uint64]ViewCharacter {
+	names := make(map[uint64]ViewCharacter)
+	add := func(c ViewCharacter, name string) {
+		if validViewerCharacter(c) && validCharacterName(name) {
+			c.Name = name
+			names[c.GUID] = c
+		}
+	}
+	add(f.actor, self)
+	seen := map[uint64]bool{}
+	for _, p := range players {
+		if !p.visibleOn(f.pose.MapID, f.actor.GUID, true) {
+			continue
+		}
+		if seen[p.GUID] {
+			delete(names, p.GUID)
+			continue
+		}
+		seen[p.GUID] = true
+		if u := f.scene[p.GUID]; u.player {
+			add(u.character, p.CharacterName)
+		}
+	}
+	return names
+}
+
+// A viewer may already have queried a visible player before its first name
+// arrived. Refresh changed answers once, serialized with ordinary queries.
+func (world *worldWire) replacePublicNames(previous, current liveFrame) error {
+	world.namesMu.Lock()
+	defer world.namesMu.Unlock()
+	world.liveNames = current.publicNames
+	for guid, c := range current.publicNames {
+		if (guid == previous.actor.GUID || previous.scene[guid].player) && previous.publicNames[guid].Name != c.Name {
+			if err := world.write(opcode.SMSGNameQueryResponse, viewerNameResponse(c)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

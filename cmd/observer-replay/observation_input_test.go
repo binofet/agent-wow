@@ -58,6 +58,19 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 				body++
 			}
 			result = fmt.Sprintf(`{"sessionId":%q,"characterGuid":"%d","hostMethods":["PRIVATE"],"account":"PRIVATE"}`, id, body)
+			if fault == "roster" || fault == "foreign" {
+				result = strings.Replace(result, `"hostMethods"`, `"methods":[{"name":"buddy-party.state"}],"hostMethods"`, 1)
+			}
+		case "buddy-party.state":
+			id := session
+			if fault == "foreign" {
+				id = "other"
+			}
+			result = fmt.Sprintf(`{"sessionId":%q,"group":{"known":true,"inGroup":true,"members":[
+ {"guid":"%d","self":true,"online":true,"name":"Ayla"},
+ {"guid":"3","online":true,"name":"Orin"},
+ {"guid":"4","name":"Offline"},
+ {"guid":"5","online":true,"name":"Hidden"}]}}`, id, guid)
 		case "buddy-world.snapshot":
 			x := f.frames.Add(1)
 			mapID := mapID
@@ -108,6 +121,15 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
     "inventoryBags":["PRIVATE"],"commands":["PRIVATE"]
    }`, body, mapID, x, mapID, mapID, mapID)
 			switch fault {
+			case "names", "renamed":
+				result = strings.Replace(result, `"self":{`, `"self":{"characterName":"Ayla",`, 1)
+				result = strings.Replace(result, `"guid":"4"`, `"guid":"4","characterName":"Éva"`, 1)
+				result = strings.Replace(result, `"guid":"3"`, `"guid":"3","characterName":"Bad input"`, 1)
+				result = strings.Replace(result, `"guid":"5"`, `"guid":"5","characterName":"Hidden"`, 1)
+				result = strings.Replace(result, `"entry":123`, `"entry":123,"characterName":"Creature"`, 1)
+				if fault == "renamed" {
+					result = strings.Replace(result, "Éva", "Nora", 1)
+				}
 			case "flags":
 				result = strings.Replace(result, `"self":{`, `"self":{"unitFlagsKnown":true,"unitFlags":4294967295,"healthKnown":true,"dynamicFlags":123,"unitBytes1":11,"entry":123,`, 1)
 			case "duplicate":
@@ -120,6 +142,35 @@ func newObservationFixture(t *testing.T, session string, guid uint64, mapID uint
 				result = strings.Replace(result, `"mapKnown":true`, `"mapKnown":false`, 1)
 			case "absent":
 				result = strings.Replace(result, `"present":true`, `"present":false`, 1)
+			case "anchor", "moved", "lost", "wrong-map", "wrong-body", "wrong-revision", "unmarked", "invalid-anchor", "no-revision", "missing-self-rev", "missing-anchor-rev", "missing-both":
+				// Reproduce the two reported offsets from server X=1 at fixed Y and Z.
+				ax, rev, base, estimated := 63.32, 2, 2, true
+				switch fault {
+				case "moved":
+					ax = 55.87
+				case "wrong-map":
+					mapID++
+				case "wrong-body":
+					body++
+				case "wrong-revision":
+					rev++
+				case "no-revision":
+					rev, base = 0, 0
+				case "unmarked":
+					estimated = false
+				case "invalid-anchor":
+					ax = 40001
+				}
+				result = strings.Replace(result, fmt.Sprintf(`"x":%d`, x), fmt.Sprintf(`"positionRevision":"%d","x":1`, base), 1)
+				if fault != "lost" {
+					result = fmt.Sprintf(`{"discoveryAnchor":{"selfGuid":"%d","mapId":%d,"serverPositionRevision":"%d","estimated":%t,"x":%g,"y":2,"z":3,"orientation":1,"sequence":"77","ageMs":"88","extra":"PRIVATE"},`, body, mapID, rev, estimated, ax) + result[1:]
+					if fault == "missing-self-rev" || fault == "missing-both" {
+						result = strings.Replace(result, `"positionRevision":"2",`, "", 1)
+					}
+					if fault == "missing-anchor-rev" || fault == "missing-both" {
+						result = strings.Replace(result, `"serverPositionRevision":"2",`, "", 1)
+					}
+				}
 			case "invalid":
 				result = strings.Replace(result, `"y":2`, `"y":"PRIVATE"`, 1)
 			}
@@ -202,6 +253,53 @@ func TestObservationInputTwoLanes(t *testing.T) {
 	instance.assertEnded(t)
 }
 
+func TestObservationInputLeaderMovement(t *testing.T) {
+	for _, m := range []uint32{0, 429} {
+		f := newObservationFixture(t, "leader", 11, m)
+		for _, fault := range []string{"anchor", "moved", "lost", "anchor", "wrong-map", "wrong-body", "wrong-revision", "unmarked", "invalid-anchor", "no-revision", "missing-self-rev", "missing-anchor-rev", "missing-both"} {
+			f.fault.Store(fault)
+			var raw json.RawMessage
+			if err := f.viewer.read(t.Context(), "buddy-world.snapshot", &raw); err != nil {
+				t.Fatal(err)
+			}
+			var scene struct {
+				Self struct {
+					X                float32
+					PositionRevision string
+				}
+				DiscoveryAnchor map[string]any
+			}
+			if err := json.Unmarshal(raw, &scene); err != nil {
+				t.Fatal(err)
+			}
+			want := f.viewer.initial.pose
+			a := scene.DiscoveryAnchor
+			if fault == "anchor" || fault == "moved" {
+				want = ViewPose{MapID: m, X: 63.32, Y: 2, Z: 3, Orientation: 1}
+				if fault == "moved" {
+					want.X = 55.87
+				}
+				if scene.Self.PositionRevision != "2" || a["estimated"] != true || a["serverPositionRevision"] != "2" || a["selfGuid"] != "11" {
+					t.Fatal("lost estimate binding")
+				}
+				for k := range a {
+					switch k {
+					case "mapId", "x", "y", "z", "orientation", "estimated", "selfGuid", "serverPositionRevision":
+					default:
+						t.Errorf("unexpected anchor field %s", k)
+					}
+				}
+			} else if a != nil || scene.Self.PositionRevision != "" {
+				t.Errorf("%s retained movement evidence", fault)
+			}
+			frame, err := f.viewer.sample(t.Context())
+			if err != nil || frame.pose != want || scene.Self.X != 1 {
+				t.Fatalf("map %d %s: self %v pose %+v want %+v err %v", m, fault, scene.Self.X, frame.pose, want, err)
+			}
+		}
+	}
+}
+
 func TestObservationInputLoss(t *testing.T) {
 	for _, fault := range []string{"session", "body", "self", "missing", "pose", "map", "absent", "invalid", "duplicate", "error", "redirect", "disconnect"} {
 		t.Run(fault, func(t *testing.T) {
@@ -249,7 +347,7 @@ func TestObservationInputViewer(t *testing.T) {
 	if err := <-done; err == nil || !strings.Contains(err.Error(), "live buddy feed stopped") || !b.ended {
 		t.Fatal("viewer did not stop on transport loss", err)
 	}
-	if len(wire.liveNames) != 1 || wire.liveNames[11].Name != "Camera" || b.initial.actor.GUID != 0 {
+	if len(wire.liveNames) != 0 || b.initial.actor.GUID != 0 {
 		t.Fatal("unexpected names or stale scene")
 	}
 }
@@ -554,5 +652,64 @@ func TestObservationInputMapLoad(t *testing.T) {
 				t.Fatalf("stale scene after load: updates=%d moves=%d", updates, moves)
 			}
 		})
+	}
+}
+
+func TestObservationInputPublicNames(t *testing.T) {
+	f := newObservationFixture(t, "scene", 11, 0)
+	sample := func(mode string) liveFrame {
+		t.Helper()
+		f.fault.Store(mode)
+		frame, err := f.viewer.sample(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+	blank := f.viewer.initial
+	if len(blank.publicNames) != 0 || len(sample("foreign").publicNames) != 0 {
+		t.Fatal("camera alias or foreign roster")
+	}
+	group := sample("roster")
+	if len(group.publicNames) != 2 || group.actor.Name != "Ayla" || group.publicNames[3].Name != "Orin" {
+		t.Fatal("wrong visible roster")
+	}
+	f.fault.Store("names")
+	var raw json.RawMessage
+	if err := f.viewer.read(t.Context(), "buddy-world.snapshot", &raw); err != nil || bytes.Count(raw, []byte(`"characterName"`)) != 2 || bytes.Contains(raw, []byte("PRIVATE")) {
+		t.Fatal("public projection")
+	}
+	first := sample("names")
+	if len(first.publicNames) != 2 || first.publicNames[4].Name != "Éva" || first.publicNames[11].Name != "Ayla" {
+		t.Fatal("missing observed names")
+	}
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	w := &worldWire{Conn: server}
+	reader := worldconn.New(client)
+	if err := w.replacePublicNames(liveFrame{}, group); err != nil {
+		t.Fatal(err)
+	}
+	check := func(previous, next liveFrame, name string) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- w.replacePublicNames(previous, next) }()
+		op, body, err := reader.ReadPacket()
+		if err != nil || op != opcode.SMSGNameQueryResponse || !bytes.Equal(body, viewerNameResponse(ViewCharacter{GUID: 4, Name: name, Race: 1, Class: 1})) {
+			t.Fatal("late name reply", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := w.liveNames[3]; ok {
+			t.Fatal("stale roster")
+		}
+	}
+	check(group, first, "Éva")
+	second := sample("renamed")
+	check(first, second, "Nora")
+	if err := w.replacePublicNames(second, sample("transfer")); err != nil || len(w.liveNames) != 0 {
+		t.Fatal("old map names")
 	}
 }

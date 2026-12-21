@@ -41,10 +41,11 @@ type liveBuddy struct {
 }
 
 type liveFrame struct {
-	pose    ViewPose
-	actor   ViewCharacter
-	visuals LiveActionVisuals
-	scene   map[uint64]liveSceneUnit
+	publicNames map[uint64]ViewCharacter
+	pose        ViewPose
+	actor       ViewCharacter
+	visuals     LiveActionVisuals
+	scene       map[uint64]liveSceneUnit
 }
 
 type liveSequence struct {
@@ -54,13 +55,15 @@ type liveSequence struct {
 }
 
 type buddySession struct {
-	SessionID       string `json:"sessionId"`
-	CharacterGUID   string `json:"characterGuid"`
-	ObservationOnly bool   `json:"observationOnly,omitempty"`
+	Methods         []struct{ Name string } `json:"methods,omitempty"`
+	SessionID       string                  `json:"sessionId"`
+	CharacterGUID   string                  `json:"characterGuid"`
+	ObservationOnly bool                    `json:"observationOnly,omitempty"`
 }
 
 // liveSelfState contains only what the viewer uses to draw its own avatar.
 type liveSelfState struct {
+	CharacterName string `json:"characterName,omitempty"`
 	ViewPose
 	GUID            uint64          `json:"guid,string"`
 	Present         bool            `json:"present,omitempty"`
@@ -81,6 +84,19 @@ type liveSelfState struct {
 	Appearance      *liveAppearance `json:"appearance,omitempty"`
 }
 
+// Only the pose and its binding cross the observation boundary.
+type liveDiscoveryAnchor struct {
+	ViewPose
+	SelfGUID               uint64 `json:"selfGuid,string"`
+	ServerPositionRevision uint64 `json:"serverPositionRevision,string"`
+	Estimated              bool   `json:"estimated"`
+}
+
+func (a *liveDiscoveryAnchor) matches(p liveSelfState, revision uint64) bool {
+	return a != nil && a.Estimated && a.SelfGUID == p.GUID && a.MapID == p.MapID &&
+		revision != 0 && a.ServerPositionRevision == revision && liveWorldPosition(a.ViewPose) != nil
+}
+
 type liveSnapshot struct {
 	Owner           liveObservedUnit
 	NearbyPlayers   []liveObservedUnit
@@ -90,13 +106,8 @@ type liveSnapshot struct {
 		LiveActionVisuals
 		PositionRevision uint64 `json:"positionRevision,string"`
 	}
-	DiscoveryAnchor *struct {
-		ViewPose
-		SelfGUID               uint64 `json:"selfGuid,string"`
-		ServerPositionRevision uint64 `json:"serverPositionRevision,string"`
-		Estimated              bool
-	}
-	SelfEquipment []struct {
+	DiscoveryAnchor *liveDiscoveryAnchor
+	SelfEquipment   []struct {
 		Slot          uint32
 		SlotKnown     bool
 		MetadataKnown bool
@@ -225,8 +236,7 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 	a := snapshot.DiscoveryAnchor
 	// The last client-written pose stays usable while the buddy explicitly
 	// retains its anchor on this server revision. Aging alone supplies no new pose.
-	if a != nil && a.Estimated && a.SelfGUID == p.GUID && a.MapID == p.MapID &&
-		a.ServerPositionRevision == p.PositionRevision && liveWorldPosition(a.ViewPose) != nil {
+	if a.matches(p.liveSelfState, p.PositionRevision) {
 		pose = a.ViewPose
 	}
 	c := b.character
@@ -258,7 +268,14 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 		}
 	}
 	c = withObservedVisibleItems(c, p.Appearance)
-	return liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals, scene: snapshot.scene(p.MapID, p.GUID)}, nil
+	frame := liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals, scene: snapshot.scene(p.MapID, p.GUID)}
+	if b.observationOnly {
+		frame.publicNames = frame.observedNames(p.CharacterName, snapshot.NearbyPlayers)
+		if self, ok := frame.publicNames[p.GUID]; ok {
+			frame.actor.Name = self.Name
+		}
+	}
+	return frame, nil
 }
 
 func (b *liveBuddy) read(ctx context.Context, method string, result any) error {
@@ -356,6 +373,8 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 	if b.observationOnly {
 		// Losing the renderer also ends this take, even if the source is healthy.
 		defer b.endObservation()
+		defer world.replacePublicNames(liveFrame{}, liveFrame{})
+		defer world.equipment.replace(liveFrame{})
 	}
 	visuals := b.openVisualEvents(ctx)
 	party := b.readPartyNames(ctx)
@@ -364,7 +383,13 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 		return err
 	}
 	previous.actor = keepAvatarAppearance(previous.actor, b.initial.actor)
-	b.publishNames(world, previous, party, nil)
+	if b.observationOnly {
+		if err := world.replacePublicNames(liveFrame{}, previous); err != nil {
+			return err
+		}
+	} else {
+		b.publishNames(world, previous, party, nil)
+	}
 	previous = b.presentation.frame(previous)
 	sequence := liveSequence{started: time.Now()}
 	if err := b.enter(world, opcode.SMSGLoginVerifyWorld, previous, &sequence); err != nil {
@@ -412,7 +437,18 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			if visuals.commit(events) {
 				chatSenders = events.Party.senders(party, b.session, next.actor.GUID)
 			}
-			b.publishNames(world, next, party, nil)
+			if b.observationOnly {
+				// During loading neither map supplies an active scene.
+				current := next
+				if next.pose.MapID != previous.pose.MapID {
+					current = liveFrame{}
+				}
+				if err := world.replacePublicNames(previous, current); err != nil {
+					return err
+				}
+			} else {
+				b.publishNames(world, next, party, nil)
+			}
 			next = b.presentation.frame(next)
 			transferred := next.pose.MapID != previous.pose.MapID
 			if transferred {
@@ -424,6 +460,9 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				}
 				log.Printf("Following %s into %s", b.character.Name, maps.MapName(next.pose.MapID))
 			} else {
+				if b.observationOnly {
+					world.equipment.replace(next)
+				}
 				if next.pose != previous.pose {
 					at := uint32(time.Since(sequence.started).Milliseconds())
 					op, body := livePoseUpdate(next.actor, previous.pose, next.pose, sequence.splineID, sequence.moveOrder, at)
@@ -502,6 +541,9 @@ func (b *liveBuddy) enter(world *worldWire, entry uint16, frame liveFrame, seque
 }
 
 func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *liveSequence) error {
+	if b.observationOnly {
+		world.equipment.replace(frame)
+	}
 	at := uint32(time.Since(sequence.started).Milliseconds())
 	body := liveSelfCreate(frame.actor, frame.pose, at)
 	if body == nil {
@@ -531,6 +573,9 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 }
 
 func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next *liveFrame, sequence *liveSequence, ticks <-chan time.Time) error {
+	if b.observationOnly {
+		world.equipment.replace(liveFrame{})
+	}
 	select {
 	case <-world.teleportAck:
 	default:
@@ -558,7 +603,9 @@ func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next *liveFr
 			b.endObservation()
 			return errors.New("live buddy feed stopped: destination changed during map load")
 		}
-		b.publishNames(world, fresh, livePartyNames{}, nil)
+		if err := world.replacePublicNames(liveFrame{}, fresh); err != nil {
+			return err
+		}
 		*next = b.presentation.frame(fresh)
 	}
 	return b.createSelf(world, *next, sequence)
