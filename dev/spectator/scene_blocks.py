@@ -14,6 +14,8 @@ import json
 import secrets
 import time
 
+from .gpu_capture import verified_scene_ui
+
 
 MS = Fraction(1, 1000)
 NS = 1_000_000_000
@@ -178,7 +180,7 @@ def _checked(sample):
             and not {"error", "reason", "marker", "signal", "exitedChildren", "cleanup"} & s.keys()
             and s["video"]["viewport"] == {"width": 1280, "height": 720}
             and s["video"]["recordFps"] == FPS and "spool" not in s
-            and health.get("preEncodeMask") == "filtered-720p-idr-v2" and "error" not in health
+            and verified_scene_ui(sample.lane, health)
             and health.get("rawCpuPixelTransfer") is False and health.get("presentationSurface") is False
             and type(s["window"]) is str and s["window"],
             "unqualified filtered recording")
@@ -322,7 +324,7 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap):
                         and (low, high) == tuple(s["lastFrameUtcBoundsNs"]), "changed final receipt")
             if seq <= discard or low <= started:
                 continue
-            require(_idr(packet, length), "dependent or unmasked backend picture")
+            require(_idr(packet, length), "dependent backend picture")
             if presentation is None:
                 presentation = _Presentation(row, bytes(packet))
                 continue
