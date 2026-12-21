@@ -53,18 +53,27 @@ class OffscreenRecorderTest(unittest.TestCase):
                 block = SimpleNamespace(lane="PVP", generation="previous", take="a"*32,
                                         sequence=0, origin=100, manifest=b'{"until":200}')
                 folder = camera.output / block.take
+                arm = Mock(return_value=True)
+                revocation = (-1, arm)
                 with self.assertRaises(ValueError):
-                    camera.offer(block, folder, lambda: True, -1)
+                    camera.offer(block, folder, lambda: True, revocation)
                 block.generation = "new"
                 with self.assertRaises(ValueError):
-                    camera.offer(block, folder, lambda: True, -1)
+                    camera.offer(block, folder, lambda: True, revocation)
+                arm.assert_not_called()
                 with patch.object(receiver, "_Take") as take:
                     block.manifest = b'{"until":"owner-stop"}'
-                    camera.offer(block, folder, lambda: True, -1)
+                    with self.assertRaises(ValueError):
+                        camera.offer(block, folder, lambda: True, -1)
+                    with self.assertRaises(ValueError):
+                        camera.offer(block, folder, lambda: True, (-1, lambda fn: False))
+                    take.return_value.offer.assert_not_called()
+                    camera.offer(block, folder, lambda: True, revocation)
+                    arm.assert_called_once_with(take.return_value.control.invalidate)
                     take.return_value.offer.assert_called_once()
                     block.generation = "next"
                     with self.assertRaises(ValueError):
-                        camera.offer(block, folder, lambda: True, -1)
+                        camera.offer(block, folder, lambda: True, revocation)
                     take.return_value.stop.set.assert_called_once()
                     take.return_value.offer.assert_called_once()
 
@@ -102,7 +111,7 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.assertTrue(shot.current(121))
 
     @staticmethod
-    def _exit_during_grant(root, pipe):
+    def _exit_during_grant(root, pipe, binding=None):
         from partyline import scene_receiver as receiver
 
         read, writer = os.pipe()
@@ -113,6 +122,22 @@ class OffscreenRecorderTest(unittest.TestCase):
         def interrupt(pin, mode):
             if mode != 0o600:
                 raise AssertionError("unexpected operation before grant")
+            if binding is not None:
+                # Stop only our disposable guard and confirm it cannot
+                # perform even its first loss check before the reader.
+                pid = control.child.pid
+                pipe.send((control.name, pid))
+                pipe.recv()
+                os.kill(pid, signal.SIGSTOP)
+                if not os.WIFSTOPPED(os.waitpid(pid, os.WUNTRACED)[1]):
+                    raise AssertionError("guard did not stop")
+                try:
+                    control.invalidate()  # Producer detach, before EOF.
+                    os.close(writer)
+                    chmod(pin, mode)
+                    os._exit(0)  # No post-grant check or writer cleanup.
+                finally:
+                    os.kill(pid, signal.SIGCONT)
             # The last stop check has passed. Revoke while still hidden and
             # wait until the guard has observed loss under the writer's lock.
             os.close(writer)
@@ -125,8 +150,60 @@ class OffscreenRecorderTest(unittest.TestCase):
             os._exit(0)  # No writer cleanup or post-grant check.
 
         with patch.object(os, "fchmod", interrupt):
-            control.grant({}, lambda: True, control.lost)
+            control.grant(binding or {}, lambda: True, control.lost)
         raise AssertionError("grant never reached the final write")
+
+    def test_scene_reader_rejects_late_grant_before_guard_can_run(self):
+        import multiprocessing
+        import select
+        from partyline import cli
+
+        host = cli.Host(self.root)
+        cli.create(host.assets)
+        take = "a" * 32
+        target = cli.create(self.root / ".local/share/atlas-fleet/incoming/party-line-goo35"
+                           / "INSTANCE" / take)
+        info = target.stat()
+        binding = dict(take=take, device=info.st_dev, inode=info.st_ino,
+                       origin=100, until="owner-stop")
+        path = host.assets / cli.CONTROLS["INSTANCE"]
+        # Prove the same real reader accepts these fields and directory.
+        path.write_text(json.dumps(binding))
+        path.chmod(0o600)
+        self.assertEqual(cli.Camera(host, "INSTANCE").args[2], take)
+        path.unlink()
+
+        ctx = multiprocessing.get_context("spawn")
+        reader, writer = ctx.Pipe()
+        process = ctx.Process(target=self._exit_during_grant, args=(host.assets, writer, binding))
+        process.start()
+        writer.close()
+        guard = None
+        try:
+            name, pid = reader.recv()
+            guard = os.pidfd_open(pid)
+            self.addCleanup(os.close, guard)
+            self.assertEqual(path.name, name)
+            original = path.lstat()
+            self.assertEqual(stat.S_IMODE(original.st_mode), 0)
+            reader.send("pause guard and revoke")
+            process.join()
+            self.assertEqual(process.exitcode, 0)
+            self.assertFalse(select.select([guard], [], [], 0)[0])
+            current = path.lstat()
+            self.assertTrue(os.path.samestat(original, current))
+            self.assertEqual(stat.S_IMODE(current.st_mode), 0o600)
+            with self.assertRaisesRegex(cli.Problem, "Oversized control"):
+                cli.Camera(host, "INSTANCE")
+        finally:
+            reader.close()
+            if guard is not None:
+                try:
+                    signal.pidfd_send_signal(guard, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+            process.join()
+        select.select([guard], [], [])
 
     def test_scene_guard_outlives_late_grant_and_never_disables_replacement(self):
         import multiprocessing
@@ -155,6 +232,40 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(path.read_bytes(), b"replacement")
+
+    def test_scene_invalidation_retires_only_the_pinned_control(self):
+        from partyline import scene_receiver as receiver
+
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                read, writer = os.pipe()
+                folder = os.open(self.root, os.O_DIRECTORY)
+                stop = receiver.warsong._Stop()
+                control = receiver._Control(folder, "INSTANCE", read, stop)
+                path = self.root / control.name
+                try:
+                    control.grant({"take": "active"}, lambda: True, control.lost)
+                    receiver.cli.stamp(path)
+                    original = path
+                    if replace:
+                        original = path.rename(self.root / "retired")
+                        path.write_bytes(b"replacement")
+                        path.chmod(0o600)
+                    control.invalidate()
+                    with self.assertRaisesRegex(receiver.cli.Problem, "Oversized control"):
+                        receiver.cli.stamp(original)
+                finally:
+                    os.close(writer)
+                    try:
+                        control.close()
+                    finally:
+                        os.close(folder)
+                        os.close(read)
+                if replace:
+                    receiver.cli.stamp(path)
+                    self.assertEqual(path.read_bytes(), b"replacement")
+                else:
+                    self.assertFalse(path.exists())
 
     def runtime_wine_inf(self, runtime):
         wine_inf = runtime / "files/share/wine/wine.inf"
