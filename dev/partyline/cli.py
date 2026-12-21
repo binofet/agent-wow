@@ -273,6 +273,8 @@ class BoundShot(sender.Verified):
 # the incoming tree or accept a path or a display label from a descriptor.
 CAMERA_SCAN = .25  # Original input discovery cadence.
 CONTROLS = {"WORLD": "source-WORLD.json", "INSTANCE": "source-INSTANCE.json", "PVP": "source.json"}
+# Arathi Basin and Alterac Valley need a reader with the neutral strip.
+EXTENDED_PVP_MAPS = (529, 30)
 
 
 class Camera:
@@ -287,10 +289,10 @@ class Camera:
         data = json.loads(self.control.read_bytes(), object_pairs_hook=unique_fields)
         now = time.time()
         fields = {"take", "device", "inode", "origin", "until"}
-        # Only Arathi needs an extended binding. A running Warsong-only
-        # compositor requires exactly the five original fields and rejects it.
+        # The running Warsong-only compositor requires exactly five fields.
+        # An extended binding must never be accepted by that older reader.
         if (lane == "PVP" and isinstance(data, dict) and data.get("until") == release.OWNER_STOP
-                and type(data.get("mapId")) is int and data["mapId"] == 529):
+                and type(data.get("mapId")) is int and data["mapId"] in EXTENDED_PVP_MAPS):
             fields.add("mapId")
         if (stamp(self.control) != self.version or not isinstance(data, dict)
                 or set(data) != fields
