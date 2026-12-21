@@ -51,6 +51,7 @@ jobs:
           python3 -B dev/test_ci_flakes.py
           python3 -B dev/test_buddy.py
           python3 -B dev/test_companion_recovery.py
+          python3 -B dev/test_instance_loadout.py
           python3 -B dev/policy_train/test_rows.py
           python3 -B dev/policy_train/test_wsg_combat.py
 

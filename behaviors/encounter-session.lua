@@ -2361,6 +2361,7 @@ local function decide(frame)
     if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
     if frame.input.kind=="encounter" then
         local o=policy_observation or observation
+        if transient_tasks and transient_tasks.supply_alert then out.supplyAlert=transient_tasks.supply_alert(o) end
         local every,reason=decide_interval(frame,o,out)
         if party_water and o and o.sessionId==frame.session_id and current_visit(o) and frame.input.observationSequence==state.sequence then
             state.partyWater=state.partyWater or {}

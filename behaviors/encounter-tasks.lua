@@ -1473,17 +1473,44 @@ function M.task_request(v)
     else next_task=request(v) end
     return next_task
 end
+-- Only a newer inventory or selection can resolve a rejected shot.
+-- This notice has no effect on the bounded retry or fallback choice.
+function M.observe_ammunition(p,v)
+    if not (p and p.kind=="clear_area" and v.sessionId==p.sessionId and
+       v.selfGuid==p.selfGuid and v.worldVisitRevision==p.visitId) then return end
+    if v.inventoryKnown and guid(v.inventoryRevision) and
+       (not p.supplyRevision or newer_revision(v.inventoryRevision,p.supplyRevision)) then
+        p.supplyRevision=v.inventoryRevision
+    end
+    if v.ammoKnown~=true or not guid(v.ammoRevision) then return end
+    if not p.ammoRevision or newer_revision(v.ammoRevision,p.ammoRevision) then
+        if p.ammoRevision and uint32(v.ammoEntry) then p.noAmmoAt=nil end
+        p.ammoRevision=v.ammoRevision
+    end
+    local a=p.supplyAlert
+    if not a or not uint32(v.ammoEntry) or v.ammoRevision~=p.ammoRevision or
+       v.inventoryKnown~=true or not p.supplyRevision or v.inventoryRevision~=p.supplyRevision or
+       not (newer_revision(v.ammoRevision,a.ammoRevision) or
+            newer_revision(v.inventoryRevision,a.inventoryRevision)) then return end
+    for _,row in ipairs(v.items or {}) do
+        local item=row.item or {}
+        if row.metadataKnown==true and row.ammoSelectEligible==true and
+           item.entry==v.ammoEntry and guid(item.itemGuid) and uint32(item.stackCount) then
+            p.supplyAlert=nil
+            return
+        end
+    end
+end
+function M.supply_alert(o)
+    local p=state.plan
+    if p and p.supplyAlert and o and p.visitId==o.visitId and p.sessionId==o.sessionId and
+       p.selfGuid==o.selfGuid and p.mapId==o.mapId then return p.supplyAlert end
+end
 function M.on_event(event,poseOwner)
     -- A newer selected stack can restore the same active clear's shot.
     -- This consumes a scoped observation, never a proposed equipment swap.
     if event.kind=="inventory_observation" and type(event.value)=="table" then
-        local p,v=state.plan,event.value
-        if p and p.kind=="clear_area" and v.sessionId==p.sessionId and v.selfGuid==p.selfGuid and
-           v.worldVisitRevision==p.visitId and v.ammoKnown==true and guid(v.ammoRevision) and
-           (not p.ammoRevision or newer_revision(v.ammoRevision,p.ammoRevision)) then
-            if p.ammoRevision and uint32(v.ammoEntry) then p.noAmmoAt=nil end
-            p.ammoRevision=v.ammoRevision
-        end
+        M.observe_ammunition(state.plan,event.value)
     end
     -- Only the two internal pose requests pass this exact Lua table.
     -- An owner-issued regain_floor (even with the same ID) supersedes.
@@ -3571,6 +3598,9 @@ function M.shot_result(plan,task,event)
        r.correlationAmbiguous==false and r.serverCastGo==false and r.effectObserved==false then
         task.ammoRefusal=true
         plan.noAmmoAt=now
+        plan.supplyAlert={reason="NO_AMMO",serverFailure=75,actionId=r.actionId,
+            spellId=task.spellId,targetGuid=task.targetGuid,observedAtMs=now,
+            ammoRevision=plan.ammoRevision,inventoryRevision=plan.supplyRevision}
         plan_note(plan,{event="pull_ammunition_unavailable",targetGuid=task.targetGuid,
             spellId=task.spellId,actionId=r.actionId,serverFailure=75})
     end
@@ -5189,7 +5219,7 @@ local plan_status
 function plan_status(plan)
     return {id=plan.id,kind=plan.kind,goalId=plan.goalId,resumedFrom=plan.resumedFrom,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
-        unready=plan.unready,rezBlocked=plan.rezBlocked,ladder=plan.ladder,pulls=plan.pulls,idleSince=plan.idleSince,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
+        supplyAlert=plan.supplyAlert,unready=plan.unready,rezBlocked=plan.rezBlocked,ladder=plan.ladder,pulls=plan.pulls,idleSince=plan.idleSince,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
         advances=plan.advances,advanceTo=plan.advanceTo,frontierPull=plan.frontierPull,entry=plan.entry,script=plan.script,parentId=plan.parentId,
         patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
