@@ -262,14 +262,17 @@ class _RendererBuffer:
         self.lock = Lock()
         self.pending = self.last = None
         self._next = 0
+        self.consumer = None
 
     @property
     def revoked(self):
         return self._lost.is_set()
 
-    def invalidate(self):
+    def invalidate(self, consumer=None):
         # Neither packet reads nor validation ever hold this lock.
         with self.lock:
+            if consumer is not None and self.consumer is not None and self.consumer is not consumer:
+                return
             self.pending = self.last = None
             self._lost.set()
 
@@ -301,6 +304,43 @@ class SceneAudio:
 
     def __init__(self, *, renderer=None):
         self._buffer = renderer if type(renderer) is _RendererBuffer else None
+        self._token = object()
+
+    def attach(self, sample, take, origin):
+        """Claim an independently supplied stream once at take start.
+
+        Call with fresh Coverage when sequence zero begins. A recording
+        path or a status document cannot supply a renderer. False means
+        continue with silent video. Never discover a source from disk.
+        """
+        buf = self._buffer
+        if buf is None:
+            return False
+        try:
+            matches = _binding(sample, take, origin) == buf.binding
+            with buf.lock:
+                if buf.consumer is not None or buf.revoked:
+                    return False
+                if matches:
+                    buf.consumer = self._token
+                    return True
+        except Exception:
+            pass
+        self.invalidate()
+        return False
+
+    def wait_revoked(self):
+        """Dedicated watcher only. Never call in delivery or withdrawal.
+
+        Returns False immediately without an attachment. True means the
+        take ended or lost its source, even if loss preceded this wait.
+        The camera checks the same take is still admitted before retiring
+        it. Always invalidate on teardown to release the watcher.
+        """
+        buf = self._buffer
+        if buf is None or buf.consumer is not self._token:
+            return False
+        return buf._lost.wait()
 
     @property
     def revoked(self):
@@ -308,12 +348,13 @@ class SceneAudio:
         return self._buffer is not None and self._buffer.revoked
 
     def invalidate(self):
-        if self._buffer is not None:
-            self._buffer.invalidate()
+        buf = self._buffer
+        if buf is not None:
+            buf.invalidate(self._token)
 
     def cut(self, sample, take, sequence, origin, rows):
         buf = self._buffer
-        if buf is None or buf.revoked:
+        if buf is None or buf.consumer is not self._token or buf.revoked:
             return None
         try:
             binding = _interval(sample, take, sequence, origin, rows)
@@ -331,7 +372,7 @@ class SceneAudio:
 
     def current(self, result, sample, take, sequence, origin, rows):
         buf = self._buffer
-        if buf is None or buf.revoked:
+        if buf is None or buf.consumer is not self._token or buf.revoked:
             return False
         try:
             binding = _interval(sample, take, sequence, origin, rows)

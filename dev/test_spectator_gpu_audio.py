@@ -44,7 +44,10 @@ class SceneAudioTest(unittest.TestCase):
                                  lane="WORLD", map_id=0, view=object(), bridge_pid=None)
         rows = tuple((i+1, i*33000, 10**10-2000+i*33000000, 10**10+i*33000000, i) for i in range(60))
         args = sample, "a"*32, 0, 10, rows
-        self.assertIsNone(SceneAudio().cut(*args))  # Status alone cannot qualify.
+        empty = SceneAudio()
+        self.assertFalse(empty.attach(sample, args[1], 10))
+        self.assertFalse(empty.wait_revoked())
+        self.assertIsNone(empty.cut(*args))  # Status alone cannot qualify.
         stream = object()  # No resolve or packet-read methods on the consumer path.
         data = b"p"*384000
         packets = [(stream, 480000, 576000, data)]
@@ -53,7 +56,24 @@ class SceneAudioTest(unittest.TestCase):
             binding = _binding(sample, args[1], 10)
             buf = _RendererBuffer(stream, binding)
             self.assertTrue(buf.publish(stream, binding, 0, packets))
-            return SceneAudio(renderer=buf), buf
+            sound = SceneAudio(renderer=buf)
+            self.assertTrue(sound.attach(sample, args[1], 10))
+            return sound, buf
+
+        binding = _binding(sample, args[1], 10)
+        buf = _RendererBuffer(stream, binding)
+        orphan = SceneAudio(renderer=buf)
+        self.assertFalse(orphan.attach(sample, args[1], 11))
+        self.assertTrue(buf.revoked)
+        sound, buf = prepared()
+        duplicate = SceneAudio(renderer=buf)
+        self.assertFalse(duplicate.attach(sample, args[1], 10))
+        self.assertIsNone(duplicate.cut(*args))
+        duplicate.invalidate()
+        self.assertIsNotNone(sound.cut(*args))
+        buf.invalidate()
+        self.assertTrue(sound.revoked)
+        self.assertTrue(sound.wait_revoked())
 
         for field, change in (("discardThroughSequence", 1), ("lastCoveredSequence", 50),
                               ("sceneAudio", dict(epoch="f"*32, state="muted"))):
