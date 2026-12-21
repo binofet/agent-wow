@@ -248,8 +248,8 @@ class Inputs:
         if not same_source():
             self._source_changed()
             return None
-        if self._wanted(token) and not set(scene) - {"self", "nearbyPlayers", "nearbyCreatures"}:
-            return scene
+        if self._wanted(token):
+            return view.scene_fields(scene, pve=self.first.lane in ("WORLD", "INSTANCE"))
         return None
 
     def _prepare(self, token, take, sequence, origin):
