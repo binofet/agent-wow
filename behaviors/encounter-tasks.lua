@@ -369,32 +369,36 @@ local function walkable_pick(obs,from,cands)
     local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
         encounter_movement_points.creature_clearances(obs,{}) or {}
     local danger={}
+    local me=(obs.players or {})[obs.selfGuid]
     for g,o in pairs(obs.targets or {}) do
         local op=alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
         if op then
             local r=number(cl[g]) and cl[g]+(T.way_edge_yards or 1.5) or (T.aggro_base or 20)+(T.aggro_margin or 3)
-            danger[#danger+1]={p=op,r=r}
+            danger[#danger+1]={p=op,r=r,heightKnown=number(me.z) and number(o.z)}
         end
     end
-    local me=(obs.players or {})[obs.selfGuid]
     local level=me and me.levelKnown==true and number(me.level) and me.level or 60
     local g=(obs.party or {}).group or {}
     local leader=g.leaderGuid and (obs.players or {})[g.leaderGuid]
     local lp=leader and leader.present==true and position(leader,obs.mapId)
     local best,bd
     for _,q in ipairs(type(cands)=="table" and cands or {}) do
-        local ok=not (M.patrol_path_at and M.patrol_path_at(obs,q,level))
-        local d=math.sqrt((q.x-from.x)^2+(q.y-from.y)^2)
-        local n=math.max(1,math.ceil(d/2))
-        for i=0,n do
+        local dx,dy=q.x-from.x,q.y-from.y
+        local flat2=dx*dx+dy*dy
+        local ok=flat2>=1.5^2 and math.abs(q.z-from.z)<=3 and not (M.patrol_path_at and M.patrol_path_at(obs,q,level))
+        -- Project each hostile onto the whole segment, including both ends.
+        -- In Dire Maul a creature 52 yards below blocked even the starting
+        -- point in XY. Missing heights must keep the full planar clearance.
+        for _,h in ipairs(danger) do
             if not ok then break end
-            local t=i/n;local x,y=from.x+(q.x-from.x)*t,from.y+(q.y-from.y)*t
-            for _,z in ipairs(danger) do
-                if (z.p.x-x)^2+(z.p.y-y)^2<z.r*z.r then ok=false;break end
-            end
+            local x,y=h.p.x-from.x,h.p.y-from.y
+            local z=h.heightKnown and h.p.z-from.z or 0
+            local dz=h.heightKnown and q.z-from.z or 0
+            local t=math.max(0,math.min(1,(x*dx+y*dy+z*dz)/(flat2+dz*dz)))
+            if (x-t*dx)^2+(y-t*dy)^2+(z-t*dz)^2<h.r*h.r then ok=false;break end
         end
         if ok then
-            local k=lp and math.sqrt((q.x-lp.x)^2+(q.y-lp.y)^2) or d
+            local k=lp and math.sqrt((q.x-lp.x)^2+(q.y-lp.y)^2) or math.sqrt(flat2)
             if not bd or k<bd then best,bd=q,k end
         end
     end
@@ -456,7 +460,7 @@ local function floor_event(task,event)
         if #cands==0 then finish(task,"no_walkable_point");return end
         -- Chosen with the next observation (walkable_pick): the read has no
         -- creature clearances (Grommash, review of 954).
-        task.walkPoints,task.walkFrom,task.floorStage=cands,{x=from.x,y=from.y,z=from.z},"walkpick"
+        task.walkPoints,task.floorStage=cands,"walkpick"
         return
     end
     if op.capability=="ground_layers" then
@@ -2585,12 +2589,6 @@ local function floor_step(task,obs,sequence,can_act)
         task.floorStage="survey"
         end
     end
-    if task.floorStage=="walkpick" then
-        local best=walkable_pick(obs,task.walkFrom or p,task.walkPoints)
-        task.walkPoints=nil
-        if not best then finish(task,"no_safe_walkable_point");return view end
-        task.toward,task.floorTarget,task.floorStage=best,{x=best.x,y=best.y,z=best.z},"step"
-    end
     if not can_act then
         -- Grommash, review of 923: a held unstick or witness task never waits
         -- forever on the host; after 20 observations it ends and the ladder
@@ -2604,6 +2602,13 @@ local function floor_step(task,obs,sequence,can_act)
         return view
     end
     task.ledgerWaits=nil
+    if task.floorStage=="walkpick" then
+        -- A survey may return after a displacement. Check the step from here.
+        local best=walkable_pick(obs,p,task.walkPoints)
+        task.walkPoints=nil
+        if not best then finish(task,"no_safe_walkable_point");return view end
+        task.toward,task.floorTarget,task.floorStage=best,{x=best.x,y=best.y,z=best.z},"step"
+    end
     local a
     if task.floorStage=="witness" then
         a=encounter_movement.witness_press(obs,sequence)
