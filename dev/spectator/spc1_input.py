@@ -45,6 +45,13 @@ def playing(data, map_id):
                for line in data.splitlines())
 
 
+def complete_status(data):
+    # Character::status_text ends with these counters and an optional
+    # error line. Never use a datagram prefix as proof of an identity.
+    return re.search(rb"\nbus_messages=\d+\nretries=\d+\nrss_kb=\d+\n"
+                     rb"(?:last_error=[^\n]*\n)?\Z", data) is not None
+
+
 def unique(items):
     fields = dict(items)
     require(len(fields) == len(items), "duplicate key")
@@ -81,11 +88,11 @@ def private_socket(path):
 
 
 class Watch:
-    def __init__(self, target, guid, map_id, directory):
+    def __init__(self, target, guid, map_id, directory, *, names=None):
         self.target, self.directory = target, directory
         self.address = directory / "viewer.sock"
         self.binding = directory / "PVP.json"
-        self.scene = Scene(guid, map_id)
+        self.scene = Scene(guid, map_id, names=names)
         self.identity = dict(observationOnly=True, pid=os.getpid(), sessionId="spc1-" + secrets.token_hex(16),
                              characterGuid=str(guid))
         self.loop = asyncio.get_running_loop()
@@ -189,11 +196,7 @@ class Watch:
         # No age guess for idle gameplay. Query the live peer and verify our
         # subscription's delivery count even when the last change was lost.
         status, _ = await self.query(b"status")
-        # Character::status_text ends with these three counters and an
-        # optional error line. A digit at a datagram boundary may only be
-        # the first part of a map number. Never infer loss from a prefix.
-        require(re.search(rb"\nbus_messages=\d+\nretries=\d+\nrss_kb=\d+\n"
-                          rb"(?:last_error=[^\n]*\n)?\Z", status), "incomplete player status")
+        require(complete_status(status), "incomplete player status")
         lines = [line.partition(b"=") for line in status.splitlines()]
         keys = {k: [v for key, sep, v in lines if key == k and sep]
                 for k in (b"state", b"map", b"guid")}

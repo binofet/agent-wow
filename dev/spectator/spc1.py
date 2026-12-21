@@ -93,9 +93,15 @@ class Unit:
 
 
 class Scene:
-    def __init__(self, guid, map_id):
+    def __init__(self, guid, map_id, *, names=None):
         require(0 < guid < 1 << 48 and map_id in BATTLEGROUNDS, "invalid selection")
         self.guid, self.map_id = guid, map_id
+        # SPC1 v1 carries no strings. Copy only public character names
+        # observed by this selection, never a roster from an earlier take.
+        self.names = {key: name for key, name in (names or {}).items()
+                      if type(key) is int and 0 < key < 1 << 48 and type(name) is str
+                      and name.isascii() and name.isalpha() and len(name) <= 12
+                      and name.lower() != "unknown"}
         self.units = {}
         self.seen = set()
         self.total = self.sequence = None
@@ -200,4 +206,10 @@ class Scene:
                 obj = unit.public(guid, self.map_id)
                 if obj:
                     (players if unit.kind == 4 else creatures).append(obj)
+        # A name is an attribute of an already visible player. No roster,
+        # relationship or name lookup endpoint is exposed to the viewer.
+        for row in (player, *players):
+            name = self.names.get(int(row["guid"]))
+            if name is not None:
+                row["characterName"] = name
         return dict(self=player, nearbyPlayers=players, nearbyCreatures=creatures)
