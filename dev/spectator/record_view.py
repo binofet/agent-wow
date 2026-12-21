@@ -1402,7 +1402,7 @@ def record_gpu(env):
                 config.write_text(scene_sound_config(config.read_text(), True))
                 renderer_env = private_env
                 scene_ready = True
-                scene_reason = "no verified writer frame ranges"
+                scene_reason = "no verified graph output fence"
         if args.audio == "game":
             from gpu_audio import TimestampedGameAudio
             audio = TimestampedGameAudio(WORK, env, FFMPEG, FFPROBE, GPU_AUDIO_LIBRARY_PATH)

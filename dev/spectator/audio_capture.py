@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import select
 import os
 import shutil
 import subprocess
@@ -104,25 +105,43 @@ pulse.properties = {
         return result
 
     def check_scene_writer(self, spawn, renderer):
-        """One private post-entry diagnostic. Never an audio grant.
+        """Subscribe before the initial graph snapshot, fail on any change.
 
-        A Pulse proxy may be the only peer the core can authenticate. In
-        that case the renderer is unproven, even with an application PID.
-        Never block a frame read on the graph or report graph contents.
+        A graph diagnostic alone never grants sound. Even a matching PID
+        cannot establish a graph clock fence for the final output sample.
         """
         self.writer_snapshot = False
         self.roles += ("scene_graph_check",)
-        proc = spawn("scene_graph_check", ["pw-dump"], "scene-graph-check.log",
-                     self.plumbing, stdout_pipe=True)
+        proc = spawn("scene_graph_check", ["pw-dump", "--monitor", "--no-colors"],
+                     "scene-graph-check.log", self.plumbing, stdout_pipe=True)
 
         def inspect():
             try:
                 with proc.stdout as pipe:
-                    objects = json.load(pipe)
-                if proc.wait() == 0:
-                    self.writer_snapshot = _scene_writer(objects, renderer)
+                    # pw-dump emits a top-level JSON array for each batch.
+                    # Retain only the initial snapshot. Any further event,
+                    # including a transient second link, retires this epoch.
+                    snapshot = bytearray()
+                    while True:
+                        chunk = pipe.read1()
+                        if not chunk:
+                            return
+                        snapshot.extend(chunk)
+                        if b"\n]" in snapshot:
+                            break
+                    objects = json.loads(snapshot)
+                    if not _scene_writer(objects, renderer):
+                        return
+                    del objects, snapshot
+                    with os.fdopen(os.pidfd_open(renderer.pid), "rb", buffering=0) as pid:
+                        if renderer.poll() is not None:
+                            return
+                        self.writer_snapshot = True
+                        select.select([pipe, pid], [], [])
             except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError):
                 pass
+            finally:
+                self.writer_snapshot = False
 
         Thread(target=inspect, name="private playback identity", daemon=True).start()
 
@@ -205,59 +224,100 @@ def _scene_writer(objects, renderer):
 
 
 @dataclass(frozen=True, repr=False)
-class WriterQuantum:
-    """Private pre-padding measurements for one 48 kHz stereo quantum.
+class OutputQuantum:
+    """A rendered stereo interval, including any silence on the device.
 
-    The producer pins a fresh stream object per peer, route and take.
-    Writer indices count actual pairs consumed from that peer. Graph
-    indices count requested pairs. UTC bounds bracket the presentation
-    of each endpoint, never the time a record callback ran.
+    Graph positions are measured in 48 kHz pairs. The independent graph
+    observer must confirm the same route through the exclusive endpoint.
+    Bounds are UTC presentation times, never read or callback times.
     """
     stream: object
-    writer: tuple
     graph: tuple
     start_ns: tuple
     end_ns: tuple
     pcm: bytes
+    closed_through: int
+
+
+def output_sample(sample, stream, graph, pts_ns, utc_offset, closed_through):
+    """Read an unconverted pipewiresrc sample on the producer worker.
+
+    graph and pts_ns must come from an independent observation of the
+    same graph cycle, with a bracketed graph-clock to UTC conversion.
+    A GstBuffer offset may be a header sequence number, not a pair count.
+    A monitor notification is not evidence of closure through a cycle.
+    """
+    from gi.repository import Gst
+
+    caps = sample.get_caps()
+    buf = sample.get_buffer()
+    if not caps or not caps.is_fixed() or caps.get_size() != 1 or buf is None:
+        raise ValueError("missing audio format")
+    fmt = caps.get_structure(0)
+    if (fmt.get_name() != "audio/x-raw" or fmt.get_string("format") != "S16LE"
+            or fmt.get_string("layout") != "interleaved"
+            or fmt.get_int("rate") != (True, 48000) or fmt.get_int("channels") != (True, 2)):
+        raise ValueError("unexpected audio format")
+    flags = Gst.BufferFlags
+    if buf.get_flags() & (flags.DISCONT | flags.GAP | flags.CORRUPTED | flags.RESYNC
+                          | flags.DECODE_ONLY | flags.HEADER):
+        raise ValueError("invalid output buffer")
+    a, b = graph
+    size = buf.get_size()
+    if (type(pts_ns) is not int or not 0 < pts_ns < Gst.CLOCK_TIME_NONE
+            or buf.pts != pts_ns or size == 0 or size != (b - a) * 4
+            or buf.duration != (b - a) * 1_000_000_000 // 48_000
+            or closed_through < b):
+        raise ValueError("unconfirmed output clock")
+    low, high = utc_offset
+    # The plugin truncates duration to integer ns. Carry its full
+    # fractional remainder into the upper bound at the exclusive end.
+    end = pts_ns + buf.duration
+    remainder = int((b - a) * 1_000_000_000 % 48_000 != 0)
+    return OutputQuantum(stream, graph, (pts_ns + low, pts_ns + high),
+                         (end + low, end + high + remainder),
+                         buf.extract_dup(0, size), closed_through)
 
 
 def _pair(bounds):
-    # Exactly one grid point must be possible. Integer arithmetic avoids
-    # rounding epoch nanoseconds or inventing a fractional sample offset.
+    # Label each sample by the UTC cell containing its presentation.
+    # The first sample on or after a whole second starts the block.
+    # Reject uncertainty that crosses a cell boundary.
     low, high = bounds
     if type(low) is not int or type(high) is not int or not 0 < low <= high:
         return None
-    first = (low * 48_000 + 999_999_999) // 1_000_000_000
+    first = low * 48_000 // 1_000_000_000
     return first if first == high * 48_000 // 1_000_000_000 else None
 
 
-def scene_pcm(packets, source, start, offsets=None):
-    """Return an exact cut and its retained writer/graph offsets or mute.
+def scene_pcm(packets, source, start, offset=None):
+    """Return an exact cut and its retained graph offset or mute.
 
-    Only an authenticated producer may supply quanta. Pulse record indices
-    cannot substitute for writer counters, even on a targeted monitor.
+    Only an authenticated producer may supply quanta. Device silence is
+    valid within a block, but no missing output may be synthesized.
     """
     end = start + 96_000
     cursor = start
     data = bytearray()
     for packet in packets:
-        if (type(packet) is not WriterQuantum or packet.stream is not source or source is None
+        if (type(packet) is not OutputQuantum or packet.stream is not source or source is None
                 or type(packet.pcm) is not bytes or any(type(pair) is not tuple or len(pair) != 2
-                    for pair in (packet.writer, packet.graph, packet.start_ns, packet.end_ns))):
+                    for pair in (packet.graph, packet.start_ns, packet.end_ns))):
             return None
         left, right = _pair(packet.start_ns), _pair(packet.end_ns)
         if (left is None or right is None or not left <= cursor < right
                 or (cursor != start and left != cursor) or len(packet.pcm) != 4 * (right - left)):
             return None
-        if any(type(a) is not int or type(b) is not int or a < 0 or b - a != right - left
-               for a, b in (packet.writer, packet.graph)):
+        a, b = packet.graph
+        if (type(a) is not int or type(b) is not int or a < 0 or b - a != right - left
+                or type(packet.closed_through) is not int or packet.closed_through < b):
             return None
-        measured = packet.writer[0] - left, packet.graph[0] - left
-        if offsets is not None and offsets != measured:
+        measured = a - left
+        if offset is not None and offset != measured:
             return None
-        offsets = measured
+        offset = measured
         data.extend(packet.pcm[4 * (cursor - left):4 * (min(right, end) - left)])
         cursor = min(right, end)
         if cursor == end:
-            return (bytes(data), offsets) if any(data) else None
+            return (bytes(data), offset) if any(data) else None
     return None

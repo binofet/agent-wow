@@ -11,9 +11,9 @@ import signal
 import subprocess
 
 try:
-    from .audio_capture import GameAudio, SINK, scene_pcm
+    from .audio_capture import GameAudio, SINK, output_sample, scene_pcm
 except ImportError:  # The staged recorder keeps its helpers beside the launcher.
-    from audio_capture import GameAudio, SINK, scene_pcm
+    from audio_capture import GameAudio, SINK, output_sample, scene_pcm
 
 
 def capture_argv(ffmpeg, socket, output):
@@ -255,14 +255,16 @@ class _RendererBuffer:
     No Pulse monitor or file provides this evidence. No stock producer.
     """
 
-    def __init__(self, stream, binding):
+    def __init__(self, stream, source_pin):
         self._stream = stream
-        self.binding = binding
+        self.source_pin = source_pin
+        self.binding = None
+        self._attached = Event()
         self._lost = Event()
         self.lock = Lock()
         self.pending = self.last = None
         self._next = 0
-        self._offsets = None
+        self._offset = None
         self.consumer = None
 
     @property
@@ -276,6 +278,23 @@ class _RendererBuffer:
                 return
             self.pending = self.last = None
             self._lost.set()
+            self._attached.set()
+
+    def wait_binding(self):
+        """Producer worker only. Recheck this request against live ownership."""
+        self._attached.wait()
+        with self.lock:
+            return None if self.revoked else self.binding
+
+    def publish_output(self, stream, binding, sequence, cycles):
+        """Consume samples only after the graph observer closed each cycle.
+
+        A lost link, writer change or clock loss must also call invalidate
+        independently, including while the sample iterator is blocked.
+        """
+        packets = (output_sample(sample, stream, graph, pts, offset, through)
+                   for sample, graph, pts, offset, through in cycles)
+        return self.publish(stream, binding, sequence, packets)
 
     def publish(self, stream, binding, sequence, packets):
         """Producer thread only. Never wait for the consumer or overwrite PCM."""
@@ -286,16 +305,16 @@ class _RendererBuffer:
                     and type(binding[-1]) is int and binding == self.binding
                     and type(sequence) is int and sequence >= 0):
                 start = (binding[-1] + 2 * sequence) * 48_000
-                cut = scene_pcm(packets, stream, start, self._offsets)
+                cut = scene_pcm(packets, stream, start, self._offset)
                 if cut is not None:
-                    pcm, offsets = cut
+                    pcm, offset = cut
                     block = _Buffered(sequence, pcm, sha256(pcm).hexdigest())
                     with self.lock:
                         # A concurrent or reentrant producer may have finished
                         # the previous interval during packet iteration.
                         if (not self._lost.is_set() and self.pending is None and sequence == self._next
-                                and (self._offsets is None or self._offsets == offsets)):
-                            self._offsets = offsets
+                                and (self._offset is None or self._offset == offset)):
+                            self._offset = offset
                             self.pending = block
                             self._next += 1
                             return True
@@ -323,12 +342,15 @@ class SceneAudio:
         if buf is None:
             return False
         try:
-            matches = _binding(sample, take, origin) == buf.binding
+            binding = _binding(sample, take, origin)
+            matches = binding[:-2] == buf.source_pin
             with buf.lock:
                 if buf.consumer is not None or buf.revoked:
                     return False
                 if matches:
+                    buf.binding = binding
                     buf.consumer = self._token
+                    buf._attached.set()
                     return True
         except Exception:
             pass

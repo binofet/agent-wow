@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from spectator.audio_capture import GameAudio, WriterQuantum
+from spectator.audio_capture import GameAudio, OutputQuantum
 from spectator.gpu_audio import TimestampedGameAudio, capture_argv, mux_plan, parse_audio_probe
 
 
@@ -23,9 +23,9 @@ def probe(pts=(1700000000000, 1700000000021, 1700000000045)):
 def quantum(stream, left, right, raw):
     def bounds(pair):
         ns = pair * 1_000_000_000
-        return ns // 48_000, (ns + 47_999) // 48_000
-    return WriterQuantum(stream, (left + 5, right + 5), (left + 7, right + 7),
-                         bounds(left), bounds(right), raw)
+        return (ns + 47_999) // 48_000, (ns + 47_999) // 48_000 + 1
+    return OutputQuantum(stream, (left + 7, right + 7),
+                         bounds(left), bounds(right), raw, right + 7)
 
 
 class SceneAudioTest(unittest.TestCase):
@@ -35,13 +35,15 @@ class SceneAudioTest(unittest.TestCase):
         stream = object()
         first = quantum(stream, 8, 11, b"x" * 8 + b"0123")
         last = quantum(stream, 11, 96012, b"a" * 384004)
-        self.assertEqual(scene_pcm([first, last], stream, 10), (b"0123" + b"a" * 383996, (5, 7)))
+        self.assertEqual(scene_pcm([first, last], stream, 10), (b"0123" + b"a" * 383996, 7))
         for bad in (replace(last, stream=object()), quantum(stream, 12, 96013, last.pcm),
                     quantum(stream, 10, 96011, last.pcm), replace(last, pcm=b"a"),
-                    replace(last, writer=(16, 96016)), replace(last, graph=(19, 96020)),
+                    replace(last, closed_through=96018), replace(last, graph=(19, 96020)),
                     replace(last, start_ns=(1, 1_000_000)), replace(last, end_ns=(1, 1)),
                     (stream, 11, 96012, last.pcm)):
             self.assertIsNone(scene_pcm([first, bad], stream, 10))
+        rendered = b"abcd" + bytes(383996)
+        self.assertEqual(scene_pcm([quantum(stream, 10, 96010, rendered)], stream, 10), (rendered, 7))
         self.assertIsNone(scene_pcm([first], stream, 10))
         self.assertIsNone(scene_pcm([quantum(stream, 10, 96010, bytes(384000))], stream, 10))
 
@@ -66,16 +68,19 @@ class SceneAudioTest(unittest.TestCase):
 
         def prepared():
             binding = _binding(sample, args[1], 10)
-            buf = _RendererBuffer(stream, binding)
-            self.assertTrue(buf.publish(stream, binding, 0, packets))
+            buf = _RendererBuffer(stream, binding[:-2])
             sound = SceneAudio(renderer=buf)
             self.assertTrue(sound.attach(sample, args[1], 10))
+            self.assertEqual(buf.wait_binding(), binding)
+            self.assertTrue(buf.publish(stream, binding, 0, packets))
             return sound, buf
 
         binding = _binding(sample, args[1], 10)
-        buf = _RendererBuffer(stream, binding)
+        buf = _RendererBuffer(stream, binding[:-2])
         orphan = SceneAudio(renderer=buf)
-        self.assertFalse(orphan.attach(sample, args[1], 11))
+        with patch.object(sample, "map_id", 1):
+            self.assertFalse(orphan.attach(sample, args[1], 11))
+        self.assertIsNone(buf.wait_binding())
         self.assertTrue(buf.revoked)
         sound, buf = prepared()
         duplicate = SceneAudio(renderer=buf)
@@ -131,8 +136,8 @@ class SceneAudioTest(unittest.TestCase):
         sound, buf = prepared()
         result = sound.cut(*args)
 
-        # Correct byte count and UTC interval, but a one-pair writer skip.
-        skipped = replace(quantum(stream, 576000, 672000, data), writer=(576006, 672006))
+        # Correct byte count and UTC interval, but a one-pair graph skip.
+        skipped = replace(quantum(stream, 576000, 672000, data), graph=(576008, 672008), closed_through=672008)
         self.assertFalse(buf.publish(stream, buf.binding, 1, [skipped]))
         self.assertTrue(sound.revoked)
         self.assertFalse(sound.current(result, *args))
