@@ -1,6 +1,8 @@
 from dataclasses import replace
 from fractions import Fraction
 import json
+import os
+import socket
 from pathlib import Path
 import shutil
 import signal
@@ -65,6 +67,28 @@ class SceneAudioTest(unittest.TestCase):
         stream = object()  # No resolve or packet-read methods on the consumer path.
         data = b"p"*384000
         packets = [quantum(stream, 480000, 576000, data)]
+
+        # Exercise the native wire without starting a reader or a device.
+        from spectator.gpu_audio import _NativeReader
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with tx, rx, patch.dict(status, launcherPid=20, rendererPid=21,
+                               sceneAudio=dict(epoch="f"*32, state="isolated", helperPid=os.getpid())):
+            buf = _RendererBuffer(stream, None)
+            sound = SceneAudio(renderer=buf)
+            reader = sound._native = _NativeReader(rx, 20, buf)
+            for i in range(4):
+                ns = 10**10 + i * 500_000_000
+                tx.send(reader.header.pack(24000*i, ns, ns+1, 24000, 20, 21) + data[:96000])
+                reader.consume(reader.receive())
+                if i == 0:
+                    self.assertTrue(sound.attach(sample, args[1], 10))
+            result = sound.cut(*args)
+            self.assertEqual(result.pcm, data)
+            self.assertTrue(sound.current(result, *args))
+            tx.close()
+            reader.watch()
+            self.assertTrue(sound.revoked)
+            self.assertFalse(sound.current(result, *args))
 
         def prepared():
             binding = _binding(sample, args[1], 10)

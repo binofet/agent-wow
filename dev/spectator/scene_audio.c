@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <limits.h>
 
+static struct pw_loop *control;
 static struct pw_core *core;
 static struct pw_registry *registry;
 static struct pw_stream *stream;
@@ -57,6 +58,15 @@ static bool descendant(int pid) {
     }
     return pid == renderer;
 }
+static void lost(void *data, int fd, uint32_t mask) {
+    (void)data; (void)fd; (void)mask;
+    stop();
+}
+static int watch_pid(int pid) {
+    int fd = syscall(SYS_pidfd_open, pid, 0);
+    if (fd < 0 || !pw_loop_add_io(control, fd, SPA_IO_IN, true, lost, NULL)) stop();
+    return fd;
+}
 static void peer_info(void *data, const struct pw_client_info *info) {
     (void)data;
     if (authenticated || info->id != client) stop();
@@ -67,7 +77,7 @@ static void peer_info(void *data, const struct pw_client_info *info) {
     // per-launch marker and the live renderer process tree together.
     if (number(prop(p, PW_KEY_SEC_UID)) != getuid() || peer != pulse ||
         strcmp(prop(p, "wb.scene"), tag) || pid <= 1) stop();
-    peer_fd = syscall(SYS_pidfd_open, pid, 0);
+    peer_fd = watch_pid(pid);
     if (peer_fd < 0 || !descendant(pid)) stop();
     authenticated = true;
 }
@@ -160,8 +170,8 @@ static void process(void *data) {
     }
     struct pw_time t = {0};
     if (pending || pw_stream_get_time_n(stream, &t, sizeof(t)) < 0 ||
-        t.rate.num != 1 || t.rate.denom != 48000 || t.buffered || t.queued_buffers ||
-        t.now <= 0 || b->time != (uint64_t)t.now || t.delay < 0 || t.ticks < (uint64_t)t.delay ||
+        t.rate.num != 1 || t.rate.denom != 48000 || t.buffered || t.avail_buffers || t.queued ||
+        t.now <= 0 || b->time != (uint64_t)t.now || t.delay < 0 ||
         b->buffer->n_datas != 1) stop();
     struct spa_data *d = b->buffer->datas;
     struct spa_chunk *c = d->chunk;
@@ -170,6 +180,10 @@ static void process(void *data) {
         c->size > sizeof(packet.data) || c->offset > d->maxsize || c->size > d->maxsize-c->offset ||
         (h && (h->offset || (h->flags & (SPA_META_HEADER_FLAG_DISCONT |
             SPA_META_HEADER_FLAG_CORRUPTED | SPA_META_HEADER_FLAG_GAP))))) stop();
+    if (t.ticks < (uint64_t)t.delay) {
+        if (started || pw_stream_queue_buffer(stream, b) < 0) stop();
+        return;
+    }
     packet.tick = t.ticks - t.delay;
     packet.frames = c->size / 4;
     if (started && packet.tick != next_tick) stop();
@@ -233,7 +247,12 @@ int main(int argc, char **argv) {
     pw_init(NULL, NULL);
     struct pw_main_loop *loop = pw_main_loop_new(NULL);
     if (!loop) stop();
-    struct pw_context *context = pw_context_new(pw_main_loop_get_loop(loop), NULL, 0);
+    control = pw_main_loop_get_loop(loop);
+    watch_pid(renderer);
+    watch_pid(pulse);
+    watch_pid(packet.launcher);
+    if (!pw_loop_add_io(control, channel, SPA_IO_HUP | SPA_IO_ERR, false, lost, NULL)) stop();
+    struct pw_context *context = pw_context_new(control, NULL, 0);
     if (!context || !(core = pw_context_connect_fd(context, number(argv[5]), NULL, 0))) stop();
     if (pw_core_add_listener(core, &core_hook, &core_events, NULL) < 0) stop();
     registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);

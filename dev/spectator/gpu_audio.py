@@ -210,7 +210,7 @@ def _binding(sample, take, origin):
     require(evidence["state"] == "isolated" and type(epoch) is str and len(epoch) == 32
             and type(take) is str and len(take) == 32 and type(origin) is int and origin > 0,
             "no audio binding")
-    return pin, sample.map_id, epoch, boundary, take, origin
+    return pin, sample.map_id, epoch, boundary, evidence.get("helperPid"), take, origin
 
 
 def _interval(sample, take, sequence, origin, rows):
@@ -332,6 +332,7 @@ class _NativeReader:
         self.sock, self.launcher, self.buf = sock, launcher, buf
         self.peer = None
         self.history = deque()
+        self.previous = None
 
     def receive(self):
         data, control, flags, _ = self.sock.recvmsg(
@@ -362,6 +363,8 @@ class _NativeReader:
             poll.register(self.sock, select.POLLHUP | select.POLLERR | select.POLLRDHUP)
             if not self.buf.revoked:
                 poll.poll()
+        except (OSError, ValueError):
+            pass
         finally:
             self.buf.invalidate()
 
@@ -370,9 +373,9 @@ class _NativeReader:
         if left is None or right is None or right-left != packet.graph[1]-packet.graph[0]:
             raise ValueError("ambiguous graph clock")
         history = self.history
-        if history and (history[-1].graph[1] != packet.graph[0]
-                        or _pair(history[-1].end_ns) != left):
+        if self.previous is not None and self.previous != (packet.graph[0], left):
             raise ValueError("lost output interval")
+        self.previous = packet.graph[1], right
         history.append(packet)
         binding = self.buf.binding
         if binding is None:
