@@ -81,6 +81,19 @@ type liveSelfState struct {
 	Appearance      *liveAppearance `json:"appearance,omitempty"`
 }
 
+// Only the pose and its binding cross the observation boundary.
+type liveDiscoveryAnchor struct {
+	ViewPose
+	SelfGUID               uint64 `json:"selfGuid,string"`
+	ServerPositionRevision uint64 `json:"serverPositionRevision,string"`
+	Estimated              bool   `json:"estimated"`
+}
+
+func (a *liveDiscoveryAnchor) matches(p liveSelfState, revision uint64) bool {
+	return a != nil && a.Estimated && a.SelfGUID == p.GUID && a.MapID == p.MapID &&
+		revision != 0 && a.ServerPositionRevision == revision && liveWorldPosition(a.ViewPose) != nil
+}
+
 type liveSnapshot struct {
 	Owner           liveObservedUnit
 	NearbyPlayers   []liveObservedUnit
@@ -90,13 +103,8 @@ type liveSnapshot struct {
 		LiveActionVisuals
 		PositionRevision uint64 `json:"positionRevision,string"`
 	}
-	DiscoveryAnchor *struct {
-		ViewPose
-		SelfGUID               uint64 `json:"selfGuid,string"`
-		ServerPositionRevision uint64 `json:"serverPositionRevision,string"`
-		Estimated              bool
-	}
-	SelfEquipment []struct {
+	DiscoveryAnchor *liveDiscoveryAnchor
+	SelfEquipment   []struct {
 		Slot          uint32
 		SlotKnown     bool
 		MetadataKnown bool
@@ -225,8 +233,7 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 	a := snapshot.DiscoveryAnchor
 	// The last client-written pose stays usable while the buddy explicitly
 	// retains its anchor on this server revision. Aging alone supplies no new pose.
-	if a != nil && a.Estimated && a.SelfGUID == p.GUID && a.MapID == p.MapID &&
-		a.ServerPositionRevision == p.PositionRevision && liveWorldPosition(a.ViewPose) != nil {
+	if a.matches(p.liveSelfState, p.PositionRevision) {
 		pose = a.ViewPose
 	}
 	c := b.character

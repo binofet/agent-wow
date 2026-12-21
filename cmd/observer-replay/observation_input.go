@@ -82,11 +82,13 @@ func newObservationInput(port int, session string, guid uint64) (*observationInp
 type observationScene struct {
 	Self struct {
 		liveSelfState
-		UnitFlagsKnown bool   `json:"unitFlagsKnown,omitempty"`
-		UnitFlags      uint32 `json:"unitFlags,omitempty"`
+		PositionRevision uint64 `json:"positionRevision,string,omitempty"`
+		UnitFlagsKnown   bool   `json:"unitFlagsKnown,omitempty"`
+		UnitFlags        uint32 `json:"unitFlags,omitempty"`
 	} `json:"self"`
-	NearbyPlayers   []liveObservedUnit `json:"nearbyPlayers,omitempty"`
-	NearbyCreatures []liveObservedUnit `json:"nearbyCreatures,omitempty"`
+	DiscoveryAnchor *liveDiscoveryAnchor `json:"discoveryAnchor,omitempty"`
+	NearbyPlayers   []liveObservedUnit   `json:"nearbyPlayers,omitempty"`
+	NearbyCreatures []liveObservedUnit   `json:"nearbyCreatures,omitempty"`
 }
 
 func (in *observationInput) identity(ctx context.Context) (buddySession, error) {
@@ -125,6 +127,11 @@ func (in *observationInput) observe(ctx context.Context, method string) (any, er
 	}
 	if _, err := in.identity(ctx); err != nil {
 		return nil, err
+	}
+	// Never replace the observed self pose or carry an estimate across reads.
+	if !snapshot.DiscoveryAnchor.matches(p.liveSelfState, p.PositionRevision) {
+		snapshot.DiscoveryAnchor = nil
+		snapshot.Self.PositionRevision = 0
 	}
 	snapshot.Self.UnitFlags = 0
 	if p.UnitFlagsKnown {
