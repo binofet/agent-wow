@@ -129,3 +129,42 @@ func TestPeerTemplatesBeforeLateCreate(t *testing.T) {
 		t.Fatal("unchanged equipment sent again")
 	}
 }
+
+// Peers created before the avatar's aura list render without body armor.
+func TestVisibleEquipmentSelfAurasBeforePeers(t *testing.T) {
+	sink := &equipmentSink{}
+	w := &worldWire{Conn: sink}
+	peer := ViewCharacter{GUID: 181, Race: 2, Class: 1, DisplayID: 51, VisibleItems: [19]uint32{4: 10399, 6: 10410}}
+	frame := liveFrame{
+		actor: observedGearCharacter(t), pose: ViewPose{MapID: 489, X: 1},
+		scene: map[uint64]liveSceneUnit{181: {pose: ViewPose{MapID: 489, X: 2}, player: true, character: peer, scale: 1}},
+	}
+	b := liveBuddy{observationOnly: true}
+	if err := b.createSelf(w, frame, &liveSequence{started: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	self := packedGUID(frame.actor.GUID)
+	var ops []uint16
+	auras, firstPeer := -1, -1
+	for raw := sink.out.Bytes(); len(raw) != 0; {
+		if len(raw) < 4 || int(binary.BigEndian.Uint16(raw))+2 > len(raw) {
+			t.Fatal("bad packet framing")
+		}
+		size := int(binary.BigEndian.Uint16(raw)) + 2
+		op, body := binary.LittleEndian.Uint16(raw[2:]), raw[4:size]
+		if op == opcode.SMSGAuraUpdateAll {
+			if auras >= 0 || !bytes.Equal(body, self) {
+				t.Fatalf("expected one empty avatar aura list, got %x", body)
+			}
+			auras = len(ops)
+		}
+		if op == opcode.SMSGUpdateObject && len(ops) != 0 && firstPeer < 0 {
+			firstPeer = len(ops)
+		}
+		ops = append(ops, op)
+		raw = raw[size:]
+	}
+	if len(ops) == 0 || ops[0] != opcode.SMSGUpdateObject || auras != 1 || firstPeer < auras {
+		t.Fatalf("aura list must follow the avatar and precede peers: %#x", ops)
+	}
+}

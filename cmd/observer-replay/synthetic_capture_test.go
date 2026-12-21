@@ -50,6 +50,7 @@ func TestSyntheticWorldCaptureAndExactPlayback(t *testing.T) {
 		{opcode.SMSGTimeSyncReq, make([]byte, 4), false},
 		{opcode.SMSGLoginVerifyWorld, liveWorldPosition(pose), true},
 		{opcode.SMSGUpdateObject, liveSelfCreate(actor, pose, 1), true},
+		{opcode.SMSGAuraUpdateAll, packedGUID(actor.GUID), true},
 		{opcode.SMSGClientControlUpdate, append(packedGUID(actor.GUID), 0), true},
 		{opcode.SMSGTimeSyncReq, make([]byte, 4), true},
 		{opcode.SMSGMonsterMove, move, true},

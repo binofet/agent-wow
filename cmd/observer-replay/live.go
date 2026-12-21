@@ -575,6 +575,12 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 	if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
 		return err
 	}
+	// The client leaves its avatar's active aura types uninitialized until the
+	// first aura packet. A stray bit 273 (SPELL_AURA_X_RAY) then undresses every
+	// other player. Send the empty list a server sends at login, before any peer.
+	if err := world.write(opcode.SMSGAuraUpdateAll, packedGUID(frame.actor.GUID)); err != nil {
+		return err
+	}
 	// Keep the viewer as the same avatar for camera following. The stock
 	// client relinquishes gameplay input without rooting its animation state.
 	control := append(packedGUID(frame.actor.GUID), 0)
