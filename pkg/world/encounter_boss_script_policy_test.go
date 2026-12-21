@@ -1,6 +1,7 @@
 package world
 
 import (
+	"os"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -61,5 +62,114 @@ func TestBossScriptPullsIllyannaOnlyAtTheApexWithAReadyParty(t *testing.T) {
 	rows, _ := out["queue"].([]any)
 	if len(rows) != 1 || rows[0].(map[string]any)["pullRequested"] != true || rows[0].(map[string]any)["targetGuid"] != fallbackGUID(fallbackNPC) {
 		t.Fatal("script did not request the ordinary pull in the shared queue", out)
+	}
+}
+
+func TestRavenoakEscort(t *testing.T) {
+	for _, mode := range []string{"initialStale", "initialGone", "initialSwap", "paired", "replace", "replaceSame", "otherBoss", "batchExit", "outside", "stale", "escort stale", "different", "protected", "far", "neighbor"} {
+		t.Run(mode, func(t *testing.T) {
+			module, err := os.ReadFile("../../behaviors/movement-points.lua")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, o := newRangedRoutePolicy(t, "local encounter_intent={role='tank'}\nlocal encounter_movement_points=(function()\n"+string(module)+"\nend)()\n"), leaderPlanObservation()
+			o.HostOwned = proto.Bool(true)
+			o.Players["4"].ClassKnown, o.Players["4"].ClassId = true, 1
+			clear(o.Spells)
+			o.MeleeKnown = true
+			o.MapId = proto.Uint32(429)
+			o.Navigation.MovementPointsSupported = true
+			for _, u := range o.Players {
+				u.MapId = o.MapId
+				u.X, u.Y, u.Z = 90, 500, 28.6
+				u.MovementKnown = true
+				u.CombatKnown = true
+			}
+			boss := o.Targets[fallbackGUID(fallbackNPC)]
+			boss.MapId = o.MapId
+			boss.Entry, boss.X, boss.Y, boss.Z, boss.PositionAgeMs = 11488, 85, 546, 28.6, proto.Uint64(300)
+			add := func(g uint64, entry uint32, x float32) *actionsv1.EncounterCreature {
+				v := proto.Clone(boss).(*actionsv1.EncounterCreature)
+				v.Guid = g
+				v.Entry = entry
+				v.X = x
+				o.Targets[fallbackGUID(g)] = v
+				return v
+			}
+			escort := add(fallbackNPC+1, 14308, 81)
+			add(fallbackNPC+2, 11470, 77)
+			tick := func() map[string]any { return p.decide(observeSparseEncounter(t, p, o)).Output }
+			tick()
+			if _, e := p.host.Enqueue(behavior.Event{Kind: "command", Value: map[string]any{"task": "boss_script", "id": "window", "script": "dmw_illyanna"}}); e != nil {
+				t.Fatal(e)
+			}
+			if mode == "initialStale" || mode == "initialSwap" {
+				escort.PositionAgeMs = proto.Uint64(2700)
+			}
+			if mode == "initialGone" {
+				delete(o.Targets, fallbackGUID(fallbackNPC+1))
+			}
+			tick()
+			switch mode {
+			case "initialStale", "initialGone":
+				escort.PositionAgeMs = proto.Uint64(300)
+				o.Targets[fallbackGUID(fallbackNPC+1)] = escort
+				mode = "paired"
+			case "initialSwap":
+				delete(o.Targets, fallbackGUID(fallbackNPC+1))
+				add(fallbackNPC+3, 14308, 81)
+				out := tick()
+				a, _ := out["action"].(map[string]any)
+				if a["targetGuid"] == fallbackGUID(fallbackNPC) {
+					t.Fatal("replaced escort", a)
+				}
+				return
+			case "replace", "replaceSame":
+				id := "new"
+				if mode == "replaceSame" {
+					id = "window"
+				}
+				if _, err := p.host.Enqueue(behavior.Event{Kind: "command", Value: map[string]any{"task": "boss_script", "id": id, "script": "dmw_illyanna"}}); err != nil {
+					t.Fatal(err)
+				}
+				boss.X = 65
+			case "otherBoss":
+				add(fallbackNPC+3, 11488, 79)
+			case "batchExit":
+				boss.X = 65
+				observeSparseEncounter(t, p, o)
+				boss.X = 85
+			case "outside":
+				boss.X = 65
+			case "stale":
+				boss.PositionAgeMs = proto.Uint64(2501)
+			case "escort stale":
+				escort.PositionAgeMs = proto.Uint64(2501)
+			case "different":
+				escort.Entry = 11473
+			case "protected":
+				escort.Protected = true
+			case "far":
+				escort.X = 70
+			case "neighbor":
+				add(fallbackNPC+3, 14308, 82)
+			}
+			out := tick()
+			a, _ := out["action"].(map[string]any)
+			if mode == "replace" || mode == "replaceSame" || mode == "batchExit" || mode == "otherBoss" || mode == "outside" || mode == "stale" {
+				if a["targetGuid"] == fallbackGUID(fallbackNPC) {
+					t.Fatal("chase", a)
+				}
+				return
+			}
+			if mode == "paired" && (a["capability"] != "approach_target" || a["targetGuid"] != fallbackGUID(fallbackNPC)) {
+				t.Fatal("approach", a, out["bossScript"], out["queue"])
+			}
+			m, _ := out["movementPoints"].(map[string]any)
+			c, _ := m["creatureClearances"].(map[string]any)
+			if c[fallbackGUID(fallbackNPC+2)] == nil || (c[fallbackGUID(fallbackNPC+1)] == nil) != (mode == "paired") {
+				t.Fatal(c, a, out["bossScript"])
+			}
+		})
 	}
 }
