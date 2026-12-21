@@ -59,7 +59,11 @@ class _Control(warsong._Handoff):
         child = self.child
         ready = select.poll()
         ready.register(child.stdout, select.POLLIN)
-        require(ready.poll(5000) and child.stdout.read(1) == b"1")
+        ready.register(self.revoked, select.POLLIN)
+        # Wait for the guard or the owner's withdrawal. A simultaneous loss
+        # or EOF must win even if the readiness byte has already arrived.
+        require(not stopped() and ready.poll() == [(child.stdout.fileno(), select.POLLIN)]
+                and child.stdout.read(1) == b"1")
         self.poll.register(child.stdout, select.POLLIN)
 
         def listen():
@@ -183,8 +187,10 @@ class _Take:
         self.seals[n] = _seal(block, self.until, self.directory)
         self.check(check)
         self.sequence += 1
-        latest = mux.latest_eligible(self.origin, time.time())
-        if latest < 2 or latest > n:
+        # Release for preparation once zero and both positive seals exist.
+        # A late join needs the pair at the current playhead. Only the reader
+        # decides when the newer block has reached the minimum broadcast age.
+        if n < mux.first_playable(self.origin, time.time()) + 1:
             require(self.control.published is None)
             return
 

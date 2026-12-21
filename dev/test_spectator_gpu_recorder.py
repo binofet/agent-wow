@@ -36,6 +36,94 @@ class OffscreenRecorderTest(unittest.TestCase):
         stage(self.observer, self.package)
         self.video = VideoSettings(960, 600, 30, 30, 30, None, False)
 
+    def test_scene_preparation_needs_current_positive_pair_but_airtime_still_waits(self):
+        from partyline import scene_receiver as receiver
+
+        # No frames or live directories. Only exercise seal ordering, the
+        # grant callback and the independent playout clock.
+        for now, pair in ((106, (1, 2)), (125, (3, 4))):
+            with self.subTest(now=now), tempfile.TemporaryFile() as pin:
+                control = Mock(published=None)
+                control.lost.return_value = False
+                take = SimpleNamespace(generation="owner", name="take", origin=100,
+                                       sequence=0, seals={}, revoked=pin.fileno(), directory=1,
+                                       check=Mock(), until="owner-stop", binding={}, control=control,
+                                       cutoff=receiver.pvp.Cutoff("owner-stop"))
+
+                def grant(binding, allowed, stopped):
+                    self.assertTrue(allowed())
+                    self.assertFalse(stopped())
+                    control.published = True
+
+                control.grant.side_effect = grant
+                with (patch.object(receiver.time, "time", return_value=now),
+                      patch.object(receiver, "_seal", side_effect=lambda b, *_: b.sequence),
+                      patch.object(receiver.warsong, "_verify_files") as verify):
+                    for n in range(pair[1] + 1):
+                        control.grant.assert_not_called()
+                        block = SimpleNamespace(generation="owner", take="take", origin=100, sequence=n)
+                        receiver._Take.offer(take, block, lambda: True, pin.fileno())
+                    control.grant.assert_called_once()
+                    self.assertEqual([args.args[1] for args in verify.call_args_list], [0, *pair])
+        shot = receiver.pvp.Shot(2, 106, b"", 104, "owner-stop", muted=True)
+        self.assertFalse(shot.current(120.999))
+        self.assertTrue(shot.current(121))
+
+    @staticmethod
+    def _exit_during_grant(root, pipe):
+        from partyline import scene_receiver as receiver
+
+        read, writer = os.pipe()
+        folder = os.open(root, os.O_DIRECTORY)
+        control = receiver._Control(folder, "INSTANCE", read, receiver.warsong._Stop())
+        chmod = os.fchmod
+
+        def interrupt(pin, mode):
+            if mode != 0o600:
+                raise AssertionError("unexpected operation before grant")
+            # The last stop check has passed. Revoke while still hidden and
+            # wait until the guard has observed loss under the writer's lock.
+            os.close(writer)
+            control.listener.join()
+            if control.child.stdout.read() != b"":
+                raise AssertionError("guard failed to signal loss")
+            pipe.send((control.name, control.child.pid))
+            pipe.recv()
+            chmod(pin, mode)
+            os._exit(0)  # No writer cleanup or post-grant check.
+
+        with patch.object(os, "fchmod", interrupt):
+            control.grant({}, lambda: True, control.lost)
+        raise AssertionError("grant never reached the final write")
+
+    def test_scene_guard_outlives_late_grant_and_never_disables_replacement(self):
+        import multiprocessing
+        import select
+
+        ctx = multiprocessing.get_context("spawn")
+        reader, writer = ctx.Pipe()
+        process = ctx.Process(target=self._exit_during_grant, args=(self.root, writer))
+        process.start()
+        writer.close()
+        try:
+            name, pid = reader.recv()
+            guard = os.pidfd_open(pid)
+            self.addCleanup(os.close, guard)
+            path = self.root / name
+            original = path.rename(self.root / "original")
+            self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0)
+            path.write_bytes(b"replacement")
+            path.chmod(0o600)
+            reader.send("resume")
+        finally:
+            reader.close()
+            process.join()
+        self.assertEqual(process.exitcode, 0)
+        select.select([guard], [], [])
+        self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(path.read_bytes(), b"replacement")
+
     def runtime_wine_inf(self, runtime):
         wine_inf = runtime / "files/share/wine/wine.inf"
         wine_inf.parent.mkdir(parents=True)
