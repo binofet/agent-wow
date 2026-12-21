@@ -445,7 +445,48 @@ func followSocketWriteError(ctx context.Context, err error) error {
 	return err
 }
 
+// A late attachment can have hours of ordinary packets already due. Let
+// the stock viewer drain small batches, without changing the presentation
+// clock, skipping a row or holding the wire lock between packets.
+const (
+	followCatchupLag            = 2 * time.Second
+	followCatchupBurst          = 8 * time.Millisecond
+	followCatchupRowsPerSecond  = 4000
+	followCatchupBytesPerSecond = 2 << 20
+)
+
+type followPacer struct{ next time.Time }
+
+func (p *followPacer) wait(ctx context.Context, due time.Time, size int, world *worldWire) error {
+	now := time.Now()
+	late := now.Sub(due) >= followCatchupLag
+	world.catchingUp.Store(late)
+	if !late {
+		p.next = time.Time{}
+		return waitUntil(ctx, due)
+	}
+	// Charge each record against both limits. Time spent decoding, writing
+	// or waiting on a worldport already counts. Never bank unused capacity.
+	if p.next.Sub(now) >= followCatchupBurst {
+		if err := waitUntil(ctx, p.next); err != nil {
+			return err
+		}
+		now = time.Now()
+	}
+	if p.next.Before(now) {
+		p.next = now
+	}
+	p.next = p.next.Add(max(time.Second/followCatchupRowsPerSecond, time.Duration(size)*time.Second/followCatchupBytesPerSecond))
+	return ctx.Err()
+}
+
 func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady chan struct{}) error {
+	// The child may be cancelled by the viewer or its party feed while a
+	// write is blocked. Interrupt that write without waiting for its deadline.
+	stopClose := context.AfterFunc(ctx, func() { _ = world.Close() })
+	defer stopClose()
+	defer world.catchingUp.Store(false)
+	var pacer followPacer
 	world.namesMu.Lock()
 	world.liveNames = map[uint64]ViewCharacter{f.character.GUID: f.character}
 	world.namesMu.Unlock()
@@ -465,7 +506,7 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 		}
 		elapsed := time.Duration(*packet.AtUS) * time.Microsecond
 		due := playout.Add(elapsed)
-		if err := waitUntil(ctx, due); err != nil {
+		if err := pacer.wait(ctx, due, len(packet.Payload), world); err != nil {
 			return err
 		}
 		if packet.Direction == "client" {

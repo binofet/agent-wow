@@ -14,6 +14,7 @@ import (
 	"net"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agent-wow/agent-wow/internal/observercapture"
@@ -25,6 +26,7 @@ type worldWire struct {
 	net.Conn
 	send, recv  *rc4.Cipher
 	writeMu     sync.Mutex
+	catchingUp  atomic.Bool
 	namesMu     sync.RWMutex
 	liveNames   map[uint64]ViewCharacter
 	followNames *followRosterNames
@@ -71,6 +73,17 @@ func worldHeader(op uint16, size int) []byte {
 	return binary.LittleEndian.AppendUint16(header, op)
 }
 
+// A stock client can stop draining the socket during a loading screen.
+// Grant finite grace only while following a late packet stream. All writers
+// share this socket, including control pairs and viewer query responses.
+func (p *worldWire) setPacketWriteDeadline() error {
+	limit := 5 * time.Second
+	if p.catchingUp.Load() {
+		limit = 20 * time.Second
+	}
+	return p.SetWriteDeadline(time.Now().Add(limit))
+}
+
 func (p *worldWire) write(op uint16, body []byte) error {
 	size := len(body) + 2
 	if size > worldconn.MaxPacketSize {
@@ -79,7 +92,7 @@ func (p *worldWire) write(op uint16, body []byte) error {
 	header := worldHeader(op, size)
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	if err := p.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := p.setPacketWriteDeadline(); err != nil {
 		return err
 	}
 	if p.send != nil {
@@ -111,7 +124,7 @@ func (p *worldWire) writeThenDisableLocalInput(op uint16, original []byte, mover
 	off := append(packedGUID(mover), 0)
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	if err := p.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := p.setPacketWriteDeadline(); err != nil {
 		return err
 	}
 	first := worldHeader(op, len(original)+2)
