@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
-from threading import Lock
+from threading import Event, Lock
 from fractions import Fraction
 import json
 import os
@@ -188,18 +188,35 @@ class _Cut:
     digest: str
 
 
-def _interval(sample, take, sequence, origin, rows):
+def _binding(sample, take, origin):
     # Reuse the owner's filtered, post-entry, focus and freshness checks.
     from .scene_blocks import _checked, require
 
     pin = _checked(sample)
+    maps = {"WORLD": (0, 1, 530, 571), "INSTANCE": (429,), "PVP": (489, 529, 30)}
+    require(type(sample.map_id) is int and sample.map_id in maps[sample.lane]
+            and sample.view is not None
+            and (sample.lane != "INSTANCE" or sample.west_verified is True)
+            and (sample.lane != "PVP" or type(sample.bridge_pid) is int and sample.bridge_pid > 0),
+            "missing confirmed view or map")
     status = sample.status
     evidence = status["sceneAudio"]
     epoch = evidence["epoch"]
     boundary = status.get("discardThroughSequence", 0)
     require(evidence["state"] == "isolated" and type(epoch) is str and len(epoch) == 32
-            and type(take) is str and len(take) == 32 and type(sequence) is int and sequence >= 0
-            and type(origin) is int and origin > 0 and len(rows) == 60, "no audio binding")
+            and type(take) is str and len(take) == 32 and type(origin) is int and origin > 0,
+            "no audio binding")
+    return pin, sample.map_id, epoch, boundary, take, origin
+
+
+def _interval(sample, take, sequence, origin, rows):
+    from .scene_blocks import require
+
+    binding = _binding(sample, take, origin)
+    status = sample.status
+    boundary = binding[3]
+    require(type(sequence) is int and sequence >= 0 and type(rows) is tuple and len(rows) == 60,
+            "invalid audio interval")
     start = origin + 2 * sequence
     ns = start * 1_000_000_000
     end = ns + 2_000_000_000
@@ -217,82 +234,113 @@ def _interval(sample, take, sequence, origin, rows):
                      (number > previous[0] and pts > previous[1] and high > previous[3])),
                 "unbound display row")
         previous = row
-    return (pin, epoch, boundary, take, origin), start * 48_000
+    require(previous[3] >= ns, "no new picture in audio interval")
+    return binding
+
+
+@dataclass(frozen=True, repr=False)
+class _Buffered:
+    sequence: int
+    pcm: bytes
+    digest: str
+
+
+class _RendererBuffer:
+    """One trusted game-only stream per take. Never constructed from status.
+
+    The renderer producer must independently verify the full _binding tuple,
+    including the active filtered view, before publishing each interval.
+    It must signal loss directly on any change, clear its native queue and
+    propagate lost to recorder status even after delivery released its cut.
+    No Pulse monitor or file provides this evidence. No stock producer.
+    """
+
+    def __init__(self, stream, binding):
+        self._stream = stream
+        self.binding = binding
+        self._lost = Event()
+        self.lock = Lock()
+        self.pending = self.last = None
+        self._next = 0
+
+    @property
+    def revoked(self):
+        return self._lost.is_set()
+
+    def invalidate(self):
+        # Neither packet reads nor validation ever hold this lock.
+        with self.lock:
+            self.pending = self.last = None
+            self._lost.set()
+
+    def publish(self, stream, binding, sequence, packets):
+        """Producer thread only. Never wait for the consumer or overwrite PCM."""
+        if self._lost.is_set():
+            return False
+        try:
+            if (stream is self._stream and stream is not None and type(binding[1]) is int
+                    and type(binding[-1]) is int and binding == self.binding
+                    and type(sequence) is int and sequence >= 0):
+                start = (binding[-1] + 2 * sequence) * 48_000
+                pcm = scene_pcm(packets, stream, start)
+                if pcm is not None:
+                    block = _Buffered(sequence, pcm, sha256(pcm).hexdigest())
+                    with self.lock:
+                        if not self._lost.is_set() and self.pending is None and sequence == self._next:
+                            self.pending = block
+                            self._next += 1
+                            return True
+        except Exception:
+            pass
+        self.invalidate()
+        return False
 
 
 class SceneAudio:
-    """Private, one-camera handoff. None always means explicit mute.
-
-    A native provider must pin the actual renderer's game-only (voice-free)
-    stream to the checked camera epoch, independently of status JSON. It
-    must expose only already buffered packets, signal loss via invalidate,
-    and never reuse a source object after loss. Neither the stock Pulse
-    millisecond MKV nor pw-record supplies this capability. No ambient
-    path, user-supplied file, ready flag or default device is consulted.
-    Invalidation is terminal. The provider owns and must drop any native
-    buffers on loss. A new take needs a fresh adapter and SceneAudio.
-    """
+    """One camera, one take. Stock construction always returns explicit mute."""
 
     def __init__(self, *, renderer=None):
-        # Only a trusted in-process renderer adapter may be installed by
-        # the owner. No discovery or deserialization of provider objects.
-        self._provider = renderer
-        self._lock = Lock()
-        self._epoch = object()
-        self._last = None
-        self._source = None
+        self._buffer = renderer if type(renderer) is _RendererBuffer else None
+
+    @property
+    def revoked(self):
+        """Loss signal for the independent watcher, even after release."""
+        return self._buffer is not None and self._buffer.revoked
 
     def invalidate(self):
-        with self._lock:
-            self._provider = None
-            self._epoch = object()
-            self._source = self._last = None
-
-    def _renderer(self, binding):
-        # resolve must check the entire pin, boundary, take and origin
-        # against its independently owned live renderer before every use.
-        provider = self._provider
-        return None if provider is None else provider.resolve(binding)
+        if self._buffer is not None:
+            self._buffer.invalidate()
 
     def cut(self, sample, take, sequence, origin, rows):
-        with self._lock:
-            if self._provider is None:
-                return None
-            epoch, last, source = self._epoch, self._last, self._source
+        buf = self._buffer
+        if buf is None or buf.revoked:
+            return None
         try:
-            rows = tuple(rows)
-            binding, start = _interval(sample, take, sequence, origin, rows)
-            stream = self._renderer(binding)
-            if stream is None or (last is not None and (
-                    stream is not source or binding != last.binding or sequence != last.sequence + 1)):
-                self.invalidate()
-                return None
-            pcm = scene_pcm(stream.packets(start, start + 96_000), stream, start)
-            if pcm is None or self._renderer(binding) is not stream:
-                self.invalidate()
-                return None
-            result = _Cut(binding, sequence, rows, pcm, sha256(pcm).hexdigest())
-            with self._lock:
-                if epoch is self._epoch and last is self._last:
-                    self._last, self._source = result, stream
-                    return result
+            binding = _interval(sample, take, sequence, origin, rows)
+            if binding == buf.binding:
+                with buf.lock:
+                    block = buf.pending
+                    if block is not None and block.sequence == sequence and not buf.revoked:
+                        buf.pending = None
+                        buf.last = _Cut(binding, sequence, rows, block.pcm, block.digest)
+                        return buf.last
         except Exception:
-            # Audio failure must not propagate into video extraction.
             pass
         self.invalidate()
         return None
 
     def current(self, result, sample, take, sequence, origin, rows):
+        buf = self._buffer
+        if buf is None or buf.revoked:
+            return False
         try:
-            rows = tuple(rows)
-            binding, _ = _interval(sample, take, sequence, origin, rows)
-            stream = self._renderer(binding)
-            with self._lock:
-                valid = (result is not None and result is self._last and stream is not None
-                        and stream is self._source and binding == result.binding
-                        and sequence == result.sequence and rows == result.rows)
+            binding = _interval(sample, take, sequence, origin, rows)
+            if (type(result) is _Cut and binding == result.binding
+                    and sequence == result.sequence and rows == result.rows):
+                with buf.lock:
+                    if result is buf.last and not buf.revoked:
+                        return True
         except Exception:
-            valid = False
-        if not valid:
-            self.invalidate()
-        return valid
+            pass
+        self.invalidate()
+        return False

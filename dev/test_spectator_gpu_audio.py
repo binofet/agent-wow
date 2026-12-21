@@ -35,32 +35,79 @@ class SceneAudioTest(unittest.TestCase):
 
     @patch("spectator.scene_blocks._checked", return_value=("WORLD", "generation"))
     def test_cut(self, checked):
-        from spectator.gpu_audio import SceneAudio
+        from spectator.gpu_audio import SceneAudio, _RendererBuffer, _binding
 
         status = dict(sceneAudio=dict(epoch="f"*32, state="isolated"),
                       firstFrameUtcBoundsNs=[1, 2001], lastFrameUtcBoundsNs=[13*10**9, 13*10**9+2000],
                       firstCoveredSequence=1, lastCoveredSequence=100)
-        sample = SimpleNamespace(status=status, through_ns=14*10**9, until="owner-stop")
+        sample = SimpleNamespace(status=status, through_ns=14*10**9, until="owner-stop",
+                                 lane="WORLD", map_id=0, view=object(), bridge_pid=None)
         rows = tuple((i+1, i*33000, 10**10-2000+i*33000000, 10**10+i*33000000, i) for i in range(60))
         args = sample, "a"*32, 0, 10, rows
         self.assertIsNone(SceneAudio().cut(*args))  # Status alone cannot qualify.
-        provider = Mock()
-        source = provider.resolve.return_value
-        source.packets.return_value = [(source, 480000, 576000, b"p"*384000)]
+        stream = object()  # No resolve or packet-read methods on the consumer path.
+        data = b"p"*384000
+        packets = [(stream, 480000, 576000, data)]
+
+        def prepared():
+            binding = _binding(sample, args[1], 10)
+            buf = _RendererBuffer(stream, binding)
+            self.assertTrue(buf.publish(stream, binding, 0, packets))
+            return SceneAudio(renderer=buf), buf
+
         for field, change in (("discardThroughSequence", 1), ("lastCoveredSequence", 50),
                               ("sceneAudio", dict(epoch="f"*32, state="muted"))):
+            sound, buf = prepared()
             with patch.dict(status, {field: change}):
-                self.assertIsNone(SceneAudio(renderer=provider).cut(*args))
-        sound = SceneAudio(renderer=provider)
+                self.assertIsNone(sound.cut(*args))
+            self.assertTrue(sound.revoked)
+        for bad in (None, False, 0.0, 1, 489):
+            sound, buf = prepared()
+            with patch.object(sample, "map_id", bad):
+                self.assertIsNone(sound.cut(*args))
+            self.assertIsNone(buf.pending)
+            sound, buf = prepared()
+            result = sound.cut(*args)
+            self.assertEqual(result.pcm, data)
+            self.assertTrue(sound.current(result, *args))
+            with patch.object(sample, "map_id", bad):
+                self.assertFalse(sound.current(result, *args))
+            self.assertFalse(sound.current(result, *args))
+        for lane, mid in (("INSTANCE", 429), ("PVP", 489), ("PVP", 529), ("PVP", 30)):
+            # Exercise the audio policy independently of the camera allowlist.
+            with patch.dict(vars(sample), lane=lane, map_id=mid, west_verified=True, bridge_pid=7):
+                sound, buf = prepared()
+                result = sound.cut(*args)
+                self.assertTrue(sound.current(result, *args))
+                if lane == "INSTANCE":
+                    sample.west_verified = False
+                else:
+                    sample.bridge_pid = None
+                self.assertFalse(sound.current(result, *args))
+        sound, buf = prepared()
         result = sound.cut(*args)
-        self.assertEqual(result.pcm, b"p"*384000)
-        source.packets.assert_called_once_with(480000, 576000)
-        self.assertTrue(sound.current(result, *args))
         self.assertFalse(sound.current(result, sample, "b"*32, *args[2:]))
         self.assertFalse(sound.current(result, *args))
-        sound = SceneAudio(renderer=provider)
-        source.packets.side_effect = lambda *_: (sound.invalidate() or source.packets.return_value)
-        self.assertIsNone(sound.cut(*args))
+
+        sound, buf = prepared()
+        result = sound.cut(*args)
+        self.assertTrue(buf.publish(stream, buf.binding, 1, [(stream, 576000, 672000, data)]))
+        sound.invalidate()
+        self.assertIsNone(buf.pending)
+        self.assertFalse(sound.current(result, *args))
+
+        sound, buf = prepared()
+        result = sound.cut(*args)
+
+        def interrupted():
+            self.assertTrue(sound.current(result, *args))
+            sound.invalidate()
+            yield stream, 576000, 672000, data
+
+        self.assertFalse(buf.publish(stream, buf.binding, 1, interrupted()))
+        self.assertTrue(sound.revoked)
+        self.assertIsNone(buf.pending)
+        self.assertFalse(sound.current(result, *args))
 
 
 class TimestampedGameAudioTest(unittest.TestCase):
