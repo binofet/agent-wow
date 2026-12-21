@@ -41,8 +41,22 @@ def query(*args):
 
 class Selection(unittest.TestCase):
     def test_select_only_verified_map_and_skip_previous(self):
-        self.assertEqual(handoff.choose(query, [489]), ("beta", 2, 489))
-        self.assertEqual(handoff.choose(query, [489], 2), ("alpha", 1, 489))
+        names = {99: "Stale"}
+        self.assertEqual(handoff.choose(query, [489, 529, 30], names=names), ("beta", 2, 489))
+        self.assertEqual(names, {1: "Alpha", 2: "Beta", 5: "Dead"})
+        self.assertEqual(handoff.choose(query, [489], 2, names=names), ("alpha", 1, 489))
+        self.assertEqual(names[2], "Beta")
+
+        def ambiguous(*args):
+            data = query(*args)
+            if args == ("ctl", "Alpha", "status"):
+                return data.replace("guid=1", "guid=2")
+            if args == ("ctl", "Dead", "status"):
+                return data.split("bus_messages")[0]
+            return data
+
+        self.assertEqual(handoff.choose(ambiguous, [489], names=names), ("beta", 2, 489))
+        self.assertEqual(names, {})
         self.assertEqual(handoff.choose(query, [489, 529], 2), ("alpha", 1, 489))
         self.assertEqual(handoff.choose(query, [529, 30, 489], 2), ("other", 3, 529))
         self.assertEqual(handoff.choose(query, [30]), ("away", 4, 30))
@@ -180,6 +194,7 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         async def take(watch, spec):
             history.append(watch)
             self.assertIs(self.owner.current, watch)
+            self.assertEqual(watch.scene.names[watch.scene.guid].lower(), watch.target.stem)
             watch.ready.set()
             if len(history) == 1:
                 self.final(watch)
@@ -382,6 +397,7 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
             start.assert_awaited_once()
 
     async def test_stalled_child_cleanup_precedes_return(self):
+        self.spec.scene_audio = True
         watch = handoff.Watch(self.owner.bus / "beta.sock", 2, 489, self.root / "receiver")
         self.peer(watch)
         release, detached = asyncio.Event(), asyncio.Event()
@@ -447,4 +463,5 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await job, 0)
             self.assertEqual(start.await_args.kwargs["pass_fds"], (watch.loss_fd,))
             self.assertIn("spectator.warcraft_camera", start.await_args.args)
+            self.assertIn("--scene-audio", start.await_args.args)
             start.assert_awaited_once()

@@ -10,6 +10,7 @@ No timed camera changes, old session adoption, publisher or gameplay commands.
 """
 import argparse
 import asyncio
+from collections import Counter
 from contextlib import ExitStack
 import ctypes
 import fcntl
@@ -27,16 +28,18 @@ from partyline import cli, terminal, warsong
 from . import warcraft_camera as camera
 from .private_preview import read, require
 from .spc1 import BATTLEGROUNDS, SourceLoss
-from .spc1_input import Watch, playing, private_socket, subscribers
+from .spc1_input import Watch, complete_status, playing, private_socket, subscribers
 
 
-def choose(query, maps, previous=None):
-    """Use status only. Never attach a viewer while ranking candidates."""
+def choose(query, maps, previous=None, *, names=None):
+    """Reuse the current CHARACTER and status observations for this take only."""
+    if names is not None:
+        names.clear()
     rows = query("ps").splitlines()
     require(rows and rows[0].split()[:5] == ["CHARACTER", "STATE", "LEVEL", "CLASS", "MAP"],
             "unexpected roster")
     eligible = {str(m): m for m in maps}
-    candidates = []
+    candidates, observations = [], []
     for line in rows[1:]:
         row = line.split()
         if not row:
@@ -51,10 +54,19 @@ def choose(query, maps, previous=None):
         if len(row) < 5 or row[1] != "in_world" or row[4] not in eligible:
             continue
         map_id = eligible[row[4]]
-        status = dict(x.split("=", 1) for x in query("ctl", name, "status").splitlines() if "=" in x)
+        raw = query("ctl", name, "status")
+        fields = [x.split("=", 1) for x in raw.splitlines() if "=" in x]
+        status = dict(fields)
         if status.get("state") != "in_world" or status.get("map") != row[4]:
             continue
         guid = int(status["guid"])
+        # A player can be visible even when dead or ineligible for the
+        # next turn. Keep the spelling from CHARACTER, never a socket path.
+        # Missing name evidence must not change the camera ranking.
+        if (names is not None and len(name) <= 12 and name.lower() != "unknown"
+                and 0 < guid < 1 << 48 and status["guid"] == str(guid)
+                and len(fields) == len(status) and complete_status(raw.encode())):
+            observations.append((guid, name, map_id))
         # The map is available before the self entity after a world clear.
         # status_text omits health until then. Never select an unseen player.
         if guid == previous or "health" not in status or int(status["health"].split("/")[0]) <= 0:
@@ -63,7 +75,13 @@ def choose(query, maps, previous=None):
             rank = -maps.index(map_id), status.get("attacking") == "yes", status.get("moving") == "yes"
             candidates.append((rank, name.lower(), guid, map_id))
     if candidates:
-        return max(candidates, key=lambda item: item[0])[1:]
+        selected = max(candidates, key=lambda item: item[0])[1:]
+        if names is not None:
+            by_guid = Counter(guid for guid, _, _ in observations)
+            by_name = Counter(name.lower() for _, name, _ in observations)
+            names.update((guid, name) for guid, name, zone in observations
+                         if zone == selected[2] and by_guid[guid] == by_name[name.lower()] == 1)
+        return selected
 
 
 def roster_query(binary, bus, *args):
@@ -170,9 +188,10 @@ async def _camera_once(watch, spec, stack):
         sock = os.open(watch.target, os.O_PATH | os.O_NOFOLLOW)
         stack.callback(os.close, sock)
         require(os.path.samestat(watch.source, os.fstat(sock)), "changed observer socket")
+        sound = ("--scene-audio",) if getattr(spec, "scene_audio", False) is True else ()
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-B", "-s", "-u", "-m", "spectator.warcraft_camera",
-            watch.directory, spec.package, spec.shared_data, spec.address,
+            watch.directory, spec.package, spec.shared_data, spec.address, *sound,
             "--handoff-fd", str(watch.loss_fd), pass_fds=(watch.loss_fd,), stdin=subprocess.DEVNULL)
         child = asyncio.create_task(proc.wait())
         ended, _ = await asyncio.wait((source, child), return_when=asyncio.FIRST_COMPLETED)
@@ -241,7 +260,8 @@ class Handoff:
         while not self.stopped:
             self.cleared()
             self.next_player.clear()
-            selected = await asyncio.to_thread(choose, self.query, maps, previous)
+            names = {}
+            selected = await asyncio.to_thread(choose, self.query, maps, previous, names=names)
             self.cleared()
             if selected is None:
                 if previous is None:
@@ -261,7 +281,7 @@ class Handoff:
             rescan = None
             name, guid, map_id = selected
             directory = self.runtime / ("khadgar-spc1-" + secrets.token_hex(12))
-            watch = Watch(self.bus / (name + ".sock"), guid, map_id, directory)
+            watch = Watch(self.bus / (name + ".sock"), guid, map_id, directory, names=names)
             self.current = watch
             try:
                 code = await camera_once(watch, self.spec)
@@ -314,6 +334,8 @@ if __name__ == "__main__":
     parser.add_argument("shared_data", type=Path)
     parser.add_argument("address")
     parser.add_argument("--maps", type=int, nargs="+", choices=BATTLEGROUNDS, default=[489])
+    parser.add_argument("--scene-audio", action="store_true",
+                        help="request isolated game sound from a matching recorder, otherwise mute")
     args = parser.parse_args()
     os.umask(0o077)
     try:
