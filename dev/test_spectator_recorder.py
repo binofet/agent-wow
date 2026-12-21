@@ -5,6 +5,7 @@ from math import ceil
 import os
 from pathlib import Path
 import runpy
+import select
 import struct
 import subprocess
 import sys
@@ -246,8 +247,9 @@ class SpectatorPackageTest(unittest.TestCase):
         r["check_stop"](log)
         self.assertEqual(r["observation_clock"].fields["firstUncoveredFrame"], 1)
         last = first + 1700000000
-        log.write_text(f"Observation verified {last}\nlive buddy feed stopped\n"
-                       f"Observation verified {first + 2000000000}\n")
+        with log.open("a") as stream:
+            stream.write(f"Observation verified {last}\nlive buddy feed stopped\n"
+                         f"Observation verified {first + 2000000000}\n")
         with self.assertRaises(r["RecordingEnded"]) as failure:
             r["check_stop"](log)
         self.assertEqual(failure.exception.fields["reason"], "feed_ended")
@@ -348,7 +350,8 @@ class SpectatorPackageTest(unittest.TestCase):
 
                     def withdraw():
                         if loss == "feed_ended":
-                            log.write_text("live buddy feed stopped\n")
+                            with log.open("a") as stream:
+                                stream.write("live buddy feed stopped\n")
                         else:
                             (r["ROOT"] / "STOP_RECORDING").touch()
                         return True
@@ -388,21 +391,28 @@ class SpectatorPackageTest(unittest.TestCase):
                                       display="private", session="world")
                 enter = r["select_observation"]
                 env = {"DISPLAY": ":123", "XAUTHORITY": str(r["WORK"] / "capture.xauth")}
-                log = Mock()
-                log.read_text.return_value = "Account OBSERVER, one-run password " + "A" * 16
+                log = self.root / "observer.log"
+                log.write_text("Loopback login 127.0.0.2:3724, playback 127.0.0.2:18085\n"
+                               "Account OBSERVER, one-run password " + "A" * 16 + "\n")
                 actions, active = [], {}
                 viewer = Mock()
                 viewer.verify.return_value = True
-                connection = Mock(return_value="original")
+                watch = r["observation_clock"].watch = Mock()
+                watch.poll.return_value = []
 
                 def command(op, *_):
                     if op in (b"type", b"login", b"selection"):
                         actions.append(op)
                     if op == b"login":
-                        log.read_text.return_value += "\nSMSG_AUTH_CHALLENGE\nSMSG_CHAR_ENUM\n"
+                        watch.poll.return_value = [(1, select.EPOLLIN)]
+                        with log.open("a") as stream:
+                            stream.write("replay → viewer SMSG_AUTH_CHALLENGE (0x1ec)\n"
+                                         "replay → viewer SMSG_CHAR_ENUM (0x3b)\n")
                     if op == b"selection":
-                        log.read_text.return_value += ("\nCMSG_PLAYER_LOGIN\nViewer attached live to World in fixture\n"
-                                                       "CMSG_TIME_SYNC_RESP\nObservation verified 1\n")
+                        with log.open("a") as stream:
+                            stream.write("viewer → replay CMSG_PLAYER_LOGIN (0x3d)\n"
+                                         "Viewer attached live to World in fixture\n"
+                                         "viewer → replay CMSG_TIME_SYNC_RESP (0x391)\nObservation verified 1\n")
                     return b"ok"
 
                 def bind():
@@ -412,15 +422,14 @@ class SpectatorPackageTest(unittest.TestCase):
                         if loss == "selection":
                             return "changed"
                         if loss == "connection":
-                            connection.return_value = "replacement"
+                            watch.poll.return_value = [(1, select.EPOLLIN), (2, select.EPOLLIN)]
                         if loss == "stop":
                             enter.__globals__["stop_signum"] = 15
                     return "world"
 
                 viewer.ask.side_effect = command
                 overrides = dict(DISPLAY=env["DISPLAY"], status=Mock(), desktop_window=Mock(return_value="0x7"),
-                                 PrivateWatch=Mock(return_value=viewer), bind_viewer_session=bind,
-                                 playback_connection=connection)
+                                 PrivateWatch=Mock(return_value=viewer), bind_viewer_session=bind)
                 with patch.dict(enter.__globals__, overrides):
                     if loss is None:
                         self.assertEqual(enter(log, env, active, Mock()), "0x7")
