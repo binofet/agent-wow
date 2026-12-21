@@ -1,4 +1,5 @@
 """Synthetic encoder receipts and owner clearance only. No display or GPU."""
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -72,6 +73,15 @@ class GameUITest(unittest.TestCase):
                     blocks._checked(sample)
             video["captureHealth"] = health | dict(gameUI=gpu.FULL_GAME_UI)
             self.assertEqual(blocks._checked(sample)[0], "PVP")
+            rows = [(i, 0, 0, now - blocks.BLOCK_NS + i * blocks.NS // blocks.FPS)
+                    for i in range(blocks.PICTURES)]
+            seal = json.loads(blocks._block(sample, "fixture", 0, 8, rows, b"media").manifest)
+            self.assertEqual(seal["gameUI"], "full-ui-720p-idr-v1")
+            self.assertFalse({"preEncodeMask", "generation", "mapId"} & seal.keys())
+            self.assertEqual((seal["audioSource"], seal["panel"]), ("muted", "none"))
+            with patch.dict(video["captureHealth"], preEncodeMask=gpu.SCENE_MASK):
+                with self.assertRaises(ValueError):
+                    blocks._block(sample, "fixture", 0, 8, rows, b"media")
             status["privateEntry"] = {}
             with self.assertRaises(ValueError):
                 blocks._checked(sample)

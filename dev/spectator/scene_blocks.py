@@ -73,6 +73,10 @@ def _block(sample, take, index, origin, clock, raw):
                 privacyCleared=True, live=True, recorded=False, panel="none", until=sample.until,
                 audioSource="muted", gameAudio=False, audio="muted stereo 48000 Hz PCM",
                 content=ALIASES[sample.lane] + " camera")
+    if sample.lane == "PVP":
+        health = sample.status["video"]["captureHealth"]
+        require(verified_scene_ui(sample.lane, health), "missing full game UI evidence")
+        seal["gameUI"] = health["gameUI"]
     return Block(sample.lane, sample.generation, take, index, origin, tuple(clock), raw,
                  json.dumps(seal).encode())
 
