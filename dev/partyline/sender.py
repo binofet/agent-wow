@@ -136,7 +136,7 @@ class Window:
             return False
         return True
 
-    def charge(self, cost, *, current=None, sampled=None, intact=None):
+    def charge(self, cost, *, current=None, sampled=None, intact=None, queued_at=None):
         try:
             pin = self.until is None or current is not None
             version = self.snapshot() if pin and not self.ended else None
@@ -169,6 +169,7 @@ class Window:
                 # A slow closing scan must not extend a camera decision.
                 # Reject this cut and let the existing fallback take over.
                 if (not retained
+                        or (queued_at is not None and not 0 <= now - queued_at <= QUEUE_SECONDS)
                         or (sampled is not None and now >= sampled + self.tick)):
                     self._check_time()
                     return False
@@ -504,6 +505,7 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                             return valid
 
                         return window.charge(cost, current=ready, sampled=sampled,
+                                             queued_at=None if playing else selected.when,
                                              intact=lambda: feeds[selected.lane].intact(selected, prior))
 
                     return link.put(raw, begin=lambda: authorize(len(raw)), resume=lambda: authorize(0))
@@ -522,6 +524,8 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                             report("program", position, name)
                         else:
                             report(name, position)
+                            if program and not window.private and cut is None:
+                                report("fallback", "playing_guard")
                         previous = name
 
                 def standby_video():
@@ -661,7 +665,8 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                     window.wait(start + position*BLOCK_MS/1000)
                     if window.snapshot() != version:
                         discard()
-                    selected = None if on_hold() or position == 0 else feed.select()
+                    held = on_hold()
+                    selected = None if held or position == 0 else feed.select()
                     keep_tail = True
                     if mix and position:
                         game = selected.block.audio if selected else ()
@@ -688,6 +693,9 @@ def _playout(secret, standby, reader, window, event, connect, hold, mix):
                         slate += 1
                         if previous != "standby":
                             report("standby", position)
+                            if program and not window.private:
+                                reason = "global_hold" if held else feeds[PROGRAM].reason
+                                report("fallback", "delivery_guard" if reason == "selected" else reason)
                             previous = "standby"
                         emit(block)
                     position += 1
