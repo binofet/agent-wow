@@ -12,6 +12,7 @@ type livePartyNames struct {
 	Group     struct {
 		Known, InGroup bool
 		GUID           uint64 `json:"groupGuid,string"`
+		LeaderGUID     uint64 `json:"leaderGuid,string"`
 		ServerCounter  uint32
 		Members        []struct {
 			GUID         uint64 `json:"guid,string"`
