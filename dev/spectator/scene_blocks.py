@@ -1,4 +1,4 @@
-"""Extract private, covered GPU blocks for the World or West owner.
+"""Extract private, covered GPU blocks for one filtered camera.
 
 The owner pins one live demuxer at packet one and its matching confirmed CSV
 iterator at row one. observe() must independently verify both pins, the filtered
@@ -11,10 +11,13 @@ from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
 import json
+import re
 import secrets
 import time
 
 from .gpu_capture import verified_scene_ui
+from .world_views import View
+from partyline import pvp
 
 
 MS = Fraction(1, 1000)
@@ -23,6 +26,7 @@ FPS = 30
 PICTURES = 2 * FPS
 BLOCK_NS = PICTURES * NS // FPS
 SILENCE = bytes(1600 * 2 * 2)  # 48 kHz, 30 pictures/s, stereo s16le
+MUTE = SILENCE * PICTURES
 ALIASES = {"WORLD": "World", "INSTANCE": "West"}
 
 
@@ -40,6 +44,12 @@ class Coverage:
     privacy_cleared: bool
     until: int | str  # The owner's original stop, never a duration chosen here.
     status: dict
+    # Optional, independently checked on every attestation. A West owner
+    # must also confirm the wing. Map 429 is shared by all of Dire Maul.
+    map_id: int | None = None
+    west_verified: bool = False
+    view: View | None = None
+    bridge_pid: int | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -55,10 +65,12 @@ class Block:
     manifest: bytes
 
 
-def _block(sample, take, index, origin, clock, raw):
+def _block(sample, take, index, origin, clock, raw, *, graphic=None, sound=None):
     # Only the compact receiver fields leave the owner. In particular, keep
     # the process identity, private generation and capture ledger out of JSON.
     _checked(sample)
+    require((graphic is None and sound is None) or sample.map_id is not None,
+            "missing confirmed map for media evidence")
     start = origin + index * 2
     end = start + 2
     require(sample.until == "owner-stop" or type(sample.until) is int and end <= sample.until,
@@ -71,10 +83,15 @@ def _block(sample, take, index, origin, clock, raw):
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
     seal = dict(source=sample.lane, take=take, sequence=index, startUtc=utc(start), endUtc=utc(end),
                 durationMs=2000, sha256=sha256(raw).hexdigest(), sceneCovered=True,
-                privacyCleared=True, live=True, recorded=False, panel="none", until=sample.until,
-                audioSource="muted", gameAudio=False, audio="muted stereo 48000 Hz PCM",
+                privacyCleared=True, live=True, recorded=False, until=sample.until,
+                panel=sample.lane if graphic is not None else "none",
+                audioSource=sample.lane if sound is not None else "muted", gameAudio=sound is not None,
+                audio=pvp.GAME_AUDIO if sound is not None else pvp.MUTED,
                 gameUI=sample.status["video"]["captureHealth"]["gameUI"],
-                content=ALIASES[sample.lane] + " camera")
+                content=pvp.content_for(sample.lane) if graphic is not None else ALIASES[sample.lane] + " camera")
+    if graphic is not None:
+        seal["statistics"] = graphic.facts
+    require(pvp.scene_muted(seal, sample.lane, sample.until) is (sound is None), "invalid scene labels")
     return Block(sample.lane, sample.generation, take, index, origin, tuple(clock), raw,
                  json.dumps(seal).encode())
 
@@ -107,49 +124,92 @@ def _idr(packet, length):
     return packet.is_keyframe
 
 
-def _remux(stream, pictures):
-    """Copy independent AVC access units onto the display clock with silence."""
+def _remux(stream, pictures, pcm=MUTE, graphic=None):
+    """Keep the original IDRs unless a verified side panel is ready."""
     import av
 
     output = BytesIO()
     with av.open(output, "w", format="matroska") as dst:
-        video = dst.add_stream_from_template(stream)
+        if graphic is None:
+            video = dst.add_stream_from_template(stream)
+        else:
+            video = dst.add_stream("libx264", rate=FPS, width=1280, height=720, pix_fmt="yuv420p",
+                                   options={"preset": "veryfast", "tune": "zerolatency", "qp": "12",
+                                            "g": "1", "bf": "0", "threads": "3"})
+            decoder = av.CodecContext.create("h264", "r")
+            decoder.extradata = stream.codec_context.extradata
+            decoder.options = {"err_detect": "explode"}
+            decoder.thread_count = 1
+            decoder.pkt_timebase = MS
+            decoder.open()
         video.metadata.clear()
         audio = dst.add_stream("pcm_s16le", rate=48000)
         audio.layout = "stereo"
-        for pts, key, payload in pictures:
-            for track, data in ((video, payload), (audio, SILENCE)):
-                packet = av.Packet(data)
-                packet.stream = track
-                packet.time_base = MS
-                packet.pts = packet.dts = pts
-                packet.is_keyframe = track is audio or key
+        for i, (pts, key, payload) in enumerate(pictures):
+            packet = av.Packet(payload)
+            packet.time_base = MS
+            packet.pts = packet.dts = pts
+            packet.is_keyframe = key
+            if graphic is None:
+                packet.stream = video
                 dst.mux(packet)
+            else:
+                frame, = decoder.decode(packet)
+                require(not frame.is_corrupt and frame.pts == pts, "lost source picture")
+                composed = graphic.paint(frame)
+                composed.pts, composed.time_base = i, Fraction(1, FPS)
+                dst.mux(video.encode(composed))
+            chunk = av.Packet(pcm[i * len(SILENCE):(i + 1) * len(SILENCE)])
+            chunk.stream = audio
+            chunk.time_base = MS
+            chunk.pts = chunk.dts = pts
+            chunk.is_keyframe = True
+            dst.mux(chunk)
+        if graphic is not None:
+            require(not decoder.decode(None), "extra source picture")
+            dst.mux(video.encode(None))
     raw = output.getvalue()
+    _verify_media(raw, pcm, graphic, original=(stream, pictures))
+    return raw
 
-    # Check the closed container without a video decode or a second encode.
-    with av.open(BytesIO(raw), "r", format="matroska") as src:
+
+def _verify_media(raw, pcm, graphic, *, original=None):
+    """Verify the closed bytes, including every IDR, display time and sample."""
+    import av
+
+    require(type(pcm) is bytes and len(pcm) == len(MUTE), "invalid PCM length")
+    with av.open(BytesIO(raw), "r", format="matroska", options=pvp._INPUT) as src:
         v, a = src.streams
-        _video(v)
-        require(v.codec_context.extradata == stream.codec_context.extradata
-                and a.index == 1 and a.time_base == MS and a.codec_context.name == "pcm_s16le"
+        length = _video(v)
+        if original is not None and graphic is None:
+            require(v.codec_context.extradata == original[0].codec_context.extradata, "changed AVC config")
+        require(a.index == 1 and a.time_base == MS and a.codec_context.name == "pcm_s16le"
                 and a.codec_context.channels == 2 and a.codec_context.sample_rate == 48000,
                 "changed block format")
+        if graphic is not None:
+            v.codec_context.thread_count = 1
         counts = [0, 0]
         for packet in src.demux():
             if not packet.size:
                 continue
             index = packet.stream.index
             i = counts[index]
-            require(i < PICTURES and not packet.is_corrupt and packet.pts == pictures[i][0],
+            require(i < PICTURES and not packet.is_corrupt and packet.pts == round(i * 1000 / FPS),
                     "changed block clock")
             if index == 0:
-                require((packet.is_keyframe, bytes(packet)) == pictures[i][1:], "changed AVC payload")
+                require(_idr(packet, length), "dependent delivery picture")
+                if graphic is not None:
+                    frame, = packet.decode()
+                    require(frame.pts == packet.pts and not frame.is_corrupt and graphic.matches(frame),
+                            "unverified team graphic")
+                elif original is not None:
+                    require(bytes(packet) == original[1][i][2], "changed AVC payload")
             else:
-                require(bytes(packet) == SILENCE, "invalid muted audio")
+                require(bytes(packet) == pcm[i * len(SILENCE):(i + 1) * len(SILENCE)], "changed PCM")
             counts[index] += 1
         require(counts == [PICTURES, PICTURES], "incomplete block")
-    return raw
+        if graphic is not None:
+            require(not v.codec_context.decode(None), "extra panel picture")
 
 
 def _withdraw_at(sample):
@@ -173,6 +233,19 @@ def _checked(sample):
                  and sample.until < 2**63 and now < sample.until * NS)
             and type(sample.through_ns) is int and 0 < sample.through_ns <= now,
             "lost owner coverage")
+    if sample.map_id is not None:
+        maps = {"WORLD": (0, 1, 530, 571), "INSTANCE": (429,), "PVP": (489,)}
+        require(type(sample.map_id) is int and sample.map_id in maps[sample.lane]
+                and (sample.lane != "INSTANCE" or sample.west_verified is True), "unconfirmed camera map")
+    if sample.view is not None:
+        require(type(sample.view) is View, "unbound observation input")
+        if sample.lane == "PVP":
+            require(re.fullmatch(r"spc1-[0-9a-f]{32}", sample.view.session)
+                    and sha256(sample.view.session.encode()).hexdigest() == sample.generation
+                    and type(sample.bridge_pid) is int and sample.bridge_pid > 0, "wrong observer generation")
+        else:
+            require(re.fullmatch(r"aw-[0-9]+", sample.view.session) and sample.bridge_pid is None,
+                    "wrong PvE filter")
     s = sample.status
     health = s["video"]["captureHealth"]
     require(s["phase"] == "recording" and s["kind"] == "observed-scene-spectator-gpu"
@@ -210,7 +283,8 @@ def _checked(sample):
     # A new owner attestation alone cannot revive an old viewer observation.
     require(time.time_ns() < _withdraw_at(sample), "stale scene coverage")
     return (sample.lane, sample.generation, sample.until, s["launcherPid"], s["rendererPid"], s["observerPid"],
-            s["displayPid"], s["focusPid"], s["window"], s["firstCoveredSequence"], bounds)
+            s["displayPid"], s["focusPid"], s["window"], sample.map_id, sample.view, sample.bridge_pid,
+            s["firstCoveredSequence"], bounds)
 
 
 class _Presentation:
@@ -228,7 +302,7 @@ class _Presentation:
         self.clock = []
         self.pictures = []
 
-    def advance(self, row, payload):
+    def advance(self, row, payload, begin=None):
         held, avc = self.held
         self.held = row, payload
         require(held[3] < row[3] < held[3] + BLOCK_NS, "uncovered picture interval")
@@ -243,12 +317,14 @@ class _Presentation:
                 self.clock, self.pictures = [], []
             if self.number * NS >= elapsed:
                 return
+            if not self.clock and begin is not None:
+                begin(self.number // PICTURES, self.origin)
             self.clock.append(held)
             self.pictures.append((round(len(self.pictures) * 1000 / FPS), True, avc))
             self.number += 1
 
 
-def extract(container, rows, *, observe, emit, withdraw, report_gap):
+def extract(container, rows, *, observe, emit, withdraw, report_gap, inputs=None):
     """Consume one owner-controlled growing input. Never retry a failed emit.
 
     rows yields only confirmed CSV lines, starting at the first post-entry
@@ -300,6 +376,11 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap):
             next(packets)
         first_pts = previous = None
         missed = 0
+
+        def begin(index, origin):
+            if inputs is not None:
+                inputs.begin(take, index, origin)
+
         for number, line in enumerate(rows, first_sequence):
             require(line.endswith(b"\n"), "partial confirmed row")
             row = tuple(map(int, line.split(b",")))
@@ -330,18 +411,35 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap):
             require(_idr(packet, length), "dependent backend picture")
             if presentation is None:
                 presentation = _Presentation(row, bytes(packet))
+                take = secrets.token_hex(16)
                 continue
-            for index, clock, pictures in presentation.advance(row, bytes(packet)):
-                raw = _remux(stream, pictures)
+            for index, clock, pictures in presentation.advance(row, bytes(packet), begin):
                 sample = check()
                 if presentation is None:
                     break
-                if take is None:
-                    take = secrets.token_hex(16)
-                candidate = _block(sample, take, index, presentation.origin, clock, raw)
-                check()
+                origin = presentation.origin
+                graphic = sound = None
+                if inputs is not None:
+                    graphic, sound = inputs.consume(sample, take, index, origin, tuple(clock))
+                pcm = MUTE if sound is None else sound.pcm
+                try:
+                    raw = _remux(stream, pictures, pcm, graphic)
+                except Exception:
+                    if graphic is None:
+                        raise
+                    # A failed private composition has not committed anything.
+                    # Keep the verified source IDRs and independent audio.
+                    graphic = None
+                    raw = _remux(stream, pictures, pcm)
+                sample = check()
                 if presentation is None:
                     break
+                if sound is not None and not inputs.current(sound, sample, take, index, origin, tuple(clock)):
+                    sound = None
+                    raw = _remux(stream, pictures, MUTE, graphic)
+                candidate = _block(sample, take, index, origin, clock, raw, graphic=graphic, sound=sound)
+                if inputs is not None:
+                    inputs.issue(candidate, sample, graphic, sound)
                 emit(candidate)
                 check()
                 if presentation is None:
