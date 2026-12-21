@@ -175,7 +175,7 @@ func (n navigationFlags) run(ctx context.Context, ip string, authPort, worldPort
 		defer editor.close()
 		view.wire = &navigationWire{editor: editor, player: actor}
 	}
-	return serveObserver(ctx, view, navigationRealm, ip, authPort, worldPort, trace, keepOpen)
+	return serveObserver(ctx, view, navigationRealm, ip, authPort, worldPort, trace, keepOpen, -1)
 }
 
 func inspectNavigationVersion(ctx context.Context, root string, sample buddynav.DebugCase, settings buddynav.DebugRevision) (buddynav.DebugScene, error) {
