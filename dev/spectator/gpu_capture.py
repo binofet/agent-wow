@@ -19,6 +19,7 @@ GPU_FILES = ("d3d9.dll", "libwb_gpu_capture.so", "VkLayer_wb_gpu_capture.json", 
 RUNTIME_FILES = ("proton", "files/bin/wine", "files/bin/wineserver",
                  "files/lib/wine/x86_64-unix/winevulkan.so", "files/lib/wine/dxvk/i386-windows/d3d9.dll")
 DEVICE = "NVIDIA GeForce RTX 4090"
+SCENE_MASK = "filtered-720p-idr-v2"
 # ALSA can write its recovery prefix, optional PCM label and diagnostic
 # text separately. Only these exact prefixes may share a frame line.
 FRAME = re.compile(r"(?:ALSA lib pcm\.c:[0-9]+:\(snd_pcm_recover\) (?:\[error\.pcm\] )?)?"
@@ -335,11 +336,15 @@ class GpuCapture:
         self.stop_file = work / ".gpu-stop"
         self.offset, self.partial = 0, ""
         self.origin, self.closed, self.error = None, None, None
+        self.filtered_scene = self.mask_active = False
         self.count, self.first_pts, self.last_pts = 0, None, None
         self.copy_sum, self.copy_max = 0.0, 0.0
         self.recent = deque(maxlen=240)
 
     def stage(self, proton, *, private_input=False):
+        # The launcher sets private_input only for a filtered, observation-only
+        # selection. Packet recorders must never inherit the scene layout.
+        self.filtered_scene = private_input
         layer = self.work / ".gpu"
         layer.mkdir()
         for name in GPU_FILES:
@@ -361,6 +366,11 @@ class GpuCapture:
                       WB_GPU_CAPTURE_MODE="unlimited", WB_GPU_CAPTURE_STOP_FILE=str(self.stop_file),
                       WB_OFFSCREEN_WIDTH=str(video.width), WB_OFFSCREEN_HEIGHT=str(video.height))
         result.pop("WB_GPU_CAPTURE_FRAME_LIMIT", None)
+        result.pop("WB_GPU_CAPTURE_PRIVACY", None)
+        if self.filtered_scene:
+            if (video.width, video.height) != (1280, 720):
+                raise ValueError("filtered GPU privacy requires the native 1280x720 viewer layout")
+            result["WB_GPU_CAPTURE_PRIVACY"] = SCENE_MASK
         # The caller's environment is filtered; pass the optional encoder
         # bitrate (bits per second) through to the capture layer.
         if os.environ.get("WB_GPU_CAPTURE_BITRATE"):
@@ -384,7 +394,19 @@ class GpuCapture:
                         self.error = "invalid or replaced GPU capture origin"
                     self.origin = {"width": width, "height": height, "originMonotonicUs": mono,
                                    "originWallBeforeUs": before, "originWallAfterUs": after}
+                # A stale layer or a lost environment setting must fail before
+                # any picture can satisfy input readiness or scene coverage.
+                if self.filtered_scene and line.startswith("WB_GPU_PRIVACY "):
+                    if (self.mask_active or self.count or self.origin is None
+                            or line != "WB_GPU_PRIVACY " + SCENE_MASK
+                            or (self.origin["width"], self.origin["height"]) != (1280, 720)):
+                        self.error = "invalid or replaced GPU mask receipt"
+                    else:
+                        self.mask_active = True
                 if match := FRAME.fullmatch(line):
+                    if self.filtered_scene and (self.error or not self.mask_active):
+                        self.error = self.error or "missing filtered GPU mask receipt"
+                        continue
                     try:
                         sequence, pts, latency = int(match[1]), int(match[2]), float(match[3])
                     except ValueError:
@@ -409,6 +431,8 @@ class GpuCapture:
     def health(self):
         result = {"frames": self.count, "output": str(self.output), "unlimited": True,
                   "rawCpuPixelTransfer": False, "presentationSurface": False}
+        if self.mask_active and self.count and not self.error:
+            result["preEncodeMask"] = SCENE_MASK
         if self.count > 1:
             elapsed = (self.last_pts - self.first_pts) / 1_000_000
             result.update(elapsedFrameSeconds=elapsed, effectiveFps=(self.count - 1) / elapsed,
