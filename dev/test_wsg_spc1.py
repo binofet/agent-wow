@@ -154,7 +154,7 @@ class LocalInput(unittest.IsolatedAsyncioTestCase):
                 return
             body = b"state=in_world\nguid=42\nmap=489\n"
         elif command == b"bg":
-            body = b"battleground type 2: in progress, map 489, alliance\n"
+            body = b"battleground type 2: in progress, map 489, alliance, 8 s elapsed\n"
         elif command == b"spectate":
             body = (f"records=2\nbatches=2\nnext_seq=17\n"
                     f"subscriber={addr} batches=2 lost={self.lost}\n").encode()

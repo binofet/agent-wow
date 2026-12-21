@@ -33,7 +33,7 @@ def query(*args):
         return (f"guid={guid}\nstate=in_world\nmap={zone}\nhealth={int(guid != 5)}/9\n"
                 f"attacking={active}\nmoving={active}\n")
     if method == "bg":
-        return f"battleground type {handoff.BATTLEGROUNDS[zone]}: in progress, map {zone}, team\n"
+        return f"battleground type {handoff.BATTLEGROUNDS[zone]}: in progress, map {zone}, horde, 8 s elapsed\n"
     if method == "spectate":
         return "records=5\nbatches=2\nnext_seq=41\nnobody is watching\n"
     raise AssertionError("unexpected operation")
@@ -104,12 +104,15 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         status = query("ctl", "beta", "status").encode()
         bg = query("ctl", "beta", "bg").encode()
         for replies in [[b"guid=2\n"], [b"guid=2\nstate=unknown\nmap=489\n"],
-                        [status, b""], [status, bg, b"unavailable"],
+                        [status, b""], [status, bg[:-5]], [status, bg, b"unavailable"],
                         [status, bg, b"records=5\nbatches=2\nnext_seq=41\n"]]:
             watch.query = AsyncMock(side_effect=[(r, 41) for r in replies])
             with self.assertRaises(ValueError) as err:
                 await watch.verify()
             self.assertNotIsInstance(err.exception, SourceLoss)
+        watch.query = AsyncMock(side_effect=[(status, 41), (b"not queued for any battleground\n", 41)])
+        with self.assertRaisesRegex(SourceLoss, "match ended"):
+            await watch.verify()
 
     async def test_exit_or_detach_on_the_original_socket(self):
         watch = handoff.Watch(self.owner.bus / "beta.sock", 2, 489, self.root / "receiver")

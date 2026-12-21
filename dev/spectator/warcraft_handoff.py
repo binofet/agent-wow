@@ -26,7 +26,7 @@ from partyline import cli, terminal, warsong
 from . import warcraft_camera as camera
 from .private_preview import read, require
 from .spc1 import BATTLEGROUNDS, SourceLoss
-from .spc1_input import Watch, private_socket, subscribers
+from .spc1_input import Watch, playing, private_socket, subscribers
 
 
 def choose(query, maps, previous=None):
@@ -56,8 +56,7 @@ def choose(query, maps, previous=None):
         guid = int(status["guid"])
         if guid == previous or int(status["health"].split("/")[0]) <= 0:
             continue
-        prefix = f"battleground type {BATTLEGROUNDS[map_id]}: in progress, map {map_id},"
-        if any(s.startswith(prefix) for s in query("ctl", name, "bg").splitlines()):
+        if playing(query("ctl", name, "bg"), map_id):
             rank = -maps.index(map_id), status.get("attacking") == "yes", status.get("moving") == "yes"
             candidates.append((rank, name.lower(), guid, map_id))
     if candidates:

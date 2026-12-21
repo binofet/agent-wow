@@ -37,6 +37,12 @@ def subscribers(data):
     return [line for line in data.splitlines() if line.startswith(b"subscriber=")]
 
 
+def playing(data, map_id):
+    prefix = f"battleground type {BATTLEGROUNDS[map_id]}: in progress, map {map_id}, "
+    return any(re.fullmatch(prefix + r"(?:alliance|horde), \d+ s elapsed", line)
+               for line in data.splitlines())
+
+
 def unique(items):
     fields = dict(items)
     require(len(fields) == len(items), "duplicate key")
@@ -169,8 +175,9 @@ class Watch:
         if keys[b"state"] != [b"in_world"] or int(keys[b"map"][0]) != self.scene.map_id:
             raise SourceLoss("player left")
         match, _ = await self.query(b"bg")
-        prefix = f"battleground type {BATTLEGROUNDS[self.scene.map_id]}: in progress, map {self.scene.map_id},"
-        require(any(line.startswith(prefix.encode()) for line in match.splitlines()), "match unavailable")
+        if match == b"not queued for any battleground\n":
+            raise SourceLoss("match ended")
+        require(playing(match.decode(), self.scene.map_id), "match unavailable")
         if self.subscribed:
             state, seq = await self.query(b"spectate")
             start = b"subscriber=" + bytes(self.address) + b" batches="
