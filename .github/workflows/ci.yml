@@ -14,12 +14,58 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Select checks for the exact change
+    runs-on: ubuntu-latest
+    outputs:
+      host: ${{ steps.paths.outputs.host }}
+      native: ${{ steps.paths.outputs.native }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          # Compare the checked-out PR merge to its base, or the entire
+          # pushed range. Include both sides of moves and all deletions.
+          host='["core","party-quests"]'
+          native='["actions","runtime","world","rest"]'
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$BASE" != 0000000000000000000000000000000000000000 ]]; then
+            [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]
+            if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BASE"
+            fi
+            files="$RUNNER_TEMP/ci-paths"
+            git diff --name-only --no-renames -z "$BASE" HEAD > "$files"
+            media=true
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                .github/workflows/ci.yml|connect|dev/partyline/com.goobwerx.PartyLine.desktop) ;;
+                dev/partyline/*/*|dev/spectator/*/*|cmd/observer-replay/*/*) media=false ;;
+                dev/partyline/*.py|dev/spectator/*.py|cmd/observer-replay/*.go) ;;
+                dev/test_spectator_gpu_audio.py|dev/test_spectator_gpu_recorder.py) ;;
+                dev/test_wsg_spc1.py|dev/test_wsg_warcraft_handoff.py|dev/test_wsg_warcraft_camera.py) ;;
+                *) media=false ;;
+              esac
+            done < "$files"
+            if [[ -s "$files" && "$media" == true ]]; then
+              host='["media"]'
+              native='["observer"]'
+            fi
+          fi
+          echo "host=$host" >> "$GITHUB_OUTPUT"
+          echo "native=$native" >> "$GITHUB_OUTPUT"
+
   host:
+    needs: scope
     name: Host checks (${{ matrix.partition }})
     strategy:
       fail-fast: false
       matrix:
-        partition: [core, party-quests]
+        partition: ${{ fromJSON(needs.scope.outputs.host) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -32,10 +78,28 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
+        if: matrix.partition != 'media'
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+
+      - name: Check the sender, camera handoff and isolated audio
+        if: matrix.partition == 'media'
+        run: |
+          bash -n connect
+          python3 -B -c 'from pathlib import Path; [compile(p.read_bytes(), str(p), "exec") for d in ("dev/partyline", "dev/spectator") for p in Path(d).glob("*.py")]'
+          cd dev
+          python3 -B -m unittest -v \
+            test_wsg_spc1.SpectatorScene \
+            test_wsg_spc1.LocalInput.test_only_selected_scene_and_two_methods \
+            test_wsg_warcraft_handoff.Selection \
+            test_wsg_warcraft_handoff.HandoffTest.test_two_distinct_attempts_and_no_restart_on_stop \
+            test_wsg_warcraft_handoff.HandoffTest.test_stalled_child_cleanup_precedes_return \
+            test_wsg_warcraft_camera.WarcraftCameraTest.test_exact_offscreen_recorder \
+            test_wsg_warcraft_camera.WarcraftCameraTest.test_entry_and_snapshot_must_both_match_the_selected_map
+          python3 -B -m unittest -v test_spectator_gpu_audio
+          python3 -B -m unittest -v -k test_scene_ -k test_opposite_camera_phases test_spectator_gpu_recorder
 
       - name: Check development launchers
         if: matrix.partition == 'core'
@@ -171,11 +235,12 @@ jobs:
           python3 -B dev/test_spectator_gpu_recorder.py -v
 
   native:
+    needs: scope
     name: Native checks (${{ matrix.partition }})
     strategy:
       fail-fast: false
       matrix:
-        partition: [actions, runtime, world, rest]
+        partition: ${{ fromJSON(needs.scope.outputs.native) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -189,6 +254,18 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
+      - name: Build the viewer and check filtered observations and appearance
+        if: matrix.partition == 'observer'
+        run: |
+          unformatted=$(gofmt -l cmd/observer-replay)
+          if [ -n "$unformatted" ]; then
+            printf 'Run gofmt on these files:\n%s\n' "$unformatted"
+            exit 1
+          fi
+          go vet ./cmd/observer-replay
+          go build -o "$RUNNER_TEMP/observer-replay" ./cmd/observer-replay
+          go test -race -count=1 -run 'Test(Observation|Live.*(Gear|Appearance|Visible|Name))' ./cmd/observer-replay
+
       - name: Check formatting
         if: matrix.partition == 'rest'
         run: |
@@ -199,6 +276,7 @@ jobs:
           fi
 
       - name: Build evaluator and Inventory for native contract tests
+        if: matrix.partition != 'observer'
         run: |
           go build -o data/bin/luapolicy ./cmd/luapolicy
           go build -o "$RUNNER_TEMP/buddy-inventory" ./modules/buddy-inventory/cmd
@@ -208,6 +286,7 @@ jobs:
         run: go vet ./...
 
       - name: Test
+        if: matrix.partition != 'observer'
         env:
           BUDDY_INVENTORY_PACKAGED_BINARY: ${{ runner.temp }}/buddy-inventory
           NATIVE_PARTITION: ${{ matrix.partition }}
@@ -245,12 +324,12 @@ jobs:
           go test -race -count=1 -timeout="$test_timeout" "${packages[@]}"
 
       - name: Build
-        if: matrix.partition == 'rest'
+        if: matrix.partition == 'rest' || matrix.partition == 'observer'
         run: ./run build
 
   check:
     name: Check and build
-    needs: [host, native]
+    needs: [scope, host, native]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -258,10 +337,11 @@ jobs:
     steps:
       - name: Require host and native success
         env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
           HOST_RESULT: ${{ needs.host.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
         run: |
           printf 'Host checks: %s\nNative checks: %s\n' "$HOST_RESULT" "$NATIVE_RESULT"
-          if [ "$HOST_RESULT" != success ] || [ "$NATIVE_RESULT" != success ]; then
+          if [ "$SCOPE_RESULT" != success ] || [ "$HOST_RESULT" != success ] || [ "$NATIVE_RESULT" != success ]; then
             exit 1
           fi
