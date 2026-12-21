@@ -50,6 +50,13 @@ class Coverage:
     west_verified: bool = False
     view: View | None = None
     bridge_pid: int | None = None
+    team_stats: bool = True
+
+    def allows_panel(self):
+        # The selected view also pins sound when statistics are disabled.
+        # The current PVP graphic and its reader label describe Warsong only.
+        return (self.team_stats is True and self.view is not None and self.map_id is not None
+                and (self.lane != "PVP" or self.map_id == 489))
 
 
 @dataclass(frozen=True, repr=False)
@@ -69,8 +76,9 @@ def _block(sample, take, index, origin, clock, raw, *, graphic=None, sound=None)
     # Only the compact receiver fields leave the owner. In particular, keep
     # the process identity, private generation and capture ledger out of JSON.
     _checked(sample)
-    require((graphic is None and sound is None) or sample.map_id is not None,
-            "missing confirmed map for media evidence")
+    require((graphic is None and sound is None) or (sample.map_id is not None and sample.view is not None),
+            "missing confirmed view or map for media evidence")
+    require(graphic is None or sample.allows_panel(), "unqualified statistics panel")
     start = origin + index * 2
     end = start + 2
     require(sample.until == "owner-stop" or type(sample.until) is int and end <= sample.until,
@@ -234,7 +242,7 @@ def _checked(sample):
             and type(sample.through_ns) is int and 0 < sample.through_ns <= now,
             "lost owner coverage")
     if sample.map_id is not None:
-        maps = {"WORLD": (0, 1, 530, 571), "INSTANCE": (429,), "PVP": (489,)}
+        maps = {"WORLD": (0, 1, 530, 571), "INSTANCE": (429,), "PVP": (489, 529, 30)}
         require(type(sample.map_id) is int and sample.map_id in maps[sample.lane]
                 and (sample.lane != "INSTANCE" or sample.west_verified is True), "unconfirmed camera map")
     if sample.view is not None:
@@ -379,14 +387,15 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap, inputs=None
 
         def begin(index, origin):
             if inputs is not None:
-                inputs.begin(take, index, origin)
+                inputs.begin(sample, take, index, origin)
 
         for number, line in enumerate(rows, first_sequence):
             require(line.endswith(b"\n"), "partial confirmed row")
             row = tuple(map(int, line.split(b",")))
             seq, pts, low, high, slot = row
             packet = next(packets)
-            s = check().status
+            sample = check()
+            s = sample.status
             require(seq == number <= last and pts >= 0 and 0 < low <= high <= through
                     and not packet.is_corrupt and packet.time_base == MS
                     and packet.pts == packet.dts == (pts + 500) // 1000,
@@ -434,12 +443,16 @@ def extract(container, rows, *, observe, emit, withdraw, report_gap, inputs=None
                 sample = check()
                 if presentation is None:
                     break
-                if sound is not None and not inputs.current(sound, sample, take, index, origin, tuple(clock)):
-                    sound = None
-                    raw = _remux(stream, pictures, MUTE, graphic)
                 candidate = _block(sample, take, index, origin, clock, raw, graphic=graphic, sound=sound)
-                if inputs is not None:
-                    inputs.issue(candidate, sample, graphic, sound)
+                if inputs is not None and not inputs.issue(candidate, sample, graphic, sound):
+                    # The renderer was lost before admission. Nothing has
+                    # been written or offered. Preserve the verified picture.
+                    raw = _remux(stream, pictures, MUTE, graphic)
+                    sample = check()
+                    if presentation is None:
+                        break
+                    candidate = _block(sample, take, index, origin, clock, raw, graphic=graphic)
+                    inputs.issue(candidate, sample, graphic, None)
                 emit(candidate)
                 check()
                 if presentation is None:
