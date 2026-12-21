@@ -1209,6 +1209,11 @@ class SceneFrames:
     a real picture. The first column is a sequence, not a 30 Hz slot.
     """
 
+    # One entire receiver block without a new picture cannot show current
+    # video. Keep recording the same viewer, but retire that delivery even if
+    # the reader is busy demuxing when the next picture arrives.
+    block_ns = 2_000_000_000
+
     def __init__(self, gpu, earliest):
         self.gpu, self.earliest = gpu, earliest
         self.pending = deque()
@@ -1224,6 +1229,15 @@ class SceneFrames:
         if (origin["originMonotonicUs"] + pts) * 1000 >= self.earliest:
             self.pending.append((sequence, pts))
 
+    def check_delivery(self, through_ns, active):
+        # Keep the inter-picture gap check when draining a backlog, but do
+        # not let a frozen verification timestamp keep the old take alive.
+        if self.last is None:
+            return
+        last_upper = active["lastFrameUtcBoundsNs"][1]
+        if max(time.time_ns(), through_ns) >= last_upper + self.block_ns:
+            active["discardThroughSequence"] = self.last
+
     def confirm(self, verified, active):
         if not self.pending:
             return
@@ -1237,6 +1251,7 @@ class SceneFrames:
                 after = (origin["originWallAfterUs"] + pts) * 1000 + 2_000
                 if after > verified:
                     break
+                self.check_delivery(after, active)
                 self.pending.popleft()
                 if self.first is None:
                     self.first = pts
@@ -1347,6 +1362,7 @@ def record_gpu(env):
         if FILTERED_GPU:
             active.update(observerPid=children["observer"].pid, rendererPid=children["renderer"].pid)
             active["window"] = select_observation(logfile, env, active, video, gpu=gpu)
+            active["focusPid"] = children["private_watch"].pid
         else:
             active["syntheticWindow"] = synthetic_input(WORK, PROTON, renderer_env, spawn, forget, wait_gpu, logfile, check_stop)
             wait_gpu(lambda: viewer_in_world(logfile.read_text()), 30, "offscreen spectator did not enter the world", logfile)
@@ -1369,6 +1385,8 @@ def record_gpu(env):
             frames = SceneFrames(gpu, checkpoint_after)
             for health in filtered_gpu_updates(gpu, frames, logfile, active):
                 if frames.count:
+                    frames.check_delivery(observation_clock.verified_ns, active)
+                    active["sceneThroughUtcNs"] = observation_clock.verified_ns
                     active["video"].update(captureHealth=health, trackReady=True)
                     active.setdefault("recordingStartedAt", time.time())
                     status("recording", **active)
