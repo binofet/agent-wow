@@ -49,6 +49,17 @@ class Selection(unittest.TestCase):
         self.assertIsNone(handoff.choose(query, [30], 4))
         self.assertIsNone(handoff.choose(lambda *a: "not in progress" if a[-1] == "bg" else query(*a), [489]))
 
+    def test_in_world_before_self_entity_is_ineligible(self):
+        def entering(*args):
+            reply = query(*args)
+            if args == ("ctl", "Beta", "status"):
+                return reply.replace("health=1/9\n", "")
+            self.assertNotEqual(args, ("ctl", "Beta", "bg"))
+            return reply
+
+        self.assertEqual(handoff.choose(entering, [489]), ("alpha", 1, 489))
+        self.assertIsNone(handoff.choose(entering, [489], 1))
+
     def test_rotation_requires_positive_loss(self):
         for change, eligible in [(batch(record(10)), True), (batch(record(9)), True),
                                  (batch(record(9, guid=43), seq=18), True),

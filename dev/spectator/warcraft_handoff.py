@@ -55,7 +55,9 @@ def choose(query, maps, previous=None):
         if status.get("state") != "in_world" or status.get("map") != row[4]:
             continue
         guid = int(status["guid"])
-        if guid == previous or int(status["health"].split("/")[0]) <= 0:
+        # The map is available before the self entity after a world clear.
+        # status_text omits health until then. Never select an unseen player.
+        if guid == previous or "health" not in status or int(status["health"].split("/")[0]) <= 0:
             continue
         if playing(query("ctl", name, "bg"), map_id):
             rank = -maps.index(map_id), status.get("attacking") == "yes", status.get("moving") == "yes"
