@@ -554,6 +554,14 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 	if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
 		return err
 	}
+	if b.observationOnly {
+		// Wrath initializes the viewer's aura state before building peer models
+		// (AzerothCore #15445). The filtered scene models no auras, so the
+		// complete list consists of just the packed self GUID.
+		if err := world.write(opcode.SMSGAuraUpdateAll, packedGUID(frame.actor.GUID)); err != nil {
+			return err
+		}
+	}
 	// Keep the viewer as the same avatar for camera following. The stock
 	// client relinquishes gameplay input without rooting its animation state.
 	control := append(packedGUID(frame.actor.GUID), 0)
