@@ -13,7 +13,8 @@ static struct pw_loop *control;
 static struct pw_core *core;
 static struct pw_registry *registry;
 static struct pw_stream *stream;
-static uint32_t sink = PW_ID_ANY, writer = PW_ID_ANY, client = PW_ID_ANY;
+static uint32_t sink = PW_ID_ANY, client = PW_ID_ANY;
+static uint32_t writers[2] = {PW_ID_ANY, PW_ID_ANY};
 static uint32_t serial;
 static int channel, ready, renderer, pulse, peer_fd = -1, setup, fence;
 static bool started, format_ok, authenticated;
@@ -24,7 +25,7 @@ static struct {
     uint32_t id, out, in, op, ip;
     bool active;
     struct spa_hook hook;
-} links[4]; // FL and FR on playback and monitor
+} links[6]; // Two playback stereo pairs share sink ports; monitor has its own pair.
 static unsigned nlinks;
 static struct {
     uint64_t tick, low, high, frames, launcher, root;
@@ -96,7 +97,7 @@ static void added(void *data, uint32_t id, uint32_t perms, const char *type,
                   uint32_t version, const struct spa_dict *props) {
     (void)data; (void)perms; (void)version;
     if (!strcmp(type, PW_TYPE_INTERFACE_Link)) {
-        if (started || nlinks >= 4) stop();
+        if (started || nlinks >= 6) stop();
         typeof(links[0]) *l = &links[nlinks++];
         l->id = id;
         struct pw_link *link = pw_registry_bind(registry, id, type, PW_VERSION_LINK, 0);
@@ -108,12 +109,17 @@ static void added(void *data, uint32_t id, uint32_t perms, const char *type,
             sink = id;
             serial = number(prop(props, PW_KEY_OBJECT_SERIAL));
         } else if (!strcmp(mc, "Stream/Output/Audio")) {
-            if (writer != PW_ID_ANY) stop();
-            writer = id;
-            client = number(prop(props, PW_KEY_CLIENT_ID));
-            struct pw_client *c = pw_registry_bind(registry, client, PW_TYPE_INTERFACE_Client,
-                                                  PW_VERSION_CLIENT, 0);
-            if (!c || pw_client_add_listener(c, &client_hook, &peer_events, NULL) < 0) stop();
+            unsigned slot = writers[0] == PW_ID_ANY ? 0 :
+                            writers[1] == PW_ID_ANY ? 1 : 2;
+            uint32_t owner = number(prop(props, PW_KEY_CLIENT_ID));
+            if (slot == 2 || (client != PW_ID_ANY && owner != client)) stop();
+            writers[slot] = id;
+            if (client == PW_ID_ANY) {
+                client = owner;
+                struct pw_client *c = pw_registry_bind(registry, client, PW_TYPE_INTERFACE_Client,
+                                                      PW_VERSION_CLIENT, 0);
+                if (!c || pw_client_add_listener(c, &client_hook, &peer_events, NULL) < 0) stop();
+            }
         } else if (!strcmp(mc, "Stream/Input/Audio")) {
             if (!stream || strcmp(prop(props, PW_KEY_NODE_NAME), "wb_scene_reader")) stop();
         } else if (!strncmp(mc, "Audio/", 6) || !strncmp(mc, "Stream/", 7)) stop();
@@ -121,26 +127,32 @@ static void added(void *data, uint32_t id, uint32_t perms, const char *type,
 }
 static void removed(void *data, uint32_t id) {
     (void)data;
-    if (id == writer || id == client || id == sink) stop();
+    if (id == writers[0] || id == writers[1] || id == client || id == sink) stop();
     for (unsigned i=0; i<nlinks; i++) if (links[i].id == id) stop();
 }
 static const struct pw_registry_events events = {
     PW_VERSION_REGISTRY_EVENTS, .global = added, .global_remove = removed
 };
 static bool verified(void) {
-    if (!authenticated || !format_ok || nlinks != 4) return false;
+    unsigned outputs = writers[1] == PW_ID_ANY ? 1 : 2;
+    if (!authenticated || !format_ok || nlinks != 2 * (outputs + 1)) return false;
     struct pollfd fd = { .fd = peer_fd, .events = POLLIN };
     if (poll(&fd, 1, 0) != 0 || getppid() == 1) stop();
-    unsigned playback = 0;
+    unsigned playback[2] = {0, 0}, monitor = 0;
     for (unsigned i=0; i<nlinks; i++) {
         typeof(links[0]) *l = &links[i];
         if (!l->active) return false;
-        if (l->out == writer && l->in == sink) playback++;
-        else if (l->out != sink || l->in != pw_stream_get_node_id(stream)) stop();
+        if (l->in == sink && l->out == writers[0]) playback[0]++;
+        else if (outputs == 2 && l->in == sink && l->out == writers[1]) playback[1]++;
+        else if (l->out == sink && l->in == pw_stream_get_node_id(stream)) monitor++;
+        else stop();
         for (unsigned j=0; j<i; j++)
-            if (l->op == links[j].op || l->ip == links[j].ip) stop();
+            if (l->op == links[j].op ||
+                (l->in == pw_stream_get_node_id(stream) && l->ip == links[j].ip) ||
+                (l->in == sink && links[j].in == sink && l->out == links[j].out &&
+                 l->ip == links[j].ip)) stop();
     }
-    return playback == 2;
+    return playback[0] == 2 && (outputs == 1 || playback[1] == 2) && monitor == 2;
 }
 static void params(void *data, uint32_t id, const struct spa_pod *pod) {
     (void)data;
@@ -210,7 +222,7 @@ static void done(void *data, uint32_t id, int seq) {
     (void)data;
     if (id != PW_ID_CORE) return;
     if (seq == setup && !stream) {
-        if (writer == PW_ID_ANY || sink == PW_ID_ANY) stop();
+        if (writers[0] == PW_ID_ANY || sink == PW_ID_ANY) stop();
         char target[32];
         snprintf(target, sizeof(target), "%u", serial);
         stream = pw_stream_new(core, "wb_scene_reader", pw_properties_new(
