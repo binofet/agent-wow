@@ -35,7 +35,35 @@ SECOND = batch(avatar(43), END, snapshot=True)
 STEP = record(4, MOVE.pack(0, 10, 5, 8, 2, 0))
 
 
+NAMES = {42: "Alpha", 43: "Beta"}
+
+
 class SpectatorScene(unittest.TestCase):
+    def test_no_alias_placeholder_or_unnamed_player_reaches_the_viewer(self):
+        for label in ("Unknown", "unknown", "A", "not a name", "Thirteenchars", "?", ""):
+            scene = Scene(42, 489, names={42: label, 43: "Beta"})
+            scene.apply(FIRST)
+            scene.apply(SECOND)
+            with self.assertRaises(ValueError):
+                scene.snapshot()
+        scene = Scene(42, 489, names={42: "Alpha"})
+        scene.apply(FIRST)
+        scene.apply(SECOND)
+        self.assertEqual(scene.unnamed(), [43])
+        view = scene.snapshot()
+        self.assertEqual(view["self"]["characterName"], "Alpha")
+        self.assertEqual(view["nearbyPlayers"], [])
+        scene.learn({43: "Unknown"})
+        self.assertEqual(scene.snapshot()["nearbyPlayers"], [])
+        scene.learn({43: "Beta"})
+        self.assertEqual(scene.unnamed(), [])
+        self.assertEqual([p["characterName"] for p in scene.snapshot()["nearbyPlayers"]], ["Beta"])
+
+    def test_a_dungeon_map_is_a_valid_selection(self):
+        scene = Scene(42, 43, names=NAMES)
+        scene.apply(batch(BEGIN, avatar(42), avatar(43), END, snapshot=True, map_id=43))
+        self.assertEqual(scene.snapshot()["self"]["mapId"], 43)
+
     def test_split_snapshot_and_live_projection(self):
         roster = {42: "Alpha", 43: "Beta", 44: "Hidden"}
         scene = Scene(42, 489, names=roster)
@@ -67,7 +95,7 @@ class SpectatorScene(unittest.TestCase):
         def at(ms, kind, body, guid):
             return RECORD.pack(kind, 0, RECORD.size + len(body), ms, guid) + body
 
-        scene = Scene(42, 489)
+        scene = Scene(42, 489, names=NAMES)
         scene.apply(FIRST)
         scene.apply(SECOND)
         self.assertEqual(scene.snapshot()["self"]["combat"], dict(nextSequence=0, events=[]))
@@ -98,7 +126,7 @@ class SpectatorScene(unittest.TestCase):
         self.assertEqual(feed["events"][0]["sequence"], 7)
 
     def test_channel_fields_are_visible_and_malformed_combat_is_terminal(self):
-        scene = Scene(42, 489)
+        scene = Scene(42, 489, names=NAMES)
         scene.apply(FIRST)
         scene.apply(SECOND)
         channel = b"".join(FIELD.pack(*f) for f in ((0x14, 42), (0x15, 0), (0x16, 15407)))
@@ -107,7 +135,7 @@ class SpectatorScene(unittest.TestCase):
         self.assertEqual((unit["channelSpellId"], unit["channelObjectGuid"]), (15407, "42"))
         for bad in (record(7, CAST.pack(3, 0, 0, 1, 0)), record(7, b"x" * 13),
                     record(8, COMBAT.pack(3, 43, 0, 1, 0)), record(8)):
-            scene = Scene(42, 489)
+            scene = Scene(42, 489, names=NAMES)
             scene.apply(FIRST)
             scene.apply(SECOND)
             with self.assertRaises(ValueError):
@@ -116,16 +144,16 @@ class SpectatorScene(unittest.TestCase):
                 scene.snapshot()
 
     def test_arathi_is_a_separate_binding(self):
-        scene = Scene(42, 529, names={42: "Unknown", 43: "not a name"})
+        scene = Scene(42, 529, names={42: "Alpha", 43: "not a name"})
         scene.apply(batch(BEGIN, avatar(42), avatar(43), END, snapshot=True, map_id=529))
         self.assertEqual(scene.snapshot()["self"]["mapId"], 529)
-        self.assertNotIn("characterName", json.dumps(scene.snapshot()))
+        self.assertEqual(scene.snapshot()["nearbyPlayers"], [])
         with self.assertRaises(ValueError):
             scene.apply(batch(STEP))
 
     def test_alterac_split_full_field_of_view_still_has_one_observer(self):
         self.assertEqual(BATTLEGROUNDS, {30: 1, 489: 2, 529: 3})
-        scene = Scene(42, 30)
+        scene = Scene(42, 30, names={i: "P" + chr(97 + i // 26) + chr(97 + i % 26) for i in range(1, 81)})
         scene.apply(batch(record(1, COUNT.pack(80)), *(avatar(i) for i in range(1, 41)),
                           map_id=30, snapshot=True))
         with self.assertRaises(ValueError):
@@ -147,7 +175,7 @@ class SpectatorScene(unittest.TestCase):
         for bad in [batch(STEP, seq=18), batch(STEP, guid=43), batch(STEP, map_id=529),
                     batch(record(10), STEP), batch(record(9)), FIRST, batch(STEP)[:-1],
                     batch(record(5, VALUES.pack(1, 0))), batch(record(80))]:
-            scene = Scene(42, 489)
+            scene = Scene(42, 489, names=NAMES)
             scene.apply(FIRST)
             scene.apply(SECOND)
             with self.assertRaises((ValueError, struct.error)):
@@ -160,7 +188,7 @@ class SpectatorScene(unittest.TestCase):
     def test_incomplete_or_duplicate_snapshot(self):
         for bad in [batch(END, snapshot=True), batch(avatar(42), END, snapshot=True),
                     batch(avatar(43), END, seq=18, snapshot=True), batch(STEP)]:
-            scene = Scene(42, 489)
+            scene = Scene(42, 489, names=NAMES)
             scene.apply(FIRST)
             with self.assertRaises(ValueError):
                 scene.apply(bad)
@@ -232,6 +260,8 @@ class InputFixture(unittest.IsolatedAsyncioTestCase):
             body = b"state=in_world\nguid=42\nmap=489\nbus_messages=9\nretries=0\nrss_kb=10\n"
         elif command == b"bg":
             body = b"battleground type 2: in progress, map 489, alliance, 8 s elapsed\n"
+        elif command == b"names":
+            body = b"42 Alpha\n43 Beta\n44 ?\n"
         elif command == b"bg states":
             body = b"3 world states\n  1581 = 2\n  1601 = 3\n"
         elif command == b"spectate":

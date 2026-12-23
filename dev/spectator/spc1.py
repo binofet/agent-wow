@@ -103,20 +103,32 @@ class Unit:
 
 class Scene:
     def __init__(self, guid, map_id, *, names=None):
-        require(0 < guid < 1 << 48 and map_id in BATTLEGROUNDS, "invalid selection")
+        # Any map: a dungeon or world take is the same scene as a battleground.
+        require(0 < guid < 1 << 48 and type(map_id) is int and 0 <= map_id < 1 << 32, "invalid selection")
         self.guid, self.map_id = guid, map_id
         # SPC1 v1 carries no strings. Copy only public character names
         # observed by this selection, never a roster from an earlier take.
-        self.names = {key: name for key, name in (names or {}).items()
-                      if type(key) is int and 0 < key < 1 << 48 and type(name) is str
-                      and name.isascii() and name.isalpha() and len(name) <= 12
-                      and name.lower() != "unknown"}
+        self.names = {}
+        self.learn(names or {})
         self.units = {}
         self.seen = set()
         self.combat = deque(maxlen=COMBAT_LIMIT)
         self.combat_sequence = 0
         self.total = self.sequence = None
         self.ready = self.ended = False
+
+    def learn(self, names):
+        # The only way a name reaches the viewer, and only from the game: the
+        # watched character's own answer or the launcher's roster of real
+        # characters. A player without one stays out of the snapshot until the
+        # game server has named it; "Unknown" is never a name.
+        for key, name in names.items():
+            if (type(key) is int and 0 < key < 1 << 48 and type(name) is str
+                    and name.isalpha() and 2 <= len(name) <= 12 and name.lower() != "unknown"):
+                self.names[key] = name
+
+    def unnamed(self):
+        return [guid for guid, unit in self.units.items() if unit.kind == 4 and guid not in self.names]
 
     def apply(self, batch):
         require(not self.ended, "retired scene")
@@ -232,18 +244,18 @@ class Scene:
         require(self.ready and not self.ended, "no complete scene")
         player = self._self()
         require(player is not None, "no player pose")
+        require(self.guid in self.names, "watched character has no real name")
         players, creatures = [], []
         for guid, unit in self.units.items():
-            if guid != self.guid:
+            if guid != self.guid and (unit.kind != 4 or guid in self.names):
                 obj = unit.public(guid, self.map_id)
                 if obj:
                     (players if unit.kind == 4 else creatures).append(obj)
         # A name is an attribute of an already visible player. No roster,
         # relationship or name lookup endpoint is exposed to the viewer.
+        # Every player row carries one: the viewer never has to invent a label.
         for row in (player, *players):
-            name = self.names.get(int(row["guid"]))
-            if name is not None:
-                row["characterName"] = name
+            row["characterName"] = self.names[int(row["guid"])]
         # Inside self because scene consumers reject unknown top-level keys.
         player["combat"] = dict(nextSequence=self.combat_sequence, events=list(self.combat))
         return dict(self=player, nearbyPlayers=players, nearbyCreatures=creatures)

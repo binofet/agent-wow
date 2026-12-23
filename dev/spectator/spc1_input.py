@@ -121,6 +121,7 @@ class Watch:
         self.pending = self.pid = self.file = None
         self.serial = 0
         self.subscribed = False
+        self.names_after = 0.0
         self.loss = False
         self.detach_sent = False
         self.loss_fd = None
@@ -226,16 +227,35 @@ class Watch:
                 "incomplete or changed player")
         if keys[b"state"] != [b"in_world"] or int(keys[b"map"][0]) != self.scene.map_id:
             raise SourceLoss("player left")
-        match, _ = await self.query(b"bg")
-        if match == b"not queued for any battleground\n":
-            raise SourceLoss("match ended")
-        require(playing(match.decode(), self.scene.map_id), "match unavailable")
+        # A dungeon or world take has no match to verify. The state, map and
+        # guid checks above still bind it to the one live character.
+        if self.scene.map_id in BATTLEGROUNDS:
+            match, _ = await self.query(b"bg")
+            if match == b"not queued for any battleground\n":
+                raise SourceLoss("match ended")
+            require(playing(match.decode(), self.scene.map_id), "match unavailable")
         if self.subscribed:
             state, seq = await self.query(b"spectate")
             start = b"subscriber=" + bytes(self.address) + b" batches="
             if not any(line.startswith(start) and line.endswith(b" lost=0") for line in subscribers(state)) or (
                     f"next_seq={seq}".encode() not in state.splitlines()):
                 raise SourceLoss("subscription lost")
+
+    async def learn_names(self):
+        # The watched character is the authority on who it sees: it asks the
+        # game server for every visible player's name. An older client without
+        # the command answers with text that matches no line here.
+        now = self.loop.time()
+        if now < self.names_after:
+            return
+        self.names_after = now + 1.0
+        raw, _ = await self.query(b"names")
+        found = {}
+        for line in raw.decode("utf-8", "replace").splitlines():
+            guid, _, name = line.partition(" ")
+            if guid.isdigit() and name.isalpha():
+                found[int(guid)] = name
+        self.scene.learn(found)
 
     async def watch_request(self, reader):
         # This is a single request/close connection, with the entire body
@@ -266,6 +286,8 @@ class Watch:
                 else:
                     # Same bound peer and request lock as match verification. No subprocess.
                     raw, _ = await self.query(b"bg states")
+                    if self.scene.unnamed():
+                        await self.learn_names()
                     value = self.scene.snapshot()
                     states = world_states(raw)
                     if states is not None:
@@ -322,6 +344,8 @@ class Watch:
                 port = server.sockets[0].getsockname()[1]
                 self.host = f"127.0.0.1:{port}"
                 await self.verify()
+                if self.scene.unnamed():
+                    await self.learn_names()
                 self.scene.snapshot()
                 row = dict(source="WarcraftBuddy", port=port, mapId=self.scene.map_id,
                            sessionId=self.identity["sessionId"], characterGuid=self.identity["characterGuid"])
@@ -340,7 +364,9 @@ class Watch:
 
 
 async def main(args):
-    watch = Watch(args.socket, args.guid, args.map, args.directory)
+    # Names never travel in SPC1: a launch without this map renders nameless players.
+    names = {int(k): v for k, v in json.load(args.names.open()).items()} if args.names else None
+    watch = Watch(args.socket, args.guid, args.map, args.directory, names=names)
     for sig in (signal.SIGINT, signal.SIGTERM):
         watch.loop.add_signal_handler(sig, watch.retire, "owner stop")
     await watch.run()
@@ -350,6 +376,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("socket", type=Path)
     parser.add_argument("guid", type=int)
-    parser.add_argument("map", type=int, choices=BATTLEGROUNDS)
+    parser.add_argument("map", type=int)
+    parser.add_argument("--names", type=Path, help="guid -> character name, for a client too old to answer names")
     parser.add_argument("directory", type=Path)
     asyncio.run(main(parser.parse_args()))
