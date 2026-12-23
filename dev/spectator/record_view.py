@@ -177,7 +177,7 @@ if args.full_game_ui:
     pvp = NAME == "PvP" and re.fullmatch(r"spc1-[0-9a-f]{32}", SESSION)
     if not FILTERED_GPU or args.audio != "none" or not (pve or pvp):
         parser.error("--full-game-ui requires a muted offscreen selection with a matching observer session")
-if FILTERED_GPU and re.fullmatch(r"spc1-[0-9a-f]{32}", SESSION) and not args.full_game_ui:
+if args.observation_only and re.fullmatch(r"spc1-[0-9a-f]{32}", SESSION) and not args.full_game_ui:
     # No second way to record a WarcraftBuddy character: the game UI and the
     # real names it shows are part of every take.
     parser.error("a WarcraftBuddy selection records with --full-game-ui")

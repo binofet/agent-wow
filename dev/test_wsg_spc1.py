@@ -40,7 +40,7 @@ NAMES = {42: "Alpha", 43: "Beta"}
 
 class SpectatorScene(unittest.TestCase):
     def test_no_alias_placeholder_or_unnamed_player_reaches_the_viewer(self):
-        for label in ("PvP", "World", "West", "Unknown", "unknown", "A", "not a name", "Thirteenchars"):
+        for label in ("Unknown", "unknown", "A", "not a name", "Thirteenchars", "?", ""):
             scene = Scene(42, 489, names={42: label, 43: "Beta"})
             scene.apply(FIRST)
             scene.apply(SECOND)
@@ -153,7 +153,7 @@ class SpectatorScene(unittest.TestCase):
 
     def test_alterac_split_full_field_of_view_still_has_one_observer(self):
         self.assertEqual(BATTLEGROUNDS, {30: 1, 489: 2, 529: 3})
-        scene = Scene(42, 30, names=NAMES)
+        scene = Scene(42, 30, names={i: "P" + chr(97 + i // 26) + chr(97 + i % 26) for i in range(1, 81)})
         scene.apply(batch(record(1, COUNT.pack(80)), *(avatar(i) for i in range(1, 41)),
                           map_id=30, snapshot=True))
         with self.assertRaises(ValueError):

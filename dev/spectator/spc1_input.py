@@ -251,7 +251,7 @@ class Watch:
         self.names_after = now + 1.0
         raw, _ = await self.query(b"names")
         found = {}
-        for line in raw.decode("ascii", "replace").splitlines():
+        for line in raw.decode("utf-8", "replace").splitlines():
             guid, _, name = line.partition(" ")
             if guid.isdigit() and name.isalpha():
                 found[int(guid)] = name

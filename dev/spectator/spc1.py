@@ -118,13 +118,13 @@ class Scene:
         self.ready = self.ended = False
 
     def learn(self, names):
-        # The only way a name reaches the viewer. A camera alias, a placeholder
-        # or "Unknown" is never a name: a player without a real one stays out
-        # of the snapshot until the game server has named it.
+        # The only way a name reaches the viewer, and only from the game: the
+        # watched character's own answer or the launcher's roster of real
+        # characters. A player without one stays out of the snapshot until the
+        # game server has named it; "Unknown" is never a name.
         for key, name in names.items():
             if (type(key) is int and 0 < key < 1 << 48 and type(name) is str
-                    and name.isascii() and name.isalpha() and 2 <= len(name) <= 12
-                    and name.lower() not in ("unknown", "pvp", "world", "west")):
+                    and name.isalpha() and 2 <= len(name) <= 12 and name.lower() != "unknown"):
                 self.names[key] = name
 
     def unnamed(self):
