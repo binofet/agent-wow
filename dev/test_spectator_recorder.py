@@ -385,7 +385,8 @@ class SpectatorPackageTest(unittest.TestCase):
                     self.assertEqual(phases.count(("recording", None)), int(step == "health"))
 
     def test_private_submission_checks_after_typing_and_before_selection(self):
-        for loss in ("typing", "selection", "connection", "stop", None):
+        # "half" is no loss: the observer's last log record is caught half written.
+        for loss in ("typing", "selection", "connection", "stop", "half", None):
             with self.subTest(loss=loss):
                 r = self.run_launcher("World", "127.0.0.2", "--observation-only", "--select-observation",
                                       display="private", session="world")
@@ -401,6 +402,9 @@ class SpectatorPackageTest(unittest.TestCase):
                 watch.poll.return_value = []
 
                 def command(op, *_):
+                    if op == b"reset" and loss == "half" and actions:
+                        with log.open("a") as stream:
+                            stream.write("viewer → replay CMSG_PI")
                     if op in (b"type", b"login", b"selection"):
                         actions.append(op)
                     if op == b"login":
@@ -427,11 +431,16 @@ class SpectatorPackageTest(unittest.TestCase):
                             enter.__globals__["stop_signum"] = 15
                     return "world"
 
+                def rest(_):
+                    if log.read_text().endswith("CMSG_PI"):
+                        with log.open("a") as stream:
+                            stream.write("NG (0x1dc)\n")
+
                 viewer.ask.side_effect = command
                 overrides = dict(DISPLAY=env["DISPLAY"], status=Mock(), desktop_window=Mock(return_value="0x7"),
                                  PrivateWatch=Mock(return_value=viewer), bind_viewer_session=bind)
-                with patch.dict(enter.__globals__, overrides):
-                    if loss is None:
+                with patch.dict(enter.__globals__, overrides), patch.object(r["time"], "sleep", side_effect=rest):
+                    if loss in ("half", None):
                         self.assertEqual(enter(log, env, active, Mock()), "0x7")
                         self.assertEqual(actions, [b"type", b"login", b"selection"])
                         self.assertEqual(active["privateEntry"]["selection"], "confirmed")
