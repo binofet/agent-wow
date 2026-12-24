@@ -16,11 +16,14 @@ ADDON_DIR = Path("addons/WarcraftBuddySpectator")
 ADDON_FILES = ("RecorderCamera.lua", "WarcraftBuddySpectator.lua", "WarcraftBuddySpectator.toc")
 
 
-def stage(observer, destination, *, gpu_build=None, gpu_proton=None, scene_audio=None):
+def stage(observer, destination, *, gpu_build=None, gpu_proton=None, scene_audio=None, recount=None):
     source = Path(__file__).resolve().parent
     repo = source.parents[1]
     if not observer.is_file() or not os.access(observer, os.X_OK):
         raise ValueError("the observer must be a built, executable observer-replay binary")
+    if recount is not None and (not (recount / "Recount.toc").is_file()
+                                or any(path.is_symlink() for path in recount.rglob("*"))):
+        raise ValueError("--recount needs an unpacked Recount addon without links")
     if (gpu_build is None) != (gpu_proton is None):
         raise ValueError("--gpu-build and --gpu-proton are required together")
     gpu_files, runtime_files = {}, {}
@@ -58,6 +61,11 @@ def stage(observer, destination, *, gpu_build=None, gpu_proton=None, scene_audio
     for name in ADDON_FILES:
         path = ADDON_DIR / name
         addon_files[path.as_posix()] = copy(repo / path, path)
+    for path in sorted(recount.rglob("*")) if recount is not None else ():
+        if path.is_file():
+            name = Path("addons/Recount") / path.relative_to(recount)
+            (destination / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            addon_files[name.as_posix()] = copy(path, name)
     manifest = {
         "builds": {"observer": {"sha256": observer_hash}},
         "addonFiles": addon_files,
@@ -80,12 +88,14 @@ def main():
     parser.add_argument("--gpu-build", type=Path, help="built opt-in offscreen backend, including the input helper")
     parser.add_argument("--gpu-proton", type=Path, help="installed Proton script to pin with the offscreen backend")
     parser.add_argument("--scene-audio", type=Path, help="built private PipeWire reader")
+    parser.add_argument("--recount", type=Path, help="unpacked Recount 3.3h addon, for record_view.py --recount")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         stage(args.observer.resolve(), args.destination.resolve(),
               gpu_build=args.gpu_build.resolve() if args.gpu_build else None,
-              gpu_proton=args.gpu_proton.resolve() if args.gpu_proton else None, scene_audio=args.scene_audio)
+              gpu_proton=args.gpu_proton.resolve() if args.gpu_proton else None, scene_audio=args.scene_audio,
+              recount=args.recount.resolve() if args.recount else None)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 

@@ -96,6 +96,37 @@ class SpectatorPackageTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             stage(self.observer, self.instance)
 
+    def test_recount_is_packaged_and_checked_whole(self):
+        addon = self.root / "Recount"
+        (addon / "Libs").mkdir(parents=True)
+        (addon / "Recount.toc").write_text("## Interface: 30300\n")
+        (addon / "Libs/lib.lua").write_text("-- library\n")
+        self.instance = self.root / "metered"
+        stage(self.observer, self.instance, recount=addon)
+        options = ("--observation-only", "--select-observation", "--full-game-ui", "--audio", "none", "--recount")
+        launch = dict(display="offscreen", session="spc1-" + "0" * 32)
+        recorder = self.run_launcher("PvP", "127.0.0.8", *options, "--viewer-character", "Maldan", **launch)
+        recorder["verify_package"].__globals__["OFFSCREEN"] = False
+        recorder["verify_package"]()
+        extra = self.instance / "addons/Recount/extra.lua"
+        extra.write_text("-- not packaged\n")
+        with self.assertRaisesRegex(RuntimeError, "Recount does not match"):
+            recorder["verify_package"]()
+        for refused in (options, (*options, "--viewer-character", "../x")):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.run_launcher("PvP", "127.0.0.8", *refused, **launch)
+
+    def test_viewer_settings_are_the_clients_own(self):
+        sys.path.insert(0, str(Path(__file__).parent / "spectator"))
+        self.addCleanup(sys.path.pop, 0)
+        from ui_profile import write_viewer_settings
+        write_viewer_settings(self.root, "Maldan", "Buddy Live", recount=True, raid_groups=True)
+        account = self.root / "WTF/Account/OBSERVER"
+        self.assertIn('["Maldan - Buddy Live"] = "Viewer"', (account / "SavedVariables/Recount.lua").read_text())
+        raid = (account / "Buddy Live/Maldan/SavedVariables/Blizzard_RaidUI.lua").read_text()
+        self.assertEqual(raid.count('["point"] = "TOPLEFT"'), 8)
+        self.assertIn('["8"] = {["point"] = "TOPLEFT", ["relativePoint"] = "TOPLEFT", ["x"] = 416, ["y"] = -294', raid)
+
     def test_packaged_launcher_uses_platform_inputs_and_checks_helper_pins(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", "--audio", "game")
         self.assertEqual(recorder["TEMPLATE"], self.root / "prepared-viewer")

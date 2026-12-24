@@ -143,6 +143,18 @@ func (p *liveCombatPlayback) play(world *worldWire, frame liveFrame, serverMS ui
 			if err := world.write(opcode.SMSGAttackerstateupdate, event.swing()); err != nil {
 				return err
 			}
+		case "hit", "heal":
+			// Without an amount only the event is known, not what it did.
+			if !visible(event.Target) || event.Spell == 0 || event.Amount == 0 {
+				continue
+			}
+			op, body := uint16(opcode.SMSGSpellnonmeleedamagelog), event.spellDamage()
+			if event.Kind == "heal" {
+				op, body = opcode.SMSGSpellheallog, event.spellHeal()
+			}
+			if err := world.write(op, body); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -193,6 +205,26 @@ func (e liveCombatEvent) spellGo(serverMS uint32, hits []uint64) []byte {
 func (e liveCombatEvent) spellFailed() []byte {
 	body := append(packedGUID(e.Source), e.CastID)
 	return append(binary.LittleEndian.AppendUint32(body, e.Spell), 0)
+}
+
+func (e liveCombatEvent) spellAmount() []byte {
+	body := append(packedGUID(e.Target), packedGUID(e.Source)...) // target first
+	for _, word := range []uint32{e.Spell, e.Amount, e.Over} {
+		body = binary.LittleEndian.AppendUint32(body, word)
+	}
+	return body
+}
+
+// Unit::SendSpellNonMeleeDamageLog. The amount is exact. The source does not
+// say whether it was a tick, nor its school, absorb, resist, block or critical.
+func (e liveCombatEvent) spellDamage() []byte {
+	body := append(e.spellAmount(), 1) // The packet needs a school: physical, as for swings.
+	return append(body, make([]byte, 4+4+1+1+4+4+1)...)
+}
+
+// Unit::SendHealSpellLog, ending in absorb, critical and an unused byte.
+func (e liveCombatEvent) spellHeal() []byte {
+	return append(e.spellAmount(), make([]byte, 4+1+1)...)
 }
 
 // Unit::SendAttackStateUpdate. Recorded damage proves a landed hit. Without
