@@ -507,6 +507,8 @@ class PlaybackLog:
     terminal_line = re.compile(r"(?m)^(?:[0-9/]+ [0-9:]+ )?"
                                r"(observed source session ended|observed local viewer disconnected)$")
 
+    write_wait = .5  # Seconds.
+
     def __init__(self):
         self.previous = None
         self.boundary = b""
@@ -532,12 +534,19 @@ class PlaybackLog:
                                                or new.st_ctime_ns != old.st_ctime_ns)
 
     def verify_growth(self, path, fd, after, offset, added):
-        # A stat during a write can see the timestamp before the new size.
+        # A stat during a write can see the timestamp before the new size, and
+        # a busy machine can pause the writer right there. Give it a moment.
         # Only resolve this ambiguity with positive growth and an exact
         # prefix check. A stable metadata-only change still ends the feed.
-        grown = path.lstat()
-        if self.check_append(after, grown) or grown.st_size <= offset + len(added):
-            raise PlaybackLogError("metadata_only")
+        deadline = time.monotonic() + self.write_wait
+        while True:
+            grown = path.lstat()
+            self.check_append(after, grown)
+            if grown.st_size > offset + len(added):
+                break
+            if time.monotonic() >= deadline:
+                raise PlaybackLogError("metadata_only")
+            time.sleep(.002)
         previous = sha256()
         pos = 0
         while pos < offset:
@@ -552,8 +561,8 @@ class PlaybackLog:
         tail = os.pread(fd, grown.st_size - offset, offset)
         if len(tail) != grown.st_size - offset or not tail.startswith(added):
             raise PlaybackLogError("append_changed")
-        if self.check_append(grown, path.lstat()):
-            raise PlaybackLogError("metadata_only")
+        # The next write may have begun. The next read verifies that one.
+        self.check_append(grown, path.lstat())
         return grown, tail
 
     def read(self, path, *, final=False):

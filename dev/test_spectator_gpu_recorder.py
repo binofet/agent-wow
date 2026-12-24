@@ -763,7 +763,7 @@ class OffscreenRecorderTest(unittest.TestCase):
     def test_stop_scan_checks_entire_prefix_when_append_metadata_precedes_size(self):
         path = self.root / "observer.log"
         history = b"frame\n" * self.root.stat().st_blksize + b"buddy session ch"
-        for change in ("append", "rewrite", "metadata", "exit"):
+        for change in ("append", "late", "rewrite", "metadata", "exit"):
             with self.subTest(change=change):
                 recorder = self.launcher()
                 check = recorder["check_stop"]
@@ -790,15 +790,24 @@ class OffscreenRecorderTest(unittest.TestCase):
                                            st_mtime_ns=grown.st_mtime_ns, st_ctime_ns=grown.st_ctime_ns)
 
                 def snapshot():
-                    yield during_write()
-                    yield path.stat()
-                    yield path.stat()
+                    half = during_write()
+                    yield half
+                    if change == "late":  # The writer is paused, and then starts its next write.
+                        yield half
+                        yield half
+                        grown = path.stat()
+                        yield grown
+                        yield SimpleNamespace(st_mode=grown.st_mode, st_size=grown.st_size,
+                                              st_dev=grown.st_dev, st_ino=grown.st_ino,
+                                              st_mtime_ns=grown.st_mtime_ns + 1, st_ctime_ns=grown.st_ctime_ns + 1)
+                    while True:
+                        yield path.stat()
 
                 with patch.object(Path, "lstat", side_effect=snapshot()), self.assertRaises(recorder["RecordingEnded"]) as end:
                     check(path)
                 fields = end.exception.fields
                 self.assertEqual(fields["reason"], "feed_ended")
-                if change == "append":
+                if change in ("append", "late"):
                     self.assertEqual(fields["detail"], "buddy session changed")
                 else:
                     self.assertEqual(fields["observerLogCheck"],
