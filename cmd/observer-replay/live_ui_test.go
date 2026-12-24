@@ -54,8 +54,8 @@ func uiFixture(t *testing.T) liveSnapshot {
 		"actionButtons":[[72,0,78],[0,0,6603],[11,128,13446]],
 		"knownSpells":[6603,78,78],"shapeshiftForm":17,
 		"group":{"inGroup":true,"raid":true,"subgroup":1,"leaderGuid":"7","lootMethod":3,"members":[
-			{"guid":"7","name":"Leadera","online":true,"subgroup":0,"flags":1,"level":60,"health":0,"maxHealth":5000,"powerType":1,"power":10,"maxPower":100},
-			{"guid":"8","name":"Offlina","online":false,"subgroup":1}]}}}`), &s)
+			{"guid":"7","name":"Leadera","raceId":1,"classId":1,"online":true,"subgroup":0,"flags":1,"level":60,"health":0,"maxHealth":5000,"powerType":1,"power":10,"maxPower":100},
+			{"guid":"8","name":"Offlina","raceId":7,"classId":8,"gender":1,"online":false,"subgroup":1}]}}}`), &s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestLiveSceneAnswersNamesOfGroupMembersOutOfView(t *testing.T) {
 	near := ViewCharacter{GUID: 7, Name: "Leadera", Race: 1, Class: 1}
 	names := map[uint64]ViewCharacter{7: near}
 	uiFixture(t).ownInterface(1).group.addNames(names)
-	if len(names) != 2 || names[7] != near || names[8].Name != "Offlina" {
+	if len(names) != 2 || names[7] != near || names[8].Name != "Offlina" || names[8].Race != 7 {
 		t.Fatalf("names %+v", names)
 	}
 	query := func(names map[uint64]ViewCharacter) []sentPacket {
@@ -236,7 +236,7 @@ func TestLiveSceneAnswersNamesOfGroupMembersOutOfView(t *testing.T) {
 	if sent := query(names); len(sent) != 1 || !bytes.Contains(sent[0].body, []byte("Offlina\x00")) {
 		t.Fatalf("answer %+v", sent)
 	}
-	// Coming into view adds the race and class to the same name.
+	// A changed race or class refreshes the same name.
 	before := liveFrame{publicNames: names}
 	after := liveFrame{publicNames: map[uint64]ViewCharacter{7: near, 8: {GUID: 8, Name: "Offlina", Race: 1, Class: 5}}}
 	sent := sentPackets(t, func(w *worldWire) error { return w.replacePublicNames(before, after) })
@@ -250,6 +250,9 @@ func TestLiveSceneRejectsUnusableGroups(t *testing.T) {
 		"unknown leader": func(g *liveGroup) { g.LeaderGUID = 99 },
 		"repeated":       func(g *liveGroup) { g.Members[1].GUID = 7 },
 		"unnamed":        func(g *liveGroup) { g.Members[1].Name = "" },
+		"no race":        func(g *liveGroup) { g.Members[1].Race = 0 },
+		"no such race":   func(g *liveGroup) { g.Members[1].Race = 9 },
+		"no class":       func(g *liveGroup) { g.Members[1].Class = 0 },
 		"empty":          func(g *liveGroup) { g.Members = nil; g.LeaderGUID = 1 },
 	} {
 		s := uiFixture(t)

@@ -145,6 +145,9 @@ func initialSpells(spells []uint32) []byte {
 type liveGroupMember struct {
 	GUID      uint64 `json:"guid,string"`
 	Name      string `json:"name"`
+	Race      uint8  `json:"raceId"`
+	Class     uint8  `json:"classId"`
+	Gender    uint8  `json:"gender"`
 	Online    bool   `json:"online"`
 	Subgroup  uint8  `json:"subgroup"`
 	Flags     uint8  `json:"flags"`
@@ -165,13 +168,24 @@ type liveGroup struct {
 	Members    []liveGroupMember `json:"members"` // everyone but the watched character
 }
 
+// The client draws a portrait for each named member out of view, and crashes
+// on a race that does not exist. An incomplete member is never sent.
+func (m liveGroupMember) character() ViewCharacter {
+	return ViewCharacter{GUID: m.GUID, Name: m.Name, Race: m.Race, Class: m.Class, Gender: m.Gender}
+}
+
+func (m liveGroupMember) known() bool {
+	return validViewerCharacter(m.character()) && validCharacterName(m.Name) &&
+		int(m.Race) < len(nativeViewerDisplays) && nativeViewerDisplays[m.Race][0] != 0
+}
+
 func (g *liveGroup) valid(self uint64) bool {
 	if g == nil || !g.InGroup {
 		return g != nil
 	}
 	seen := map[uint64]bool{self: true}
 	for _, m := range g.Members {
-		if m.GUID == 0 || m.GUID>>48 != 0 || seen[m.GUID] || !validCharacterName(m.Name) || m.Subgroup > 7 {
+		if !m.known() || seen[m.GUID] || m.Subgroup > 7 {
 			return false
 		}
 		seen[m.GUID] = true
@@ -179,26 +193,15 @@ func (g *liveGroup) valid(self uint64) bool {
 	return len(g.Members) > 0 && len(g.Members) < 40 && g.Subgroup <= 7 && seen[g.LeaderGUID]
 }
 
-// Members out of view have no race or class here, only their real name.
 func (g *liveGroup) addNames(names map[uint64]ViewCharacter) {
 	if g == nil {
 		return
 	}
 	for _, m := range g.Members {
 		if _, seen := names[m.GUID]; !seen {
-			names[m.GUID] = ViewCharacter{GUID: m.GUID, Name: m.Name}
+			names[m.GUID] = m.character()
 		}
 	}
-}
-
-func (world *worldWire) sendName(guid uint64, name string) error {
-	world.namesMu.RLock()
-	defer world.namesMu.RUnlock()
-	c, ok := world.liveNames[guid]
-	if !ok {
-		c = ViewCharacter{GUID: guid, Name: name}
-	}
-	return world.write(opcode.SMSGNameQueryResponse, viewerNameResponse(c))
 }
 
 func (g *liveGroup) list(counter uint32) []byte {
@@ -324,10 +327,10 @@ func (ui liveInterface) sendGroup(world *worldWire, previous *liveGroup, sequenc
 	}
 	// Names first. The client labels a frame it has no name for "Unknown".
 	for _, m := range ui.group.Members {
-		if before[m.GUID].Name == m.Name {
+		if before[m.GUID].character() == m.character() {
 			continue
 		}
-		if err := world.sendName(m.GUID, m.Name); err != nil {
+		if err := world.write(opcode.SMSGNameQueryResponse, viewerNameResponse(m.character())); err != nil {
 			return err
 		}
 	}
