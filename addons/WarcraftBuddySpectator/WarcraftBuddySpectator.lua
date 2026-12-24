@@ -74,6 +74,10 @@ startup:SetScript("OnEvent", function(_, event)
         keepCombatLogFlowing()
         if live then
             showSpectatorActionBars()
+            -- In combat the stock raid window cannot lay itself out behind its
+            -- closed panel. UIParent.lua says so once in chat. Nothing on
+            -- screen is missing, so mark that line as already shown.
+            INTERFACE_ACTION_BLOCKED_SHOWN = true
         end
         if ChatFrame1 then
             -- The playback realm stores no chat settings, so the frame can
