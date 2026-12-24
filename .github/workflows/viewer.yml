@@ -1,0 +1,44 @@
+# The spectator viewer program, built from one named commit. A recorder kit
+# pins the hash printed here.
+name: Viewer build
+
+on:
+  push:
+    branches: [main]
+    paths: ['cmd/observer-replay/**', '.github/workflows/viewer.yml']
+  pull_request:
+    paths: ['cmd/observer-replay/**', '.github/workflows/viewer.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The branch's own commit, not GitHub's temporary merge.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build
+        run: |
+          mkdir "$RUNNER_TEMP/viewer"
+          go build -o "$RUNNER_TEMP/viewer/observer-replay" ./cmd/observer-replay
+          go version -m "$RUNNER_TEMP/viewer/observer-replay" | grep vcs
+          sha256sum "$RUNNER_TEMP/viewer/observer-replay"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: observer-replay
+          path: ${{ runner.temp }}/viewer/observer-replay
+          if-no-files-found: error
+          retention-days: 30
