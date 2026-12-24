@@ -57,3 +57,24 @@ func TestLiveActionVisualsProjectsObservedFieldsAndChannelStop(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCombatWaitsForTheRaidInterface(t *testing.T) {
+	world := &worldWire{}
+	fighting := LiveActionVisuals{UnitFlagsKnown: true, UnitFlags: 0x00080000, ChannelSpellKnown: true, ChannelSpellID: 5}
+	atLogin := fighting.whileLoading(world)
+	if atLogin.UnitFlagsKnown || atLogin.ChannelSpellID != 5 {
+		t.Fatalf("combat reached the loading interface: %+v", atLogin)
+	}
+	peaceful := LiveActionVisuals{UnitFlagsKnown: true}
+	if peaceful.whileLoading(world) != peaceful {
+		t.Fatal("a character out of combat was withheld")
+	}
+	if _, err := handleViewerRequest(world, opcode.CMSGRequestRaidInfo, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded := fighting.whileLoading(world)
+	want := binary.LittleEndian.AppendUint32(nil, 0x00080000)
+	if body := loaded.updateFields(1, atLogin); !bytes.HasSuffix(body, want) {
+		t.Fatalf("combat was not sent after loading: %x", body)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"net"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agent-wow/agent-wow/internal/observercapture"
@@ -34,6 +35,7 @@ type worldWire struct {
 	trace       bool
 	keepOpen    bool
 	teleportAck chan struct{}
+	worldLoaded atomic.Bool // The stock interface has handled PLAYER_ENTERING_WORLD.
 	navScene    *navigationScene
 	navContext  context.Context
 	wireCapture *observercapture.Recorder
@@ -370,6 +372,8 @@ func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error)
 		return false, world.visibleCreatureQuery(body)
 	case opcode.CMSGItemQuerySingle:
 		return false, world.visibleItemQuery(body)
+	case opcode.CMSGRequestRaidInfo:
+		world.worldLoaded.Store(true)
 	case opcode.MSGMoveWorldportAck:
 		if len(body) == 0 {
 			select {

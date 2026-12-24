@@ -21,6 +21,16 @@ type LiveActionVisuals struct {
 // spectator and the actual cast or attack packets are separate observations.
 const viewerVisualUnitFlags = 0x00000400 | 0x00080000 // UNIT_FLAG_LOOTING | UNIT_FLAG_IN_COMBAT
 
+// The stock interface opens its raid groups once, as it enters the world, and
+// blocks that in combat. RaidFrame.lua asks for raid info in the same event.
+// Until then combat is not yet known to the client, never reported as over.
+func (v LiveActionVisuals) whileLoading(world *worldWire) LiveActionVisuals {
+	if v.UnitFlags&0x00080000 != 0 && !world.worldLoaded.Load() {
+		v.UnitFlagsKnown = false
+	}
+	return v
+}
+
 func (next LiveActionVisuals) sendChanges(world *worldWire, guid uint64, previous LiveActionVisuals) error {
 	if body := next.updateFields(guid, previous); body != nil {
 		if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
