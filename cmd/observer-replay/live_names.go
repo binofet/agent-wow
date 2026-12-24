@@ -118,7 +118,10 @@ func (world *worldWire) replacePublicNames(previous, current liveFrame) error {
 	world.liveNames = current.publicNames
 	world.creatures = current.creatures
 	for guid, c := range current.publicNames {
-		if (guid == previous.actor.GUID || previous.scene[guid].player) && previous.publicNames[guid].Name != c.Name {
+		old, named := previous.publicNames[guid]
+		// A group member first named from afar gains a race and class in view.
+		changed := old.Name != c.Name || old.Race != c.Race || old.Class != c.Class || old.Gender != c.Gender
+		if changed && (named || guid == previous.actor.GUID || previous.scene[guid].player) {
 			if err := world.write(opcode.SMSGNameQueryResponse, viewerNameResponse(c)); err != nil {
 				return err
 			}

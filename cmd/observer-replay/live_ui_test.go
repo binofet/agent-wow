@@ -70,10 +70,21 @@ func TestLiveSceneOwnInterfaceAtEntry(t *testing.T) {
 		}
 		return ui.sendGroup(w, nil, &liveSequence{})
 	})
-	if len(sent) != 5 || sent[0].op != opcode.SMSGInitialSpells || sent[1].op != opcode.SMSGActionButtons ||
-		sent[2].op != opcode.SMSGGroupList || sent[3].op != opcode.SMSGPartyMemberStats || sent[4].op != opcode.SMSGPartyMemberStats {
+	want := []uint16{opcode.SMSGInitialSpells, opcode.SMSGActionButtons, opcode.SMSGNameQueryResponse, opcode.SMSGNameQueryResponse,
+		opcode.SMSGGroupList, opcode.SMSGPartyMemberStats, opcode.SMSGPartyMemberStats}
+	if len(sent) != len(want) {
 		t.Fatalf("entry packets %+v", sent)
 	}
+	for i := range want {
+		if sent[i].op != want[i] {
+			t.Fatalf("entry packets %+v", sent)
+		}
+	}
+	// Names come before the group list, or the client's frames say "Unknown".
+	if !bytes.Contains(sent[2].body, []byte("Leadera\x00")) || !bytes.Contains(sent[3].body, []byte("Offlina\x00")) {
+		t.Fatalf("member names %q %q", sent[2].body, sent[3].body)
+	}
+	sent = append(sent[:2], sent[4:]...)
 	if want := []byte{0, 2, 0, 78, 0, 0, 0, 0, 0, 0xcb, 0x19, 0, 0, 0, 0, 0, 0}; !bytes.Equal(sent[0].body, want) {
 		t.Fatalf("spellbook %x", sent[0].body)
 	}
@@ -206,6 +217,31 @@ func TestLiveSceneOwnInterfaceChanges(t *testing.T) {
 	}
 	if group, err := buddyparty.DecodeGroupList(packets[0].body, 1, "Maldan"); err != nil || group.InGroup {
 		t.Fatal("left group", group, err)
+	}
+}
+
+func TestLiveSceneAnswersNamesOfGroupMembersOutOfView(t *testing.T) {
+	near := ViewCharacter{GUID: 7, Name: "Leadera", Race: 1, Class: 1}
+	names := map[uint64]ViewCharacter{7: near}
+	uiFixture(t).ownInterface(1).group.addNames(names)
+	if len(names) != 2 || names[7] != near || names[8].Name != "Offlina" {
+		t.Fatalf("names %+v", names)
+	}
+	query := func(names map[uint64]ViewCharacter) []sentPacket {
+		return sentPackets(t, func(w *worldWire) error {
+			w.liveNames = names
+			return w.liveNameQuery(binary.LittleEndian.AppendUint64(nil, 8))
+		})
+	}
+	if sent := query(names); len(sent) != 1 || !bytes.Contains(sent[0].body, []byte("Offlina\x00")) {
+		t.Fatalf("answer %+v", sent)
+	}
+	// Coming into view adds the race and class to the same name.
+	before := liveFrame{publicNames: names}
+	after := liveFrame{publicNames: map[uint64]ViewCharacter{7: near, 8: {GUID: 8, Name: "Offlina", Race: 1, Class: 5}}}
+	sent := sentPackets(t, func(w *worldWire) error { return w.replacePublicNames(before, after) })
+	if len(sent) != 1 || !bytes.Equal(sent[0].body, viewerNameResponse(after.publicNames[8])) {
+		t.Fatalf("refresh %+v", sent)
 	}
 }
 

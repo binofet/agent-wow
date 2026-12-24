@@ -179,6 +179,28 @@ func (g *liveGroup) valid(self uint64) bool {
 	return len(g.Members) > 0 && len(g.Members) < 40 && g.Subgroup <= 7 && seen[g.LeaderGUID]
 }
 
+// Members out of view have no race or class here, only their real name.
+func (g *liveGroup) addNames(names map[uint64]ViewCharacter) {
+	if g == nil {
+		return
+	}
+	for _, m := range g.Members {
+		if _, seen := names[m.GUID]; !seen {
+			names[m.GUID] = ViewCharacter{GUID: m.GUID, Name: m.Name}
+		}
+	}
+}
+
+func (world *worldWire) sendName(guid uint64, name string) error {
+	world.namesMu.RLock()
+	defer world.namesMu.RUnlock()
+	c, ok := world.liveNames[guid]
+	if !ok {
+		c = ViewCharacter{GUID: guid, Name: name}
+	}
+	return world.write(opcode.SMSGNameQueryResponse, viewerNameResponse(c))
+}
+
 func (g *liveGroup) list(counter uint32) []byte {
 	if !g.InGroup {
 		body := binary.LittleEndian.AppendUint64([]byte{0x10, 0, 0, 0}, 0)
@@ -294,6 +316,21 @@ func (ui liveInterface) sendGroup(world *worldWire, previous *liveGroup, sequenc
 	if ui.group == nil || previous == nil && !ui.group.InGroup {
 		return nil
 	}
+	before := make(map[uint64]liveGroupMember)
+	if previous != nil {
+		for _, m := range previous.Members {
+			before[m.GUID] = m
+		}
+	}
+	// Names first. The client labels a frame it has no name for "Unknown".
+	for _, m := range ui.group.Members {
+		if before[m.GUID].Name == m.Name {
+			continue
+		}
+		if err := world.sendName(m.GUID, m.Name); err != nil {
+			return err
+		}
+	}
 	if previous == nil || !ui.group.sameRoster(previous) {
 		sequence.groupCounter++
 		if err := world.write(opcode.SMSGGroupList, ui.group.list(sequence.groupCounter)); err != nil {
@@ -302,12 +339,6 @@ func (ui liveInterface) sendGroup(world *worldWire, previous *liveGroup, sequenc
 	}
 	if !ui.group.InGroup {
 		return nil
-	}
-	before := make(map[uint64]liveGroupMember)
-	if previous != nil {
-		for _, m := range previous.Members {
-			before[m.GUID] = m
-		}
 	}
 	for _, m := range ui.group.Members {
 		if old, ok := before[m.GUID]; ok && old == m {

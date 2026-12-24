@@ -286,6 +286,7 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 		frame.ui = snapshot.ownInterface(p.GUID)
 		frame.states = p.WorldStates
 		frame.publicNames = frame.observedNames(p.CharacterName, snapshot.NearbyPlayers)
+		frame.ui.group.addNames(frame.publicNames)
 		frame.creatures = frame.observedCreatures(snapshot.NearbyCreatures)
 		if self, ok := frame.publicNames[p.GUID]; ok {
 			frame.actor.Name = self.Name
