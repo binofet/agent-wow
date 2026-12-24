@@ -169,8 +169,8 @@ func (p *liveCombatPlayback) directHits(launch liveCombatEvent, visible func(uin
 		if event.AtMS > launch.AtMS+liveCombatHitWindow || len(hits) == math.MaxUint8 {
 			break
 		}
-		if event.Kind == "hit" && event.Source == launch.Source && event.Spell == launch.Spell &&
-			!seen[event.Target] && visible(event.Target) {
+		if (event.Kind == "hit" || event.Kind == "heal") && event.Source == launch.Source &&
+			event.Spell == launch.Spell && !seen[event.Target] && visible(event.Target) {
 			seen[event.Target] = true
 			hits = append(hits, event.Target)
 		}

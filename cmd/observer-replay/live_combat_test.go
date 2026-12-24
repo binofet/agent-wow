@@ -98,6 +98,23 @@ func TestObservationCombatSpellAmounts(t *testing.T) {
 		combatPacket{opcode.SMSGSpellheallog, heal})
 }
 
+// A direct heal shows its cast landing on its target, then its amount.
+func TestObservationCombatHealLandsOnItsTarget(t *testing.T) {
+	frame := liveFrame{actor: ViewCharacter{GUID: 1}, scene: map[uint64]liveSceneUnit{2: {}}}
+	p := newLiveCombatPlayback(liveCombatFeed{})
+	defer p.timer.Stop()
+	now := time.Now()
+	p.add(combatFixture(t, `{"nextSequence":2,"events":[
+ {"sequence":1,"atMs":100,"kind":"go","source":"1","spell":2061,"castId":9},
+ {"sequence":2,"atMs":100,"kind":"heal","source":"1","target":"2","spell":2061,"amount":900,"over":100}]}`), now)
+	launch := append(combatWords([]byte{1, 1, 1, 1, 9}, 2061, 0x100, 7000), 1)
+	launch = combatWords(append(combatWords(launch, 2, 0), 0), 0)
+	heal := append(combatWords([]byte{1, 2, 1, 1}, 2061, 900, 100, 0), 0, 0)
+	expectCombat(t, playCombat(t, p, frame, now.Add(time.Minute)),
+		combatPacket{opcode.SMSGSpellGo, launch},
+		combatPacket{opcode.SMSGSpellheallog, heal})
+}
+
 func TestObservationCombatPlaysCastsAndSwingsOnTime(t *testing.T) {
 	frame := liveFrame{actor: ViewCharacter{GUID: 1}, scene: map[uint64]liveSceneUnit{2: {}, 3: {}}}
 	p := newLiveCombatPlayback(liveCombatFeed{NextSequence: 10})

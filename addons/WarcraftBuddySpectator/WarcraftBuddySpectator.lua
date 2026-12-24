@@ -205,7 +205,7 @@ startup:SetScript("OnEvent", function(_, event)
                             window:Show()
                             if settings.recountPlacement == "bottom-right" then
                                 window:ClearAllPoints()
-                                window:SetPoint("BOTTOMRIGHT", UIParent, "BOTTOMRIGHT", -16, 150)
+                                window:SetPoint("BOTTOMRIGHT", UIParent, "BOTTOMRIGHT", -16, 200)
                                 if type(window.SavePosition) == "function" then
                                     window:SavePosition()
                                 end
