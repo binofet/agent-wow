@@ -1947,6 +1947,18 @@ def select_observation(logfile, env, active, video, *, gpu=None):
         check_stop(logfile)
         return entry.stage if observation_clock.complete else None
 
+    def settled():
+        # The observer appends its log while we read. A record caught half
+        # written says nothing about the stage: read again, within a limit.
+        stage = None
+
+        def read():
+            nonlocal stage
+            stage = progress()
+            return stage is not None
+        wait_for(read, 5, "viewer log record stayed incomplete", logfile)
+        return stage
+
     def locate():
         nonlocal window
         progress()
@@ -1990,7 +2002,7 @@ def select_observation(logfile, env, active, video, *, gpu=None):
         # The source may disappear during typing or the status write. Bind
         # again immediately before each Return and reject unsolicited entry.
         expected = "ready" if action == "login" else "listed"
-        if progress() != expected:
+        if settled() != expected:
             raise RecordingEnded("ambiguous_viewer_entry")
         entry.advance(expected, action)
         viewer.ask(action.encode("ascii"))
@@ -1998,7 +2010,7 @@ def select_observation(logfile, env, active, video, *, gpu=None):
 
     # Same initial paint requirement as gpu_capture.synthetic_input.
     wait_paints(30)
-    if progress() != "ready" or entry.focus is None:
+    if settled() != "ready" or entry.focus is None:
         raise RuntimeError("local synthetic login unavailable")
     check_stop(logfile)
     viewer.ask(b"focus:" + entry.focus)
@@ -2016,7 +2028,7 @@ def select_observation(logfile, env, active, video, *, gpu=None):
     # An ignored Return or clean EOF ends the one watched world connection.
     wait_for(attached, None, "spectator did not enter the world", logfile)
     wait_paints(1)
-    if not attached():
+    if settled() != "attached" or not entry.synced or observation_clock.verified_ns <= 0:
         raise RecordingEnded("unconfirmed_viewer_entry")
     check_stop(logfile)
     receipts["selection"] = "confirmed"
