@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 from spectator.audio_capture import GameAudio
 from spectator.desktop_capture import CaptureError, TimestampedFrames
 from spectator.package_recorder import stage
-from spectator.ui_profile import import_ui_profile, lua_literal, read_recount_settings
+from spectator.ui_profile import import_ui_profile, lua_literal, read_recount_settings, write_viewer_settings
 
 
 class SpectatorUIProfileTest(unittest.TestCase):
@@ -103,7 +103,8 @@ class SpectatorPackageTest(unittest.TestCase):
         (addon / "Libs/lib.lua").write_text("-- library\n")
         self.instance = self.root / "metered"
         stage(self.observer, self.instance, recount=addon)
-        options = ("--observation-only", "--select-observation", "--full-game-ui", "--audio", "none", "--recount")
+        options = ("--observation-only", "--select-observation", "--full-game-ui", "--audio", "none", "--recount",
+                   "--render-backend", "dxvk", "--render-device", "fixture")
         launch = dict(display="offscreen", session="spc1-" + "0" * 32)
         recorder = self.run_launcher("PvP", "127.0.0.8", *options, "--viewer-character", "Maldan", **launch)
         recorder["verify_package"].__globals__["OFFSCREEN"] = False
@@ -113,13 +114,10 @@ class SpectatorPackageTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Recount does not match"):
             recorder["verify_package"]()
         for refused in (options, (*options, "--viewer-character", "../x")):
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
                 self.run_launcher("PvP", "127.0.0.8", *refused, **launch)
 
     def test_viewer_settings_are_the_clients_own(self):
-        sys.path.insert(0, str(Path(__file__).parent / "spectator"))
-        self.addCleanup(sys.path.pop, 0)
-        from ui_profile import write_viewer_settings
         write_viewer_settings(self.root, "Maldan", "Buddy Live", recount=True, raid_groups=True)
         account = self.root / "WTF/Account/OBSERVER"
         self.assertIn('["Maldan - Buddy Live"] = "Viewer"', (account / "SavedVariables/Recount.lua").read_text())
