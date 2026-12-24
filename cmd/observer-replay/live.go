@@ -49,12 +49,14 @@ type liveFrame struct {
 	visuals     LiveActionVisuals
 	scene       map[uint64]liveSceneUnit
 	combat      liveCombatFeed
+	ui          liveInterface
 }
 
 type liveSequence struct {
-	started   time.Time
-	moveOrder uint32
-	splineID  uint32
+	started      time.Time
+	moveOrder    uint32
+	splineID     uint32
+	groupCounter uint32
 }
 
 type buddySession struct {
@@ -110,6 +112,11 @@ type liveSnapshot struct {
 		PositionRevision uint64           `json:"positionRevision,string"`
 		WorldStates      map[uint32]int32 `json:"worldStates"`
 		Combat           liveCombatFeed
+		Auras            []liveAuraRow
+		ActionButtons    []liveActionButton `json:"actionButtons"`
+		KnownSpells      []uint32           `json:"knownSpells"`
+		ShapeshiftForm   *uint8             `json:"shapeshiftForm"`
+		Group            *liveGroup
 	}
 	DiscoveryAnchor *liveDiscoveryAnchor
 	SelfEquipment   []struct {
@@ -276,8 +283,10 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 	frame := liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals, scene: snapshot.scene(p.MapID, p.GUID)}
 	if b.observationOnly {
 		frame.combat = p.Combat
+		frame.ui = snapshot.ownInterface(p.GUID)
 		frame.states = p.WorldStates
 		frame.publicNames = frame.observedNames(p.CharacterName, snapshot.NearbyPlayers)
+		frame.ui.group.addNames(frame.publicNames)
 		frame.creatures = frame.observedCreatures(snapshot.NearbyCreatures)
 		if self, ok := frame.publicNames[p.GUID]; ok {
 			frame.actor.Name = self.Name
@@ -504,6 +513,9 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				if err := next.visuals.sendChanges(world, next.actor.GUID, previous.visuals); err != nil {
 					return err
 				}
+				if err := next.ui.sendChanges(world, next.actor.GUID, previous.ui, &sequence); err != nil {
+					return err
+				}
 				if next.states == nil {
 					next.states = previous.states
 				}
@@ -567,6 +579,9 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 	if b.observationOnly {
 		world.equipment.replace(frame)
 	}
+	if err := frame.ui.sendBeforeSelf(world); err != nil {
+		return err
+	}
 	at := uint32(time.Since(sequence.started).Milliseconds())
 	body := liveSelfCreate(frame.actor, frame.pose, at)
 	if body == nil {
@@ -577,8 +592,14 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 	}
 	// The client leaves its avatar's active aura types uninitialized until the
 	// first aura packet. A stray bit 273 (SPELL_AURA_X_RAY) then undresses every
-	// other player. Send the empty list a server sends at login, before any peer.
-	if err := world.write(opcode.SMSGAuraUpdateAll, packedGUID(frame.actor.GUID)); err != nil {
+	// other player. Send the full list, even an empty one, before any peer.
+	if err := world.write(opcode.SMSGAuraUpdateAll, auraList(frame.actor.GUID, frame.ui.auras)); err != nil {
+		return err
+	}
+	if err := frame.ui.sendForm(world, frame.actor.GUID, nil); err != nil {
+		return err
+	}
+	if err := frame.ui.sendGroup(world, nil, sequence); err != nil {
 		return err
 	}
 	// Keep the viewer as the same avatar for camera following. The stock

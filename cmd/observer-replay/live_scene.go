@@ -44,6 +44,7 @@ type liveObservedUnit struct {
 	ChannelSpellKnown bool            `json:"channelSpellKnown,omitempty"`
 	ChannelSpellID    uint32          `json:"channelSpellId,omitempty"`
 	ChannelObjectGUID uint64          `json:"channelObjectGuid,string,omitempty"`
+	Auras             []liveAuraRow   `json:"auras,omitempty"`
 }
 
 type liveVisibleItem struct {
@@ -81,6 +82,7 @@ type liveSceneUnit struct {
 	channelKnown                          bool
 	channelSpell                          uint32
 	channelObject                         uint64
+	auras                                 []liveAuraRow
 }
 
 func (p liveObservedUnit) visibleOn(mapID uint32, self uint64, player bool) bool {
@@ -126,7 +128,7 @@ func (s liveSnapshot) scene(mapID uint32, self uint64) map[uint64]liveSceneUnit 
 		if p.Scale != nil && *p.Scale > 0 && !math.IsNaN(float64(*p.Scale)) && !math.IsInf(float64(*p.Scale), 0) {
 			scale = *p.Scale
 		}
-		result[p.GUID] = liveSceneUnit{pose: p.ViewPose, character: c, player: player, entry: p.Entry, healthKnown: p.HealthKnown, flagsKnown: p.UnitFlagsKnown, dynamicKnown: p.DynamicFlagsKnown, flags: p.UnitFlags, dynamic: p.DynamicFlags, scale: scale, bytes1: p.UnitBytes1, channelKnown: p.ChannelSpellKnown, channelSpell: p.ChannelSpellID, channelObject: p.ChannelObjectGUID}
+		result[p.GUID] = liveSceneUnit{pose: p.ViewPose, character: c, player: player, entry: p.Entry, healthKnown: p.HealthKnown, flagsKnown: p.UnitFlagsKnown, dynamicKnown: p.DynamicFlagsKnown, flags: p.UnitFlags, dynamic: p.DynamicFlags, scale: scale, bytes1: p.UnitBytes1, channelKnown: p.ChannelSpellKnown, channelSpell: p.ChannelSpellID, channelObject: p.ChannelObjectGUID, auras: validAuras(p.Auras)}
 	}
 	add(s.Owner, true)
 	for _, p := range s.NearbyPlayers {
@@ -257,6 +259,9 @@ func sendLiveScene(world *worldWire, previous, next map[uint64]liveSceneUnit, se
 			if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
 				return err
 			}
+			if err := sendUnitAuras(world, u); err != nil {
+				return err
+			}
 			continue
 		}
 		if u.pose != old.pose {
@@ -274,6 +279,9 @@ func sendLiveScene(world *worldWire, previous, next map[uint64]liveSceneUnit, se
 				if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
 					return err
 				}
+				if err := sendUnitAuras(world, u); err != nil {
+					return err
+				}
 				continue
 			}
 			packet := liveFacingSplineGUID(id, old.pose, u.pose, sequence.splineID)
@@ -287,8 +295,19 @@ func sendLiveScene(world *worldWire, previous, next map[uint64]liveSceneUnit, se
 				return err
 			}
 		}
+		if err := sendAuraChanges(world, id, old.auras, u.auras); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// Most units have no aura. A new object starts without any.
+func sendUnitAuras(world *worldWire, u liveSceneUnit) error {
+	if len(u.auras) == 0 {
+		return nil
+	}
+	return world.write(opcode.SMSGAuraUpdateAll, auraList(u.character.GUID, u.auras))
 }
 
 func equalSceneFields(a, b []viewUpdateField) bool {
