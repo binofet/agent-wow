@@ -130,7 +130,7 @@ assert(saved == 0, "placement must wait for world/camera settling")
 tick(4.1)
 assert(saved == 1 and window.clamped and window.visible)
 assert(window.point[1] == "BOTTOMRIGHT" and window.point[2] == UIParent)
-assert(window.point[3] == "BOTTOMRIGHT" and window.point[4] == -16 and window.point[5] == 150)
+assert(window.point[3] == "BOTTOMRIGHT" and window.point[4] == -16 and window.point[5] == 200)
 assert(window.savedPoint == window.point)
 assert(window.width == 310 and window.height == 220 and window.scale == 0.8)
 assert(Recount.untouchedHistory.damage == 123 and screenshots == 0)
@@ -221,36 +221,20 @@ now = 200; tick(0.1)
 assert(combatLogClears == 0, "a real realm's combat log is not touched")
 ''')
 
-    def test_stalled_combat_log_is_restarted_for_recount(self):
+    def test_combat_log_never_stalls_for_recount(self):
         self.run_addon('''
 realm = "Buddy Live (Party Chat)"
 WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
 ''', '''
 enter()
-local watch = frames[#frames]
-assert(watch.events.COMBAT_LOG_EVENT_UNFILTERED and watch.events.UNIT_COMBAT)
-now = 102; tick(0.1)
-assert(combatLogClears == 0, "the login burst is still arriving")
-now = 103.5; tick(0.1)
-assert(combatLogClears == 1, "the replayed login burst can leave the log stalled")
--- Unit combat followed by combat-log events: the log is flowing.
-watch.scripts.OnEvent(watch, "UNIT_COMBAT")
-now = 104; watch.scripts.OnEvent(watch, "COMBAT_LOG_EVENT_UNFILTERED")
-now = 105; tick(0.1)
-assert(combatLogClears == 1, "a flowing combat log is left alone")
--- Unit combat with no combat-log event: the log stalled again.
-now = 110; watch.scripts.OnEvent(watch, "UNIT_COMBAT"); watch.scripts.OnEvent(watch, "UNIT_COMBAT")
-now = 110.5; tick(0.1)
-assert(combatLogClears == 1)
-now = 111.2; tick(0.1)
-assert(combatLogClears == 2, "stalled combat log restarted")
-now = 120; tick(0.1)
-assert(combatLogClears == 2, "one restart per stall")
--- A later world entry (loading screen) replays another burst.
+local clearer, before = frames[#frames], combatLogClears
+tick(0.1); tick(0.1)
+assert(combatLogClears == before + 2, "the log is cleared every frame")
+-- A later world entry (loading screen) does not add a second one.
 event("PLAYER_ENTERING_WORLD")
-assert(frames[#frames] == watch, "one watcher per client")
-now = 123.5; tick(0.1)
-assert(combatLogClears == 3)
+assert(frames[#frames] == clearer)
+tick(0.1)
+assert(combatLogClears == before + 3)
 ''')
 
     def test_missing_recount_and_optional_save_method_are_safe(self):

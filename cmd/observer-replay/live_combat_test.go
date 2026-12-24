@@ -71,6 +71,50 @@ func expectCombat(t *testing.T, got []combatPacket, want ...combatPacket) {
 	}
 }
 
+// spellDamageLog spells out the server's 32 bytes after target and caster:
+// school, absorb, resist, physical, unused, blocked, hit info and debug.
+func spellDamageLog(guids []byte, spell, amount, overkill uint32) []byte {
+	body := append(combatWords(guids, spell, amount, overkill), 1)
+	body = append(combatWords(body, 0, 0), 0, 0)
+	return append(combatWords(body, 0, 0), 0)
+}
+
+// A tick arrives without a launch. Its amount counts like any other.
+func TestObservationCombatSpellAmounts(t *testing.T) {
+	frame := liveFrame{actor: ViewCharacter{GUID: 1}, scene: map[uint64]liveSceneUnit{2: {}}}
+	p := newLiveCombatPlayback(liveCombatFeed{})
+	defer p.timer.Stop()
+	now := time.Now()
+	p.add(combatFixture(t, `{"nextSequence":6,"events":[
+ {"sequence":1,"atMs":100,"kind":"hit","source":"2","target":"1","spell":980,"amount":300,"over":20},
+ {"sequence":2,"atMs":110,"kind":"heal","source":"1","target":"2","spell":139,"amount":400,"over":50},
+ {"sequence":3,"atMs":120,"kind":"heal","source":"1","target":"9","spell":139,"amount":400},
+ {"sequence":4,"atMs":130,"kind":"hit","source":"9","target":"1","spell":980,"amount":300},
+ {"sequence":5,"atMs":140,"kind":"hit","source":"2","target":"1","spell":980,"amount":0},
+ {"sequence":6,"atMs":150,"kind":"heal","source":"1","target":"2","spell":0,"amount":7}]}`), now)
+	heal := append(combatWords([]byte{1, 2, 1, 1}, 139, 400, 50, 0), 0, 0)
+	expectCombat(t, playCombat(t, p, frame, now.Add(time.Minute)),
+		combatPacket{opcode.SMSGSpellnonmeleedamagelog, spellDamageLog([]byte{1, 1, 1, 2}, 980, 300, 20)},
+		combatPacket{opcode.SMSGSpellheallog, heal})
+}
+
+// A direct heal shows its cast landing on its target, then its amount.
+func TestObservationCombatHealLandsOnItsTarget(t *testing.T) {
+	frame := liveFrame{actor: ViewCharacter{GUID: 1}, scene: map[uint64]liveSceneUnit{2: {}}}
+	p := newLiveCombatPlayback(liveCombatFeed{})
+	defer p.timer.Stop()
+	now := time.Now()
+	p.add(combatFixture(t, `{"nextSequence":2,"events":[
+ {"sequence":1,"atMs":100,"kind":"go","source":"1","spell":2061,"castId":9},
+ {"sequence":2,"atMs":100,"kind":"heal","source":"1","target":"2","spell":2061,"amount":900,"over":100}]}`), now)
+	launch := append(combatWords([]byte{1, 1, 1, 1, 9}, 2061, 0x100, 7000), 1)
+	launch = combatWords(append(combatWords(launch, 2, 0), 0), 0)
+	heal := append(combatWords([]byte{1, 2, 1, 1}, 2061, 900, 100, 0), 0, 0)
+	expectCombat(t, playCombat(t, p, frame, now.Add(time.Minute)),
+		combatPacket{opcode.SMSGSpellGo, launch},
+		combatPacket{opcode.SMSGSpellheallog, heal})
+}
+
 func TestObservationCombatPlaysCastsAndSwingsOnTime(t *testing.T) {
 	frame := liveFrame{actor: ViewCharacter{GUID: 1}, scene: map[uint64]liveSceneUnit{2: {}, 3: {}}}
 	p := newLiveCombatPlayback(liveCombatFeed{NextSequence: 10})
@@ -99,13 +143,16 @@ func TestObservationCombatPlaysCastsAndSwingsOnTime(t *testing.T) {
 	expectCombat(t, playCombat(t, p, frame, at(1199)))
 	launch := append(combatWords(append(bytes.Clone(self), 9), 133, 0x100, 7000), 2)
 	launch = combatWords(append(combatWords(launch, 2, 0, 3, 0), 0), 0)
-	expectCombat(t, playCombat(t, p, frame, at(1200)), combatPacket{opcode.SMSGSpellGo, launch})
+	expectCombat(t, playCombat(t, p, frame, at(1200)),
+		combatPacket{opcode.SMSGSpellGo, launch},
+		combatPacket{opcode.SMSGSpellnonmeleedamagelog, spellDamageLog([]byte{1, 2, 1, 1}, 133, 70, 0)})
 
 	landed := append(combatWords([]byte{2, 0, 0, 0, 1, 2, 1, 1}, 12, 4), 1)
 	landed = combatWords(append(combatWords(landed, 1, 0x41400000, 12), 1), 0, 0)
 	unknown := append(combatWords([]byte{0, 0, 0, 0, 1, 1, 1, 2}, 0, 0), 1)
 	unknown = combatWords(append(combatWords(unknown, 1, 0, 0), 0), 0, 0)
 	expectCombat(t, playCombat(t, p, frame, at(5000)),
+		combatPacket{opcode.SMSGSpellnonmeleedamagelog, spellDamageLog([]byte{1, 1, 1, 2}, 133, 9, 0)},
 		combatPacket{opcode.SMSGAttackerstateupdate, landed},
 		combatPacket{opcode.SMSGAttackerstateupdate, unknown})
 	p.add(feed, base.Add(time.Second))

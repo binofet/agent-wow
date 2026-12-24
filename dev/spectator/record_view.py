@@ -112,6 +112,12 @@ parser.add_argument("--camera-orbit", choices=("none", "left", "right"), default
                     help="orbit once after entering the world, before the framing screenshot (default: none)")
 parser.add_argument("--ui-source", type=Path, metavar="GAME_DIR",
                     help="copy the watched character's installed addons and local UI settings from this game directory")
+parser.add_argument("--viewer-character", metavar="NAME",
+                    help="the watched character's real name, under which the client keeps its settings")
+parser.add_argument("--recount", action="store_true",
+                    help="show the packaged Recount meter, fed only by the observed combat records")
+parser.add_argument("--raid-groups", action="store_true",
+                    help="open the client's own frames for all eight raid groups when the character is in a raid")
 parser.add_argument("--scene-audio-fd", type=int)
 parser.add_argument("--scene-audio", action="store_true",
                     help="request isolated full-UI PCM evidence, retaining silent video on unavailable proof")
@@ -177,6 +183,11 @@ if args.full_game_ui:
     pvp = NAME == "PvP" and re.fullmatch(r"spc1-[0-9a-f]{32}", SESSION)
     if not FILTERED_GPU or args.audio != "none" or not (pve or pvp):
         parser.error("--full-game-ui requires a muted offscreen selection with a matching observer session")
+if args.recount or args.raid_groups:
+    if not args.full_game_ui or args.ui_source is not None:
+        parser.error("--recount and --raid-groups require --full-game-ui and no --ui-source")
+    if not re.fullmatch(r"[A-Za-z]{2,12}", args.viewer_character or ""):
+        parser.error("--recount and --raid-groups require --viewer-character")
 if args.observation_only and re.fullmatch(r"spc1-[0-9a-f]{32}", SESSION) and not args.full_game_ui:
     # No second way to record a WarcraftBuddy character: the game UI and the
     # real names it shows are part of every take.
@@ -803,7 +814,13 @@ def verify_package():
         key = f"addons/WarcraftBuddySpectator/{addon_name}"
         if sha256(addon_path.read_bytes()).hexdigest() != manifest["addonFiles"][key]:
             raise RuntimeError(f"The copied addon pin does not match {addon_name}")
-    for needed, name in ((args.ui_source is not None, "ui_profile.py"),
+    if args.recount:
+        listed = {name: want for name, want in manifest["addonFiles"].items() if name.startswith("addons/Recount/")}
+        found = {path.relative_to(PACKAGE).as_posix(): sha256(path.read_bytes()).hexdigest()
+                 for path in (PACKAGE / "addons/Recount").rglob("*") if path.is_file()}
+        if "addons/Recount/Recount.toc" not in listed or listed != found:
+            raise RuntimeError("The packaged Recount does not match the spectator package")
+    for needed, name in ((args.ui_source is not None or args.recount or args.raid_groups, "ui_profile.py"),
                          (args.audio == "game", "audio_capture.py"),
                          (OWNED_WINDOW, "desktop_capture.py"),
                          (True, "video_settings.py"), (not OWNED_WINDOW and not OFFSCREEN, "isolated_input.py"),
@@ -960,7 +977,9 @@ def prepare(env, video):
     shutil.copytree(TEMPLATE / "Interface", WORK / "Interface", symlinks=not OFFSCREEN, ignore=omit_template_spectator)
     addon_copy = WORK / "Interface" / "AddOns" / "WarcraftBuddySpectator"
     shutil.copytree(ADDON, addon_copy)
-    open_recount = "true" if args.ui_source is not None else "false"
+    if args.recount:
+        shutil.copytree(PACKAGE / "addons/Recount", WORK / "Interface/AddOns/Recount")
+    open_recount = "true" if args.ui_source is not None or args.recount else "false"
     capture_screenshot = "false" if OWNED_WINDOW or OFFSCREEN else "true"
     hide_controls = "true" if OFFSCREEN else "false"
     recount_placement = '"bottom-right"' if OFFSCREEN else "nil"
@@ -988,6 +1007,10 @@ def prepare(env, video):
         from ui_profile import import_ui_profile
         realm = "Buddy Live (Party Chat)" if args.party_chat else "Buddy Live"
         import_ui_profile(args.ui_source, WORK, NAME, realm)
+    if args.recount or args.raid_groups:
+        from ui_profile import write_viewer_settings
+        write_viewer_settings(WORK, args.viewer_character, "Buddy Live",
+                              recount=args.recount, raid_groups=args.raid_groups)
     if not OWNED_WINDOW and not OFFSCREEN:
         input_source = (PACKAGE / "isolated_input.py").read_text().replace(":193", DISPLAY)
         (WORK / "input.py").write_text(input_source)

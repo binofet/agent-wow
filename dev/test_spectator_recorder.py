@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 from spectator.audio_capture import GameAudio
 from spectator.desktop_capture import CaptureError, TimestampedFrames
 from spectator.package_recorder import stage
-from spectator.ui_profile import import_ui_profile, lua_literal, read_recount_settings
+from spectator.ui_profile import import_ui_profile, lua_literal, read_recount_settings, write_viewer_settings
 
 
 class SpectatorUIProfileTest(unittest.TestCase):
@@ -95,6 +95,35 @@ class SpectatorPackageTest(unittest.TestCase):
                          (Path(__file__).parent / "spectator/record_view.py").read_bytes())
         with self.assertRaises(FileExistsError):
             stage(self.observer, self.instance)
+
+    def test_recount_is_packaged_and_checked_whole(self):
+        addon = self.root / "Recount"
+        (addon / "Libs").mkdir(parents=True)
+        (addon / "Recount.toc").write_text("## Interface: 30300\n")
+        (addon / "Libs/lib.lua").write_text("-- library\n")
+        self.instance = self.root / "metered"
+        stage(self.observer, self.instance, recount=addon)
+        options = ("--observation-only", "--select-observation", "--full-game-ui", "--audio", "none", "--recount",
+                   "--render-backend", "dxvk", "--render-device", "fixture")
+        launch = dict(display="offscreen", session="spc1-" + "0" * 32)
+        recorder = self.run_launcher("PvP", "127.0.0.8", *options, "--viewer-character", "Maldan", **launch)
+        recorder["verify_package"].__globals__["OFFSCREEN"] = False
+        recorder["verify_package"]()
+        extra = self.instance / "addons/Recount/extra.lua"
+        extra.write_text("-- not packaged\n")
+        with self.assertRaisesRegex(RuntimeError, "Recount does not match"):
+            recorder["verify_package"]()
+        for refused in (options, (*options, "--viewer-character", "../x")):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                self.run_launcher("PvP", "127.0.0.8", *refused, **launch)
+
+    def test_viewer_settings_are_the_clients_own(self):
+        write_viewer_settings(self.root, "Maldan", "Buddy Live", recount=True, raid_groups=True)
+        account = self.root / "WTF/Account/OBSERVER"
+        self.assertIn('["Maldan - Buddy Live"] = "Viewer"', (account / "SavedVariables/Recount.lua").read_text())
+        raid = (account / "Buddy Live/Maldan/SavedVariables/Blizzard_RaidUI.lua").read_text()
+        self.assertEqual(raid.count('["point"] = "TOPLEFT"'), 8)
+        self.assertIn('["8"] = {["point"] = "TOPLEFT", ["relativePoint"] = "TOPLEFT", ["x"] = 416, ["y"] = -294', raid)
 
     def test_packaged_launcher_uses_platform_inputs_and_checks_helper_pins(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", "--audio", "game")

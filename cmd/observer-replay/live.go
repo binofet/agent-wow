@@ -408,6 +408,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 		b.publishNames(world, previous, party, nil)
 	}
 	previous = b.presentation.frame(previous)
+	previous.visuals = previous.visuals.whileLoading(world)
 	sequence := liveSequence{started: time.Now()}
 	if err := b.enter(world, opcode.SMSGLoginVerifyWorld, previous, &sequence); err != nil {
 		return err
@@ -474,6 +475,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				b.publishNames(world, next, party, nil)
 			}
 			next = b.presentation.frame(next)
+			next.visuals = next.visuals.whileLoading(world)
 			transferred := next.pose.MapID != previous.pose.MapID
 			if transferred {
 				if b.observationOnly && world.trace {
