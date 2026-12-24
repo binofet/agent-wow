@@ -70,6 +70,11 @@ func (v *visibleEquipment) replace(frame liveFrame) {
 		}
 	}
 	add(frame.actor)
+	for _, b := range frame.ui.buttons {
+		if b[1] == actionButtonItem {
+			entries[b[2]] = struct{}{}
+		}
+	}
 	for _, u := range frame.scene {
 		if u.player {
 			add(u.character)
