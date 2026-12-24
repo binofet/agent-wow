@@ -217,6 +217,7 @@ WarcraftBuddyRecorderCamera = nil
 enter(); settle()
 event("VARIABLES_LOADED")
 assert(#barToggles == 0 and barUpdates == 0 and SHOW_MULTI_ACTIONBAR_1 == nil)
+assert(INTERFACE_ACTION_BLOCKED_SHOWN == nil)
 now = 200; tick(0.1)
 assert(combatLogClears == 0, "a real realm's combat log is not touched")
 ''')
@@ -227,6 +228,7 @@ realm = "Buddy Live (Party Chat)"
 WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
 ''', '''
 enter()
+assert(INTERFACE_ACTION_BLOCKED_SHOWN == true, "no blocked-action line in a viewer's chat")
 local clearer, before = frames[#frames], combatLogClears
 tick(0.1); tick(0.1)
 assert(combatLogClears == before + 2, "the log is cleared every frame")
