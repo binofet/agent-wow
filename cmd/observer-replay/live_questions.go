@@ -3,9 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"log"
 	"sync"
 
-	"github.com/agent-wow/agent-wow/pkg/creaturequery"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
@@ -28,6 +28,8 @@ type openQuestions struct {
 	mu   sync.Mutex
 	open map[recordedQueryKey]openQuestion
 	pets map[uint64]livePet
+
+	unknown map[uint32]bool // Creature kinds without a template.
 }
 
 // livePet is a minion's creature entry and, once the source knows it, its own
@@ -150,27 +152,37 @@ func (world *worldWire) petNameQuery(body []byte) error {
 	return world.write(opcode.SMSGPetNameQueryResponse, append(binary.LittleEndian.AppendUint32(reply, pet.Named), 0))
 }
 
-// namedCreatureQuery answers by kind alone. A creature's GUID holds its kind,
-// so this names nothing the server did not name; a minion's kind comes from the
-// source. The sampled path also compares models, which a companion can fail.
+// namedCreatureQuery answers by kind alone. The client knows a kind only from a
+// packet of the server's, so this names nothing the server did not show. The
+// sampled path also compares GUIDs and models, which a companion can fail.
 func (world *worldWire) namedCreatureQuery(body []byte) (bool, error) {
 	if len(body) != 12 {
 		return false, nil
 	}
-	entry, guid := binary.LittleEndian.Uint32(body), binary.LittleEndian.Uint64(body[4:])
-	pet, template, err := world.questions.pet(guid)
+	templates, err := creatureTemplates()
 	if err != nil {
 		return false, err
 	}
-	if kind := creaturequery.EntryForGUID(guid); kind != 0 && guid>>52 != 0xF14 {
-		templates, err := creatureTemplates()
-		if err != nil {
-			return false, err
+	entry := binary.LittleEndian.Uint32(body)
+	if len(templates[entry]) < 77 {
+		if world.questions.missing(entry) {
+			log.Printf("No name for creature kind %d, asked for %#x", entry, binary.LittleEndian.Uint64(body[4:]))
 		}
-		pet.Entry, template = kind, templates[kind]
-	}
-	if len(template) < 77 || pet.Entry != entry {
 		return false, nil
 	}
-	return true, world.write(opcode.SMSGCreatureQueryResponse, template)
+	return true, world.write(opcode.SMSGCreatureQueryResponse, templates[entry])
+}
+
+// missing reports a kind without a template once.
+func (q *openQuestions) missing(entry uint32) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.unknown[entry] || len(q.unknown) >= maxOpenQuestions {
+		return false
+	}
+	if q.unknown == nil {
+		q.unknown = make(map[uint32]bool)
+	}
+	q.unknown[entry] = true
+	return true
 }
