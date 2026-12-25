@@ -35,6 +35,7 @@ type livePet struct {
 	GUID  uint64 `json:"guid,string"`
 	Entry uint32 `json:"entry"`
 	Name  string `json:"name"`
+	Named uint32 `json:"named"` // UNIT_FIELD_PET_NAME_TIMESTAMP
 }
 
 func livePets(rows []livePet) map[uint64]livePet {
@@ -138,8 +139,8 @@ func (world *worldWire) petNameQuery(body []byte) error {
 		return nil
 	}
 	reply := append(append(bytes.Clone(body[:4]), name...), 0)
-	// The time belongs to the name; zero matches a pet that was never renamed.
-	return world.write(opcode.SMSGPetNameQueryResponse, append(reply, 0, 0, 0, 0, 0))
+	// The client takes only a name as old as the minion says its name is.
+	return world.write(opcode.SMSGPetNameQueryResponse, append(binary.LittleEndian.AppendUint32(reply, pet.Named), 0))
 }
 
 func (world *worldWire) petCreatureQuery(body []byte) (bool, error) {

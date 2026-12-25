@@ -50,7 +50,7 @@ func TestQuestionsAskedTooEarlyAreAnsweredOnceKnown(t *testing.T) {
 		t.Fatal("open questions", len(world.questions.open))
 	}
 	world.liveNames = map[uint64]ViewCharacter{7: {GUID: 7, Name: "Dorfay", Race: 2, Class: 9}}
-	pets := livePets([]livePet{{GUID: pet, Entry: 1863, Name: "Helyana"}, {GUID: 9, Entry: 1, Name: "No minion"}})
+	pets := livePets([]livePet{{GUID: pet, Entry: 1863, Name: "Helyana", Named: 0x01020304}, {GUID: 9, Entry: 1, Name: "No minion"}})
 	if len(pets) != 1 {
 		t.Fatal("minions", pets)
 	}
@@ -58,7 +58,7 @@ func TestQuestionsAskedTooEarlyAreAnsweredOnceKnown(t *testing.T) {
 		t.Fatal(err)
 	}
 	both := append(answer(), answer()...)
-	if !bytes.Contains(both, []byte("Dorfay\x00")) || !bytes.Contains(both, []byte("Helyana\x00")) {
+	if !bytes.Contains(both, []byte("Dorfay\x00")) || !bytes.Contains(both, []byte("Helyana\x00\x04\x03\x02\x01\x00")) {
 		t.Fatalf("%q", both)
 	}
 	if len(world.questions.open) != 0 {

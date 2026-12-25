@@ -36,7 +36,8 @@ type worldWire struct {
 	keepOpen    bool
 	teleportAck chan struct{}
 	worldLoaded atomic.Bool // The stock interface has handled PLAYER_ENTERING_WORLD.
-	questions   *openQuestions // Set while packets are relayed.
+	// Set while packets are relayed.
+	questions   *openQuestions
 	navScene    *navigationScene
 	navContext  context.Context
 	wireCapture *observercapture.Recorder
