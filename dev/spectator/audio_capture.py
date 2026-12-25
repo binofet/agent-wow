@@ -18,6 +18,8 @@ CONFIG = """
 context.properties = {
     module.portal = false
     module.reserve-device = false
+    # The game asks for 256-sample cycles. A busy machine misses those.
+    default.clock.min-quantum = 1024
 }
 context.objects = [
     { factory = adapter

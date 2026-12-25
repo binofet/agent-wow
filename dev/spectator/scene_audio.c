@@ -223,7 +223,12 @@ static void take(struct pw_buffer *b) {
     struct packet *p = &packets[tail % SLOTS];
     p->tick = t.ticks - t.delay - behind;
     p->frames = c->size / 4;
-    if (started && p->tick < next_tick) stop();
+    if (started && p->tick < next_tick) {
+        // A changed cycle can overlap the block before it. Drop this one and
+        // go on from the count. A real step back still ends the sound.
+        if (next_tick - p->tick > 48000) stop();
+        return;
+    }
     // An interruption between the reads widens the bounds. Keep the closest try.
     uint64_t before = 0, wall = 0, after = 0;
     for (int i=0; i<16 && (!i || after - before > 1000); i++) {
