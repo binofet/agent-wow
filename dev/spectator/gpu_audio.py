@@ -265,6 +265,7 @@ class _RendererBuffer:
         self.binding = None
         self._attached = Event()
         self._lost = Event()
+        self.reason = None  # The first check that ended this sound, for the camera's log.
         self.lock = Lock()
         self.pending = self.last = None
         self._next = 0
@@ -275,11 +276,13 @@ class _RendererBuffer:
     def revoked(self):
         return self._lost.is_set()
 
-    def invalidate(self, consumer=None):
+    def invalidate(self, consumer=None, reason=None):
         # Neither packet reads nor validation ever hold this lock.
         with self.lock:
             if consumer is not None and self.consumer is not None and self.consumer is not consumer:
                 return
+            if not self._lost.is_set():
+                self.reason = reason
             self.pending = self.last = None
             self._lost.set()
             self._attached.set()
@@ -366,7 +369,7 @@ class _NativeReader:
         except (OSError, ValueError):
             pass
         finally:
-            self.buf.invalidate()
+            self.buf.invalidate(reason="the recorder closed its sound channel")
 
     def consume(self, packet):
         left, right = _pair(packet.start_ns), _pair(packet.end_ns)
@@ -394,13 +397,15 @@ class _NativeReader:
                 history.popleft()
 
     def run(self):
+        reason = None
         try:
             while not self.buf.revoked:
                 self.consume(self.receive())
-        except (OSError, ValueError, struct.error):
-            pass
+        except (OSError, ValueError, struct.error) as error:
+            # This reader's own fixed phrases, or only the kind of a system error.
+            reason = str(error) if type(error) is ValueError else type(error).__name__
         finally:
-            self.buf.invalidate()
+            self.buf.invalidate(reason=reason)
             self.history.clear()
             self.sock.close()
 
@@ -472,6 +477,11 @@ class SceneAudio:
         if buf is None or buf.consumer is not self._token:
             return False
         return buf._lost.wait()
+
+    @property
+    def reason(self):
+        """Which check ended the sound, or None when it was simply released."""
+        return None if self._buffer is None else self._buffer.reason
 
     @property
     def revoked(self):

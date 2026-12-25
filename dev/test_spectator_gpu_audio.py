@@ -88,7 +88,23 @@ class SceneAudioTest(unittest.TestCase):
             tx.close()
             reader.watch()
             self.assertTrue(sound.revoked)
+            self.assertEqual(sound.reason, "the recorder closed its sound channel")
             self.assertFalse(sound.current(result, *args))
+
+        # 24 Dec: sound ended 69 times in a day and no log said which check did it.
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with tx, patch.dict(status, launcherPid=20, rendererPid=21):
+            buf = _RendererBuffer(stream, None)
+            sound = SceneAudio(renderer=buf)
+            reader = sound._native = _NativeReader(rx, 20, buf)
+            for tick in (0, 48000):  # One quantum of the graph never arrived.
+                ns = 10**10 + tick // 48 * 1_000_000
+                tx.send(reader.header.pack(tick, ns, ns+1, 24000, 20, 21) + data[:96000])
+            reader.run()
+            self.assertTrue(buf.revoked)
+            self.assertEqual(sound.reason, "lost output interval")
+            buf.invalidate(reason="later")
+            self.assertEqual(sound.reason, "lost output interval")
 
         def prepared():
             binding = _binding(sample, args[1], 10)
