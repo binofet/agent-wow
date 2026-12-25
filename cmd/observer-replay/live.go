@@ -51,6 +51,7 @@ type liveFrame struct {
 	scene       map[uint64]liveSceneUnit
 	combat      liveCombatFeed
 	ui          liveInterface
+	pets        map[uint64]livePet
 }
 
 type liveSequence struct {
@@ -118,6 +119,7 @@ type liveSnapshot struct {
 		ActionButtons    []liveActionButton `json:"actionButtons"`
 		KnownSpells      []uint32           `json:"knownSpells"`
 		ShapeshiftForm   *uint8             `json:"shapeshiftForm"`
+		Pets             []livePet          `json:"pets"`
 		Group            *liveGroup
 	}
 	DiscoveryAnchor *liveDiscoveryAnchor
@@ -288,6 +290,7 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 		frame.combat = p.Combat
 		frame.ui = snapshot.ownInterface(p.GUID)
 		frame.states = p.WorldStates
+		frame.pets = livePets(p.Pets)
 		frame.publicNames = frame.observedNames(p.CharacterName, snapshot.NearbyPlayers)
 		frame.ui.group.addNames(frame.publicNames)
 		frame.creatures = frame.observedCreatures(snapshot.NearbyCreatures)

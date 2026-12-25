@@ -85,6 +85,7 @@ func (b *liveBuddy) sendPackets(ctx context.Context, world *worldWire) error {
 	if err != nil {
 		return err
 	}
+	world.questions.begin(frame.pets)
 	if err := world.replacePublicNames(liveFrame{}, frame); err != nil {
 		return err
 	}
@@ -210,6 +211,9 @@ func (b *liveBuddy) sampleBesidePackets(ctx context.Context, world *worldWire, p
 			return err
 		}
 		world.equipment.replace(next)
+		if err := world.questions.retry(world, next.pets); err != nil {
+			return err
+		}
 		if next.pose != previous.pose && !ownMovement.Load() {
 			// An older source does not say how the character itself moves.
 			at := uint32(time.Since(sequence.started).Milliseconds())

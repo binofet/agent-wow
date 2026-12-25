@@ -1,0 +1,67 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/worldconn"
+)
+
+func TestQuestionsAskedTooEarlyAreAnsweredOnceKnown(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	replies := make(chan []byte, 8)
+	go func() {
+		wire := worldconn.New(client)
+		for {
+			op, body, err := wire.ReadPacket()
+			if err != nil {
+				close(replies)
+				return
+			}
+			replies <- append(binary.LittleEndian.AppendUint16(nil, uint16(op)), body...)
+		}
+	}()
+	answer := func() []byte {
+		select {
+		case reply := <-replies:
+			return reply
+		case <-time.After(5 * time.Second):
+			t.Fatal("no answer")
+			return nil
+		}
+	}
+	world := &worldWire{Conn: server, questions: &openQuestions{}}
+	const pet = uint64(0xF140000700000001)
+	ask := func(op uint32, body []byte) {
+		world.questions.ask(op, body)
+		if _, err := handleViewerRequest(world, op, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask(opcode.CMSGNameQuery, binary.LittleEndian.AppendUint64(nil, 7))
+	ask(opcode.CMSGPetNameQuery, binary.LittleEndian.AppendUint64([]byte{7, 0, 0, 0}, pet))
+	if len(world.questions.open) != 2 {
+		t.Fatal("open questions", len(world.questions.open))
+	}
+	world.liveNames = map[uint64]ViewCharacter{7: {GUID: 7, Name: "Dorfay", Race: 2, Class: 9}}
+	pets := livePets([]livePet{{GUID: pet, Entry: 1863, Name: "Helyana"}, {GUID: 9, Entry: 1, Name: "No minion"}})
+	if len(pets) != 1 {
+		t.Fatal("minions", pets)
+	}
+	if err := world.questions.retry(world, pets); err != nil {
+		t.Fatal(err)
+	}
+	both := append(answer(), answer()...)
+	if !bytes.Contains(both, []byte("Dorfay\x00")) || !bytes.Contains(both, []byte("Helyana\x00")) {
+		t.Fatalf("%q", both)
+	}
+	if len(world.questions.open) != 0 {
+		t.Fatal("answered questions stay open")
+	}
+}
