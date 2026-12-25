@@ -181,7 +181,8 @@ if args.full_game_ui:
     # Never accept a battleground session under a PvE alias or vice versa.
     pve = NAME in ("World", "West") and re.fullmatch(r"aw-[0-9]+", SESSION)
     pvp = NAME == "PvP" and re.fullmatch(r"spc1-[0-9a-f]{32}", SESSION)
-    if not FILTERED_GPU or args.audio != "none" or not (pve or pvp):
+    # A replayed SPC1 take may carry the game's own sound. The live PvE aliases stay muted.
+    if not FILTERED_GPU or not (pve or pvp) or (args.audio != "none" and not pvp):
         parser.error("--full-game-ui requires a muted offscreen selection with a matching observer session")
 if args.recount or args.raid_groups:
     if not args.full_game_ui or args.ui_source is not None:
@@ -947,6 +948,9 @@ def copied_sound_config(config):
         match = re.fullmatch(r'(?i)SET (\w+) "([0-9.]+)"', line)
         if match and match[1].lower() in controls:
             settings[match[1].lower()] = match[2]
+    if args.full_game_ui:
+        # The viewer template keeps sound off. A full-UI take with --audio game is asked for its sound.
+        settings.update(sound_enableallsound="1", sound_enablesfx="1", sound_enableambience="1", sound_enablemusic="1")
     if args.sound_volume is not None:
         settings["sound_mastervolume"] = str(args.sound_volume)
     retained.extend(f'SET {key} "{value}"' for key, value in settings.items())
