@@ -389,12 +389,26 @@ class OffscreenRecorderTest(unittest.TestCase):
                        dict(session="another"), dict(observed=True)):
             with self.subTest(change=change), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.launcher(*args, **(spec | change))
-        for extra in (("--audio", "game"), ("--party-chat",), ("--event-feed",), ("--ui-source", ".")):
+        for extra in (("--party-chat",), ("--event-feed",), ("--ui-source", ".")):
             with self.subTest(extra=extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.launcher(*args, *extra, **spec)
         recorder = self.launcher(*args, **spec)
         self.addCleanup(recorder["observation_clock"].close)
         self.assertTrue(recorder["FILTERED_GPU"] and recorder["args"].full_game_ui)
+
+    def test_full_game_ui_pvp_take_can_carry_game_sound(self):
+        recorder = self.launcher("--observation-only", "--select-observation", "--full-game-ui", "--audio", "game",
+                                 name="PvP", session="spc1-" + "a" * 32, observed=False)
+        self.addCleanup(recorder["observation_clock"].close)
+        self.assertEqual(recorder["args"].audio, "game")
+        # The viewer template keeps sound off; a take asked for game sound turns it on.
+        config = recorder["copied_sound_config"](
+            'SET Sound_EnableAllSound "0"\nSET Sound_EnableSFX "0"\nSET Sound_EnableMusic "0"\n'
+            'SET Sound_EnableAmbience "0"\nSET Sound_MasterVolume "0.5"\n')
+        for key in ("sound_enableallsound", "sound_enablesfx", "sound_enablemusic", "sound_enableambience"):
+            self.assertIn(f'SET {key} "1"', config)
+            self.assertNotIn(f'SET {key} "0"', config)
+        self.assertIn('SET sound_mastervolume "0.5"', config)
 
     def test_full_game_ui_pvp_reaps_observer_before_wine_closes_the_world(self):
         from spectator.warcraft_handoff import _children_closed
