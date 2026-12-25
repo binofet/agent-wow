@@ -5,7 +5,9 @@
 #include <spa/buffer/meta.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <errno.h>
 #include <poll.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <limits.h>
 
@@ -16,7 +18,7 @@ static struct pw_stream *stream;
 static uint32_t sink = PW_ID_ANY, client = PW_ID_ANY;
 static uint32_t writers[2] = {PW_ID_ANY, PW_ID_ANY};
 static uint32_t serial;
-static int channel, ready, renderer, pulse, peer_fd = -1, setup, fence;
+static int channel = -1, ready = -1, launcher, renderer, pulse, peer_fd = -1, setup, fence;
 static bool started, format_ok, authenticated;
 static uint64_t next_tick;
 static struct spa_hook core_hook, registry_hook, stream_hook, client_hook;
@@ -27,13 +29,25 @@ static struct {
     struct spa_hook hook;
 } links[6]; // Two playback stereo pairs share sink ports; monitor has its own pair.
 static unsigned nlinks;
-static struct {
+/* Blocks waiting for the graph's acknowledgement or for the camera to read.
+ * A full queue drops new blocks. The reader sees the hole in the count. */
+#define SLOTS 64
+#define FRAMES 8192
+static struct packet {
     uint64_t tick, low, high, frames, launcher, root;
-    uint8_t data[96000 * 4];
-} packet;
-static size_t pending;
+    uint8_t data[FRAMES * 4];
+} packets[SLOTS];
+static unsigned head, tail, fenced; // Running counts. fenced: end of the acknowledged part.
+static bool fencing;
 
-static void stop(void) { _exit(1); }
+/* Name the failed check in the log and to the camera, then end. */
+static void stop_at(int line) {
+    int32_t code = line;
+    fprintf(stderr, "scene-audio stopped at line %d\n", line);
+    if (channel >= 0) (void)!send(channel, &code, sizeof(code), MSG_DONTWAIT | MSG_NOSIGNAL);
+    _exit(1);
+}
+#define stop() stop_at(__LINE__)
 static const char *prop(const struct spa_dict *p, const char *key) {
     const char *v = p ? spa_dict_lookup(p, key) : NULL;
     return v ? v : "";
@@ -172,48 +186,70 @@ static uint64_t ns(clockid_t clock) {
     if (clock_gettime(clock, &ts)) stop();
     return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
-static void process(void *data) {
-    (void)data;
-    struct pw_buffer *b = pw_stream_dequeue_buffer(stream);
-    if (!b) return;
+static void sync_core(void) {
+    if (fencing || head == tail) return;
+    if ((fence = pw_core_sync(core, PW_ID_CORE, 0)) < 0) stop();
+    fenced = tail;
+    fencing = true;
+}
+/* Copy one block. Skipping one leaves a hole in the count, never a wrong time. */
+static void take(struct pw_buffer *b) {
     if (!verified()) {
-        if (started || pw_stream_queue_buffer(stream, b) < 0) stop();
+        if (started) stop();
         return;
     }
+    if (tail - head == SLOTS) return;
     struct pw_time t = {0};
-    if (pending || pw_stream_get_time_n(stream, &t, sizeof(t)) < 0 ||
-        t.rate.num != 1 || t.rate.denom != 48000 || t.buffered || t.avail_buffers || t.queued ||
-        t.now <= 0 || b->time != (uint64_t)t.now || t.delay < 0 ||
+    if (pw_stream_get_time_n(stream, &t, sizeof(t)) < 0 ||
+        t.rate.num != 1 || t.rate.denom != 48000 || t.now <= 0 || t.delay < 0 ||
         b->buffer->n_datas != 1) stop();
+    if (b->time > (uint64_t)t.now || t.buffered) return;
     struct spa_data *d = b->buffer->datas;
     struct spa_chunk *c = d->chunk;
     struct spa_meta_header *h = spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(*h));
-    if (!d->data || !c || !c->size || c->size % 4 || c->stride != 4 ||
-        c->size > sizeof(packet.data) || c->offset > d->maxsize || c->size > d->maxsize-c->offset ||
-        (h && (h->offset || (h->flags & (SPA_META_HEADER_FLAG_DISCONT |
-            SPA_META_HEADER_FLAG_CORRUPTED | SPA_META_HEADER_FLAG_GAP))))) stop();
-    /* An EMPTY startup quantum establishes neither PCM nor a clock origin.
-     * Mixed flags are fatal even at startup. Once started, any hole is loss. */
-    if (c->flags && c->flags != SPA_CHUNK_FLAG_EMPTY) stop();
-    if (c->flags == SPA_CHUNK_FLAG_EMPTY || t.ticks < (uint64_t)t.delay) {
-        if (started || pw_stream_queue_buffer(stream, b) < 0) stop();
+    if (!d->data || !c) stop();
+    // Empty, corrupted and discontinuous blocks carry no usable sound.
+    if (!c->size || c->flags || (h && (h->offset || (h->flags & (SPA_META_HEADER_FLAG_DISCONT |
+            SPA_META_HEADER_FLAG_CORRUPTED | SPA_META_HEADER_FLAG_GAP))))) return;
+    if (c->size % 4 || c->stride != 4 || c->size > sizeof(packets[0].data) ||
+        c->offset > d->maxsize || c->size > d->maxsize-c->offset) stop();
+    /* The stream reports its newest cycle. A block that waited in the queue
+     * is older by the time between the two cycles. */
+    uint64_t behind = (((uint64_t)t.now - b->time) * 48000 + 500000000) / 1000000000;
+    if (t.ticks < (uint64_t)t.delay + behind) {
+        if (started) stop();
         return;
     }
-    packet.tick = t.ticks - t.delay;
-    packet.frames = c->size / 4;
-    if (started && packet.tick != next_tick) stop();
-    next_tick = packet.tick + packet.frames;
-    uint64_t before = ns(CLOCK_MONOTONIC);
-    uint64_t wall = ns(CLOCK_REALTIME);
-    uint64_t after = ns(CLOCK_MONOTONIC);
-    if (before < b->time || after < before) stop();
+    struct packet *p = &packets[tail % SLOTS];
+    p->tick = t.ticks - t.delay - behind;
+    p->frames = c->size / 4;
+    if (started && p->tick < next_tick) stop();
+    // An interruption between the reads widens the bounds. Keep the closest try.
+    uint64_t before = 0, wall = 0, after = 0;
+    for (int i=0; i<16 && (!i || after - before > 1000); i++) {
+        uint64_t x = ns(CLOCK_MONOTONIC), w = ns(CLOCK_REALTIME), y = ns(CLOCK_MONOTONIC);
+        if (y < x) stop();
+        if (!i || y - x < after - before) before = x, wall = w, after = y;
+    }
+    if (before < b->time) stop();
     __int128 delay = (__int128)t.delay * 1000000000;
-    packet.low = wall - (after - b->time) - (delay+47999)/48000;
-    packet.high = wall - (before - b->time) - delay/48000;
-    memcpy(packet.data, (uint8_t *)d->data + c->offset, c->size);
-    pending = offsetof(typeof(packet), data) + c->size;
+    p->low = wall - (after - b->time) - (delay+47999)/48000;
+    p->high = wall - (before - b->time) - delay/48000;
+    p->launcher = launcher;
+    p->root = renderer;
+    memcpy(p->data, (uint8_t *)d->data + c->offset, c->size);
+    next_tick = p->tick + p->frames;
+    tail++;
     started = true;
-    if (pw_stream_queue_buffer(stream, b) < 0 || (fence = pw_core_sync(core, PW_ID_CORE, 0)) < 0) stop();
+}
+static void process(void *data) {
+    (void)data;
+    struct pw_buffer *b;
+    while ((b = pw_stream_dequeue_buffer(stream))) {
+        take(b);
+        if (pw_stream_queue_buffer(stream, b) < 0) stop();
+    }
+    sync_core();
 }
 static const struct pw_stream_events audio_events = {
     PW_VERSION_STREAM_EVENTS, .process = process, .state_changed = state, .param_changed = params
@@ -238,14 +274,24 @@ static void done(void *data, uint32_t id, int seq) {
         const struct spa_pod *fmt = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &spec);
         if (pw_stream_connect(stream, PW_DIRECTION_INPUT, PW_ID_ANY, PW_STREAM_FLAG_MAP_BUFFERS |
                 PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT, &fmt, 1) < 0) stop();
-    } else if (pending && seq == fence) {
-        if (!verified() || send(channel, &packet, pending, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)pending) stop();
-        pending = 0;
+    } else if (fencing && seq == fence) {
+        fencing = false;
+        if (!verified()) stop();
+        while (head != fenced) {
+            struct packet *p = &packets[head % SLOTS];
+            size_t size = offsetof(struct packet, data) + p->frames * 4;
+            ssize_t sent = send(channel, p, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+            // A camera that is behind gets the rest after the next block.
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            if (sent != (ssize_t)size) stop();
+            head++;
+        }
         if (ready >= 0) {
             if (write(ready, "R", 1) != 1) stop();
             close(ready);
             ready = -1;
         }
+        sync_core();
     }
 }
 static void failure(void *d, uint32_t id, int seq, int res, const char *msg) {
@@ -256,7 +302,7 @@ int main(int argc, char **argv) {
     if (argc != 6) stop();
     channel = number(argv[1]); ready = number(argv[2]); renderer = number(argv[3]);
     pulse = number(argv[4]);
-    packet.launcher = getppid(); packet.root = renderer;
+    launcher = getppid();
     tag = getenv("WB_SCENE_TAG");
     if (!tag || !*tag) stop();
     pw_init(NULL, NULL);
@@ -265,7 +311,7 @@ int main(int argc, char **argv) {
     control = pw_main_loop_get_loop(loop);
     watch_pid(renderer);
     watch_pid(pulse);
-    watch_pid(packet.launcher);
+    watch_pid(launcher);
     if (!pw_loop_add_io(control, channel, SPA_IO_HUP | SPA_IO_ERR, false, lost, NULL)) stop();
     struct pw_context *context = pw_context_new(control, NULL, 0);
     if (!context || !(core = pw_context_connect_fd(context, number(argv[5]), NULL, 0))) stop();
