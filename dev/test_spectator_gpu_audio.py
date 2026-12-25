@@ -47,7 +47,9 @@ class SceneAudioTest(unittest.TestCase):
         rendered = b"abcd" + bytes(383996)
         self.assertEqual(scene_pcm([quantum(stream, 10, 96010, rendered)], stream, 10), (rendered, 7))
         self.assertIsNone(scene_pcm([first], stream, 10))
-        self.assertIsNone(scene_pcm([quantum(stream, 10, 96010, bytes(384000))], stream, 10))
+        silence = [quantum(stream, 10, 96010, bytes(384000))]
+        self.assertIsNone(scene_pcm(silence, stream, 10))
+        self.assertEqual(scene_pcm(silence, stream, 10, 7), (bytes(384000), 7))
 
     @patch("spectator.scene_blocks._checked", return_value=("WORLD", "generation"))
     def test_cut(self, checked):
@@ -97,7 +99,7 @@ class SceneAudioTest(unittest.TestCase):
             buf = _RendererBuffer(stream, None)
             sound = SceneAudio(renderer=buf)
             reader = sound._native = _NativeReader(rx, 20, buf)
-            for tick in (0, 48000):  # One quantum of the graph never arrived.
+            for tick in (0, 96000):  # More of the graph is missing than silence may cover.
                 ns = 10**10 + tick // 48 * 1_000_000
                 tx.send(reader.header.pack(tick, ns, ns+1, 24000, 20, 21) + data[:96000])
             reader.run()
@@ -105,6 +107,41 @@ class SceneAudioTest(unittest.TestCase):
             self.assertEqual(sound.reason, "lost output interval")
             buf.invalidate(reason="later")
             self.assertEqual(sound.reason, "lost output interval")
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with tx:
+            buf = _RendererBuffer(stream, None)
+            sound = SceneAudio(renderer=buf)
+            tx.send((123).to_bytes(4, "little"))
+            _NativeReader(rx, 20, buf).run()
+            self.assertEqual(sound.reason, "the sound helper stopped at line 123")
+
+        # 25 Dec: the graph clock slips a sample every 22 minutes, and a busy
+        # machine reads it late or misses a quantum. None of it ends the sound.
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with tx, rx, patch.dict(status, launcherPid=20, rendererPid=21,
+                               sceneAudio=dict(epoch="f"*32, state="isolated", helperPid=os.getpid())):
+            buf = _RendererBuffer(stream, None)
+            sound = SceneAudio(renderer=buf)
+            reader = sound._native = _NativeReader(rx, 20, buf)
+            #        graph tick, clock slip in ns, clock uncertainty in ns
+            for i, (tick, slip, width) in enumerate((
+                    (0, 0, 1), (24000, -30_000, 1), (48000, 0, 3_000_000), (84000, 0, 1),
+                    (108000, 0, 1), (132000, 0, 1), (156000, 0, 1), (180000, 0, 1))):
+                ns = 10**10 + tick * 1_000_000_000 // 48_000 + slip
+                tx.send(reader.header.pack(tick, ns, ns+width, 24000, 20, 21) + data[:96000])
+                reader.consume(reader.receive())
+                if i == 0:
+                    self.assertTrue(sound.attach(sample, args[1], 10))
+            # Two blocks finished before the camera asked for the first one.
+            self.assertFalse(buf.revoked)
+            self.assertEqual([buf.pending.sequence] + [b.sequence for b in buf.waiting], [0, 1])
+            result = sound.cut(*args)
+            self.assertEqual(result.pcm, data[:4*72000] + bytes(4*12000) + data[:4*12000])
+            self.assertEqual((buf.pending.sequence, len(buf.waiting)), (1, 0))
+            moved = 10**10 + 204000 * 1_000_000_000 // 48_000 + 50_000_000
+            tx.send(reader.header.pack(204000, moved, moved+1, 24000, 20, 21) + data[:96000])
+            with self.assertRaisesRegex(ValueError, "moved graph clock"):
+                reader.consume(reader.receive())
 
         def prepared():
             binding = _binding(sample, args[1], 10)

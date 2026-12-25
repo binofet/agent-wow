@@ -1,6 +1,6 @@
 """Timestamped isolated game audio for the recorder-owned GPU capture path."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import Event, Lock, Thread
 from collections import deque
@@ -268,6 +268,7 @@ class _RendererBuffer:
         self.reason = None  # The first check that ended this sound, for the camera's log.
         self.lock = Lock()
         self.pending = self.last = None
+        self.waiting = deque()  # Finished blocks behind pending, when the camera is late.
         self._next = 0
         self._offset = None
         self.consumer = None
@@ -284,6 +285,7 @@ class _RendererBuffer:
             if not self._lost.is_set():
                 self.reason = reason
             self.pending = self.last = None
+            self.waiting.clear()
             self._lost.set()
             self._attached.set()
 
@@ -309,22 +311,40 @@ class _RendererBuffer:
                     with self.lock:
                         # A concurrent or reentrant producer may have finished
                         # the previous interval during packet iteration.
-                        if (not self._lost.is_set() and self.pending is None and sequence == self._next
+                        if (not self._lost.is_set() and len(self.waiting) < 3 and sequence == self._next
                                 and (self._offset is None or self._offset == offset)):
                             self._offset = offset
-                            self.pending = block
+                            if self.pending is None:
+                                self.pending = block
+                            else:
+                                self.waiting.append(block)
                             self._next += 1
                             return True
         except Exception:
             pass
-        self.invalidate()
+        self.invalidate(reason="uncovered output")
         return False
 
 
+def _cell(pair):
+    """The exact UTC bounds of one 48 kHz position."""
+    ns = (pair * 1_000_000_000 + 47_999) // 48_000
+    return ns, ns
+
+
 class _NativeReader:
-    """One inherited recorder channel. No filesystem or device discovery."""
+    """One inherited recorder channel. No filesystem or device discovery.
+
+    The graph counts samples exactly, but its timer drops a fraction of a
+    nanosecond every cycle, so its clock slips one sample against UTC about
+    every 22 minutes. The first clear packet ties the count to UTC. Later
+    packets are placed by the count, and their clock only has to agree
+    within CLOCK_NS. Output missed for up to GAP samples becomes silence.
+    """
     header = struct.Struct("=6Q")
     cred = struct.Struct("3i")
+    CLOCK_NS = 10_000_000
+    GAP = 48_000
 
     def __init__(self, sock, launcher, buf):
         if (sock.family != socket.AF_UNIX or sock.type != socket.SOCK_SEQPACKET
@@ -336,10 +356,13 @@ class _NativeReader:
         self.peer = None
         self.history = deque()
         self.previous = None
+        self.offset = None  # UTC sample position less graph position.
 
     def receive(self):
         data, control, flags, _ = self.sock.recvmsg(
             self.header.size + 384000, socket.CMSG_SPACE(self.cred.size))
+        if len(data) == 4:
+            raise ValueError(f"the sound helper stopped at line {int.from_bytes(data, 'little')}")
         if flags or len(control) != 1 or len(data) <= self.header.size:
             raise ValueError("lost graph channel")
         level, kind, raw = control[0]
@@ -369,17 +392,31 @@ class _NativeReader:
         except (OSError, ValueError):
             pass
         finally:
+            # The packet reader may hold the helper's own last word. Give it a moment.
+            self.buf._lost.wait(0.5)
             self.buf.invalidate(reason="the recorder closed its sound channel")
 
     def consume(self, packet):
-        left, right = _pair(packet.start_ns), _pair(packet.end_ns)
-        if left is None or right is None or right-left != packet.graph[1]-packet.graph[0]:
-            raise ValueError("ambiguous graph clock")
+        first, last = packet.graph
+        if self.offset is None:
+            left = _pair(packet.start_ns)
+            if left is None:
+                return  # Too near a sample boundary to place. The next one may be clear.
+            self.offset = left - first
+        left, right = first + self.offset, last + self.offset
+        start, end = _cell(left), _cell(right)
+        low, high = packet.start_ns
+        if low > start[1] + self.CLOCK_NS or high < start[0] - self.CLOCK_NS:
+            raise ValueError("moved graph clock")
         history = self.history
-        if self.previous is not None and self.previous != (packet.graph[0], left):
-            raise ValueError("lost output interval")
-        self.previous = packet.graph[1], right
-        history.append(packet)
+        if self.previous is not None and self.previous != first:
+            missed = first - self.previous
+            if not 0 < missed <= self.GAP:
+                raise ValueError("lost output interval")
+            history.append(OutputQuantum(packet.stream, (self.previous, first),
+                                         _cell(left - missed), start, bytes(4 * missed), first))
+        self.previous = last
+        history.append(replace(packet, start_ns=start, end_ns=end))
         binding = self.buf.binding
         if binding is None:
             # Retain one candidate interval before the camera knows slot zero.
@@ -508,7 +545,7 @@ class SceneAudio:
                 with buf.lock:
                     block = buf.pending
                     if block is not None and block.sequence == sequence and not buf.revoked:
-                        buf.pending = None
+                        buf.pending = buf.waiting.popleft() if buf.waiting else None
                         buf.last = _Cut(binding, sequence, rows, block.pcm, block.digest)
                         return buf.last
         except Exception:
