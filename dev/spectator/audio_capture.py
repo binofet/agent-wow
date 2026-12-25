@@ -222,8 +222,10 @@ def scene_pcm(packets, source, start, offset=None):
     """Return an exact cut and its retained graph offset or mute.
 
     Only an authenticated producer may supply quanta. Device silence is
-    valid within a block, but no missing output may be synthesized.
+    valid within a block. The first block must carry sound; a stream that
+    has proved itself may then fall silent for a whole block.
     """
+    proved = offset is not None
     end = start + 96_000
     cursor = start
     data = bytearray()
@@ -247,5 +249,5 @@ def scene_pcm(packets, source, start, offset=None):
         data.extend(packet.pcm[4 * (cursor - left):4 * (min(right, end) - left)])
         cursor = min(right, end)
         if cursor == end:
-            return (bytes(data), offset) if any(data) else None
+            return (bytes(data), offset) if proved or any(data) else None
     return None
