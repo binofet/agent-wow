@@ -254,6 +254,8 @@ func (b *liveBuddy) sampleBesidePackets(ctx context.Context, world *worldWire, p
 // watched character. The viewer's own input stays off throughout.
 func (world *worldWire) relayObserved(ctx context.Context, gait *followGroundGait, packet capturePacket, elapsed, late time.Duration) (bool, error) {
 	self := gait.character.GUID
+	// Movement runs from its delivery, which a slow viewer can hold up.
+	playout := time.Now().Add(-elapsed - max(late, 0))
 	if packet.Direction == "client" {
 		op, body := gait.relay(packet.Opcode, packet.Payload, elapsed, late)
 		if body == nil {
@@ -276,7 +278,7 @@ func (world *worldWire) relayObserved(ctx context.Context, gait *followGroundGai
 	} else if err := world.writeCapturedFrame(ctx, packet.Opcode, packet.Payload); err != nil {
 		return false, err
 	}
-	if !gait.observeServer(packet, elapsed+max(late, 0)) {
+	if !gait.observeServer(packet, time.Since(playout)) {
 		return false, nil
 	}
 	return true, world.write(opcode.SMSGClientControlUpdate, append(packedGUID(self), 0))

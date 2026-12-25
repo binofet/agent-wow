@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"sync"
 
+	"github.com/agent-wow/agent-wow/pkg/creaturequery"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
@@ -49,6 +50,9 @@ func livePets(rows []livePet) map[uint64]livePet {
 }
 
 func (q *openQuestions) begin(pets map[uint64]livePet) {
+	if q == nil {
+		return
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.pets = pets
@@ -86,6 +90,9 @@ func (q *openQuestions) answered(op uint16, body []byte) {
 }
 
 func (q *openQuestions) retry(world *worldWire, pets map[uint64]livePet) error {
+	if q == nil {
+		return nil
+	}
 	q.mu.Lock()
 	q.pets = pets
 	var again []openQuestion
@@ -143,13 +150,27 @@ func (world *worldWire) petNameQuery(body []byte) error {
 	return world.write(opcode.SMSGPetNameQueryResponse, append(binary.LittleEndian.AppendUint32(reply, pet.Named), 0))
 }
 
-func (world *worldWire) petCreatureQuery(body []byte) (bool, error) {
+// namedCreatureQuery answers by kind alone. A creature's GUID holds its kind,
+// so this names nothing the server did not name; a minion's kind comes from the
+// source. The sampled path also compares models, which a companion can fail.
+func (world *worldWire) namedCreatureQuery(body []byte) (bool, error) {
 	if len(body) != 12 {
 		return false, nil
 	}
-	pet, template, err := world.questions.pet(binary.LittleEndian.Uint64(body[4:]))
-	if err != nil || len(template) < 77 || pet.Entry != binary.LittleEndian.Uint32(body) {
+	entry, guid := binary.LittleEndian.Uint32(body), binary.LittleEndian.Uint64(body[4:])
+	pet, template, err := world.questions.pet(guid)
+	if err != nil {
 		return false, err
+	}
+	if kind := creaturequery.EntryForGUID(guid); kind != 0 && guid>>52 != 0xF14 {
+		templates, err := creatureTemplates()
+		if err != nil {
+			return false, err
+		}
+		pet.Entry, template = kind, templates[kind]
+	}
+	if len(template) < 77 || pet.Entry != entry {
+		return false, nil
 	}
 	return true, world.write(opcode.SMSGCreatureQueryResponse, template)
 }

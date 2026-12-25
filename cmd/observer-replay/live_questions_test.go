@@ -61,6 +61,11 @@ func TestQuestionsAskedTooEarlyAreAnsweredOnceKnown(t *testing.T) {
 	if !bytes.Contains(both, []byte("Dorfay\x00")) || !bytes.Contains(both, []byte("Helyana\x00\x04\x03\x02\x01\x00")) {
 		t.Fatalf("%q", both)
 	}
+	const companion = uint64(0xF130001CE2000001) // Not in any sample.
+	ask(opcode.CMSGCreatureQuery, binary.LittleEndian.AppendUint64([]byte{0xE2, 0x1C, 0, 0}, companion))
+	if reply := answer(); !bytes.Contains(reply, []byte("Ancona Chicken\x00")) {
+		t.Fatalf("companion %q", reply)
+	}
 	if len(world.questions.open) != 0 {
 		t.Fatal("answered questions stay open")
 	}

@@ -377,7 +377,7 @@ func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error)
 	switch op {
 	case opcode.CMSGCreatureQuery:
 		if world.questions != nil {
-			if done, err := world.petCreatureQuery(body); done || err != nil {
+			if done, err := world.namedCreatureQuery(body); done || err != nil {
 				return false, err
 			}
 		}
