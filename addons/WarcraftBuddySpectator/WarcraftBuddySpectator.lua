@@ -1,4 +1,4 @@
-l-- The stock colours, 0 to 255. A realm without saved chat settings never sends
+-- The stock colours, 0 to 255. A realm without saved chat settings never sends
 -- them, and the client then writes every line in white.
 local CHAT_COLOURS = {
     SYSTEM = { 255, 255, 0 }, SAY = { 255, 255, 255 }, YELL = { 255, 64, 64 },
@@ -19,8 +19,7 @@ local CHAT_COLOURS = {
 
 local function colourChat()
     for kind, colour in pairs(CHAT_COLOURS) do
-        -- Written straight into the table the chat window reads. ChangeChatColor
-        -- would empty the window: the client then loads its saved settings.
+        -- The table the chat window reads. Nothing is stored as a setting.
         local info = ChatTypeInfo and ChatTypeInfo[kind]
         if info then
             info.r, info.g, info.b = colour[1] / 255, colour[2] / 255, colour[3] / 255
@@ -28,7 +27,7 @@ local function colourChat()
     end
 end
 
-ocal startup = CreateFrame("Frame")
+local startup = CreateFrame("Frame")
 local startRecorderCamera
 local stockCameraBindings = {
     {"BUTTON1", "CAMERAORSELECTORMOVE"},

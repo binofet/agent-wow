@@ -228,7 +228,6 @@ assert(#chatGroups == %d, "registered groups are not added twice")
 realm = "%s"
 WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
 ChatTypeInfo = { PARTY = {}, LOOT = {} }
-function ChangeChatColor() error("the client would drop the window's groups") end
 ''' % realm, '''
 enter()
 local party = ChatTypeInfo.PARTY
