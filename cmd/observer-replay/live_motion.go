@@ -13,6 +13,9 @@ const (
 	// discontinuity for this ground viewer. Snap it rather than drawing a path
 	// through unobserved terrain.
 	maxViewerSplineDistance = 5
+	// A flight master's mount makes 32 yards a second, 8 between two samples.
+	// One sample can be missed, so up to twice that is still flight, not a jump.
+	maxViewerFlightDistance = 16
 	viewerSplineMillis      = uint32(snapshotInterval / time.Millisecond)
 )
 
@@ -24,7 +27,7 @@ func livePoseUpdate(character ViewCharacter, previous, next ViewPose, splineID, 
 		return 0, nil
 	}
 	dx, dy, dz := float64(next.X)-float64(previous.X), float64(next.Y)-float64(previous.Y), float64(next.Z)-float64(previous.Z)
-	if dx*dx+dy*dy+dz*dz > maxViewerSplineDistance*maxViewerSplineDistance {
+	if dx*dx+dy*dy+dz*dz > maxViewerFlightDistance*maxViewerFlightDistance {
 		return opcode.MSGMoveTeleportAck, liveSelfMove(character, next, order, at)
 	}
 	return opcode.SMSGMonsterMove, liveFacingSpline(character, previous, next, splineID)
