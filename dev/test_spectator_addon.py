@@ -260,6 +260,29 @@ if filters[1] then
 end
 ''' % filters)
 
+    def test_the_group_a_viewer_finds_is_not_told_as_news(self):
+        self.run_addon('''
+realm = "Buddy Live"
+ERR_JOINED_GROUP_S, ERR_NEW_LOOT_METHOD_S = "%s joins the party.", "Looting changed to %s."
+ERR_SET_LOOT_THRESHOLD_S = "Loot threshold set to %s."
+function ChatFrame_AddMessageEventFilter(_, fn) drop = fn end
+''', '''
+event("PLAYER_LOGIN")
+local news = { "Somebody joins the party.", "Looting changed to Group Loot.", "Loot threshold set to Uncommon." }
+assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", news[1]) == false)
+event("PLAYER_ENTERING_WORLD")
+for _, text in ipairs(news) do
+    assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", text) == true, text)
+end
+for _, text in ipairs({ "Somebody joins the partyX", "Somebody has died.", "Quest accepted: A Test" }) do
+    assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", text) == false, text)
+end
+now = now + 11
+for _, text in ipairs(news) do
+    assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", text) == false, text)
+end
+''')
+
     def test_real_realm_chat_frame_is_untouched(self):
         self.run_addon('''
 realm = "A Regular Realm"
