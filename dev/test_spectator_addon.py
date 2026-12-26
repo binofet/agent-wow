@@ -221,6 +221,24 @@ event("PLAYER_ENTERING_WORLD")
 assert(#chatGroups == %d, "registered groups are not added twice")
 ''' % (expected, len(expected.split())))
 
+    def test_chat_lines_have_the_stock_colours(self):
+        for realm, coloured in (("Buddy Live", "true"), ("Buddy Playback", "true"), ("A Regular Realm", "false")):
+            with self.subTest(realm=realm):
+                self.run_addon('''
+realm = "%s"
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
+ChatTypeInfo = { PARTY = {}, LOOT = {} }
+''' % realm, '''
+enter()
+local party = ChatTypeInfo.PARTY
+assert((party.r == 170 / 255 and party.b == 1) == %s, "party talk is light blue")
+if party.r then
+    party.r = 1
+    event("VARIABLES_LOADED")
+    assert(party.r == 170 / 255, "stored settings that arrive later do not turn the lines white")
+end
+''' % coloured)
+
     def test_live_chat_frame_gains_what_is_heard_nearby(self):
         self.run_addon('''
 realm = "Buddy Live"
