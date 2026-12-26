@@ -53,6 +53,21 @@ end
 -- A viewer gets no input, so its client soon calls the player away and says so
 -- in chat. That is about the viewer, never about the character on screen.
 local ownLines
+-- The viewer learns the group it finds all at once, and its client tells that as
+-- news: somebody joins, looting changes. None of it happens at that moment.
+local GROUP_NEWS_SECONDS = 10
+local groupLines, enteredAt = {}, nil
+local function isOldGroupNews(text)
+    if not enteredAt or type(text) ~= "string" or GetTime() - enteredAt > GROUP_NEWS_SECONDS then
+        return false
+    end
+    for _, line in ipairs(groupLines) do
+        if string.find(text, line) then
+            return true
+        end
+    end
+    return false
+end
 local function hideOwnLines()
     if ownLines or type(ChatFrame_AddMessageEventFilter) ~= "function" then
         return
@@ -65,7 +80,19 @@ local function hideOwnLines()
             ownLines[#ownLines + 1] = string.match(text, "^(.-)%%s") or text
         end
     end
+    for _, name in ipairs({ "ERR_JOINED_GROUP_S", "ERR_RAID_MEMBER_ADDED_S", "ERR_RAID_YOU_JOINED",
+                            "ERR_NEW_LEADER_S", "ERR_NEW_LEADER_YOU", "ERR_NEW_LOOT_METHOD_S",
+                            "ERR_SET_LOOT_THRESHOLD_S" }) do
+        local text = _G[name]
+        if type(text) == "string" and text ~= "" then
+            local pattern = string.gsub(text, "([%^%$%(%)%.%[%]%*%+%-%?])", "%%%1")
+            groupLines[#groupLines + 1] = "^" .. string.gsub(pattern, "%%s", ".+") .. "$"
+        end
+    end
     ChatFrame_AddMessageEventFilter("CHAT_MSG_SYSTEM", function(_, _, text)
+        if isOldGroupNews(text) then
+            return true
+        end
         for _, start in ipairs(ownLines) do
             if start ~= "" and type(text) == "string" and string.sub(text, 1, #start) == start then
                 return true
@@ -130,6 +157,7 @@ startup:SetScript("OnEvent", function(_, event, name)
         return
     end
     if event == "PLAYER_ENTERING_WORLD" then
+        enteredAt = GetTime()
         restoreCameraBindings()
         keepCombatLogFlowing()
         if live then
