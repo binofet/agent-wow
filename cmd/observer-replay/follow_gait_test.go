@@ -240,6 +240,33 @@ func TestFollowGaitUsesOnlyKnownFiniteSourceSplineExpiry(t *testing.T) {
 	}
 }
 
+func TestFollowGaitWalksOnAfterAFlightHasArrived(t *testing.T) {
+	circle := midFlight(3, 3, 250)
+	circle[len(packedGUID(3))+18+2] |= 0x08 // Cyclic.
+	for name, test := range map[string]struct {
+		body []byte
+		ends bool
+	}{
+		"several points": {midFlight(3, 3, 250), true},
+		"the last point": {midFlight(3, 1, 250), true},
+		"cut off":        {midFlight(3, 3, 250)[:60], false},
+		"a circle":       {circle, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, ground := testGroundGait(t)
+			g.observeServer(capturePacket{Opcode: opcode.SMSGMonsterMove, Payload: test.body}, time.Second)
+			sample := gaitSample(t, 3, ground, 0)
+			if op, _ := g.relay(opcode.MSGMoveHeartbeat, sample, 1100*time.Millisecond, 0); op != 0 {
+				t.Fatal("a step in the middle of the flight")
+			}
+			// No packet tells of the landing.
+			if op, _ := g.relay(opcode.MSGMoveHeartbeat, sample, 1250*time.Millisecond, 0); (op != 0) != test.ends {
+				t.Fatalf("the first step after the landing: %#x", op)
+			}
+		})
+	}
+}
+
 func TestFollowGaitRelaysAFirstStopAfterCreate(t *testing.T) {
 	g, first := testGroundGait(t)
 	first.X += .25
