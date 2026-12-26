@@ -82,10 +82,11 @@ func newObservationInput(port int, session string, guid uint64) (*observationInp
 type observationScene struct {
 	Self struct {
 		liveSelfState
-		PositionRevision  uint64 `json:"positionRevision,string,omitempty"`
-		UnitFlagsKnown    bool   `json:"unitFlagsKnown,omitempty"`
-		UnitFlags         uint32 `json:"unitFlags,omitempty"`
-		VisiblePartyCount int    `json:"visiblePartyCount,omitempty"`
+		PositionRevision  uint64  `json:"positionRevision,string,omitempty"`
+		UnitFlagsKnown    bool    `json:"unitFlagsKnown,omitempty"`
+		UnitFlags         uint32  `json:"unitFlags,omitempty"`
+		UnitBytes1        *uint32 `json:"unitBytes1,omitempty"`
+		VisiblePartyCount int     `json:"visiblePartyCount,omitempty"`
 	} `json:"self"`
 	DiscoveryAnchor *liveDiscoveryAnchor `json:"discoveryAnchor,omitempty"`
 	NearbyPlayers   []liveObservedUnit   `json:"nearbyPlayers,omitempty"`

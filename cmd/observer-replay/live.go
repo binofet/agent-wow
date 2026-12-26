@@ -119,7 +119,11 @@ type liveSnapshot struct {
 		ActionButtons    []liveActionButton `json:"actionButtons"`
 		KnownSpells      []uint32           `json:"knownSpells"`
 		ShapeshiftForm   *uint8             `json:"shapeshiftForm"`
+<<<<<<< HEAD
 		Pets             []livePet          `json:"pets"`
+=======
+		UnitBytes1       *uint32            `json:"unitBytes1"`
+>>>>>>> kalecgos/self-stand-state
 		Group            *liveGroup
 	}
 	DiscoveryAnchor *liveDiscoveryAnchor
@@ -628,6 +632,9 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 		return err
 	}
 	sequence.splineID++
+	if err := frame.ui.sendStand(world, frame.actor.GUID, nil); err != nil {
+		return err
+	}
 	if err := frame.visuals.sendChanges(world, frame.actor.GUID, LiveActionVisuals{}); err != nil {
 		return err
 	}

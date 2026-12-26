@@ -129,6 +129,10 @@ func (b *liveBuddy) sendPackets(ctx context.Context, world *worldWire) error {
 	if err := frame.ui.sendGroup(world, nil, &sequence); err != nil {
 		return err
 	}
+	// The starting picture has the field, but not the message to a player who already sits.
+	if err := frame.ui.sendStand(world, frame.actor.GUID, nil); err != nil {
+		return err
+	}
 	if err := sendMatchStates(world, nil, frame); err != nil {
 		return err
 	}
@@ -230,8 +234,8 @@ func (b *liveBuddy) sampleBesidePackets(ctx context.Context, world *worldWire, p
 				sequence.moveOrder++
 			}
 		}
-		// Buffs and the stance arrive as packets.
-		next.ui.auras, next.ui.form = nil, nil
+		// Buffs, the stance, sitting and standing arrive as packets.
+		next.ui.auras, next.ui.form, next.ui.stand = nil, nil, nil
 		if err := next.ui.sendChanges(world, next.actor.GUID, liveInterface{
 			buttons: previous.ui.buttons, spells: slices.Clone(previous.ui.spells), group: previous.ui.group,
 		}, sequence); err != nil {
