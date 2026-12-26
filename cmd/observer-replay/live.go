@@ -119,11 +119,8 @@ type liveSnapshot struct {
 		ActionButtons    []liveActionButton `json:"actionButtons"`
 		KnownSpells      []uint32           `json:"knownSpells"`
 		ShapeshiftForm   *uint8             `json:"shapeshiftForm"`
-<<<<<<< HEAD
 		Pets             []livePet          `json:"pets"`
-=======
 		UnitBytes1       *uint32            `json:"unitBytes1"`
->>>>>>> kalecgos/self-stand-state
 		Group            *liveGroup
 	}
 	DiscoveryAnchor *liveDiscoveryAnchor
