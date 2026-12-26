@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"log"
+	"sync"
+
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+)
+
+// A packet can show somebody before the next sample says who it is. The client
+// asks once, and without an answer it labels them "Unknown" for good. Keep the
+// question and answer it as soon as the source knows.
+
+const (
+	maxOpenQuestions = 1024
+	maxQuestionTries = 1200 // Five minutes of samples.
+)
+
+type openQuestion struct {
+	op    uint32
+	body  []byte
+	tries int
+}
+
+type openQuestions struct {
+	mu   sync.Mutex
+	open map[recordedQueryKey]openQuestion
+	pets map[uint64]livePet
+
+	unknown map[uint32]bool // Creature kinds without a template.
+}
+
+// livePet is a minion's creature entry and, once the source knows it, its own
+// name.
+type livePet struct {
+	GUID  uint64 `json:"guid,string"`
+	Entry uint32 `json:"entry"`
+	Name  string `json:"name"`
+	Named uint32 `json:"named"` // UNIT_FIELD_PET_NAME_TIMESTAMP
+}
+
+func livePets(rows []livePet) map[uint64]livePet {
+	pets := make(map[uint64]livePet, len(rows))
+	for _, pet := range rows {
+		if pet.GUID>>52 == 0xF14 && pet.Entry != 0 && len(pet.Name) <= 48 {
+			pets[pet.GUID] = pet
+		}
+	}
+	return pets
+}
+
+func (q *openQuestions) begin(pets map[uint64]livePet) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.pets = pets
+}
+
+func (q *openQuestions) ask(op uint32, body []byte) {
+	if q == nil {
+		return
+	}
+	key := recordedRequestKey(op, body)
+	if key.id == 0 {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.open == nil {
+		q.open = make(map[recordedQueryKey]openQuestion)
+	}
+	if len(q.open) < maxOpenQuestions {
+		q.open[key] = openQuestion{op: op, body: bytes.Clone(body)}
+	}
+}
+
+func (q *openQuestions) answered(op uint16, body []byte) {
+	if q == nil {
+		return
+	}
+	key := recordedResponseKey(op, body)
+	if key.id == 0 {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.open, key)
+}
+
+func (q *openQuestions) retry(world *worldWire, pets map[uint64]livePet) error {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	q.pets = pets
+	var again []openQuestion
+	for key, question := range q.open {
+		if question.tries++; question.tries > maxQuestionTries {
+			delete(q.open, key)
+			continue
+		}
+		q.open[key] = question
+		again = append(again, question)
+	}
+	q.mu.Unlock()
+	for _, question := range again {
+		if _, err := handleViewerRequest(world, question.op, question.body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *openQuestions) pet(guid uint64) (livePet, []byte, error) {
+	if q == nil {
+		return livePet{}, nil, nil
+	}
+	q.mu.Lock()
+	pet, ok := q.pets[guid]
+	q.mu.Unlock()
+	if !ok {
+		return livePet{}, nil, nil
+	}
+	templates, err := creatureTemplates()
+	return pet, templates[pet.Entry], err
+}
+
+// petNameQuery gives a minion its own name. While the source does not know it,
+// the minion is called by its kind, as the client itself does for a creature.
+func (world *worldWire) petNameQuery(body []byte) error {
+	if len(body) != 12 {
+		return nil
+	}
+	pet, template, err := world.questions.pet(binary.LittleEndian.Uint64(body[4:]))
+	if err != nil {
+		return err
+	}
+	name := pet.Name
+	if name == "" && len(template) > 4 {
+		kind, _, _ := bytes.Cut(template[4:], []byte{0})
+		name = string(kind)
+	}
+	if name == "" {
+		return nil
+	}
+	reply := append(append(bytes.Clone(body[:4]), name...), 0)
+	// The client takes only a name as old as the minion says its name is.
+	return world.write(opcode.SMSGPetNameQueryResponse, append(binary.LittleEndian.AppendUint32(reply, pet.Named), 0))
+}
+
+// namedCreatureQuery answers by kind alone. The client knows a kind only from a
+// packet of the server's, so this names nothing the server did not show. The
+// sampled path also compares GUIDs and models, which a companion can fail.
+func (world *worldWire) namedCreatureQuery(body []byte) (bool, error) {
+	if len(body) != 12 {
+		return false, nil
+	}
+	templates, err := creatureTemplates()
+	if err != nil {
+		return false, err
+	}
+	entry := binary.LittleEndian.Uint32(body)
+	if len(templates[entry]) < 77 {
+		if world.questions.missing(entry) {
+			log.Printf("No name for creature kind %d, asked for %#x", entry, binary.LittleEndian.Uint64(body[4:]))
+		}
+		return false, nil
+	}
+	return true, world.write(opcode.SMSGCreatureQueryResponse, templates[entry])
+}
+
+// missing reports a kind without a template once.
+func (q *openQuestions) missing(entry uint32) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.unknown[entry] || len(q.unknown) >= maxOpenQuestions {
+		return false
+	}
+	if q.unknown == nil {
+		q.unknown = make(map[uint32]bool)
+	}
+	q.unknown[entry] = true
+	return true
+}

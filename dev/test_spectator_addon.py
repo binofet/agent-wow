@@ -245,6 +245,21 @@ if filters[1] then
 end
 ''' % filters)
 
+    def test_live_chat_frame_gains_what_is_heard_nearby_but_no_group_talk(self):
+        self.run_addon('''
+realm = "Buddy Live"
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
+ChatTypeGroup = {}
+for _, group in ipairs({ "SAY", "MONSTER_SAY", "LOOT", "GUILD", "OFFICER", "RAID", "PARTY", "WHISPER" }) do
+    ChatTypeGroup[group] = { "CHAT_MSG_" .. group }
+end
+''', '''
+enter()
+event("PLAYER_ENTERING_WORLD")
+table.sort(chatGroups)
+assert(table.concat(chatGroups, " ") == "LOOT MONSTER_SAY SAY SYSTEM", table.concat(chatGroups, " "))
+''')
+
     def test_real_realm_chat_frame_is_untouched(self):
         self.run_addon('''
 realm = "A Regular Realm"

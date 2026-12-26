@@ -148,6 +148,13 @@ startup:SetScript("OnEvent", function(_, event, name)
                 groups.PARTY = "CHAT_MSG_PARTY"
                 groups.PARTY_LEADER = "CHAT_MSG_PARTY_LEADER"
             end
+            -- What anyone standing there hears, and what the character gains.
+            -- Guild, officer, raid and whispered talk is not switched on here.
+            for _, group in ipairs({ "SAY", "YELL", "EMOTE", "MONSTER_SAY", "MONSTER_YELL", "MONSTER_EMOTE",
+                    "MONSTER_BOSS_EMOTE", "BG_HORDE", "BG_ALLIANCE", "BG_NEUTRAL", "SKILL", "LOOT", "MONEY",
+                    "COMBAT_XP_GAIN", "COMBAT_HONOR_GAIN", "COMBAT_FACTION_CHANGE", "ACHIEVEMENT" }) do
+                groups[group] = ChatTypeGroup and ChatTypeGroup[group] and ChatTypeGroup[group][1]
+            end
             for group, chatEvent in pairs(groups) do
                 if not ChatFrame1:IsEventRegistered(chatEvent) then
                     ChatFrame_AddMessageGroup(ChatFrame1, group)
