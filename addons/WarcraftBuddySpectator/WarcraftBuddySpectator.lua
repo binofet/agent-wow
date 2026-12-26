@@ -127,8 +127,7 @@ startup:SetScript("OnEvent", function(_, event, name)
         return
     end
     local realm = GetRealmName()
-    local partyChat = realm == "Buddy Live (Party Chat)"
-    local live = realm == "Buddy Live" or partyChat
+    local live = realm == "Buddy Live" or realm == "Buddy Live (Party Chat)"
     if realm ~= "Buddy Playback" and not live then
         return
     end
@@ -171,13 +170,9 @@ startup:SetScript("OnEvent", function(_, event, name)
             -- The playback realm stores no chat settings, so the frame can
             -- start without these groups. The live event feed is written as
             -- system lines.
-            local groups = { SYSTEM = "CHAT_MSG_SYSTEM" }
-            if partyChat then
-                groups.PARTY = "CHAT_MSG_PARTY"
-                groups.PARTY_LEADER = "CHAT_MSG_PARTY_LEADER"
-            end
+            local groups = { SYSTEM = "CHAT_MSG_SYSTEM", PARTY = "CHAT_MSG_PARTY",
+                PARTY_LEADER = "CHAT_MSG_PARTY_LEADER" }
             -- What anyone standing there hears, and what the character gains.
-            -- Guild, officer, raid and whispered talk is not switched on here.
             for _, group in ipairs({ "SAY", "YELL", "EMOTE", "MONSTER_SAY", "MONSTER_YELL", "MONSTER_EMOTE",
                     "MONSTER_BOSS_EMOTE", "BG_HORDE", "BG_ALLIANCE", "BG_NEUTRAL", "SKILL", "LOOT", "MONEY",
                     "COMBAT_XP_GAIN", "COMBAT_HONOR_GAIN", "COMBAT_FACTION_CHANGE", "ACHIEVEMENT" }) do
