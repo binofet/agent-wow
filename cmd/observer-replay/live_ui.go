@@ -282,10 +282,11 @@ type liveInterface struct {
 	spells  []uint32
 	group   *liveGroup
 	form    *uint8
+	stand   *uint32 // UNIT_FIELD_BYTES_1: sits, sleeps, kneels, sneaks.
 }
 
 func (s liveSnapshot) ownInterface(self uint64) liveInterface {
-	ui := liveInterface{auras: validAuras(s.Self.Auras), buttons: s.Self.ActionButtons, form: s.Self.ShapeshiftForm}
+	ui := liveInterface{auras: validAuras(s.Self.Auras), buttons: s.Self.ActionButtons, form: s.Self.ShapeshiftForm, stand: s.Self.UnitBytes1}
 	if s.Self.KnownSpells != nil && len(s.Self.KnownSpells) < 4096 {
 		ui.spells = slices.Clone(s.Self.KnownSpells)
 		slices.Sort(ui.spells)
@@ -368,6 +369,32 @@ func (ui liveInterface) sendForm(world *worldWire, guid uint64, previous *uint8)
 	return world.write(opcode.SMSGUpdateObject, formValues(guid, *ui.form))
 }
 
+func standValues(guid uint64, bytes1 uint32) []byte {
+	body := append(binary.LittleEndian.AppendUint32(nil, 1), 0) // VALUES update block
+	body = append(body, packedGUID(guid)...)
+	return appendViewFields(body, []viewUpdateField{{0x4a, bytes1}})
+}
+
+// A server changes the field, which others see, and tells the player's own
+// client about its stand state in a message of its own.
+func (ui liveInterface) sendStand(world *worldWire, guid uint64, previous *uint32) error {
+	var before uint32 // A new player object stands.
+	if previous != nil {
+		before = *previous
+	}
+	if ui.stand == nil || *ui.stand == before {
+		return nil
+	}
+	if err := world.write(opcode.SMSGUpdateObject, standValues(guid, *ui.stand)); err != nil {
+		return err
+	}
+	const lastStandState = 9
+	if state := byte(*ui.stand); state != byte(before) && state <= lastStandState {
+		return world.write(opcode.SMSGStandstateUpdate, []byte{state})
+	}
+	return nil
+}
+
 // Send what changed since the last sample, and keep what was not observed.
 func (ui *liveInterface) sendChanges(world *worldWire, guid uint64, previous liveInterface, sequence *liveSequence) error {
 	if ui.spells == nil {
@@ -405,6 +432,12 @@ func (ui *liveInterface) sendChanges(world *worldWire, guid uint64, previous liv
 	}
 	if ui.form == nil {
 		ui.form = previous.form
+	}
+	if err := ui.sendStand(world, guid, previous.stand); err != nil {
+		return err
+	}
+	if ui.stand == nil {
+		ui.stand = previous.stand
 	}
 	if err := sendAuraChanges(world, guid, previous.auras, ui.auras); err != nil {
 		return err
