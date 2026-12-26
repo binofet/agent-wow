@@ -74,9 +74,9 @@ window:SetPoint("CENTER", UIParent, "CENTER", 30, 40)
 function window:SavePosition() saved = saved + 1; self.savedPoint = self.point end
 Recount = { MainWindow = window, untouchedHistory = { damage = 123 } }
 
-local function event(name)
+local function event(name, arg)
     local startup = frames[1]
-    startup.scripts.OnEvent(startup, name)
+    startup.scripts.OnEvent(startup, name, arg)
 end
 local function shown(f)
     return f.visible and (not f.parent or shown(f.parent))
@@ -136,6 +136,26 @@ assert(window.width == 310 and window.height == 220 and window.scale == 0.8)
 assert(Recount.untouchedHistory.damage == 123 and screenshots == 0)
 tick(20); event("PLAYER_ENTERING_WORLD"); tick(20)
 assert(saved == 1 and #starts == 1 and #stops == 1, "startup is one-shot")
+''')
+
+    def test_settings_for_a_character_chosen_after_the_client_started(self):
+        self.run_addon('''
+realm = "Buddy Live"
+Recount.db = { profile = { ConfirmDeleteInstance = true, MainWindow = { Buttons = true, Position = { w = 140 } } },
+    profiles = { Viewer = { AutoDeleteNewInstance = false, MainWindow = { Position = { x = 0, y = 0, w = 240, h = 150 } } } } }
+function Recount:RestoreMainWindowPosition(x, y, w, h) restored = { x, y, w, h } end
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false,
+    recountProfile = "Viewer", raidGroups = { ["1"] = { x = 140 } } }
+''', '''
+enter()
+local profile = Recount.db.profile
+assert(profile.AutoDeleteNewInstance == false and profile.ConfirmDeleteInstance)
+assert(profile.MainWindow.Buttons and profile.MainWindow.Position.w == 240 and restored[3] == 240)
+RAID_PULLOUT_POSITIONS = {}
+event("ADDON_LOADED", "Blizzard_CombatText")
+assert(next(RAID_PULLOUT_POSITIONS) == nil)
+event("ADDON_LOADED", "Blizzard_RaidUI")
+assert(RAID_PULLOUT_POSITIONS["1"].x == 140)
 ''')
 
     def test_visible_controls_default_and_unrequested_position_are_preserved(self):
@@ -214,6 +234,31 @@ event("PLAYER_ENTERING_WORLD")
 table.sort(chatGroups)
 assert(table.concat(chatGroups, " ") == "LOOT MONSTER_SAY SAY SYSTEM", table.concat(chatGroups, " "))
 ''')
+
+    def test_viewer_does_not_say_that_it_is_away(self):
+        for realm, filters in (("Buddy Live", 1), ("Buddy Playback", 1), ("A Regular Realm", 0)):
+            with self.subTest(realm=realm):
+                self.run_addon('''
+realm = "%s"
+MARKED_AFK, MARKED_AFK_MESSAGE = "You are now Away.", "You are now Away: %%s"
+CLEARED_AFK = "You are no longer Away."
+filters = {}
+function ChatFrame_AddMessageEventFilter(name, fn) filters[#filters + 1] = { name, fn } end
+''' % realm, '''
+event("PLAYER_LOGIN"); event("PLAYER_LOGIN")
+assert(#filters == %d)
+if filters[1] then
+    assert(filters[1][1] == "CHAT_MSG_SYSTEM")
+    local drop = filters[1][2]
+    for _, text in ipairs({ "You are now Away: Away", "You are now Away.", "You are no longer Away." }) do
+        assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", text) == true, text)
+    end
+    for _, text in ipairs({ "You are now the group leader.", "Quest accepted: Away", "" }) do
+        assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", text) == false, text)
+    end
+    assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", nil) == false)
+end
+''' % filters)
 
     def test_real_realm_chat_frame_is_untouched(self):
         self.run_addon('''

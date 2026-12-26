@@ -125,6 +125,43 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertEqual(raid.count('["point"] = "TOPLEFT"'), 8)
         self.assertIn('["8"] = {["point"] = "TOPLEFT", ["relativePoint"] = "TOPLEFT", ["x"] = 416, ["y"] = -294', raid)
 
+    def test_viewer_settings_can_hold_for_a_character_chosen_later(self):
+        write_viewer_settings(self.root, None, "Buddy Live", recount=True, raid_groups=True)
+        account = self.root / "WTF/Account/OBSERVER"
+        saved = read_recount_settings((account / "SavedVariables/Recount.lua").read_text())
+        self.assertEqual(saved["profileKeys"], {})
+        self.assertIs(saved["profiles"]["Viewer"]["AutoDeleteNewInstance"], False)
+        self.assertFalse((account / "Buddy Live").exists())
+
+    def test_a_waiting_viewer_takes_one_valid_selection(self):
+        options = ("--observation-only", "--select-observation", "--full-game-ui", "--audio", "none", "--recount",
+                   "--raid-groups", "--render-backend", "dxvk", "--render-device", "fixture")
+        launch = dict(display="offscreen", session="spc1-" + "0" * 32)
+        for refused in (("--viewer-character", "Maldan"), ("--detach",)):
+            read, write = os.pipe()
+            self.addCleanup(os.close, read)
+            self.addCleanup(os.close, write)
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                self.run_launcher("PvP", "127.0.0.8", *options, *refused, "--selection-fd", str(read), **launch)
+        for sent, accepted in ((b'{"port": 4000, "guid": "77"}\n', True), (b'{"port": 4000}\n', False),
+                               (b'{"port": 0, "guid": "77"}\n', False), (b'{"port": 4000, "guid": "x"}\n', False),
+                               (b"", False)):
+            with self.subTest(sent=sent):
+                read, write = os.pipe()
+                recorder = self.run_launcher("PvP", "127.0.0.8", *options, "--selection-fd", str(read), **launch)
+                choose = recorder["await_selection"]
+                os.write(write, sent)
+                os.close(write)
+                with patch.dict(choose.__globals__, status=lambda *a, **k: None):
+                    if accepted:
+                        choose(lambda: None, {})
+                        self.assertEqual((choose.__globals__["PORT"], choose.__globals__["GUID"]), ("4000", "77"))
+                    else:
+                        with self.assertRaises((RuntimeError, recorder["RecordingEnded"])):
+                            choose(lambda: None, {})
+                        if not sent:
+                            os.close(read)
+
     def test_packaged_launcher_uses_platform_inputs_and_checks_helper_pins(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", "--audio", "game")
         self.assertEqual(recorder["TEMPLATE"], self.root / "prepared-viewer")

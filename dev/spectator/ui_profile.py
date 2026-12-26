@@ -151,8 +151,19 @@ def copy_recount_layout(source, target, from_key, to_key):
     (target / "Recount.lua").write_text("RecountDB = " + lua_literal(target_data) + "\n")
 
 
-def write_viewer_settings(work: Path, character: str, realm: str, *, recount=False, raid_groups=False):
-    """Settings files the client and Recount read by themselves. Nothing is copied from a player."""
+def raid_group_positions():
+    # What the stock client saves when a player drags the eight raid groups
+    # out. Two rows of four, right of the party frames, clear of the middle.
+    return {str(n + 1): dict(point="TOPLEFT", relativePoint="TOPLEFT", x=140 + n % 4 * 92, y=-110 - n // 4 * 184,
+                             settings={}) for n in range(8)}
+
+
+def write_viewer_settings(work: Path, character: str | None, realm: str, *, recount=False, raid_groups=False):
+    """Settings files the client and Recount read by themselves. Nothing is copied from a player.
+
+    Both are stored by character. Without one, the spectator addon takes
+    over this Recount profile and places the raid groups for whoever enters.
+    """
     account = work / "WTF" / "Account" / "OBSERVER"
     if recount:
         # Every camera is a new client, so there is never old data to ask about.
@@ -161,17 +172,14 @@ def write_viewer_settings(work: Path, character: str, realm: str, *, recount=Fal
                        MainWindow=dict(Position=dict(x=0, y=0, w=240, h=150)))
         folder = account / "SavedVariables"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (folder / "Recount.lua").write_text("RecountDB = " + lua_literal(
-            dict(profileKeys={f"{character} - {realm}": "Viewer"}, profiles=dict(Viewer=profile))) + "\n")
-    if raid_groups:
-        # What the stock client saves when a player drags the eight raid groups
-        # out. Two rows of four, right of the party frames, clear of the middle.
-        groups = {str(n + 1): dict(point="TOPLEFT", relativePoint="TOPLEFT", x=140 + n % 4 * 92, y=-110 - n // 4 * 184,
-                                   settings={}) for n in range(8)}
+        keys = {f"{character} - {realm}": "Viewer"} if character else {}
+        (folder / "Recount.lua").write_text(
+            "RecountDB = " + lua_literal(dict(profileKeys=keys, profiles=dict(Viewer=profile))) + "\n")
+    if raid_groups and character:
         folder = account / realm / character / "SavedVariables"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         (folder / "Blizzard_RaidUI.lua").write_text(
-            f"RAID_PULLOUT_POSITIONS = {lua_literal(groups)}\nRAID_SINGLE_POSITIONS = {{}}\n")
+            f"RAID_PULLOUT_POSITIONS = {lua_literal(raid_group_positions())}\nRAID_SINGLE_POSITIONS = {{}}\n")
 
 
 def import_ui_profile(source: Path, work: Path, name: str, realm: str):
