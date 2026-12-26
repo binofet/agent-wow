@@ -9,7 +9,9 @@ import struct
 import tempfile
 import unittest
 
-from spectator.spc1 import BATCH, BATTLEGROUNDS, CAST, COMBAT, COMBAT_AGE_MS, COMBAT_LIMIT, COUNT, ENTITY, FIELD, MOVE, RECORD, VALUES, Scene
+from spectator.spc1 import (BATCH, BATTLEGROUNDS, CAST, COMBAT, COMBAT_AGE_MS,
+                            COMBAT_LIMIT, COUNT, ENTITY, FIELD, MOVE, RECORD,
+                            VALUES, VISPACKET, VISUAL_AGE_MS, VISUAL_LIMIT, Scene)
 from spectator.spc1_input import BUS, DESCRIBE, SNAPSHOT, Watch
 
 
@@ -142,6 +144,80 @@ class SpectatorScene(unittest.TestCase):
                 scene.apply(batch(bad))
             with self.assertRaises(ValueError):
                 scene.snapshot()
+
+    def test_visual_packets_are_forwarded_unattributed_and_bounded(self):
+        def at(ms, kind, body, guid):
+            return RECORD.pack(kind, 0, RECORD.size + len(body), ms, guid) + body
+
+        scene = Scene(42, 489)
+        scene.apply(FIRST)
+        scene.apply(SECOND)
+        self.assertEqual(scene.snapshot()["self"]["visualPackets"], dict(nextSequence=0, events=[]))
+        # The producer records visual packets with actor 0; the packet body
+        # alone names the actors. Forward the exact bytes, hex-encoded.
+        scene.apply(batch(at(2000, 11, VISPACKET.pack(0x2F, 0) + bytes(range(8)), 0)))
+        feed = scene.snapshot()["self"]["visualPackets"]
+        self.assertEqual(feed, dict(nextSequence=1, events=[
+            dict(sequence=1, atMs=2000, opcode=0x2F, packet=bytes(range(8)).hex())]))
+        # Packet records never pollute the combat feed.
+        self.assertEqual(scene.snapshot()["self"]["combat"], dict(nextSequence=0, events=[]))
+        # An opcode the viewer has never seen stays a forwarded record.
+        scene.apply(batch(at(2000, 11, VISPACKET.pack(0x9999, 0) + b"\x01", 0), seq=18))
+        feed = scene.snapshot()["self"]["visualPackets"]
+        self.assertEqual((feed["nextSequence"], feed["events"][1]["opcode"]), (2, 0x9999))
+        # Bounded by count and age, like combat.
+        late = 2000 + VISUAL_AGE_MS + 1
+        packet = at(late, 11, VISPACKET.pack(1, 0) + b"\x00", 0)
+        scene.apply(batch(*[packet] * (VISUAL_LIMIT + 1), seq=19))
+        feed = scene.snapshot()["self"]["visualPackets"]
+        self.assertEqual((len(feed["events"]), feed["nextSequence"]), (VISUAL_LIMIT, VISUAL_LIMIT + 3))
+        self.assertEqual(feed["events"][0]["sequence"], 4)
+
+    def test_malformed_visual_packet_is_terminal(self):
+        for bad in (record(11, b"ab", guid=0),                 # no opcode header
+                    record(11, VISPACKET.pack(1, 7) + b"\x00", guid=0)):  # reserved set
+            scene = Scene(42, 489)
+            scene.apply(FIRST)
+            scene.apply(SECOND)
+            with self.assertRaises(ValueError):
+                scene.apply(batch(bad))
+            with self.assertRaises(ValueError):
+                scene.snapshot()
+
+    def test_melee_stance_slots_are_not_spells(self):
+        def at(ms, kind, body, guid):
+            return RECORD.pack(kind, 0, RECORD.size + len(body), ms, guid) + body
+
+        scene = Scene(42, 489)
+        scene.apply(FIRST)
+        scene.apply(SECOND)
+        # Reserved slots: (kind 0, spell 1) starts a stance, (kind 2, spell 0)
+        # stops one. The victim rides in the cast-time field, low 32 bits only.
+        scene.apply(batch(at(2000, 7, CAST.pack(0, 0, 0, 1, 43), 42),
+                          at(2500, 7, CAST.pack(2, 0, 0, 0, 0), 42)))
+        feed = scene.snapshot()["self"]["combat"]
+        self.assertEqual(feed, dict(nextSequence=2, events=[
+            dict(sequence=1, atMs=2000, source="42", target="43", kind="attack_start"),
+            dict(sequence=2, atMs=2500, source="42", kind="attack_stop")]))
+        # An unmatched victim low bits attribute nothing rather than guessing.
+        scene.apply(batch(at(3000, 7, CAST.pack(0, 0, 0, 1, 999), 43), seq=18))
+        # A second unit sharing the low 32 bits makes attribution ambiguous.
+        scene.apply(batch(avatar(43 + (1 << 32)), seq=19))
+        scene.apply(batch(at(4000, 7, CAST.pack(0, 0, 0, 1, 43), 42), seq=20))
+        feed = scene.snapshot()["self"]["combat"]
+        self.assertEqual(feed["events"][2:], [
+            dict(sequence=3, atMs=3000, source="43", kind="attack_start"),
+            dict(sequence=4, atMs=4000, source="42", kind="attack_start")])
+        # An unseen attacker stays unreported, like every other event.
+        scene.apply(batch(at(5000, 7, CAST.pack(0, 0, 0, 1, 42), 99), seq=21))
+        self.assertEqual(scene.snapshot()["self"]["combat"]["nextSequence"], 4)
+        # Spell ids 0/1 outside the exact contract pairings stay ordinary casts.
+        scene.apply(batch(at(6000, 7, CAST.pack(1, 9, 0, 1, 0), 42),
+                          at(6100, 7, CAST.pack(0, 9, 0, 0, 1500), 42),
+                          at(6200, 7, CAST.pack(2, 9, 0, 1, 0), 42), seq=22))
+        events = scene.snapshot()["self"]["combat"]["events"]
+        self.assertEqual([(e["kind"], e["spell"]) for e in events[-3:]],
+                         [("go", 1), ("start", 0), ("fail", 1)])
 
     def test_arathi_is_a_separate_binding(self):
         scene = Scene(42, 529, names={42: "Alpha", 43: "not a name"})

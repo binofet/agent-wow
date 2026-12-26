@@ -3,6 +3,8 @@
 SPC1 v1 (WarcraftBuddy src/spectator/spectator.h). The snapshot is split
 across batches with the *same* sequence as the first change. A discontinuity
 retires this object. Never patch a running camera from a second snapshot.
+Cast/combat records become sequenced events; type-11 visual packet records
+are forwarded as exact raw server packets, unattributed.
 """
 from collections import deque
 from dataclasses import dataclass
@@ -20,10 +22,17 @@ COUNT = Struct("<I")
 VALUES = Struct("<HH")
 CAST = Struct("<BBHII")
 COMBAT = Struct("<B3xQIII")
+VISPACKET = Struct("<HH")  # opcode, reserved; the raw server packet body follows
 CASTS = "start", "go", "fail"
 HITS = "melee", "hit", "hit"  # melee, spell damage, heal
 # Recent combat for readers polling every 250 ms. Bounded by count and age.
 COMBAT_LIMIT, COMBAT_AGE_MS = 512, 3000
+# Raw visual packet records share the same bounded recent-history contract.
+VISUAL_LIMIT, VISUAL_AGE_MS = 512, 3000
+# Reserved melee stance slots inside cast records (WarcraftBuddy
+# spectator.cpp on_melee_state): (cast kind, spell id) -> event kind. The
+# victim rides in the cast-time field as its low 32 bits.
+MELEE_STANCES = {(0, 1): "attack_start", (2, 0): "attack_stop"}
 # Wrath 12340, indices used by cmd/observer-replay/live_objects.go. Discard
 # inventory, quest state, selected targets, account-related fields and nonvisual data.
 VISUAL = {3, 0x14, 0x15, 0x16, 0x17, 0x18, 0x20, 0x36, 0x37, 0x3B, 0x43, 0x44, 0x45, 0x4A,
@@ -114,6 +123,8 @@ class Scene:
         self.seen = set()
         self.combat = deque(maxlen=COMBAT_LIMIT)
         self.combat_sequence = 0
+        self.visual = deque(maxlen=VISUAL_LIMIT)
+        self.visual_sequence = 0
         self.total = self.sequence = None
         self.ready = self.ended = False
 
@@ -188,6 +199,24 @@ class Scene:
         while self.combat[0]["atMs"] + COMBAT_AGE_MS < at:
             self.combat.popleft()
 
+    def _packet(self, at, opcode, body):
+        # A visual packet names its own actors inside the packet body; the
+        # record header carries none. Forward the exact bytes, unattributed.
+        self.visual_sequence += 1
+        self.visual.append(dict(sequence=self.visual_sequence, atMs=at,
+                                opcode=opcode, packet=bytes(body).hex()))
+        while self.visual[0]["atMs"] + VISUAL_AGE_MS < at:
+            self.visual.popleft()
+
+    def _stance(self, at, attacker, kind_name, victim_low):
+        # The producer truncates the victim guid to 32 bits. Attribute only an
+        # exact, unambiguous match among observed units; never guess.
+        target = None
+        if victim_low:
+            matches = [guid for guid in self.units if guid & 0xFFFFFFFF == victim_low]
+            target = matches[0] if len(matches) == 1 else None
+        self._event(at, attacker, target, kind=kind_name)
+
     def _update(self, kind, guid, data, at):
         # Clear is terminal even if the producer opened this batch before
         # updating the map. A self destroy also ends the original take.
@@ -226,12 +255,24 @@ class Scene:
             require(len(data) == CAST.size, "invalid cast")
             cast, wire_id, _, spell, duration = CAST.unpack(data)
             require(cast < len(CASTS), "invalid cast")
-            self._event(at, guid, kind=CASTS[cast], spell=spell, castId=wire_id, castTimeMs=duration)
+            stance = MELEE_STANCES.get((cast, spell))
+            if stance is not None:
+                # Reserved melee stance slot: an attack start/stop, not a spell.
+                self._stance(at, guid, stance, duration)
+            else:
+                self._event(at, guid, kind=CASTS[cast], spell=spell, castId=wire_id, castTimeMs=duration)
         elif kind == 8:
             require(len(data) == COMBAT.size, "invalid combat")
             hit, target, spell, amount, over = COMBAT.unpack(data)
             require(hit < len(HITS), "invalid combat")
             self._event(at, guid, target, kind=HITS[hit], spell=spell, amount=amount, over=over)
+        elif kind == 11:
+            require(len(data) >= VISPACKET.size, "invalid visual packet")
+            opcode, pad = VISPACKET.unpack_from(data)
+            require(not pad, "invalid visual packet")
+            # Unknown opcodes stay forwarded records: the opcode namespace is
+            # the server's, and only the render side decides what it plays.
+            self._packet(at, opcode, data[VISPACKET.size:])
         else:
             require(False, "unknown record")
 
@@ -258,4 +299,5 @@ class Scene:
             row["characterName"] = self.names[int(row["guid"])]
         # Inside self because scene consumers reject unknown top-level keys.
         player["combat"] = dict(nextSequence=self.combat_sequence, events=list(self.combat))
+        player["visualPackets"] = dict(nextSequence=self.visual_sequence, events=list(self.visual))
         return dict(self=player, nearbyPlayers=players, nearbyCreatures=creatures)
