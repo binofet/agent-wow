@@ -185,35 +185,75 @@ func (g *followGroundGait) observeMotion(packet capturePacket, now time.Duration
 	}
 }
 
-// Recognize only the complete, untransported stop and the ordinary linear
-// single-endpoint layouts emitted by the maintained spline writer. Packed
-// paths, transport, and other spline flags have no guessed expiry.
+// The parts of a spline packet's flags that change its layout or its end.
+const (
+	splineParabolic  = 0x00000800
+	splineCurve      = 0x00042000 // Flying, Catmull-Rom: every point in full.
+	splineCyclic     = 0x00080000
+	splineAnimation  = 0x00200000
+	splineFrozen     = 0x00400000
+	splineStop       = 1
+	splineFaceSpot   = 2
+	splineFaceTarget = 3
+	splineFaceAngle  = 4
+)
+
+// finiteFollowSpline tells how long an untransported spline takes. A flight that
+// arrives ends without another packet, so its own duration is the only word on
+// it. A packet that does not fit the layout to its last byte has no known end,
+// and neither has a circle. See AzerothCore PacketBuilder::WriteMonsterMove.
 func finiteFollowSpline(body []byte) (time.Duration, bool) {
 	if len(body) < 18 || body[0] > 1 || !validSplineXYZ(body[1:13]) {
 		return 0, false
 	}
-	flagsAt := 18
-	switch body[17] {
-	case 0:
-	case 1:
-		return 0, len(body) == flagsAt
-	case 4:
-		flagsAt += 4
-		if len(body) < flagsAt {
-			return 0, false
+	facing, rest := body[17], body[18:]
+	take := func(size int) []byte {
+		if len(rest) < size {
+			rest = nil
+			return make([]byte, size) // Zeroes: no duration, so no known end.
 		}
-		angle := math.Float32frombits(binary.LittleEndian.Uint32(body[18:22]))
-		if !(math.Abs(float64(angle)) <= 40000) {
+		part := rest[:size]
+		rest = rest[size:]
+		return part
+	}
+	word := func() uint32 { return binary.LittleEndian.Uint32(take(4)) }
+	switch facing {
+	case 0:
+	case splineStop:
+		return 0, len(rest) == 0
+	case splineFaceSpot:
+		take(12)
+	case splineFaceTarget:
+		take(8)
+	case splineFaceAngle:
+		if angle := math.Float32frombits(word()); !(math.Abs(float64(angle)) <= 40000) {
 			return 0, false
 		}
 	default:
 		return 0, false
 	}
-	if len(body) != flagsAt+24 || binary.LittleEndian.Uint32(body[flagsAt:]) != 0 ||
-		binary.LittleEndian.Uint32(body[flagsAt+8:]) != 1 || !validSplineXYZ(body[flagsAt+12:]) {
+	flags := word()
+	if flags&(splineCyclic|splineFrozen) != 0 {
 		return 0, false
 	}
-	duration := binary.LittleEndian.Uint32(body[flagsAt+4:])
+	if flags&splineAnimation != 0 {
+		take(5)
+	}
+	duration := word()
+	if flags&splineParabolic != 0 {
+		take(8)
+	}
+	points := int(word())
+	if points == 0 || points > len(rest) {
+		return 0, false
+	}
+	size := 12 + 4*(points-1) // The end in full, the points between packed.
+	if flags&splineCurve != 0 {
+		size = 12 * points
+	}
+	if len(rest) != size || !validSplineXYZ(rest[:12]) {
+		return 0, false
+	}
 	return time.Duration(duration) * time.Millisecond, duration != 0
 }
 
