@@ -32,6 +32,7 @@ type liveBuddy struct {
 	character       ViewCharacter
 	session         string
 	observationOnly bool
+	packets         bool // The input also carries the server's own packets.
 	ended           bool
 	initial         liveFrame
 	presentation    viewPresentation
@@ -50,6 +51,7 @@ type liveFrame struct {
 	scene       map[uint64]liveSceneUnit
 	combat      liveCombatFeed
 	ui          liveInterface
+	pets        map[uint64]livePet
 }
 
 type liveSequence struct {
@@ -64,6 +66,7 @@ type buddySession struct {
 	SessionID       string                  `json:"sessionId"`
 	CharacterGUID   string                  `json:"characterGuid"`
 	ObservationOnly bool                    `json:"observationOnly,omitempty"`
+	Packets         bool                    `json:"packets,omitempty"`
 }
 
 // liveSelfState contains only what the viewer uses to draw its own avatar.
@@ -116,6 +119,8 @@ type liveSnapshot struct {
 		ActionButtons    []liveActionButton `json:"actionButtons"`
 		KnownSpells      []uint32           `json:"knownSpells"`
 		ShapeshiftForm   *uint8             `json:"shapeshiftForm"`
+		Pets             []livePet          `json:"pets"`
+		UnitBytes1       *uint32            `json:"unitBytes1"`
 		Group            *liveGroup
 	}
 	DiscoveryAnchor *liveDiscoveryAnchor
@@ -164,6 +169,7 @@ func bindLiveBuddy(ctx context.Context, port int, profile ViewCharacter) (*liveB
 	}
 	buddy.session = session.SessionID
 	buddy.observationOnly = session.ObservationOnly
+	buddy.packets = session.ObservationOnly && session.Packets
 	return buddy, nil
 }
 
@@ -285,6 +291,7 @@ func (b *liveBuddy) readFrame(ctx context.Context) (liveFrame, error) {
 		frame.combat = p.Combat
 		frame.ui = snapshot.ownInterface(p.GUID)
 		frame.states = p.WorldStates
+		frame.pets = livePets(p.Pets)
 		frame.publicNames = frame.observedNames(p.CharacterName, snapshot.NearbyPlayers)
 		frame.ui.group.addNames(frame.publicNames)
 		frame.creatures = frame.observedCreatures(snapshot.NearbyCreatures)
@@ -309,7 +316,8 @@ func (e *liveRPCError) Error() string {
 }
 
 func (b *liveBuddy) readWithParams(ctx context.Context, method string, params any, result any) error {
-	if b.observationOnly && method != "session.describe" && method != "buddy-world.snapshot" {
+	if b.observationOnly && method != "session.describe" && method != "buddy-world.snapshot" &&
+		!(b.packets && method == packetsMethod) {
 		return errors.New("optional reads unavailable for observation input")
 	}
 	// The viewer never supplies RPC methods, arguments, or network addresses.
@@ -392,6 +400,9 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 		defer b.endObservation()
 		defer world.replacePublicNames(liveFrame{}, liveFrame{})
 		defer world.equipment.replace(liveFrame{})
+	}
+	if b.packets {
+		return b.sendPackets(ctx, world)
 	}
 	visuals := b.openVisualEvents(ctx)
 	party := b.readPartyNames(ctx)
@@ -618,6 +629,9 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 		return err
 	}
 	sequence.splineID++
+	if err := frame.ui.sendStand(world, frame.actor.GUID, nil); err != nil {
+		return err
+	}
 	if err := frame.visuals.sendChanges(world, frame.actor.GUID, LiveActionVisuals{}); err != nil {
 		return err
 	}

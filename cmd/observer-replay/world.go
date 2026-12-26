@@ -36,6 +36,8 @@ type worldWire struct {
 	keepOpen    bool
 	teleportAck chan struct{}
 	worldLoaded atomic.Bool // The stock interface has handled PLAYER_ENTERING_WORLD.
+	// Set while packets are relayed.
+	questions   *openQuestions
 	navScene    *navigationScene
 	navContext  context.Context
 	wireCapture *observercapture.Recorder
@@ -60,6 +62,7 @@ func (p *worldWire) read() (uint32, []byte, error) {
 		return 0, nil, err
 	}
 	op := binary.LittleEndian.Uint32(header[2:])
+	p.questions.ask(op, body)
 	if p.trace {
 		log.Printf("viewer → replay %s (%#x)", opcode.WorldName(op), op)
 	}
@@ -98,6 +101,7 @@ func (p *worldWire) write(op uint16, body []byte) error {
 	if err := writeFull(p.Conn, body); err != nil {
 		return err
 	}
+	p.questions.answered(op, body)
 	// The write lock gives capture the same packet order as the wire. Save
 	// only successful writes using the original clear opcode and body.
 	if p.wireCapture != nil {
@@ -137,6 +141,9 @@ func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr 
 	world := &worldWire{Conn: conn, trace: s.trace, keepOpen: s.keepOpen, teleportAck: make(chan struct{}, 1)}
 	if follow, ok := s.recording.(*followCapture); ok {
 		world.followNames = &followRosterNames{self: follow.character}
+	}
+	if buddy, ok := s.recording.(*liveBuddy); ok && buddy.packets {
+		world.questions = &openQuestions{}
 	}
 	if err := world.SetReadDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 		return err
@@ -369,7 +376,14 @@ func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error)
 	}
 	switch op {
 	case opcode.CMSGCreatureQuery:
+		if world.questions != nil {
+			if done, err := world.namedCreatureQuery(body); done || err != nil {
+				return false, err
+			}
+		}
 		return false, world.visibleCreatureQuery(body)
+	case opcode.CMSGPetNameQuery:
+		return false, world.petNameQuery(body)
 	case opcode.CMSGItemQuerySingle:
 		return false, world.visibleItemQuery(body)
 	case opcode.CMSGRequestRaidInfo:

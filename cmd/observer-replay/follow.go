@@ -468,38 +468,11 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 		if err := waitUntil(ctx, due); err != nil {
 			return err
 		}
-		if packet.Direction == "client" {
-			op, body := gait.relay(packet.Opcode, packet.Payload, elapsed, time.Since(due))
-			if body == nil {
-				continue
-			}
-			if op == opcode.MSGMoveTeleportAck {
-				if err := world.writeThenDisableLocalInput(op, body, f.character.GUID); err != nil {
-					return followSocketWriteError(ctx, err)
-				}
-			} else {
-				if err := world.write(op, body); err != nil {
-					return followSocketWriteError(ctx, err)
-				}
-			}
-			continue
-		}
-		if stop := gait.stopBeforeAuthority(packet); stop != nil {
-			if err := world.writeThenDisableLocalInput(opcode.MSGMoveTeleportAck, stop, f.character.GUID); err != nil {
-				return followSocketWriteError(ctx, err)
-			}
-		}
-		if mover := controlOffAfter(packet, f.character.GUID); mover != 0 {
-			if err := world.writeThenDisableLocalInput(packet.Opcode, packet.Payload, mover); err != nil {
-				return followSocketWriteError(ctx, err)
-			}
-		} else if err := world.writeCapturedFrame(ctx, packet.Opcode, packet.Payload); err != nil {
+		created, err := world.relayObserved(ctx, &gait, packet, elapsed, time.Since(due))
+		if err != nil {
 			return followSocketWriteError(ctx, err)
 		}
-		if gait.observeServer(packet, time.Since(playout)) {
-			if err := world.write(opcode.SMSGClientControlUpdate, append(packedGUID(f.character.GUID), 0)); err != nil {
-				return followSocketWriteError(ctx, err)
-			}
+		if created {
 			if partyReady != nil {
 				close(partyReady)
 				partyReady = nil

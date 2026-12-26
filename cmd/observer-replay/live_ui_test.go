@@ -220,6 +220,57 @@ func TestLiveSceneOwnInterfaceChanges(t *testing.T) {
 	}
 }
 
+// A character drinks sitting down, and gets up again.
+func TestLiveSceneSelfStandState(t *testing.T) {
+	const sneaks = 0x20000
+	at := func(bytes1 uint32) *uint32 { return &bytes1 }
+	for _, test := range []struct {
+		name         string
+		before, next *uint32
+		field        bool
+		state        int // -1: no message of its own.
+	}{
+		{"enters standing", nil, at(0), false, -1},
+		{"enters sitting", nil, at(1), true, 1},
+		{"sits down", at(0), at(1), true, 1},
+		{"stays seated", at(1), at(1), false, -1},
+		{"not observed", at(1), nil, false, -1},
+		{"gets up", at(1), at(0), true, 0},
+		{"sneaks", at(0), at(sneaks), true, -1},
+		{"unknown state", at(0), at(200), true, -1},
+	} {
+		sent := sentPackets(t, func(w *worldWire) error {
+			return liveInterface{stand: test.next}.sendStand(w, 1, test.before)
+		})
+		if test.field {
+			if len(sent) == 0 || sent[0].op != opcode.SMSGUpdateObject ||
+				readViewTestFields(t, sent[0].body[5+len(packedGUID(1)):])[0x4a] != *test.next {
+				t.Fatalf("%s: %+v", test.name, sent)
+			}
+			sent = sent[1:]
+		}
+		if test.state >= 0 {
+			if len(sent) != 1 || sent[0].op != opcode.SMSGStandstateUpdate || !bytes.Equal(sent[0].body, []byte{byte(test.state)}) {
+				t.Fatalf("%s: %+v", test.name, sent)
+			}
+			sent = nil
+		}
+		if len(sent) != 0 {
+			t.Fatalf("%s: %+v", test.name, sent)
+		}
+	}
+	var s liveSnapshot
+	if err := json.Unmarshal([]byte(`{"self":{"guid":"1","unitBytes1":1}}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	previous := s.ownInterface(1)
+	var missing liveInterface
+	sent := sentPackets(t, func(w *worldWire) error { return missing.sendChanges(w, 1, previous, &liveSequence{}) })
+	if len(sent) != 0 || missing.stand == nil || *missing.stand != 1 {
+		t.Fatalf("forgot the seat: %+v %+v", sent, missing)
+	}
+}
+
 func TestLiveSceneAnswersNamesOfGroupMembersOutOfView(t *testing.T) {
 	near := ViewCharacter{GUID: 7, Name: "Leadera", Race: 1, Class: 1}
 	names := map[uint64]ViewCharacter{7: near}

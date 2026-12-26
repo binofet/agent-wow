@@ -537,10 +537,13 @@ func TestObservationInputSelfFields(t *testing.T) {
 	if err := f.viewer.read(t.Context(), "buddy-world.snapshot", &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"healthKnown", "dynamicFlags", "unitBytes1", "entry"} {
+	for _, key := range []string{"healthKnown", "dynamicFlags", "entry"} {
 		if _, ok := snapshot.Self[key]; ok {
 			t.Errorf("unexpected self field %s", key)
 		}
+	}
+	if string(snapshot.Self["unitBytes1"]) != "11" {
+		t.Error("lost the watched character's stand state")
 	}
 	if len(snapshot.NearbyPlayers) != 2 || len(snapshot.NearbyCreatures) != 1 {
 		t.Fatal("expected owner, nearby player and creature")

@@ -91,6 +91,8 @@ func recordedRequestKey(op uint32, body []byte) recordedQueryKey {
 		response, size = opcode.SMSGItemQuerySingleResponse, 4
 	case opcode.CMSGCreatureQuery:
 		response, size = opcode.SMSGCreatureQueryResponse, 12
+	case opcode.CMSGPetNameQuery:
+		response, size = opcode.SMSGPetNameQueryResponse, 12
 	case opcode.CMSGGameobjectQuery:
 		response, size = opcode.SMSGGameobjectQueryResponse, 12
 	default:
@@ -123,6 +125,11 @@ func recordedResponseKey(op uint16, body []byte) recordedQueryKey {
 			return recordedQueryKey{}
 		}
 		return recordedQueryKey{op, uint64(entry &^ recordedQueryMissing)}
+	case opcode.SMSGPetNameQueryResponse:
+		if len(body) < 10 {
+			return recordedQueryKey{}
+		}
+		return recordedQueryKey{op, uint64(binary.LittleEndian.Uint32(body))} // The pet's number.
 	default:
 		return recordedQueryKey{}
 	}
