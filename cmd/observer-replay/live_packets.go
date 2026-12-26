@@ -196,7 +196,7 @@ func (f *livePacketFeed) play(ctx context.Context, world *worldWire, gait *follo
 			if err := waitUntil(ctx, due); err != nil {
 				return err
 			}
-			if row.moves(b.character.GUID) {
+			if row.moves(f.buddy.character.GUID) {
 				ownMovement.Store(true)
 			}
 			if _, err := world.relayObserved(ctx, gait, row.packet(), due.Sub(began), time.Since(due)); err != nil {
