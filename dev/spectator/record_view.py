@@ -152,6 +152,7 @@ parser.add_argument("--record-fps", type=frame_rate, help="video sampling rate (
 parser.add_argument("--record-width", type=output_width, help="scale recording to this width without stretching")
 parser.add_argument("--startup-wait-scale", type=float, default=3, metavar="FACTOR",
                     help="multiply every start-up wait by this factor (1-20, default 3); a loaded machine starts slowly")
+parser.add_argument("--selection-fd", type=int, help=argparse.SUPPRESS)
 args = parser.parse_args()
 PACKAGE = Path(__file__).resolve().parent
 ROOT = args.output_root.resolve()
@@ -174,6 +175,15 @@ if args.scene_audio_fd is not None:
             parser.error("invalid scene endpoint")
         endpoint.getpeername()
     os.set_inheritable(args.scene_audio_fd, False)
+if args.selection_fd is not None:
+    # The owner chooses the character while the client already waits at its
+    # login screen. The session is fixed at launch. Port and GUID arrive on
+    # this pipe, once, as one JSON line. A running client ignores settings
+    # files written after its start, so those hold for whoever is chosen.
+    if (args.selection_fd < 3 or args.detach or not FILTERED_GPU or not args.full_game_ui or NAME != "PvP"
+            or args.viewer_character):
+        parser.error("--selection-fd requires a directly owned, filtered PvP recorder without a chosen character")
+    os.set_inheritable(args.selection_fd, False)
 if args.scene_audio and not args.full_game_ui:
     parser.error("--scene-audio requires --full-game-ui")
 if args.full_game_ui:
@@ -184,7 +194,7 @@ if args.full_game_ui:
     # A replayed SPC1 take may carry the game's own sound. The live PvE aliases stay muted.
     if not FILTERED_GPU or not (pve or pvp) or (args.audio != "none" and not pvp):
         parser.error("--full-game-ui requires a muted offscreen selection with a matching observer session")
-if args.recount or args.raid_groups:
+if (args.recount or args.raid_groups) and args.selection_fd is None:
     if not args.full_game_ui or args.ui_source is not None:
         parser.error("--recount and --raid-groups require --full-game-ui and no --ui-source")
     if not re.fullmatch(r"[A-Za-z]{2,12}", args.viewer_character or ""):
@@ -963,7 +973,8 @@ def prepare(env, video):
         args.capture_viewer_wire = args.capture_viewer_wire.resolve()
         if args.capture_viewer_wire.exists():
             raise RuntimeError("Choose a new file for the synthetic viewer wire capture")
-    if args.observed_packets is None and (OWNED_WINDOW or args.party_chat or args.capture_viewer_wire is not None):
+    if args.selection_fd is None and args.observed_packets is None and (
+            OWNED_WINDOW or args.party_chat or args.capture_viewer_wire is not None):
         SESSION = bind_viewer_session()
     (WORK / ".proton").mkdir(mode=0o700)
     (WORK / ".runtime").mkdir(mode=0o700)
@@ -996,10 +1007,17 @@ def prepare(env, video):
     capture_screenshot = "false" if OWNED_WINDOW or OFFSCREEN else "true"
     hide_controls = "true" if OFFSCREEN else "false"
     recount_placement = '"bottom-right"' if OFFSCREEN else "nil"
+    recount_profile = '"Viewer"' if args.recount and args.selection_fd is not None else "nil"
+    raid_groups = "nil"
+    if args.raid_groups and args.selection_fd is not None:
+        from ui_profile import lua_literal, raid_group_positions
+        raid_groups = lua_literal(raid_group_positions())
     (addon_copy / "RecorderCamera.lua").write_text(
         f'WarcraftBuddyRecorderCamera = {{ zoomOut = {args.camera_zoom_out}, orbit = "{args.camera_orbit}", '
         f'openRecount = {open_recount}, captureScreenshot = {capture_screenshot}, '
-        f'hideControls = {hide_controls}, recountPlacement = {recount_placement} }}\n'
+        f'hideControls = {hide_controls}, recountPlacement = {recount_placement}, '
+        f'settleSeconds = {0.5 if FILTERED_GPU else 4}, raidGroups = {raid_groups}, '
+        f'recountProfile = {recount_profile} }}\n'
     )
     (WORK / "WTF").mkdir()
     config = (TEMPLATE / "WTF/Config.wtf").read_text()
@@ -1470,13 +1488,21 @@ def record_gpu(env):
             renderer_env = audio.renderer_environment(renderer_env)
             active["audio"].update(source="wb_game.monitor", format="timestamped PCM, finalized AAC/48000Hz/stereo",
                                    runtime=str(audio.root), trackReady=True, audibleSoundQualified=False)
+        window = None
+        if args.selection_fd is not None:
+            active["parentClockSamples"]["beforeRenderer"] = gpu_clock_sample()
+            spawn("renderer", [PROTON, "runinprefix", WORK / "Wow.exe"], "proton.log", renderer_env)
+            window, healthy = open_waiting_viewer(env, active, video, gpu)
+            await_selection(healthy, active)
+            bind_viewer_session()
         spawn("observer", observer_command(), ".viewer-playback.log", env)
         logfile = WORK / ".viewer-playback.log"
         status("awaiting_world_bootstrap", **active)
         wait_gpu(lambda: observer_ready(logfile), 15,
                  "observed source did not provide a world bootstrap", logfile)
-        active["parentClockSamples"]["beforeRenderer"] = gpu_clock_sample()
-        spawn("renderer", [PROTON, "runinprefix", WORK / "Wow.exe"], "proton.log", renderer_env)
+        if window is None:
+            active["parentClockSamples"]["beforeRenderer"] = gpu_clock_sample()
+            spawn("renderer", [PROTON, "runinprefix", WORK / "Wow.exe"], "proton.log", renderer_env)
 
         def forget(role, process):
             if children.get(role) is process and process.poll() == 0:
@@ -1484,7 +1510,7 @@ def record_gpu(env):
 
         if FILTERED_GPU:
             active.update(observerPid=children["observer"].pid, rendererPid=children["renderer"].pid)
-            active["window"] = select_observation(logfile, env, active, video, gpu=gpu)
+            active["window"] = select_observation(logfile, env, active, video, gpu=gpu, window=window)
             active["focusPid"] = children["private_watch"].pid
             if args.scene_audio:
                 # A distinct recording epoch even for reused PIDs. The stock
@@ -1505,8 +1531,9 @@ def record_gpu(env):
         active["camera"] = {"zoomOut": args.camera_zoom_out, "orbit": args.camera_orbit,
                             "checkpointSource": "GPU encoded file"}
         status("framing", **active)
-        # The maintained addon settles its startup camera for four seconds.
-        checkpoint_after = time.monotonic_ns() + 4_000_000_000
+        # Off screen, the first models are drawn within about a second of
+        # entering. The add-on places its windows after half a second.
+        checkpoint_after = time.monotonic_ns() + (1_500_000_000 if FILTERED_GPU else 4_000_000_000)
         def framed():
             # Decoding one frame in software takes seconds when the recorder
             # runs at low priority on a loaded machine.
@@ -1553,7 +1580,8 @@ def record_gpu(env):
         terminal = ending.fields
     except Exception as error:
         terminal = {"reason": "launcher_error", "error": str(error), **operator_request()}
-    clean_stop = terminal["reason"] in ("signal", "stop_marker", "observed_source_ended", "viewer_disconnected")
+    clean_stop = terminal["reason"] in ("signal", "stop_marker", "observed_source_ended", "viewer_disconnected",
+                                        "no_selection")
     outcomes = {}
     try:
         status("stopping", **active, **terminal)
@@ -1961,13 +1989,70 @@ class PrivateWatch:
         return self.ask(b"verify", (b"ok", b"painted")) == b"painted"
 
 
-def select_observation(logfile, env, active, video, *, gpu=None):
+def open_waiting_viewer(env, active, video, gpu):
+    """Bring the copied client to its login screen. It has no source and no connection yet."""
+    status("waiting_for_private_window", **active)
+    window = None
+
+    def healthy():
+        check_stop()
+        health = gpu.poll()
+        if "error" in health or gpu.closed or (gpu.origin is not None and
+                (gpu.origin["width"], gpu.origin["height"]) != (video.width, video.height)):
+            raise RecordingEnded("private_gpu_unavailable")
+        if observation_clock.viewer is not None:
+            observation_clock.viewer.verify()
+
+    def locate():
+        nonlocal window
+        healthy()
+        window = desktop_window(env)
+        return window
+
+    wait_for(locate, None, "isolated game window did not open")
+    observation_clock.viewer = PrivateWatch(env, window, video)
+    target = gpu.count + 30
+
+    def painted():
+        healthy()
+        return gpu.origin is not None and gpu.count >= target
+    wait_for(painted, None, "waiting for private GPU frames")
+    return window, healthy
+
+
+def await_selection(healthy, active):
+    """Read the owner's one choice. A closed pipe without one ends an unused viewer cleanly."""
+    global PORT, GUID
+    status("waiting_for_selection", **active)
+    os.set_blocking(args.selection_fd, False)
+    raw = b""
+    while not raw.endswith(b"\n"):
+        healthy()
+        if not select.select([args.selection_fd], [], [], .1)[0]:
+            continue
+        part = os.read(args.selection_fd, 4096)
+        if not part:
+            raise RecordingEnded("no_selection")
+        raw += part
+        if len(raw) > 4096:
+            raise RuntimeError("oversized selection")
+    os.close(args.selection_fd)
+    choice = json.loads(raw, object_pairs_hook=unique_fields)
+    if (not isinstance(choice, dict) or set(choice) != {"port", "guid"}
+            or type(choice["port"]) is not int or not 0 < choice["port"] <= 65535
+            or not re.fullmatch(r"[1-9][0-9]{0,14}", str(choice["guid"])) or int(choice["guid"]) >= 1 << 48):
+        raise RuntimeError("invalid selection")
+    args.port, PORT, GUID = choice["port"], str(choice["port"]), str(choice["guid"])
+
+
+def select_observation(logfile, env, active, video, *, gpu=None, window=None):
     """One pass through the copied viewer. An uncertain input ends this take."""
 
     if env["DISPLAY"] != DISPLAY or env["XAUTHORITY"] != str(WORK / "capture.xauth"):
         raise RuntimeError("private viewer target unavailable")
-    status("waiting_for_private_window", **active)
-    window = None
+    waiting = window is not None
+    if not waiting:
+        status("waiting_for_private_window", **active)
     receipts = active["privateEntry"] = {}
     entry = observation_clock.selected
 
@@ -2001,10 +2086,12 @@ def select_observation(logfile, env, active, video, *, gpu=None):
         window = desktop_window(env)
         return window
 
-    wait_for(locate, None, "isolated game window did not open", logfile)
-    # Keep the original subscription alive across the checkpoint and recorder
-    # subprocesses. A transient FocusOut between them must also end this take.
-    viewer = observation_clock.viewer = PrivateWatch(env, window, video)
+    if not waiting:
+        wait_for(locate, None, "isolated game window did not open", logfile)
+        # Keep the original subscription alive across the checkpoint and recorder
+        # subprocesses. A transient FocusOut between them must also end this take.
+        observation_clock.viewer = PrivateWatch(env, window, video)
+    viewer = observation_clock.viewer
 
     def wait_paints(count):
         if gpu is not None:
@@ -2045,14 +2132,16 @@ def select_observation(logfile, env, active, video, *, gpu=None):
         check_stop(logfile)
 
     # Same initial paint requirement as gpu_capture.synthetic_input.
-    wait_paints(30)
+    wait_paints(1 if waiting else 30)
     if settled() != "ready" or entry.focus is None:
         raise RuntimeError("local synthetic login unavailable")
     check_stop(logfile)
     viewer.ask(b"focus:" + entry.focus)
     entry.focus = None
     send("login")
-    wait_for(lambda: progress() == "listed", 20,
+    # A client in about forty never asks for its characters and never will.
+    # The others need two seconds. Let the owner start another one soon.
+    wait_for(lambda: progress() == "listed", 4 if FILTERED_GPU else 20,
              "synthetic character selection did not load", logfile)
     receipts["login"] = "character_list"
     wait_paints(1)
