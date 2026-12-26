@@ -19,9 +19,11 @@ local CHAT_COLOURS = {
 
 local function colourChat()
     for kind, colour in pairs(CHAT_COLOURS) do
-        -- A kind this client does not know keeps the colour it has.
-        if ChangeChatColor and ChatTypeInfo and ChatTypeInfo[kind] then
-            ChangeChatColor(kind, colour[1] / 255, colour[2] / 255, colour[3] / 255)
+        -- Written straight into the table the chat window reads. ChangeChatColor
+        -- would empty the window: the client then loads its saved settings.
+        local info = ChatTypeInfo and ChatTypeInfo[kind]
+        if info then
+            info.r, info.g, info.b = colour[1] / 255, colour[2] / 255, colour[3] / 255
         end
     end
 end

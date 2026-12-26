@@ -222,28 +222,23 @@ assert(#chatGroups == %d, "registered groups are not added twice")
 ''' % (expected, len(expected.split())))
 
     def test_chat_lines_have_the_stock_colours(self):
-        for realm, count in (("Buddy Live", 2), ("Buddy Playback", 2), ("A Regular Realm", 0)):
+        for realm, coloured in (("Buddy Live", "true"), ("Buddy Playback", "true"), ("A Regular Realm", "false")):
             with self.subTest(realm=realm):
                 self.run_addon('''
 realm = "%s"
 WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
 ChatTypeInfo = { PARTY = {}, LOOT = {} }
-colours, changes = {}, 0
-function ChangeChatColor(kind, r, g, b)
-    assert(ChatTypeInfo[kind], kind)
-    colours[kind] = { r, g, b }
-    changes = changes + 1
-end
+function ChangeChatColor() error("the client would drop the window's groups") end
 ''' % realm, '''
 enter()
-assert(changes == %d, changes)
-if changes > 0 then
-    assert(colours.PARTY[1] == 170 / 255 and colours.PARTY[3] == 1, "party talk is light blue")
-    colours = {}
+local party = ChatTypeInfo.PARTY
+assert((party.r == 170 / 255 and party.b == 1) == %s, "party talk is light blue")
+if party.r then
+    party.r = 1
     event("VARIABLES_LOADED")
-    assert(colours.PARTY and colours.LOOT, "stored settings that arrive later do not turn the lines white")
+    assert(party.r == 170 / 255, "stored settings that arrive later do not turn the lines white")
 end
-''' % count)
+''' % coloured)
 
     def test_live_chat_frame_gains_what_is_heard_nearby(self):
         self.run_addon('''
