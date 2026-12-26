@@ -34,6 +34,7 @@ type followGroundGait struct {
 	lastAt   time.Duration
 	lastTime uint32
 	moving   bool
+	placed   bool // Standing where place left it. Only a start makes it run again.
 	moveID   uint32
 }
 
@@ -43,7 +44,7 @@ func (g *followGroundGait) resetVisit(packet capturePacket) {
 	g.sourceControl = g.inVisit
 	g.rooted, g.forcedSpline, g.knockback = false, false, false
 	g.forcedUntil = 0
-	g.anchored, g.moving = false, false
+	g.anchored, g.moving, g.placed = false, false, false
 	if g.inVisit {
 		g.mapID = binary.LittleEndian.Uint32(packet.Payload)
 	}
@@ -250,7 +251,7 @@ func (g *followGroundGait) stopBeforeAuthority(packet capturePacket) []byte {
 }
 
 func (g *followGroundGait) place(pose ViewPose, movementTime uint32) []byte {
-	g.moving = false
+	g.moving, g.placed = false, true
 	body := liveSelfMove(g.character, pose, g.moveID, movementTime)
 	g.moveID++
 	return body
@@ -291,15 +292,39 @@ func (g *followGroundGait) relay(op uint16, body []byte, elapsed, lateness time.
 	delta := elapsed - g.lastAt
 	g.previous, g.lastAt, g.lastTime, g.anchored = next, elapsed, info.Time, true
 	if anchored {
-		// Backlog and discontinuities still place the avatar at an observed point.
+		// Discontinuities place the avatar at an observed point. A packet that is
+		// only late stays the original: to place a runner stops its legs.
 		// Same-position movement transitions remain original frames.
 		distance := math.Hypot(math.Hypot(float64(next.X)-float64(previous.X), float64(next.Y)-float64(previous.Y)), float64(next.Z)-float64(previous.Z))
-		if distance > 0 && (delta-late < time.Millisecond || delta > followDiscontinuityInterval || distance > maxViewerSplineDistance) {
+		if distance > 0 && (delta < time.Millisecond || delta > followDiscontinuityInterval || distance > maxViewerSplineDistance) {
 			return opcode.MSGMoveTeleportAck, g.place(next, info.Time)
 		}
 	}
 	g.moving = info.Flags&followGroundDirections != 0
+	if g.placed && (op == opcode.MSGMoveHeartbeat || op == opcode.MSGMoveSetFacing) {
+		// The copied client moves a placed avatar along with these two, but it
+		// leaves the legs standing. The packet that starts the same movement does not.
+		if start := startOf(info.Flags); start != 0 {
+			op = start
+		}
+	}
+	g.placed = false
 	return op, body
+}
+
+// startOf names the packet a client sends when it begins to move this way.
+func startOf(flags uint32) uint16 {
+	switch {
+	case flags&0x1 != 0:
+		return opcode.MSGMoveStartForward
+	case flags&0x2 != 0:
+		return opcode.MSGMoveStartBackward
+	case flags&0x4 != 0:
+		return opcode.MSGMoveStartStrafeLeft
+	case flags&0x8 != 0:
+		return opcode.MSGMoveStartStrafeRight
+	}
+	return 0
 }
 
 func relayGroundOpcode(op uint16) bool {
