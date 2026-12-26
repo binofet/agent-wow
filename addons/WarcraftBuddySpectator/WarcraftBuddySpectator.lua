@@ -50,6 +50,30 @@ local function keepCombatLogFlowing()
     combatLogClearer = CreateFrame("Frame")
     combatLogClearer:SetScript("OnUpdate", function() CombatLogClearEntries() end)
 end
+-- A viewer gets no input, so its client soon calls the player away and says so
+-- in chat. That is about the viewer, never about the character on screen.
+local ownLines
+local function hideOwnLines()
+    if ownLines or type(ChatFrame_AddMessageEventFilter) ~= "function" then
+        return
+    end
+    ownLines = {}
+    for _, name in ipairs({ "MARKED_AFK", "MARKED_AFK_MESSAGE", "CLEARED_AFK", "IDLE_MESSAGE" }) do
+        local text = _G[name]
+        if type(text) == "string" and text ~= "" then
+            -- The text before the player's own words is enough to know the line.
+            ownLines[#ownLines + 1] = string.match(text, "^(.-)%%s") or text
+        end
+    end
+    ChatFrame_AddMessageEventFilter("CHAT_MSG_SYSTEM", function(_, _, text)
+        for _, start in ipairs(ownLines) do
+            if start ~= "" and type(text) == "string" and string.sub(text, 1, #start) == start then
+                return true
+            end
+        end
+        return false
+    end)
+end
 -- Keep every default that the given settings do not name.
 local function mergeSettings(target, given)
     for key, value in pairs(given) do
@@ -82,6 +106,9 @@ startup:SetScript("OnEvent", function(_, event, name)
         return
     end
 
+    if event == "PLAYER_LOGIN" then
+        hideOwnLines()
+    end
     if event == "PLAYER_LOGIN" and Recount and Recount.db then
         -- Recount looks its settings up by character. This client started
         -- before its character was known, so take them over here.

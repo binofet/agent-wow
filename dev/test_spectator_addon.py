@@ -220,6 +220,31 @@ event("PLAYER_ENTERING_WORLD")
 assert(#chatGroups == %d, "registered groups are not added twice")
 ''' % (expected, len(expected.split())))
 
+    def test_viewer_does_not_say_that_it_is_away(self):
+        for realm, filters in (("Buddy Live", 1), ("Buddy Playback", 1), ("A Regular Realm", 0)):
+            with self.subTest(realm=realm):
+                self.run_addon('''
+realm = "%s"
+MARKED_AFK, MARKED_AFK_MESSAGE = "You are now Away.", "You are now Away: %%s"
+CLEARED_AFK = "You are no longer Away."
+filters = {}
+function ChatFrame_AddMessageEventFilter(name, fn) filters[#filters + 1] = { name, fn } end
+''' % realm, '''
+event("PLAYER_LOGIN"); event("PLAYER_LOGIN")
+assert(#filters == %d)
+if filters[1] then
+    assert(filters[1][1] == "CHAT_MSG_SYSTEM")
+    local drop = filters[1][2]
+    for _, text in ipairs({ "You are now Away: Away", "You are now Away.", "You are no longer Away." }) do
+        assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", text) == true, text)
+    end
+    for _, text in ipairs({ "You are now the group leader.", "Quest accepted: Away", "" }) do
+        assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", text) == false, text)
+    end
+    assert(drop(ChatFrame1, "CHAT_MSG_SYSTEM", nil) == false)
+end
+''' % filters)
+
     def test_real_realm_chat_frame_is_untouched(self):
         self.run_addon('''
 realm = "A Regular Realm"
