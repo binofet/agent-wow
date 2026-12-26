@@ -2555,6 +2555,85 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual((second['task'], second['anchor']), ('lead_objective', dict(x=200, y=0, z=5)))
             self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (200, 0))
 
+    def two_same_index_areas(self, first_x, second_x, second_index=0):
+        # Two same-map polygons for one objective index, as the live quest 47
+        # map answer: the first polygon in server order is not necessarily the
+        # walkable one.
+        square = lambda cx: [dict(x=cx-10, y=-10), dict(x=cx+10, y=-10), dict(x=cx+10, y=10), dict(x=cx-10, y=10)]
+        self.rpc.poi_blocks = [dict(id=2, objectiveIndex=0, mapId=0, points=square(first_x)),
+                               dict(id=3, objectiveIndex=second_index, mapId=0, points=square(second_x))]
+
+    def fail_floors_beyond(self, beyond):
+        # Mirror the Go-side column error for points outside the local window.
+        call = self.rpc.call
+
+        def distant(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-actions.ground_layers':
+                for col in value['columns']:
+                    if abs(col['point']['x']) > beyond:
+                        col.update(error='ground layer point is outside the navigation tile window', heights=[])
+            return value
+
+        self.rpc.call = distant
+
+    def test_auto_leader_falls_back_to_a_same_index_sibling_when_the_first_area_has_no_floor(self):
+        # Live 20 Dec: quest 47's first same-index polygon was ~1022 yards
+        # away and the second ~35 yards away; only the first polygon's points
+        # were ever probed, so the leader looped on no_floor.
+        self.auto_goal()
+        self.two_same_index_areas(-5000, 120)
+        self.fail_floors_beyond(1000)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual((lead['task'], lead['anchor'], lead['radiusYards']),
+                             ('lead_objective', dict(x=120, y=0, z=5), 20))
+            row = runner.data['memory']['poi']['7']
+            self.assertEqual((row['state'], row['objective']['x'], row['objective']['objectiveIndex']),
+                             ('located', 120, 0))
+            self.assertNotIn('objectiveUnresolved', row)
+            probes = [p for m, p in self.rpc.calls if m == 'buddy-actions.ground_layers']
+            self.assertEqual([p['points'][0]['x'] for p in probes], [-5000, 120])
+
+    def test_auto_leader_keeps_no_floor_when_every_same_index_area_lacks_a_floor(self):
+        self.auto_goal()
+        self.two_same_index_areas(-5000, -5200)
+        self.fail_floors_beyond(1000)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            row = lambda: (runner.data['memory'].get('poi') or {}).get('7', {})
+            self.until(runner, lambda: row().get('state') == 'no_floor', limit=40)
+            self.assertTrue(row()['objectiveUnresolved'])
+            probes = [p for m, p in self.rpc.calls if m == 'buddy-actions.ground_layers']
+            self.assertEqual([p['points'][0]['x'] for p in probes], [-5000, -5200])
+            self.assertEqual(self.rpc.events, [])  # An unresolved objective is never led.
+            self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 1)  # Not re-asked at once.
+
+    def test_auto_leader_stops_at_the_first_area_with_a_floor(self):
+        self.auto_goal()
+        self.two_same_index_areas(100, 300)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            self.assertEqual(self.rpc.events[0]['value']['anchor'], dict(x=100, y=0, z=5))
+            probes = [p for m, p in self.rpc.calls if m == 'buddy-actions.ground_layers']
+            self.assertEqual([p['points'][0]['x'] for p in probes], [100])  # The sibling is never probed.
+
+    def test_auto_leader_does_not_fall_back_to_another_objective_index(self):
+        self.auto_goal()
+        self.two_same_index_areas(-5000, 120, second_index=1)
+        self.fail_floors_beyond(1000)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            row = lambda: (runner.data['memory'].get('poi') or {}).get('7', {})
+            self.until(runner, lambda: row().get('state') == 'no_floor', limit=40)
+            self.assertTrue(row()['objectiveUnresolved'])
+            probes = [p for m, p in self.rpc.calls if m == 'buddy-actions.ground_layers']
+            self.assertEqual([p['points'][0]['x'] for p in probes], [-5000])  # Index 1 is not a sibling.
+            self.assertEqual(self.rpc.events, [])
+
     def test_auto_member_tells_the_party_its_need_and_does_not_lead(self):
         # Known problem K17: objectives are led by the leader, so a member says what it needs.
         self.auto_goal(); self.rpc.leader = '88'

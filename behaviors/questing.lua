@@ -483,6 +483,19 @@ local function choose_blocks(observations, questId, blocks, mapId)
     return objective, turnin
 end
 
+-- Other blocks of the selected objective's unfinished index on this map, in
+-- server order. The server may split one objective into several polygons;
+-- the ground stage probes these after the selected block yields no floor,
+-- so a distant first polygon cannot hide a walkable sibling.
+local function same_index_siblings(blocks, selected, mapId)
+    local out, index = {}, number(selected.objectiveIndex)
+    for _,block in ipairs(blocks or {}) do
+        if block ~= selected and equal(block.mapId, mapId) and #(block.points or {}) > 0
+            and number(block.objectiveIndex) == index then out[#out+1] = block end
+    end
+    return out
+end
+
 -- Candidate points: the polygon's centroid, then up to seven of its vertices.
 local function candidates(block, z)
     local pts, sx, sy = block.points, 0, 0
@@ -541,7 +554,10 @@ function M.locate_quests(context, frame)
                 if not objective and not turnin then record(id, {state="no_map_hint"})
                 else
                     record(id, {state="locating"})
-                    if objective then frame.areas[#frame.areas+1] = {questId=id, kind="objective", block=objective} end
+                    if objective then
+                        frame.areas[#frame.areas+1] = {questId=id, kind="objective", block=objective,
+                            siblings=same_index_siblings(q.blocks, objective, p.mapId)}
+                    end
                     if turnin then
                         local points = candidates(turnin, number(p.z))
                         local distant = true
@@ -565,19 +581,30 @@ function M.locate_quests(context, frame)
             tasks.pop(context, {status="quest_map_read"})
             return tasks.await(context, "quest_map_read")
         end
-        local points, radius = candidates(area.block, number(p.z))
-        local reply, wait = tasks.call(context, frame, GROUND, {sessionId=sid, selfGuid=state.body.selfGuid,
-            mapId=number(p.mapId), points=points}, "resolving_quest_area_floor")
-        if wait then return wait end
-        local spot
-        for _,column in ipairs(reply.columns or {}) do
-            if not spot and (column.error or "") == "" and #(column.heights or {}) > 0 then
-                local best
-                for _,h in ipairs(column.heights) do
-                    if not best or math.abs(h - number(p.z)) < math.abs(best - number(p.z)) then best = h end
+        -- Probe the selected block first, then same-index siblings on this
+        -- map: one ground_layers call per block, first resolvable floor wins.
+        if not area.queue then
+            area.queue = {area.block}
+            for _, sibling in ipairs(area.siblings or {}) do area.queue[#area.queue+1] = sibling end
+            area.at = 1
+        end
+        local spot, radius
+        while area.at <= #area.queue do
+            local points, blockRadius = candidates(area.queue[area.at], number(p.z))
+            local reply, wait = tasks.call(context, frame, GROUND, {sessionId=sid, selfGuid=state.body.selfGuid,
+                mapId=number(p.mapId), points=points}, "resolving_quest_area_floor")
+            if wait then return wait end
+            area.at = area.at + 1
+            for _,column in ipairs(reply.columns or {}) do
+                if not spot and (column.error or "") == "" and #(column.heights or {}) > 0 then
+                    local best
+                    for _,h in ipairs(column.heights) do
+                        if not best or math.abs(h - number(p.z)) < math.abs(best - number(p.z)) then best = h end
+                    end
+                    spot = {x=number((column.point or {}).x), y=number((column.point or {}).y), z=best}
                 end
-                spot = {x=number((column.point or {}).x), y=number((column.point or {}).y), z=best}
             end
+            if spot then radius = blockRadius break end
         end
         local row = memory.poi[tostring(area.questId)] or {}
         -- Resolving the turn-in later must not erase an unresolved hunt.
