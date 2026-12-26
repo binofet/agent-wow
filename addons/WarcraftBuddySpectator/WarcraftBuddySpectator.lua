@@ -1,4 +1,32 @@
-local startup = CreateFrame("Frame")
+l-- The stock colours, 0 to 255. A realm without saved chat settings never sends
+-- them, and the client then writes every line in white.
+local CHAT_COLOURS = {
+    SYSTEM = { 255, 255, 0 }, SAY = { 255, 255, 255 }, YELL = { 255, 64, 64 },
+    PARTY = { 170, 170, 255 }, PARTY_LEADER = { 118, 200, 255 },
+    RAID = { 255, 127, 0 }, RAID_LEADER = { 255, 72, 9 }, RAID_WARNING = { 255, 72, 0 },
+    BATTLEGROUND = { 255, 127, 0 }, BATTLEGROUND_LEADER = { 255, 219, 183 },
+    GUILD = { 64, 255, 64 }, OFFICER = { 64, 192, 64 },
+    WHISPER = { 255, 128, 255 }, WHISPER_INFORM = { 255, 128, 255 },
+    EMOTE = { 255, 128, 64 }, TEXT_EMOTE = { 255, 128, 64 },
+    MONSTER_SAY = { 255, 255, 159 }, MONSTER_PARTY = { 170, 170, 255 }, MONSTER_YELL = { 255, 64, 64 },
+    MONSTER_WHISPER = { 255, 181, 235 }, MONSTER_EMOTE = { 255, 128, 64 },
+    RAID_BOSS_EMOTE = { 255, 221, 0 }, RAID_BOSS_WHISPER = { 255, 221, 0 },
+    BG_SYSTEM_NEUTRAL = { 255, 120, 10 }, BG_SYSTEM_ALLIANCE = { 0, 174, 239 }, BG_SYSTEM_HORDE = { 255, 0, 0 },
+    SKILL = { 85, 85, 255 }, LOOT = { 0, 170, 0 }, MONEY = { 255, 255, 0 }, ACHIEVEMENT = { 255, 255, 0 },
+    COMBAT_XP_GAIN = { 111, 111, 255 }, COMBAT_HONOR_GAIN = { 224, 202, 10 },
+    COMBAT_FACTION_CHANGE = { 128, 128, 255 },
+}
+
+local function colourChat()
+    for kind, colour in pairs(CHAT_COLOURS) do
+        -- A kind this client does not know keeps the colour it has.
+        if ChangeChatColor and ChatTypeInfo and ChatTypeInfo[kind] then
+            ChangeChatColor(kind, colour[1] / 255, colour[2] / 255, colour[3] / 255)
+        end
+    end
+end
+
+ocal startup = CreateFrame("Frame")
 local startRecorderCamera
 local stockCameraBindings = {
     {"BUTTON1", "CAMERAORSELECTORMOVE"},
@@ -150,6 +178,9 @@ startup:SetScript("OnEvent", function(_, event, name)
 
     if event == "PLAYER_REGEN_ENABLED" or event == "VARIABLES_LOADED" then
         restoreCameraBindings()
+        if event == "VARIABLES_LOADED" then
+            colourChat()
+        end
         if live then
             showSpectatorActionBars()
         end
@@ -183,6 +214,7 @@ startup:SetScript("OnEvent", function(_, event, name)
                     ChatFrame_AddMessageGroup(ChatFrame1, group)
                 end
             end
+            colourChat()
         end
         if startRecorderCamera then
             startRecorderCamera()
