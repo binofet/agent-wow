@@ -74,9 +74,9 @@ window:SetPoint("CENTER", UIParent, "CENTER", 30, 40)
 function window:SavePosition() saved = saved + 1; self.savedPoint = self.point end
 Recount = { MainWindow = window, untouchedHistory = { damage = 123 } }
 
-local function event(name)
+local function event(name, arg)
     local startup = frames[1]
-    startup.scripts.OnEvent(startup, name)
+    startup.scripts.OnEvent(startup, name, arg)
 end
 local function shown(f)
     return f.visible and (not f.parent or shown(f.parent))
@@ -136,6 +136,26 @@ assert(window.width == 310 and window.height == 220 and window.scale == 0.8)
 assert(Recount.untouchedHistory.damage == 123 and screenshots == 0)
 tick(20); event("PLAYER_ENTERING_WORLD"); tick(20)
 assert(saved == 1 and #starts == 1 and #stops == 1, "startup is one-shot")
+''')
+
+    def test_settings_for_a_character_chosen_after_the_client_started(self):
+        self.run_addon('''
+realm = "Buddy Live"
+Recount.db = { profile = { ConfirmDeleteInstance = true, MainWindow = { Buttons = true, Position = { w = 140 } } },
+    profiles = { Viewer = { AutoDeleteNewInstance = false, MainWindow = { Position = { x = 0, y = 0, w = 240, h = 150 } } } } }
+function Recount:RestoreMainWindowPosition(x, y, w, h) restored = { x, y, w, h } end
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false,
+    recountProfile = "Viewer", raidGroups = { ["1"] = { x = 140 } } }
+''', '''
+enter()
+local profile = Recount.db.profile
+assert(profile.AutoDeleteNewInstance == false and profile.ConfirmDeleteInstance)
+assert(profile.MainWindow.Buttons and profile.MainWindow.Position.w == 240 and restored[3] == 240)
+RAID_PULLOUT_POSITIONS = {}
+event("ADDON_LOADED", "Blizzard_CombatText")
+assert(next(RAID_PULLOUT_POSITIONS) == nil)
+event("ADDON_LOADED", "Blizzard_RaidUI")
+assert(RAID_PULLOUT_POSITIONS["1"].x == 140)
 ''')
 
     def test_visible_controls_default_and_unrequested_position_are_preserved(self):

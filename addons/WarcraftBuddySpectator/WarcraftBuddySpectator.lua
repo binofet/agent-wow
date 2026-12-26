@@ -50,16 +50,49 @@ local function keepCombatLogFlowing()
     combatLogClearer = CreateFrame("Frame")
     combatLogClearer:SetScript("OnUpdate", function() CombatLogClearEntries() end)
 end
+-- Keep every default that the given settings do not name.
+local function mergeSettings(target, given)
+    for key, value in pairs(given) do
+        if type(value) == "table" and type(target[key]) == "table" then
+            mergeSettings(target[key], value)
+        else
+            target[key] = value
+        end
+    end
+end
 startup:RegisterEvent("PLAYER_LOGIN")
 startup:RegisterEvent("PLAYER_ENTERING_WORLD")
 -- The client mirrors the stored bar toggles after the first world entry.
 startup:RegisterEvent("VARIABLES_LOADED")
-startup:SetScript("OnEvent", function(_, event)
+startup:RegisterEvent("ADDON_LOADED")
+startup:SetScript("OnEvent", function(_, event, name)
+    if event == "ADDON_LOADED" then
+        -- The stock raid window loads with the first raid. A client that
+        -- started before its character was known has no saved groups for it.
+        local recorder = WarcraftBuddyRecorderCamera
+        if name == "Blizzard_RaidUI" and recorder and recorder.raidGroups then
+            RAID_PULLOUT_POSITIONS = recorder.raidGroups
+        end
+        return
+    end
     local realm = GetRealmName()
     local partyChat = realm == "Buddy Live (Party Chat)"
     local live = realm == "Buddy Live" or partyChat
     if realm ~= "Buddy Playback" and not live then
         return
+    end
+
+    if event == "PLAYER_LOGIN" and Recount and Recount.db then
+        -- Recount looks its settings up by character. This client started
+        -- before its character was known, so take them over here.
+        local recorder = WarcraftBuddyRecorderCamera
+        local wanted = recorder and recorder.recountProfile and Recount.db.profiles[recorder.recountProfile]
+        if wanted then
+            -- Switching the profile would open Recount's options window.
+            mergeSettings(Recount.db.profile, wanted)
+            local place = wanted.MainWindow.Position
+            Recount:RestoreMainWindowPosition(place.x, place.y, place.w, place.h)
+        end
     end
 
     if event == "PLAYER_REGEN_ENABLED" or event == "VARIABLES_LOADED" then
@@ -173,7 +206,7 @@ startup:SetScript("OnEvent", function(_, event)
             local function checkpoint()
                 -- Initial world entry can finish before nearby models appear.
                 -- Give the renderer time to populate the framing preview.
-                local settle = 4
+                local settle = settings.settleSeconds or 4
                 startup:SetScript("OnUpdate", function(_, elapsed)
                     settle = settle - elapsed
                     if settle <= 0 then
