@@ -61,6 +61,27 @@ func TestQuestionsAskedTooEarlyAreAnsweredOnceKnown(t *testing.T) {
 	if !bytes.Contains(both, []byte("Dorfay\x00")) || !bytes.Contains(both, []byte("Helyana\x00\x04\x03\x02\x01\x00")) {
 		t.Fatalf("%q", both)
 	}
+	// Gone from the samples: still answered. Called anew: with the newer date.
+	if err := world.questions.retry(world, map[uint64]livePet{}); err != nil {
+		t.Fatal(err)
+	}
+	ask(opcode.CMSGPetNameQuery, binary.LittleEndian.AppendUint64([]byte{7, 0, 0, 0}, pet))
+	if reply := answer(); !bytes.Contains(reply, []byte("Helyana\x00\x04\x03\x02\x01\x00")) {
+		t.Fatalf("gone %q", reply)
+	}
+	const anew = pet + 1
+	ask(opcode.CMSGPetNameQuery, binary.LittleEndian.AppendUint64([]byte{7, 0, 0, 0}, anew))
+	if reply := answer(); !bytes.Contains(reply, []byte("Helyana\x00")) {
+		t.Fatalf("before its sample %q", reply)
+	}
+	if err := world.questions.retry(world, livePets([]livePet{{GUID: anew, Entry: 1863, Named: 0x01020305}})); err != nil {
+		t.Fatal(err)
+	}
+	world.recorded.remember(opcode.SMSGPetNameQueryResponse, []byte("\x07\x00\x00\x00Helyana\x00\x04\x03\x02\x01\x00"))
+	ask(opcode.CMSGPetNameQuery, binary.LittleEndian.AppendUint64([]byte{7, 0, 0, 0}, anew))
+	if reply := answer(); !bytes.Contains(reply, []byte("Helyana\x00\x05\x03\x02\x01\x00")) {
+		t.Fatalf("called anew %q", reply)
+	}
 	const companion = uint64(0xF130001CE2000001) // Not in any sample.
 	ask(opcode.CMSGCreatureQuery, binary.LittleEndian.AppendUint64([]byte{0xE2, 0x1C, 0, 0}, companion))
 	if reply := answer(); !bytes.Contains(reply, []byte("Ancona Chicken\x00")) {

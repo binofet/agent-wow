@@ -57,7 +57,22 @@ func (q *openQuestions) begin(pets map[uint64]livePet) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.pets = pets
+	q.learn(pets)
+}
+
+// learn keeps every minion a sample held, gone or not. The client asks once
+// more for one that has just gone, and until that is answered it asks nothing
+// about the same minion called anew, which it then calls "Unknown" for good.
+func (q *openQuestions) learn(pets map[uint64]livePet) {
+	if q.pets == nil {
+		q.pets = make(map[uint64]livePet, len(pets))
+	}
+	for guid, pet := range pets {
+		if pet.Name == "" {
+			pet.Name = q.pets[guid].Name
+		}
+		q.pets[guid] = pet
+	}
 }
 
 func (q *openQuestions) ask(op uint32, body []byte) {
@@ -96,7 +111,7 @@ func (q *openQuestions) retry(world *worldWire, pets map[uint64]livePet) error {
 		return nil
 	}
 	q.mu.Lock()
-	q.pets = pets
+	q.learn(pets)
 	var again []openQuestion
 	for key, question := range q.open {
 		if question.tries++; question.tries > maxQuestionTries {
@@ -121,6 +136,13 @@ func (q *openQuestions) pet(guid uint64) (livePet, []byte, error) {
 	}
 	q.mu.Lock()
 	pet, ok := q.pets[guid]
+	if !ok { // The same minion under another GUID: bits 24 to 47 are its number.
+		for other, known := range q.pets {
+			if other>>24 == guid>>24 && (!ok || known.Named > pet.Named) {
+				pet, ok = known, true
+			}
+		}
+	}
 	q.mu.Unlock()
 	if !ok {
 		return livePet{}, nil, nil
@@ -140,6 +162,10 @@ func (world *worldWire) petNameQuery(body []byte) error {
 		return err
 	}
 	name := pet.Name
+	if _, told, ok := world.recorded.lookup(opcode.CMSGPetNameQuery, body); ok && name == "" && pet.GUID != 0 {
+		own, _, _ := bytes.Cut(told[4:], []byte{0}) // The server's own word.
+		name = string(own)
+	}
 	if name == "" && len(template) > 4 {
 		kind, _, _ := bytes.Cut(template[4:], []byte{0})
 		name = string(kind)
