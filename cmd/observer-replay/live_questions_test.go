@@ -82,6 +82,36 @@ func TestQuestionsAskedTooEarlyAreAnsweredOnceKnown(t *testing.T) {
 	if reply := answer(); !bytes.Contains(reply, []byte("Helyana\x00\x05\x03\x02\x01\x00")) {
 		t.Fatalf("called anew %q", reply)
 	}
+	// Called by its kind first. Its own name comes later and takes a new date.
+	const imp = uint64(0xF140000900000001)
+	seen := livePets([]livePet{{GUID: imp, Entry: 416, Named: 0x10}})
+	if err := world.questions.retry(world, seen); err != nil {
+		t.Fatal(err)
+	}
+	askImp := func() []byte {
+		ask(opcode.CMSGPetNameQuery, binary.LittleEndian.AppendUint64([]byte{9, 0, 0, 0}, imp))
+		return answer()
+	}
+	if reply := askImp(); !bytes.HasSuffix(reply, []byte("Imp\x00\x10\x00\x00\x00\x00")) {
+		t.Fatalf("kind %q", reply)
+	}
+	world.recorded.remember(opcode.SMSGPetNameQueryResponse, []byte("\x09\x00\x00\x00Zikzik\x00\x10\x00\x00\x00\x00"))
+	if err := world.questions.retry(world, seen); err != nil {
+		t.Fatal(err)
+	}
+	if update := answer(); binary.LittleEndian.Uint16(update) != opcode.SMSGUpdateObject || !bytes.HasSuffix(update, []byte{0x11, 0, 0, 0}) {
+		t.Fatalf("new date %q", update)
+	}
+	if reply := askImp(); !bytes.HasSuffix(reply, []byte("Zikzik\x00\x11\x00\x00\x00\x00")) {
+		t.Fatalf("own name %q", reply)
+	}
+	// The source sent the minion anew, with its old date: found on asking again.
+	if reply := askImp(); !bytes.HasSuffix(reply, []byte("Zikzik\x00\x10\x00\x00\x00\x00")) {
+		t.Fatalf("old date again %q", reply)
+	}
+	if err := world.questions.retry(world, seen); err != nil {
+		t.Fatal(err)
+	}
 	const companion = uint64(0xF130001CE2000001) // Not in any sample.
 	ask(opcode.CMSGCreatureQuery, binary.LittleEndian.AppendUint64([]byte{0xE2, 0x1C, 0, 0}, companion))
 	if reply := answer(); !bytes.Contains(reply, []byte("Ancona Chicken\x00")) {
