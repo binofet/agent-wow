@@ -37,7 +37,7 @@ func TestQuestionsAskedTooEarlyAreAnsweredOnceKnown(t *testing.T) {
 		}
 	}
 	world := &worldWire{Conn: server, questions: &openQuestions{}}
-	const pet = uint64(0xF140000700000001)
+	const pet = uint64(0xF140000007000001)
 	ask := func(op uint32, body []byte) {
 		world.questions.ask(op, body)
 		if _, err := handleViewerRequest(world, op, body); err != nil {
@@ -83,7 +83,7 @@ func TestQuestionsAskedTooEarlyAreAnsweredOnceKnown(t *testing.T) {
 		t.Fatalf("called anew %q", reply)
 	}
 	// Called by its kind first. Its own name comes later and takes a new date.
-	const imp = uint64(0xF140000900000001)
+	const imp = uint64(0xF140000009000001)
 	seen := livePets([]livePet{{GUID: imp, Entry: 416, Named: 0x10}})
 	if err := world.questions.retry(world, seen); err != nil {
 		t.Fatal(err)
