@@ -27,6 +27,34 @@ local function colourChat()
     end
 end
 
+-- Viewers watch on phones, where the stock chat is about a millimetre high and
+-- vanishes over bright ground. This is the largest size of the client's own
+-- chat menu, on a darker window. Only this viewer's window, never a setting.
+local CHAT_FONT, CHAT_WIDTH, CHAT_HEIGHT, CHAT_SHADE = 18, 480, 138, 0.55
+local function enlargeChat()
+    if not ChatFrame1 then
+        return
+    end
+    if type(ChatFrame1.GetFont) == "function" then
+        local file, _, flags = ChatFrame1:GetFont()
+        if file then
+            ChatFrame1:SetFont(file, CHAT_FONT, flags)
+            ChatFrame1:SetShadowOffset(1, -1)
+            ChatFrame1:SetShadowColor(0, 0, 0, 1)
+        end
+    end
+    ChatFrame1:SetSize(CHAT_WIDTH, CHAT_HEIGHT)
+    if type(FCF_SetWindowColor) == "function" and type(FCF_SetWindowAlpha) == "function" then
+        FCF_SetWindowColor(ChatFrame1, 0, 0, 0, 1)
+        FCF_SetWindowAlpha(ChatFrame1, CHAT_SHADE, 1)
+    end
+    if type(SetCVar) == "function" then
+        -- What is said, and what is said to the party, also stands over the head.
+        SetCVar("chatBubbles", "1")
+        SetCVar("chatBubblesParty", "1")
+    end
+end
+
 local startup = CreateFrame("Frame")
 local startRecorderCamera
 local stockCameraBindings = {
@@ -216,6 +244,9 @@ startup:SetScript("OnEvent", function(_, event, name)
                 end
             end
             colourChat()
+            if live then
+                enlargeChat()
+            end
         end
         if startRecorderCamera then
             startRecorderCamera()

@@ -239,6 +239,26 @@ if party.r then
 end
 ''' % coloured)
 
+    def test_live_chat_is_large_enough_for_a_phone(self):
+        for realm, large in (("Buddy Live", "true"), ("Buddy Live (Party Chat)", "true"), ("Buddy Playback", "false")):
+            with self.subTest(realm=realm):
+                self.run_addon('''
+realm = "%s"
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
+cvars, shade = {}, nil
+function SetCVar(name, value) cvars[name] = value end
+function ChatFrame1:GetFont() return "font", self.fontSize or 14, "" end
+function ChatFrame1:SetFont(_, size) self.fontSize = size end
+function ChatFrame1:SetShadowOffset() end
+function ChatFrame1:SetShadowColor() end
+function FCF_SetWindowColor(_, _, _, _, unsaved) assert(unsaved) end
+function FCF_SetWindowAlpha(_, alpha, unsaved) assert(unsaved); shade = alpha end
+''' % realm, '''
+enter()
+assert((ChatFrame1.fontSize == 18 and shade > 0.5) == %s)
+assert((cvars.chatBubbles == "1" and cvars.chatBubblesParty == "1") == %s)
+''' % (large, large))
+
     def test_live_chat_frame_gains_what_is_heard_nearby(self):
         self.run_addon('''
 realm = "Buddy Live"
