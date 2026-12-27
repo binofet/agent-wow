@@ -368,3 +368,49 @@ func TestFollowGaitStartsAPlacedRunnerOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestFollowGaitRelaysASwimmerWithItsDepthAndPitch(t *testing.T) {
+	g, p := testGroundGait(t)
+	at := time.Second
+	step := func(op uint16, flags uint32, moving bool) {
+		t.Helper()
+		at += 200 * time.Millisecond
+		p.X++
+		p.Z -= .5
+		body, err := movementinfo.MoverFrame(3, movementinfo.Info{Flags: flags, Time: uint32(at.Milliseconds()),
+			X: p.X, Y: p.Y, Z: p.Z, Orientation: p.Orientation, Pitch: -.4, PitchPresent: flags&0x200000 != 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, got := g.relay(op, body, at, 0); out != op || !bytes.Equal(got, body) || g.moving != moving {
+			t.Fatalf("%#x with flags %#x came out as %#x %x, moving %v", op, flags, out, got, g.moving)
+		}
+	}
+	step(opcode.MSGMoveStartForward, 1, true)
+	step(opcode.MSGMoveStartSwim, 0x200001, true)
+	step(opcode.MSGMoveSetPitch, 0x200001, true)
+	step(opcode.MSGMoveHeartbeat, 0x200001, true)
+	step(opcode.MSGMoveStop, 0x200000, false)
+	step(opcode.MSGMoveStartAscend, 0x600000, true)
+	step(opcode.MSGMoveStopAscend, 0x200000, false)
+	step(opcode.MSGMoveStartForward, 0x200001, true)
+	step(opcode.MSGMoveStopSwim, 1, true)
+	step(opcode.MSGMoveHeartbeat, 1, true)
+}
+
+func TestFollowGaitWalksOnAfterAFearAroundACorner(t *testing.T) {
+	g, p := testGroundGait(t)
+	// The end in full and two points between in four bytes each.
+	body := liveFacingSplineGUID(3, p, ViewPose{MapID: p.MapID, X: p.X + 5, Y: p.Y, Z: p.Z}, 1)
+	head := len(packedGUID(3)) + 17
+	fear := append(append([]byte{}, body[:head]...), 0)
+	fear = append(fear, body[head+5:]...)
+	binary.LittleEndian.PutUint32(fear[head+9:], 3)
+	fear = append(fear, make([]byte, 8)...)
+	g.observeServer(capturePacket{Opcode: opcode.SMSGClientControlUpdate, Payload: append(packedGUID(3), 0)}, time.Second)
+	g.observeServer(capturePacket{Opcode: opcode.SMSGMonsterMove, Payload: fear}, time.Second)
+	g.observeServer(capturePacket{Opcode: opcode.SMSGClientControlUpdate, Payload: append(packedGUID(3), 1)}, 1250*time.Millisecond)
+	if op, _ := g.relay(opcode.MSGMoveHeartbeat, gaitSample(t, 3, p, 0), 1300*time.Millisecond, 0); op != opcode.MSGMoveHeartbeat {
+		t.Fatalf("still standing after the fear: %#x", op)
+	}
+}
