@@ -14,6 +14,8 @@ import (
 
 const followDiscontinuityInterval = 2 * snapshotInterval
 const followGroundDirections uint32 = 0xff // Translation, turn and pitch flags, excluding walk mode.
+const followSwimming uint32 = 0x200000
+const followSwimVertical uint32 = 0x400000 | 0x800000 // Ascending and descending.
 
 // The copied client drives its own ground animation from recorded movement.
 // The capture's original server frames still own the world and modes.
@@ -320,7 +322,9 @@ func (g *followGroundGait) relay(op uint16, body []byte, elapsed, lateness time.
 		return 0, nil
 	}
 	next := ViewPose{MapID: g.mapID, X: info.X, Y: info.Y, Z: info.Z, Orientation: info.Orientation}
-	if !ground || info.FallTime != 0 || !relayGroundOpcode(op) || liveWorldPosition(next) == nil {
+	ground = ground && info.FallTime == 0 && relayGroundOpcode(op)
+	swims := ok && swimCompatible(info) && movementinfo.OrdinaryFollowMovement(uint32(op))
+	if !ground && !swims || liveWorldPosition(next) == nil {
 		g.anchored = false
 		if g.moving {
 			return opcode.MSGMoveTeleportAck, g.place(g.previous, g.lastTime)
@@ -340,7 +344,7 @@ func (g *followGroundGait) relay(op uint16, body []byte, elapsed, lateness time.
 			return opcode.MSGMoveTeleportAck, g.place(next, info.Time)
 		}
 	}
-	g.moving = info.Flags&followGroundDirections != 0
+	g.moving = info.Flags&followGroundDirections != 0 || swims && info.Flags&followSwimVertical != 0
 	if g.placed && (op == opcode.MSGMoveHeartbeat || op == opcode.MSGMoveSetFacing) {
 		// The copied client moves a placed avatar along with these two, but it
 		// leaves the legs standing. The packet that starts the same movement does not.
@@ -350,6 +354,13 @@ func (g *followGroundGait) relay(op uint16, body []byte, elapsed, lateness time.
 	}
 	g.placed = false
 	return op, body
+}
+
+// swimCompatible accepts a swimmer that the client moves by itself. The recorded
+// packet carries the depth and the pitch, so the copied client swims the same line.
+func swimCompatible(info movementinfo.Info) bool {
+	return info.Flags&followSwimming != 0 && info.Flags&movementflags.PassiveModifiers == 0 &&
+		movementflags.GroundCompatible(info.Flags&^(followSwimming|followSwimVertical), uint32(info.ExtraFlags))
 }
 
 // startOf names the packet a client sends when it begins to move this way.
@@ -369,9 +380,8 @@ func startOf(flags uint32) uint16 {
 
 func relayGroundOpcode(op uint16) bool {
 	switch op {
-	case opcode.MSGMoveStartSwim, opcode.MSGMoveStopSwim, opcode.MSGMoveStartAscend,
-		opcode.MSGMoveStartDescend, opcode.MSGMoveStopAscend:
-		return false
+	case opcode.MSGMoveStartSwim, opcode.MSGMoveStartAscend, opcode.MSGMoveStartDescend, opcode.MSGMoveStopAscend:
+		return false // Without the swimming flag these do not fit. A stopped swim is on the ground again.
 	default:
 		return movementinfo.OrdinaryFollowMovement(uint32(op))
 	}
