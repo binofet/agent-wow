@@ -8,9 +8,19 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
-// Wrath battleground map IDs and their corresponding AreaTable zone IDs.
+// Every battleground in Map.dbc (instance type 3) and its zone in AreaTable.dbc.
+var battlegroundZones = map[uint32]uint32{
+	30:  2597, // Alterac Valley
+	489: 3277, // Warsong Gulch
+	529: 3358, // Arathi Basin
+	566: 3820, // Eye of the Storm
+	607: 4384, // Strand of the Ancients
+	628: 4710, // Isle of Conquest
+}
+
+// sendMatchStates gives the viewer the world states its score display reads.
 func sendMatchStates(w *worldWire, prev map[uint32]int32, f liveFrame) error {
-	zone := map[uint32]uint32{489: 3277, 529: 3358, 30: 2597}[f.pose.MapID]
+	zone := battlegroundZones[f.pose.MapID]
 	if zone == 0 || f.states == nil {
 		return nil
 	}

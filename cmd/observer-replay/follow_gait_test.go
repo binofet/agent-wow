@@ -84,14 +84,14 @@ func TestFollowGaitRelaysContinuousOwnedGroundMovement(t *testing.T) {
 }
 
 func TestFollowGaitReanchorsAfterUnsupportedOrDiscontinuousGround(t *testing.T) {
-	for _, name := range []string{"wrong mover", "flight", "truncated", "transport", "swim opcode", "jump opcode", "queued", "simultaneous", "gap", "large jump"} {
+	for _, name := range []string{"wrong mover", "flight", "truncated", "transport", "swim opcode", "jump opcode", "simultaneous", "gap", "large jump"} {
 		t.Run(name, func(t *testing.T) {
 			g, first := testGroundGait(t)
 			const lastClock, nextClock = 411923, 412123
 			g.relay(opcode.MSGMoveStartForward, gaitSampleAt(t, 3, first, 1, lastClock), time.Second, 0)
 			next := first
 			next.X++
-			at, late := 1200*time.Millisecond, time.Duration(0)
+			at := 1200 * time.Millisecond
 			in := uint16(opcode.MSGMoveHeartbeat)
 			move := gaitSampleAt(t, 3, next, 1, nextClock)
 			stopAt, stopClock := next, uint32(nextClock)
@@ -118,8 +118,6 @@ func TestFollowGaitReanchorsAfterUnsupportedOrDiscontinuousGround(t *testing.T) 
 				in, stopAt, stopClock = opcode.MSGMoveStartSwim, first, lastClock
 			case "jump opcode":
 				in, stopAt, stopClock = opcode.MSGMoveJump, first, lastClock
-			case "queued":
-				late = 200 * time.Millisecond
 			case "simultaneous":
 				at = time.Second
 			case "gap":
@@ -128,7 +126,7 @@ func TestFollowGaitReanchorsAfterUnsupportedOrDiscontinuousGround(t *testing.T) 
 				next.X += 30
 				move, stopAt = gaitSampleAt(t, 3, next, 1, nextClock), next
 			}
-			op, body := g.relay(in, move, at, late)
+			op, body := g.relay(in, move, at, 0)
 			if name == "wrong mover" {
 				if op != 0 || body != nil || !g.moving {
 					t.Fatal("foreign movement changed the owned prediction")
@@ -140,7 +138,7 @@ func TestFollowGaitReanchorsAfterUnsupportedOrDiscontinuousGround(t *testing.T) 
 				t.Fatalf("ground prediction did not stop at the trusted pose: %#x %x, want %#x %x", op, body, opcode.MSGMoveTeleportAck, want)
 			}
 			move = gaitSampleAt(t, 3, next, 1, nextClock+250)
-			if op, body := g.relay(opcode.MSGMoveHeartbeat, move, at+time.Second/4, 0); op != opcode.MSGMoveHeartbeat || !bytes.Equal(body, move) {
+			if op, body := g.relay(opcode.MSGMoveHeartbeat, move, at+time.Second/4, 0); op != opcode.MSGMoveStartForward || !bytes.Equal(body, move) {
 				t.Fatalf("valid movement did not resume after requalification: %#x %x", op, body)
 			}
 		})
@@ -242,6 +240,33 @@ func TestFollowGaitUsesOnlyKnownFiniteSourceSplineExpiry(t *testing.T) {
 	}
 }
 
+func TestFollowGaitWalksOnAfterAFlightHasArrived(t *testing.T) {
+	circle := midFlight(3, 3, 250)
+	circle[len(packedGUID(3))+18+2] |= 0x08 // Cyclic.
+	for name, test := range map[string]struct {
+		body []byte
+		ends bool
+	}{
+		"several points": {midFlight(3, 3, 250), true},
+		"the last point": {midFlight(3, 1, 250), true},
+		"cut off":        {midFlight(3, 3, 250)[:60], false},
+		"a circle":       {circle, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, ground := testGroundGait(t)
+			g.observeServer(capturePacket{Opcode: opcode.SMSGMonsterMove, Payload: test.body}, time.Second)
+			sample := gaitSample(t, 3, ground, 0)
+			if op, _ := g.relay(opcode.MSGMoveHeartbeat, sample, 1100*time.Millisecond, 0); op != 0 {
+				t.Fatal("a step in the middle of the flight")
+			}
+			// No packet tells of the landing.
+			if op, _ := g.relay(opcode.MSGMoveHeartbeat, sample, 1250*time.Millisecond, 0); (op != 0) != test.ends {
+				t.Fatalf("the first step after the landing: %#x", op)
+			}
+		})
+	}
+}
+
 func TestFollowGaitRelaysAFirstStopAfterCreate(t *testing.T) {
 	g, first := testGroundGait(t)
 	first.X += .25
@@ -295,5 +320,97 @@ func TestFollowGaitIgnoresClientAcknowledgmentsDuringPrediction(t *testing.T) {
 		if got, body := g.relay(op, start, 2*time.Second, 0); got != 0 || body != nil || *g != before {
 			t.Fatalf("client-only opcode %#x entered the movement relay or altered its state", op)
 		}
+	}
+}
+
+// A packet that left a little late stopped the legs of a running character,
+// which then slid on until its next turn.
+func TestFollowGaitKeepsALateRunnerRunning(t *testing.T) {
+	g, p := testGroundGait(t)
+	at := time.Second
+	g.relay(opcode.MSGMoveStartForward, gaitSampleAt(t, 3, p, 1, 1000), at, 0)
+	for i, step := range []struct {
+		op   uint16
+		gap  time.Duration
+		late time.Duration
+	}{
+		{opcode.MSGMoveHeartbeat, 100 * time.Millisecond, 110 * time.Millisecond},
+		{opcode.MSGMoveSetFacing, 20 * time.Millisecond, 90 * time.Millisecond},
+		{opcode.MSGMoveHeartbeat, 80 * time.Millisecond, 2 * time.Second},
+	} {
+		at += step.gap
+		p.X += .5
+		move := gaitSampleAt(t, 3, p, 1, 1000+uint32(i))
+		if op, body := g.relay(step.op, move, at, step.late); op != step.op || !bytes.Equal(body, move) || !g.moving {
+			t.Fatalf("step %d: a late packet became %#x %x", i, op, body)
+		}
+	}
+}
+
+func TestFollowGaitStartsAPlacedRunnerOnce(t *testing.T) {
+	for flags, want := range map[uint32]uint16{
+		0x1: opcode.MSGMoveStartForward, 0x2: opcode.MSGMoveStartBackward,
+		0x4: opcode.MSGMoveStartStrafeLeft, 0x8: opcode.MSGMoveStartStrafeRight,
+		0x10: opcode.MSGMoveHeartbeat, 0: opcode.MSGMoveHeartbeat,
+	} {
+		g, p := testGroundGait(t)
+		g.relay(opcode.MSGMoveStartForward, gaitSampleAt(t, 3, p, 1, 1), time.Second, 0)
+		p.X += 30
+		if op, _ := g.relay(opcode.MSGMoveHeartbeat, gaitSampleAt(t, 3, p, flags, 2), 1100*time.Millisecond, 0); op != opcode.MSGMoveTeleportAck {
+			t.Fatalf("flags %#x: a jump of 30 yards was not placed: %#x", flags, op)
+		}
+		for i, expected := range []uint16{want, opcode.MSGMoveHeartbeat} {
+			p.X += .5
+			at := 1200*time.Millisecond + time.Duration(i)*100*time.Millisecond
+			if op, _ := g.relay(opcode.MSGMoveHeartbeat, gaitSampleAt(t, 3, p, flags, 3), at, 0); op != expected {
+				t.Fatalf("flags %#x, packet %d after the placement: %#x, want %#x", flags, i, op, expected)
+			}
+		}
+	}
+}
+
+func TestFollowGaitRelaysASwimmerWithItsDepthAndPitch(t *testing.T) {
+	g, p := testGroundGait(t)
+	at := time.Second
+	step := func(op uint16, flags uint32, moving bool) {
+		t.Helper()
+		at += 200 * time.Millisecond
+		p.X++
+		p.Z -= .5
+		body, err := movementinfo.MoverFrame(3, movementinfo.Info{Flags: flags, Time: uint32(at.Milliseconds()),
+			X: p.X, Y: p.Y, Z: p.Z, Orientation: p.Orientation, Pitch: -.4, PitchPresent: flags&0x200000 != 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, got := g.relay(op, body, at, 0); out != op || !bytes.Equal(got, body) || g.moving != moving {
+			t.Fatalf("%#x with flags %#x came out as %#x %x, moving %v", op, flags, out, got, g.moving)
+		}
+	}
+	step(opcode.MSGMoveStartForward, 1, true)
+	step(opcode.MSGMoveStartSwim, 0x200001, true)
+	step(opcode.MSGMoveSetPitch, 0x200001, true)
+	step(opcode.MSGMoveHeartbeat, 0x200001, true)
+	step(opcode.MSGMoveStop, 0x200000, false)
+	step(opcode.MSGMoveStartAscend, 0x600000, true)
+	step(opcode.MSGMoveStopAscend, 0x200000, false)
+	step(opcode.MSGMoveStartForward, 0x200001, true)
+	step(opcode.MSGMoveStopSwim, 1, true)
+	step(opcode.MSGMoveHeartbeat, 1, true)
+}
+
+func TestFollowGaitWalksOnAfterAFearAroundACorner(t *testing.T) {
+	g, p := testGroundGait(t)
+	// The end in full and two points between in four bytes each.
+	body := liveFacingSplineGUID(3, p, ViewPose{MapID: p.MapID, X: p.X + 5, Y: p.Y, Z: p.Z}, 1)
+	head := len(packedGUID(3)) + 17
+	fear := append(append([]byte{}, body[:head]...), 0)
+	fear = append(fear, body[head+5:]...)
+	binary.LittleEndian.PutUint32(fear[head+9:], 3)
+	fear = append(fear, make([]byte, 8)...)
+	g.observeServer(capturePacket{Opcode: opcode.SMSGClientControlUpdate, Payload: append(packedGUID(3), 0)}, time.Second)
+	g.observeServer(capturePacket{Opcode: opcode.SMSGMonsterMove, Payload: fear}, time.Second)
+	g.observeServer(capturePacket{Opcode: opcode.SMSGClientControlUpdate, Payload: append(packedGUID(3), 1)}, 1250*time.Millisecond)
+	if op, _ := g.relay(opcode.MSGMoveHeartbeat, gaitSample(t, 3, p, 0), 1300*time.Millisecond, 0); op != opcode.MSGMoveHeartbeat {
+		t.Fatalf("still standing after the fear: %#x", op)
 	}
 }

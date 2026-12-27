@@ -48,7 +48,7 @@ func TestLivePoseUpdateDoesNotAnimateDiscontinuity(t *testing.T) {
 	character := ViewCharacter{GUID: 1, Race: 1, Class: 5}
 	start := ViewPose{MapID: 349, X: 1019, Y: -458, Z: -43, Orientation: 0.31}
 	jump := start
-	jump.X += 12
+	jump.X += 20
 	op, body := livePoseUpdate(character, start, jump, 18, 7, 2000)
 	if op != opcode.MSGMoveTeleportAck || len(body) == 0 {
 		t.Fatalf("jump should use a position correction: %x %x", op, body)

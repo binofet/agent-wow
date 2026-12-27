@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/maps"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
@@ -102,6 +103,8 @@ func (b *liveBuddy) sendPackets(ctx context.Context, world *worldWire) error {
 	gait.resetVisit(capturePacket{Opcode: opcode.SMSGLoginVerifyWorld, Payload: entry})
 	feed := livePacketFeed{buddy: b}
 	created := false
+	// Set once the packets say how the character moves. The samples stay out of it then.
+	var ownMovement atomic.Bool
 	for start, more := true, true; more; start = false {
 		reply, err := feed.read(ctx, start)
 		if err != nil {
@@ -116,6 +119,9 @@ func (b *liveBuddy) sendPackets(ctx context.Context, world *worldWire) error {
 				return err
 			}
 			created = created || self
+			if row.moves(frame.actor.GUID) {
+				ownMovement.Store(true)
+			}
 		}
 		more = reply.More
 	}
@@ -140,7 +146,6 @@ func (b *liveBuddy) sendPackets(ctx context.Context, world *worldWire) error {
 
 	// A busy source answers a sample late. The packets must not wait for it.
 	ctx, stop := context.WithCancelCause(ctx)
-	var ownMovement atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -163,6 +168,20 @@ func (row livePacketRow) packet() capturePacket {
 	return capturePacket{Direction: direction, Opcode: row.Opcode, Payload: row.Payload}
 }
 
+// moves reports whether the packet says how the watched character moves: its own
+// step, or a path the server sends it along. In flight no step follows until the
+// landing, and a sampled hop would put a walk in the place of the path.
+func (row livePacketRow) moves(self uint64) bool {
+	if row.Client {
+		return true
+	}
+	if row.Opcode != opcode.SMSGMonsterMove && row.Opcode != opcode.SMSGMonsterMoveTransport {
+		return false
+	}
+	mover, _ := movementinfo.CanonicalMover(row.Payload)
+	return mover == self
+}
+
 // play keeps the original spacing of the packets, one playout delay behind.
 func (f *livePacketFeed) play(ctx context.Context, world *worldWire, gait *followGroundGait, began time.Time, ownMovement *atomic.Bool) error {
 	for {
@@ -177,7 +196,7 @@ func (f *livePacketFeed) play(ctx context.Context, world *worldWire, gait *follo
 			if err := waitUntil(ctx, due); err != nil {
 				return err
 			}
-			if row.Client {
+			if row.moves(f.buddy.character.GUID) {
 				ownMovement.Store(true)
 			}
 			if _, err := world.relayObserved(ctx, gait, row.packet(), due.Sub(began), time.Since(due)); err != nil {

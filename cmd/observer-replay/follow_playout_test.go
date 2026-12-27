@@ -78,13 +78,12 @@ func TestFollowPlayoutGroundTiming(t *testing.T) {
 				t.Fatalf("incorrect stride timing: %s", got)
 			}
 		}
-		// A genuine backlog still places the watched player at the recorded
-		// point. Peer movement must remain the original server packet.
+		// A genuine backlog goes out at once, each packet as it was recorded: to
+		// place the watched player would stop its legs. So does peer movement.
 		pose.X++
 		step := gaitSampleAt(t, 3, pose, 1, 1600)
 		send(1600, 800, "client", opcode.MSGMoveHeartbeat, step)
-		read(opcode.MSGMoveTeleportAck, liveSelfMove(who, pose, 0, 1600))
-		read(opcode.SMSGClientControlUpdate, off)
+		read(opcode.MSGMoveHeartbeat, step)
 		peer := gaitSampleAt(t, 7, pose, 1, 1630)
 		send(1630, 770, "server", opcode.MSGMoveHeartbeat, peer)
 		read(opcode.MSGMoveHeartbeat, peer)
@@ -93,8 +92,7 @@ func TestFollowPlayoutGroundTiming(t *testing.T) {
 		pose.X++
 		step = gaitSampleAt(t, 3, pose, 1, 1720)
 		send(1720, 680, "client", opcode.MSGMoveHeartbeat, step)
-		read(opcode.MSGMoveTeleportAck, liveSelfMove(who, pose, 1, 1720))
-		read(opcode.SMSGClientControlUpdate, off)
+		read(opcode.MSGMoveHeartbeat, step)
 		if time.Since(epoch) != 2400*time.Millisecond {
 			t.Fatal("backlog was retimed")
 		}
@@ -114,7 +112,7 @@ func TestFollowPlayoutGroundTiming(t *testing.T) {
 		pose.X++
 		step = gaitSampleAt(t, 3, pose, 1, 3100)
 		send(3100, 200, "client", opcode.MSGMoveHeartbeat, step)
-		read(opcode.MSGMoveTeleportAck, liveSelfMove(who, pose, 2, 3100))
+		read(opcode.MSGMoveTeleportAck, liveSelfMove(who, pose, 0, 3100))
 		read(opcode.SMSGClientControlUpdate, off)
 		if err := enc.Encode(map[string]bool{"complete": true}); err != nil {
 			t.Fatal(err)

@@ -14,6 +14,8 @@ import (
 
 const followDiscontinuityInterval = 2 * snapshotInterval
 const followGroundDirections uint32 = 0xff // Translation, turn and pitch flags, excluding walk mode.
+const followSwimming uint32 = 0x200000
+const followSwimVertical uint32 = 0x400000 | 0x800000 // Ascending and descending.
 
 // The copied client drives its own ground animation from recorded movement.
 // The capture's original server frames still own the world and modes.
@@ -34,6 +36,7 @@ type followGroundGait struct {
 	lastAt   time.Duration
 	lastTime uint32
 	moving   bool
+	placed   bool // Standing where place left it. Only a start makes it run again.
 	moveID   uint32
 }
 
@@ -43,7 +46,7 @@ func (g *followGroundGait) resetVisit(packet capturePacket) {
 	g.sourceControl = g.inVisit
 	g.rooted, g.forcedSpline, g.knockback = false, false, false
 	g.forcedUntil = 0
-	g.anchored, g.moving = false, false
+	g.anchored, g.moving, g.placed = false, false, false
 	if g.inVisit {
 		g.mapID = binary.LittleEndian.Uint32(packet.Payload)
 	}
@@ -184,35 +187,75 @@ func (g *followGroundGait) observeMotion(packet capturePacket, now time.Duration
 	}
 }
 
-// Recognize only the complete, untransported stop and the ordinary linear
-// single-endpoint layouts emitted by the maintained spline writer. Packed
-// paths, transport, and other spline flags have no guessed expiry.
+// The parts of a spline packet's flags that change its layout or its end.
+const (
+	splineParabolic  = 0x00000800
+	splineCurve      = 0x00042000 // Flying, Catmull-Rom: every point in full.
+	splineCyclic     = 0x00080000
+	splineAnimation  = 0x00200000
+	splineFrozen     = 0x00400000
+	splineStop       = 1
+	splineFaceSpot   = 2
+	splineFaceTarget = 3
+	splineFaceAngle  = 4
+)
+
+// finiteFollowSpline tells how long an untransported spline takes. A flight that
+// arrives ends without another packet, so its own duration is the only word on
+// it. A packet that does not fit the layout to its last byte has no known end,
+// and neither has a circle. See AzerothCore PacketBuilder::WriteMonsterMove.
 func finiteFollowSpline(body []byte) (time.Duration, bool) {
 	if len(body) < 18 || body[0] > 1 || !validSplineXYZ(body[1:13]) {
 		return 0, false
 	}
-	flagsAt := 18
-	switch body[17] {
-	case 0:
-	case 1:
-		return 0, len(body) == flagsAt
-	case 4:
-		flagsAt += 4
-		if len(body) < flagsAt {
-			return 0, false
+	facing, rest := body[17], body[18:]
+	take := func(size int) []byte {
+		if len(rest) < size {
+			rest = nil
+			return make([]byte, size) // Zeroes: no duration, so no known end.
 		}
-		angle := math.Float32frombits(binary.LittleEndian.Uint32(body[18:22]))
-		if !(math.Abs(float64(angle)) <= 40000) {
+		part := rest[:size]
+		rest = rest[size:]
+		return part
+	}
+	word := func() uint32 { return binary.LittleEndian.Uint32(take(4)) }
+	switch facing {
+	case 0:
+	case splineStop:
+		return 0, len(rest) == 0
+	case splineFaceSpot:
+		take(12)
+	case splineFaceTarget:
+		take(8)
+	case splineFaceAngle:
+		if angle := math.Float32frombits(word()); !(math.Abs(float64(angle)) <= 40000) {
 			return 0, false
 		}
 	default:
 		return 0, false
 	}
-	if len(body) != flagsAt+24 || binary.LittleEndian.Uint32(body[flagsAt:]) != 0 ||
-		binary.LittleEndian.Uint32(body[flagsAt+8:]) != 1 || !validSplineXYZ(body[flagsAt+12:]) {
+	flags := word()
+	if flags&(splineCyclic|splineFrozen) != 0 {
 		return 0, false
 	}
-	duration := binary.LittleEndian.Uint32(body[flagsAt+4:])
+	if flags&splineAnimation != 0 {
+		take(5)
+	}
+	duration := word()
+	if flags&splineParabolic != 0 {
+		take(8)
+	}
+	points := int(word())
+	if points == 0 || points > len(rest) {
+		return 0, false
+	}
+	size := 12 + 4*(points-1) // The end in full, the points between packed.
+	if flags&splineCurve != 0 {
+		size = 12 * points
+	}
+	if len(rest) != size || !validSplineXYZ(rest[:12]) {
+		return 0, false
+	}
 	return time.Duration(duration) * time.Millisecond, duration != 0
 }
 
@@ -250,7 +293,7 @@ func (g *followGroundGait) stopBeforeAuthority(packet capturePacket) []byte {
 }
 
 func (g *followGroundGait) place(pose ViewPose, movementTime uint32) []byte {
-	g.moving = false
+	g.moving, g.placed = false, true
 	body := liveSelfMove(g.character, pose, g.moveID, movementTime)
 	g.moveID++
 	return body
@@ -279,7 +322,9 @@ func (g *followGroundGait) relay(op uint16, body []byte, elapsed, lateness time.
 		return 0, nil
 	}
 	next := ViewPose{MapID: g.mapID, X: info.X, Y: info.Y, Z: info.Z, Orientation: info.Orientation}
-	if !ground || info.FallTime != 0 || !relayGroundOpcode(op) || liveWorldPosition(next) == nil {
+	ground = ground && info.FallTime == 0 && relayGroundOpcode(op)
+	swims := ok && swimCompatible(info) && movementinfo.OrdinaryFollowMovement(uint32(op))
+	if !ground && !swims || liveWorldPosition(next) == nil {
 		g.anchored = false
 		if g.moving {
 			return opcode.MSGMoveTeleportAck, g.place(g.previous, g.lastTime)
@@ -291,22 +336,52 @@ func (g *followGroundGait) relay(op uint16, body []byte, elapsed, lateness time.
 	delta := elapsed - g.lastAt
 	g.previous, g.lastAt, g.lastTime, g.anchored = next, elapsed, info.Time, true
 	if anchored {
-		// Backlog and discontinuities still place the avatar at an observed point.
+		// Discontinuities place the avatar at an observed point. A packet that is
+		// only late stays the original: to place a runner stops its legs.
 		// Same-position movement transitions remain original frames.
 		distance := math.Hypot(math.Hypot(float64(next.X)-float64(previous.X), float64(next.Y)-float64(previous.Y)), float64(next.Z)-float64(previous.Z))
-		if distance > 0 && (delta-late < time.Millisecond || delta > followDiscontinuityInterval || distance > maxViewerSplineDistance) {
+		if distance > 0 && (delta < time.Millisecond || delta > followDiscontinuityInterval || distance > maxViewerSplineDistance) {
 			return opcode.MSGMoveTeleportAck, g.place(next, info.Time)
 		}
 	}
-	g.moving = info.Flags&followGroundDirections != 0
+	g.moving = info.Flags&followGroundDirections != 0 || swims && info.Flags&followSwimVertical != 0
+	if g.placed && (op == opcode.MSGMoveHeartbeat || op == opcode.MSGMoveSetFacing) {
+		// The copied client moves a placed avatar along with these two, but it
+		// leaves the legs standing. The packet that starts the same movement does not.
+		if start := startOf(info.Flags); start != 0 {
+			op = start
+		}
+	}
+	g.placed = false
 	return op, body
+}
+
+// swimCompatible accepts a swimmer that the client moves by itself. The recorded
+// packet carries the depth and the pitch, so the copied client swims the same line.
+func swimCompatible(info movementinfo.Info) bool {
+	return info.Flags&followSwimming != 0 && info.Flags&movementflags.PassiveModifiers == 0 &&
+		movementflags.GroundCompatible(info.Flags&^(followSwimming|followSwimVertical), uint32(info.ExtraFlags))
+}
+
+// startOf names the packet a client sends when it begins to move this way.
+func startOf(flags uint32) uint16 {
+	switch {
+	case flags&0x1 != 0:
+		return opcode.MSGMoveStartForward
+	case flags&0x2 != 0:
+		return opcode.MSGMoveStartBackward
+	case flags&0x4 != 0:
+		return opcode.MSGMoveStartStrafeLeft
+	case flags&0x8 != 0:
+		return opcode.MSGMoveStartStrafeRight
+	}
+	return 0
 }
 
 func relayGroundOpcode(op uint16) bool {
 	switch op {
-	case opcode.MSGMoveStartSwim, opcode.MSGMoveStopSwim, opcode.MSGMoveStartAscend,
-		opcode.MSGMoveStartDescend, opcode.MSGMoveStopAscend:
-		return false
+	case opcode.MSGMoveStartSwim, opcode.MSGMoveStartAscend, opcode.MSGMoveStartDescend, opcode.MSGMoveStopAscend:
+		return false // Without the swimming flag these do not fit. A stopped swim is on the ground again.
 	default:
 		return movementinfo.OrdinaryFollowMovement(uint32(op))
 	}
