@@ -371,7 +371,9 @@ func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error)
 	if op == opcode.CMSGNameQuery && world.followNames != nil {
 		return false, world.followNameQuery(body)
 	}
-	if reply, payload, ok := world.recorded.lookup(op, body); ok {
+	// A minion's old answer is no good after it was called anew; petNameQuery
+	// takes only the name from it.
+	if reply, payload, ok := world.recorded.lookup(op, body); ok && op != opcode.CMSGPetNameQuery {
 		return false, world.write(reply, payload)
 	}
 	switch op {

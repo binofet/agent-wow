@@ -279,7 +279,7 @@ jobs:
       matrix:
         partition: ${{ fromJSON(needs.scope.outputs.native) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.partition == 'world' && 60 || 30 }}
 
     steps:
       - name: Check out code
@@ -352,13 +352,20 @@ jobs:
             exit 1
           fi
           printf 'Testing %s packages in %s\n' "${#packages[@]}" "$NATIVE_PARTITION"
-          # The World package can exceed 20 minutes under -race on shared runners.
-          # Leave room for Go to print diagnostics before the 30 minute job limit.
+          # The World package under -race took 880 to 1,499.5 seconds in 17 passing
+          # runs on shared runners (25 to 27 Dec 2026), and the 18th was cut off at
+          # the limit of 1,500 with 43 of 1,060 tests to go. Twice the slowest is
+          # 50 minutes. The job has 60, so that Go can still print diagnostics. The
+          # time printed at the end is the measure for the next limit.
           test_timeout=20m
           if [ "$NATIVE_PARTITION" = world ]; then
-            test_timeout=25m
+            test_timeout=50m
           fi
-          go test -race -count=1 -timeout="$test_timeout" "${packages[@]}"
+          SECONDS=0
+          status=0
+          go test -race -count=1 -timeout="$test_timeout" "${packages[@]}" || status=$?
+          printf 'Tests in %s took %s seconds, limit %s\n' "$NATIVE_PARTITION" "$SECONDS" "$test_timeout"
+          exit "$status"
 
       - name: Build
         if: matrix.partition == 'rest' || matrix.partition == 'observer'
