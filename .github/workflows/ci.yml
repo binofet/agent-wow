@@ -271,6 +271,14 @@ jobs:
           python3 -B dev/test_spectator_gpu_audio.py -v
           python3 -B dev/test_spectator_gpu_recorder.py -v
 
+      - name: Keep the offscreen graphics backend
+        if: matrix.partition == 'core'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spectator-gpu
+          path: ${{ runner.temp }}/spectator-gpu/d3d9.dll
+          retention-days: 14
+
   native:
     needs: scope
     name: Native checks (${{ matrix.partition }})

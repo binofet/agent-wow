@@ -21,7 +21,7 @@ constexpr unsigned additionalSwapchainSlot = 13;
 constexpr unsigned resetSlot = 16;
 constexpr unsigned devicePresentSlot = 17;
 constexpr unsigned swapchainPresentSlot = 3;
-constexpr unsigned framesPerSecond = 30;
+constexpr UINT usualFramesPerSecond = 30;
 
 std::atomic<unsigned> diagnostics{};
 
@@ -264,6 +264,23 @@ bool readViewport(Viewport& viewport) {
         && ((viewport.width == 0) == (viewport.height == 0));
 }
 
+// WB_OFFSCREEN_FPS: how many pictures a second are presented. What is not a
+// number from 1 to 240 is no reason to show nothing: then it is the usual one.
+UINT framesPerSecond() {
+    static const UINT chosen = [] {
+        wchar_t value[4]{};
+        const DWORD length = GetEnvironmentVariableW(L"WB_OFFSCREEN_FPS", value, static_cast<DWORD>(std::size(value)));
+        UINT rate = 0;
+        for (DWORD i = 0; i < length; ++i) {
+            if (length >= std::size(value) || value[i] < L'0' || value[i] > L'9')
+                return usualFramesPerSecond;
+            rate = rate * 10 + static_cast<UINT>(value[i] - L'0');
+        }
+        return rate >= 1 && rate <= 240 ? rate : usualFramesPerSecond;
+    }();
+    return chosen;
+}
+
 thread_local bool sizingWindow;
 thread_local bool reenteredSizing;
 thread_local HWND viewportWindow;
@@ -393,7 +410,10 @@ bool waitForFrame() {
             return false;
         const LONGLONG remaining = nextFrame - counter.QuadPart;
         if (remaining <= 0) {
-            nextFrame = counter.QuadPart + tickFrequency / framesPerSecond;
+            // From one due time to the next, so that a wait that ends a little
+            // late does not slow the rate. After a real pause it begins anew.
+            const LONGLONG period = tickFrequency / framesPerSecond();
+            nextFrame = -remaining < period ? nextFrame + period : counter.QuadPart + period;
             return true;
         }
         Sleep(static_cast<DWORD>((remaining * 1000 + tickFrequency - 1) / tickFrequency));
@@ -414,7 +434,7 @@ PFN_vkSetDebugUtilsObjectNameEXT markerFunction(VkDevice device) {
 HRESULT captureSwapchain(IDirect3DSwapChain9* swapchain) {
     WriteLock lock(frameLock);
     if (!waitForFrame())
-        return report("30 Hz QPC frame pacing");
+        return report("QPC frame pacing");
 
     IDirect3DDevice9* rawDevice = nullptr;
     HRESULT result = swapchain->GetDevice(&rawDevice);
